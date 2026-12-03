@@ -16,9 +16,14 @@ import pandas as pd
 from .fetch_errors import SourceFetchError, source_fetch_error, source_text, source_date, source_number
 
 from .request_policy import provider_request, provider_timeout
-from tradingagents.strategies.runtime_deadline import bounded_transport
+from tradingagents.strategies.http_client import http_get
 
 logger = logging.getLogger(__name__)
+
+FRED_GROUPS = {
+    "credit_spreads": ["BAMLH0A0HYM2", "BAMLC0A4CBBB"],
+    "economic_indicators": ["UNRATE", "CPIAUCSL", "PAYEMS", "ICSA", "FEDFUNDS", "VIXCLS", "T10Y2Y"],
+}
 
 # Common FRED series used by strategies
 SERIES_MAP = {
@@ -72,20 +77,21 @@ class FREDSource:
 
     @staticmethod
     def _transport_get(url, **options):
-        """Requests inactivity timeout plus a reaped hard wall-clock worker."""
+        """Bounded in-process httpx GET; query-string credentials never enter logs/errors."""
         import requests
         timeout = options["timeout"]
-        try:
-            result = bounded_transport({"kind": "http_get", "url": url,
-                                        "params": options.get("params", {}), "timeout": timeout}, timeout)
-        except TimeoutError:
-            raise SourceFetchError("FRED transport deadline exhausted", reason_code="timeout") from None
-        if result.get("error"):
-            raise SourceFetchError("FRED transport failed", reason_code=result["error"])
+        status_code, resp_headers, body = http_get(
+            url,
+            params=options.get("params", {}),
+            headers=options.get("headers"),
+            timeout=timeout,
+            provider="fred",
+        )
         response = requests.Response()
-        response.status_code = result["status_code"]
-        response.headers.update(result["headers"])
-        response._content = result["body"].encode()
+        response.status_code = status_code
+        response.headers.update(resp_headers)
+        response._content = body
+        response._content_consumed = True
         return response
 
     @staticmethod

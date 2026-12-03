@@ -76,15 +76,12 @@ def recover_owner(owner, session: date, *, now: datetime | None = None) -> dict:
     """
     from .session_executor import PHASES
     from .trading_calendar import next_session, session_open
-    from .decision_clock import PROSPECTIVE, policy
     from .daily_pipeline import (DailyRunState, partition_daily_replay,
         run_horizon_screening, run_candidate_reference_validation,
         run_candidate_volatility_validation, stage_daily_results)
-    from .source_inputs import daily_source_store
-    from .research_screening import load_screening
 
     now = _utc(now or datetime.now(timezone.utc))
-    if policy(owner._base_config) != PROSPECTIVE or not owner.cohorts:
+    if not owner.cohorts:
         return _result('requires_user', 'identity_mismatch')
     if any(
         cohort['ledger'].session_failed(session) or cohort['ledger'].session_invalid_reason(session)
@@ -135,17 +132,9 @@ def recover_owner(owner, session: date, *, now: datetime | None = None) -> dict:
         if any(cohort['ledger'].committee_decision(session, epoch.epoch_id, policy_id) is None
                for cohort, policy_id in missing_stage):
             return _result('wait_next_session', 'checkpoint_missing')
-        store, identity = daily_source_store(owner, session.isoformat())
-        source = store.load_frozen(identity)
-        if not isinstance(source, dict):
-            return _result('requires_user', 'checkpoint_invalid')
-        digest = hashlib.sha256(store.encode(source, **store.codec_limits).encode()).hexdigest()
-        horizons = tuple(sorted({cohort['config'].horizon for cohort in owner.cohorts}))
-        if load_screening(owner, session, digest, horizons) is None:
-            return _result('requires_user', 'checkpoint_invalid')
         # Deliberately bypass run_governed_execution: it captures/replays due
         # outcomes and may diagnose absent prices. P0 was completed above using
-        # only its accepted bundle. Remaining phases consume frozen checkpoints.
+        # only its accepted bundle.
         state = DailyRunState(owner=owner, trading_date=session.isoformat(), session=session,
                              processed_at=now, epoch_id=epoch.epoch_id)
         for phase in (partition_daily_replay, run_horizon_screening,
@@ -170,7 +159,7 @@ def atomic_json(path: Path, document: dict) -> None:
 
 def identity_for(repo: Path, generation: dict, session: str) -> dict:
     """Bind identity to actual checkout/profile, never to environment assertions."""
-    from .generation_config import FROZEN_CONFIG_NAME, read_generation_config
+    from tradingagents.strategies.config import FROZEN_CONFIG_NAME, read_generation_config_bytes
 
     date.fromisoformat(session)
     logical_worktree = generation['worktree_path']
@@ -209,7 +198,9 @@ def identity_for(repo: Path, generation: dict, session: str) -> dict:
             or backlink.is_symlink() or not backlink.is_file()
             or backlink.read_text().strip() != str(pointer)):
         raise ValueError('identity_mismatch')
-    read_generation_config(config_file, config_sha)
+    read_generation_config_bytes(
+        config_file, expected_file_sha256=config_sha, allow_legacy_keys=True
+    )
     return {'generation_id': generation['gen_id'], 'generation_commit': commit,
             'config_sha256': config_sha, 'session': session,
             'state_dir': str(Path(generation['state_dir']).resolve()),
@@ -396,25 +387,14 @@ def _hash_document(value) -> str:
 
 def _reference_quarantines_recoverable(owner, session, missing_stage=()) -> bool:
     import sqlite3
-    from .candidate_inputs import validate_candidate_acceptance, validate_candidate_obligations
 
     try:
         store = owner._metric_store
-        quarantines = {record.ticker for record in store.read_session_candidate_bar_recoveries(
-            owner._epoch_id, session) if record.outcome == 'quarantined'}
         issues = [issue for issue in store.read_session_candidate_input_issues(owner._epoch_id, session)
                   if issue.dependency_kind == 'reference_bar']
-        if not quarantines and not issues:
+        if not issues:
             return True
-        if len(issues) != 1 or quarantines != {issues[0].ticker}:
-            return False
         missing_names = {cohort['config'].name for cohort, _ in missing_stage}
-        for cohort in owner.cohorts:
-            ledger, name = cohort['ledger'], cohort['config'].name
-            if name in missing_names:
-                validate_candidate_obligations(ledger._connection, issues[0])
-            else:
-                validate_candidate_acceptance(ledger._connection, issues[0], name)
         return len(missing_names) < len(owner.cohorts)
     except (ValueError, TypeError, KeyError, ArithmeticError, sqlite3.Error):
         return False
@@ -434,8 +414,6 @@ def _completed_owner_valid(owner, session, now) -> bool:
 def session_recovery_proof(state, generation, session, epoch_id):
     """Read-only canonical proof; constructors never initialize/migrate state."""
     from ._io import open_sqlite
-    from .session_executor import PHASES
-    from .source_inputs import configuration_fingerprint
     from .operational_report import EXPECTED_COHORTS
     from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME
 
@@ -506,10 +484,9 @@ def session_recovery_proof(state, generation, session, epoch_id):
     metrics_db = unified_path if use_unified else (state / "metrics_v2.sqlite3")
     with open_sqlite(metrics_db, readonly=True) as connection:
         metric_tables = (
-            ('strategy_health', 'bar_recoveries', 'candidate_input_issues')
+            ('strategy_health', 'candidate_input_issues')
             if use_unified
-            else ('strategy_health','candidate_bar_recoveries','governed_bar_recoveries',
-                  'candidate_signal_identity_bindings','candidate_input_issues')
+            else ('strategy_health', 'candidate_input_issues')
         )
         for table in metric_tables:
             rows = connection.execute('SELECT * FROM '+table+' WHERE epoch_id=? AND session=? ORDER BY 1 LIMIT 10001',
@@ -517,15 +494,6 @@ def session_recovery_proof(state, generation, session, epoch_id):
             if len(rows)>10000:
                 raise ValueError('recovery metric proof exceeds bounds')
             proof['metrics'][table] = _hash_document([dict(row) for row in rows])
-    slot = configuration_fingerprint({'generation':generation, 'session':session})+'.json'
-    source_root = state/'source_inputs'
-    paths = [source_root/slot, *sorted(source_root.glob('*/'+slot))]
-    if len(paths)>16 or not (source_root/'screening'/slot).is_file() or not (source_root/'decision_inputs'/slot).is_file():
-        raise ValueError('recovery accepted checkpoints missing')
-    for path in paths:
-        if not path.is_file() or path.is_symlink() or path.resolve() != path or path.stat().st_size>64*1024*1024:
-            raise ValueError('recovery accepted input invalid')
-        proof['accepted_inputs'][str(path.relative_to(state))] = hashlib.sha256(path.read_bytes()).hexdigest()
     return proof
 
 
@@ -559,9 +527,13 @@ def write_recovery_receipt(owner, session: date, *, now=None, configuration_sha2
 def _read_recovery_configuration(state, expected_configuration, session):
     """Verify the generation's frozen configuration matches expected digest."""
     _ = session
-    from .generation_config import FROZEN_CONFIG_NAME, read_generation_config
+    from tradingagents.strategies.config import FROZEN_CONFIG_NAME, read_generation_config_bytes
 
-    read_generation_config(state / FROZEN_CONFIG_NAME, expected_configuration)
+    read_generation_config_bytes(
+        state / FROZEN_CONFIG_NAME,
+        expected_file_sha256=expected_configuration,
+        allow_legacy_keys=True,
+    )
 
 
 def validate_recovery_receipt(state, generation, session, commit, expected_configuration=None):

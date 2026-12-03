@@ -46,15 +46,13 @@ from tradingagents.strategies.execution.price_source import (
     CandidateBarResolution,
     GovernedDailyBarAttempt,
     GovernedDailyBarResolution,
+    GovernedMarketDataError,
 )
 from tradingagents.strategies.metrics.service import MetricsService
 from tradingagents.strategies.metrics.store import MetricStore
 from tradingagents.strategies.orchestration.cohort_orchestrator import (
     CohortOrchestrator,
     build_default_cohorts,
-)
-from tradingagents.strategies.orchestration.governed_market_data import (
-    GovernedMarketDataError,
 )
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor
 from tradingagents.strategies.orchestration.trading_calendar import (
@@ -216,7 +214,7 @@ class _DeterministicPriceSource:
             for ticker, bar in bars.items()
         }
         return GovernedDailyBarResolution(
-            bars=bars, attempts=attempts, recoveries={}, failure_map={}
+            bars=bars, attempts=attempts, failure_map={}
         )
 
     def resolve_candidate_daily_bars(
@@ -553,7 +551,7 @@ def _run_session_at(
             return_value=fixed_now,
         ),
         patch(
-            "tradingagents.strategies.orchestration.governed_market_data._utc_now",
+            "tradingagents.strategies.execution.price_source._utc_now",
             return_value=fixed_now,
         ),
     ):

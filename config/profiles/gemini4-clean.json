@@ -6,7 +6,6 @@
   "bounded_effort": "high",
   "bounded_model": "gemini-4-hydrogen",
   "candidate_analysis_workers": 32,
-  "chatgpt_plan_auth_path": null,
   "enabled_strategies": [
     "earnings_call",
     "supply_chain",
@@ -43,7 +42,6 @@
     "rate_delay_s": 1.1,
     "workflow_budget_s": 240.0
   },
-  "llm_billing_mode": "api",
   "paper_ledger": {
     "bar_max_age_hours": 24,
     "benchmark_symbols": [

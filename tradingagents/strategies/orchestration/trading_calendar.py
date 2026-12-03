@@ -66,6 +66,16 @@ def session_close(session: date) -> datetime:
     return _XNYS.session_close(_label(session)).to_pydatetime()
 
 
+def latest_completed_session(now: datetime | None = None) -> date:
+    """Return the most recent completed XNYS session at or before *now*."""
+    instant = datetime.now(_UTC) if now is None else now
+    if instant.tzinfo is None or instant.utcoffset() is None:
+        raise ValueError("exchange clock requires an aware timestamp")
+    utc_now = instant.astimezone(_UTC)
+    local = exchange_date(utc_now)
+    return local if is_session(local) and session_close(local) <= utc_now else previous_session(local)
+
+
 def resolve_trading_date(date_str: str | None = None) -> str:
     """Resolve a date to the current or prior XNYS session in New York time."""
     local = exchange_date() if date_str is None else date.fromisoformat(date_str)

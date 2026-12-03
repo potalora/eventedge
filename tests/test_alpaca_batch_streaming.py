@@ -126,7 +126,7 @@ def test_shared_deadline_is_checked_after_each_blocking_or_processing_stage(stag
     source = AlpacaSIPPriceSource(sip_source=adapter.AlpacaHistoricalSIPSource(get=get), now=lambda: NOW)
     with provider_budget("alpaca", 300, clock=clock, sleep=clock.sleep, limits=()):
         result = resolve(source, ["BRC", "ICE"])
-    assert result.bars == {} and source._bars == {}
+    assert result.bars == {}
     assert all("reason=timeout" in attempt.validation_error for attempt in result.attempts)
     if stage == "headers":
         assert body.acquired == 0

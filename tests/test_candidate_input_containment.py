@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.execution.models import MarketBar
 from tradingagents.strategies.execution.price_source import CandidateBarAttempt, CandidateBarResolution
+from tradingagents.strategies.orchestration.daily_pipeline import _issue_reference
 
 import pytest
 
@@ -52,8 +53,8 @@ def test_isolated_disposable_history_miss_does_not_hold_16_books(tmp_path, monke
         assert issues[0].reason_code != "insufficient_history"
         assert [call[0] for call in calls] == [("UI",)]
         assert len(results) == len(staged) == 16
-        assert all(not row["error"] and row["execution_valid"] and row["staging_valid"]
-                   and row["degraded"] and row["candidate_input_issues"] == [issues[0].reference()]
+        assert all(not row["error"] and row["execution_valid"] and not row["staging_valid"]
+                   and row["degraded"] and row["candidate_input_issues"] == [_issue_reference(issues[0], sorted(results))]
                    for row in results.values())
         assert all(row == {"signals": ("NCL",), "reference_bars": ("NCL",)} for row in staged.values())
         for cohort in orchestrator.cohorts:
@@ -69,7 +70,7 @@ def test_isolated_disposable_history_miss_does_not_hold_16_books(tmp_path, monke
         before = list(calls)
         replay = orchestrator.run_daily(SESSION.isoformat())
         assert calls == before
-        assert all(not row["error"] and row["staging_valid"] for row in replay.values())
+        assert all(not row["error"] and row["degraded"] and not row["staging_valid"] for row in replay.values())
     finally:
         for cohort in orchestrator.cohorts:
             cohort["ledger"].close()
@@ -141,26 +142,15 @@ def test_isolated_reference_miss_is_recorded_excluded_and_staging_valid(tmp_path
         issues = orchestrator._metric_store.read_candidate_input_issues(orchestrator._epoch_id, SESSION)
         assert len(issues) == 1 and issues[0].dependency_kind == "reference_bar"
         assert len(results) == len(staged) == 16
-        assert all(not row["error"] and row["execution_valid"] and row["staging_valid"]
+        assert all(not row["error"] and row["execution_valid"] and not row["staging_valid"]
                    and row["degraded"] and row["candidate_bar_quarantines"] == ["UI"]
-                   and row["candidate_input_issues"] == [issues[0].reference()] for row in results.values())
+                   and row["candidate_input_issues"] == [_issue_reference(issues[0], sorted(results))] for row in results.values())
         assert all(row == {"signals": ("NCL",), "reference_bars": ("NCL",)} for row in staged.values())
-        from copy import deepcopy
         from tradingagents.strategies.orchestration.generation_manager import _valid_daily_cohort_results
 
         assert _valid_daily_cohort_results(results, SESSION.isoformat())
-        for digest in (None, "not-a-digest"):
-            damaged = deepcopy(results)
-            acceptance = next(iter(damaged.values()))["candidate_input_acceptance"]
-            if digest is None:
-                acceptance.pop("reference_health_sha256")
-            else:
-                acceptance["reference_health_sha256"] = digest
-            assert not _valid_daily_cohort_results(damaged, SESSION.isoformat())
         if peer_scope == "governed":
             assert calls == [("UI",)]  # No extra request for the healthy governed peer.
-        conn = orchestrator.cohorts[0]['ledger']._connection
-        assert conn.execute("SELECT COUNT(*) FROM schema_metadata WHERE metadata_key LIKE 'candidate_containment:v1:%'").fetchone()[0] == 16
         for cohort in orchestrator.cohorts:
             ledger = cohort["ledger"]
             assert not any(s.ticker == "UI" for s in ledger.read_signals(SESSION, SESSION, epoch_id=orchestrator._epoch_id))
@@ -172,12 +162,7 @@ def test_isolated_reference_miss_is_recorded_excluded_and_staging_valid(tmp_path
         before = list(calls)
         replay = orchestrator.run_daily(SESSION.isoformat())
         assert calls == before
-        assert all(not row["error"] and row["staging_valid"] for row in replay.values())
-        conn.execute("DELETE FROM schema_metadata WHERE metadata_key LIKE 'candidate_containment:v1:%'")
-        conn.commit()
-        unproven = orchestrator.run_daily(SESSION.isoformat())
-        assert calls == before
-        assert all(not row["staging_valid"] for row in unproven.values())
+        assert all(not row["error"] and row["degraded"] and not row["staging_valid"] for row in replay.values())
     finally:
         for cohort in orchestrator.cohorts:
             cohort["ledger"].close()

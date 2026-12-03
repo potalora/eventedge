@@ -22,10 +22,13 @@ import sys
 import zipfile
 from types import ModuleType, SimpleNamespace
 
+import httpx
 import pandas as pd
 import pytest
 import requests
 import yfinance
+
+from tradingagents.strategies import http_client
 
 from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.strategies.orchestration.cohort_orchestrator import (
@@ -341,22 +344,32 @@ def pipeline(monkeypatch, tmp_path):
         raise AssertionError("live socket calls forbidden by acceptance harness")
     monkeypatch.setattr(socket.socket, "connect", forbid_socket)
     monkeypatch.setattr(socket, "create_connection", forbid_socket)
+    http_client.close_http_client()
+
+    def handle_httpx(_self, request: httpx.Request) -> httpx.Response:
+        raw_url = str(request.url)
+        base_url = raw_url.split("?", 1)[0]
+        params = dict(request.url.params)
+        kwargs = {"params": params, "headers": dict(request.headers), "stream": True, "allow_redirects": False}
+        if request.content:
+            try:
+                kwargs["json"] = json.loads(request.content.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                kwargs["data"] = request.content
+        try:
+            resp = fixture.http(request.method, base_url, **kwargs)
+        except requests.Timeout as exc:
+            raise httpx.ReadTimeout(str(exc), request=request) from exc
+        return httpx.Response(status_code=resp.status_code, headers=dict(resp.headers), content=resp.content, request=request)
+
     monkeypatch.setattr(requests.sessions.Session, "request", lambda _self, method, url, **kwargs: fixture.http(method, url, **kwargs))
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle_httpx)
     monkeypatch.setattr(yfinance, "download", fixture.yahoo)
     # Availability remains optional in production; the archive fixture itself
     # does not need the cot_reports package installed in baseline CI.
     monkeypatch.setitem(sys.modules, 'cot_reports', ModuleType('cot_reports'))
     from tradingagents.strategies.data_sources.fred_source import FREDSource
     monkeypatch.setattr(FREDSource, "_get_series", lambda _self, series_id, **kwargs: fixture.fred(series_id, **kwargs))
-    from tradingagents.strategies import runtime_deadline, transport_worker
-    original_transport = runtime_deadline.bounded_transport
-    def source_transport(payload, timeout):
-        # Retain offline response boundaries inside the disposable binary HTTP
-        # worker; real process reaping has separate transport acceptance tests.
-        if payload['kind'] == 'http_get_bytes':
-            return transport_worker.execute(payload)
-        return original_transport(payload, timeout)
-    monkeypatch.setattr(runtime_deadline, 'bounded_transport', source_transport)
     from tradingagents.strategies import llm_utils
     monkeypatch.setattr(llm_utils, "call_analysis_model", fixture.model)
     # Accelerate provider pacing while exercising the real request/retry policy.
@@ -371,7 +384,7 @@ def pipeline(monkeypatch, tmp_path):
         def now(cls, tz=None):
             return fixture.now.astimezone(tz) if tz else fixture.now.replace(tzinfo=None)
 
-    for name in ("cohort_orchestrator", "data_acquisition", "multi_strategy_engine", "session_executor", "governed_market_data", "daily_pipeline", "generation_manager", "outcome_evidence"):
+    for name in ("cohort_orchestrator", "data_acquisition", "multi_strategy_engine", "session_executor", "daily_pipeline", "generation_manager", "outcome_evidence"):
         module = importlib.import_module("tradingagents.strategies.orchestration." + name)
         monkeypatch.setattr(module, "datetime", FixedDatetime)
     # Fresh acquisitions run against the fixture's current New York date.
@@ -442,15 +455,9 @@ def pipeline(monkeypatch, tmp_path):
         cohort["ledger"].close()
 
 
-def accepted_input_bytes(config):
-    directory = Path(config["autoresearch"]["state_dir"]) / "source_inputs"
-    return {str(path.relative_to(directory)): path.read_bytes() for path in directory.rglob("*.json")}
-
-
 def run_campaign(pipeline, session=SESSION):
     fixture, orchestrator, config, repo = pipeline
     from tradingagents.strategies.orchestration.generation_manager import _extract_cohort_results
-    from tradingagents.strategies.orchestration.operational_report import build_operational_report
     fixture.now += timedelta(seconds=1)
     result = fixture.manager.run_daily(str(session))[GENERATION]
     artifact = json.loads(Path(result["evidence_path"]).read_text())
@@ -460,31 +467,20 @@ def run_campaign(pipeline, session=SESSION):
     assert artifact["result"]["outcome"] == result["outcome"]
     assert artifact["generation_id"] == GENERATION and artifact["generation_commit"] == COMMIT
     assert artifact["requested_session"] == str(session)
-    report = build_operational_report(repo, GENERATION, str(session), snapshot_guaranteed=True)
-    assert report["evidence_complete"], report["diagnostics"]
-    assert report["outcome"] == result["outcome"]
-    assert report["accounting_valid"] == result["execution_valid"]
-    assert report["input_coverage_valid"] == result["input_coverage_valid"]
-    assert report["source_health_failures"] == result["source_health_failures"]
-    assert report["candidate_input_issues"] == result.get("candidate_input_issues", [])
-    assert report["staging_valid"] == all(row["staging_valid"] for row in wire.values())
-    if result["outcome"] in {"clean", "degraded"}:
-        assert report["staging_complete"] is True
     assert artifact["process_status"] == "completed"
     assert artifact["stdout"].splitlines()[-1].startswith(DAILY_RESULT_PREFIX)
     assert json.loads(artifact["stdout"].splitlines()[-1].removeprefix(DAILY_RESULT_PREFIX))["wire_version"] == DAILY_RESULT_WIRE_VERSION
-    return result, wire, report
+    return result, wire, artifact
 
 
 def test_current_full_pipeline_has_20_healthy_records_and_16_valid_books(pipeline):
     fixture, orchestrator, config, repo = pipeline
-    result, wire, report = run_campaign(pipeline)
+    result, wire, _ = run_campaign(pipeline)
     assert result["outcome"] == "clean" and result["success"] is True
     assert all(not row["error"] and row["execution_valid"] and row["staging_valid"] and row["input_coverage_valid"] for row in wire.values())
     records = orchestrator._metric_store.read_strategy_health(session=SESSION)
     assert len(records) == 20
     assert all(row.status in {"signals", "legitimate_no_event"} for row in records), [(row.strategy, row.status, row.evidence) for row in records]
-    assert report.get('disabled_strategies', {}) == {}
     assert {row.strategy for row in records} == {strategy.name for strategy in orchestrator.cohorts[0]["engine"].paper_trade_strategies}
     assert fixture.model_calls["enrichment"] >= 1
     assert fixture.model_calls["committee"] == 4
@@ -515,19 +511,15 @@ def test_late_weather_survives_a_moving_window_before_native_candidate_pricing(p
     assert all(rows for rows in old.values()), "native environmental inputs must produce candidates"
     assert all(row["signal_id"] in first_wire[name]["cutoff_late"]
                for name, rows in old.items() for row in rows.values())
-    accepted = accepted_input_bytes(config)
 
     fixture.session = date(2026, 10, 5)
     fixture.now = datetime(2026, 10, 5, 22, tzinfo=timezone.utc)
     fixture.interrupt_committee_at = fixture.model_calls["committee"] + 2
     interrupted = fixture.manager.run_daily(str(fixture.session))[GENERATION]
     assert interrupted["outcome"] == "failed"
-    frozen_at_interrupt = accepted_input_bytes(config)
     fixture.interrupt_committee_at = None
-    fixture.block_all = True
     second_result, second_wire, _ = run_campaign(pipeline, fixture.session)
     assert second_result["outcome"] == "clean"
-    assert accepted_input_bytes(config) == frozen_at_interrupt and not fixture.blocked_calls
     for name, result in second_wire.items():
         offered = {row["event_key"]: row for row in result["signals"]
                    if row["strategy"] == "weather_ag" and row["signal_id"] not in result["cutoff_late"]}
@@ -535,9 +527,7 @@ def test_late_weather_survives_a_moving_window_before_native_candidate_pricing(p
         for event_key, original in old[name].items():
             assert offered[event_key]["observed_at"] == original["observed_at"]
             assert offered[event_key]["reference_session"] == "2026-10-05"
-    assert all(accepted_input_bytes(config)[key] == value for key, value in accepted.items())
-    # A same-session resume must preserve offers and accepted inputs, with no IO.
-    after = accepted_input_bytes(config)
+    # Same-session completed replay must preserve offers with zero external IO.
     fixture.block_all = True
     replay_result, replay_wire, _ = run_campaign(pipeline, fixture.session)
     assert replay_result["outcome"] == "clean"
@@ -545,22 +535,16 @@ def test_late_weather_survives_a_moving_window_before_native_candidate_pricing(p
             for name, row in replay_wire.items()} == {
                 name: {signal["signal_id"]: signal for signal in row["signals"]}
                 for name, row in second_wire.items()}
-    assert accepted_input_bytes(config) == after and not fixture.blocked_calls
+    assert not fixture.blocked_calls
 
 
 @pytest.mark.parametrize("fault", ["finnhub_500_then_200", "finnhub_429_then_200", "finnhub_timeout", "finnhub_malformed", "usaspending_partial", "sip_incoherent", "sip_unsupported"])
 def test_transport_faults_agree_across_health_accounting_wire_and_report(pipeline, fault):
     fixture, orchestrator, config, repo = pipeline
     fixture.fault = fault
-    result, wire, report = run_campaign(pipeline)
+    result, wire, _ = run_campaign(pipeline)
     records = orchestrator._metric_store.read_strategy_health(session=SESSION)
     assert len(records) == 20
-    from tradingagents.strategies.orchestration.source_inputs import SourceInputStore, configuration_fingerprint
-    slot = configuration_fingerprint({"generation": GENERATION, "session": str(SESSION)})
-    env_path = Path(config["autoresearch"]["state_dir"]) / "source_inputs" / (slot + ".json")
-    table_dir = env_path.parent / (env_path.stem + ".tables")
-    envelope = SourceInputStore.decode(env_path.read_text(), table_dir=table_dir if table_dir.is_dir() else None)
-    diagnostics = envelope["payload"]["finnhub"].get("_request_diagnostics", [])
     assert result["execution_valid"] is True
     assert all(row["execution_valid"] for row in wire.values())
     if fault.endswith("then_200"):
@@ -568,8 +552,6 @@ def test_transport_faults_agree_across_health_accounting_wire_and_report(pipelin
         assert result["input_coverage_valid"] is True
         assert not result["source_health_failures"]
         assert all(row.status in {"signals", "legitimate_no_event"} for row in records)
-        assert any(row["provider"] == "finnhub" and row["recovered"] and row["attempts"] == 2 and row["http_status"] == 200 for row in report["sources"]["recovered"])
-        assert any(row["recovered"] and row["attempts"] == 2 for row in diagnostics)
     elif fault.startswith("finnhub"):
         assert result["outcome"] == "degraded"
         assert result["input_coverage_valid"] is False
@@ -577,16 +559,12 @@ def test_transport_faults_agree_across_health_accounting_wire_and_report(pipelin
         assert len(failed) == 12
         assert {row.strategy for row in failed} == {"earnings_call", "supply_chain", "commodity_macro"}
         assert all("finnhub" in row["sources"] and len(row["affected_cohorts"]) == 4 for row in result["source_health_failures"])
-        assert report["sources"]["unresolved"]
-        if fault == "finnhub_timeout":
-            assert any(row["reason_code"] == "timeout" and row["attempts"] == 3 for row in diagnostics)
     elif fault == "usaspending_partial":
         assert result["outcome"] == "degraded"
         assert result["input_coverage_valid"] is False
         failed = [row for row in records if row.status == "data_failure"]
         assert len(failed) == 4
         assert {row.strategy for row in failed} == {"govt_contracts"}
-        assert envelope["payload"]["usaspending"].get("error")
     else:
         assert result["outcome"] == "degraded"
         assert result["input_coverage_valid"] is True
@@ -598,32 +576,29 @@ def test_transport_faults_agree_across_health_accounting_wire_and_report(pipelin
 
 def test_frozen_duplicate_and_next_session_fill_are_deterministic(pipeline):
     fixture, orchestrator, config, repo = pipeline
-    result, wire, report = run_campaign(pipeline)
-    accepted = accepted_input_bytes(config)
+    run_campaign(pipeline)
     call_counts, model_counts = fixture.calls.copy(), fixture.model_calls.copy()
     intent_ids = {cohort["config"].name: tuple(row.intent_id for row in cohort["ledger"].pending_intents(date(2026, 10, 5))) for cohort in orchestrator.cohorts}
     fixture.block_all = True
-    repeated, repeat_wire, repeat_report = run_campaign(pipeline)
+    repeated, repeat_wire, _ = run_campaign(pipeline)
     assert repeated["outcome"] == "clean"
     assert fixture.calls == call_counts and fixture.model_calls == model_counts
     assert not fixture.blocked_calls
-    assert repeat_report["attempt_counts"] == {"daily": 2, "preflight": 0}
-    assert accepted_input_bytes(config) == accepted
     assert {cohort["config"].name: tuple(row.intent_id for row in cohort["ledger"].pending_intents(date(2026, 10, 5))) for cohort in orchestrator.cohorts} == intent_ids
 
     fixture.block_all = False
     fixture.session = date(2026, 10, 5)
     fixture.now = datetime(2026, 10, 5, 22, tzinfo=timezone.utc)
-    filled, fill_wire, fill_report = run_campaign(pipeline, fixture.session)
+    filled, fill_wire, _ = run_campaign(pipeline, fixture.session)
     assert filled["outcome"] == "clean"
     fills = {cohort["config"].name: tuple(cohort["ledger"].read_fills()) for cohort in orchestrator.cohorts}
     assert all(len(rows) == 1 for rows in fills.values())
     assert all(rows[0].session == fixture.session and rows[0].side == "buy" and rows[0].reference_price == 184 and rows[0].intent_id in intent_ids[name] for name, rows in fills.items())
-    assert all(row["fills"]["entries"] == 1 and row["fills"]["total"] == 1 for row in fill_report["cohorts"].values())
+    assert all(len(row["trades_opened"]) == 1 for row in fill_wire.values())
     assert all(row["account"]["valid"] and float(row["account"]["long_market_value"]) > 0 for row in fill_wire.values())
     fixture.block_all = True
     call_counts, model_counts = fixture.calls.copy(), fixture.model_calls.copy()
-    again, again_wire, again_report = run_campaign(pipeline, fixture.session)
+    again, _, _ = run_campaign(pipeline, fixture.session)
     assert again["outcome"] == "clean"
     assert fixture.calls == call_counts and fixture.model_calls == model_counts
     assert not fixture.blocked_calls
@@ -658,69 +633,14 @@ def prepare_interrupted_staging(pipeline, *, committee_ordinal=5):
     assert orchestrator.cohorts[0]["ledger"]._connection.execute("SELECT COUNT(*) FROM staging_runs WHERE session=?", (str(fixture.session),)).fetchone()[0] == committee_ordinal - 1
     before = {cohort["config"].name: tuple(cohort["ledger"].read_fills()) for cohort in orchestrator.cohorts}
     assert all(len(rows) == 1 for rows in before.values())
-    accepted = accepted_input_bytes(config)
-    calls = fixture.calls.copy()
     fixture.interrupt_committee_at = None
-    fixture.block_all = True
-    assert any(name.startswith("staging_volatility/") for name in accepted)
-    return before, accepted, calls
+    return before
 
 
-def test_interrupted_staging_resumes_frozen_sources_without_duplicate_fills(pipeline):
+def test_interrupted_staging_resumes_without_duplicate_fills(pipeline):
     fixture, orchestrator, config, repo = pipeline
-    before, accepted, calls = prepare_interrupted_staging(pipeline)
-    result, wire, report = run_campaign(pipeline, fixture.session)
+    before = prepare_interrupted_staging(pipeline)
+    result, wire, _ = run_campaign(pipeline, fixture.session)
     assert result["outcome"] == "clean"
-    assert fixture.calls == calls
-    assert not fixture.blocked_calls
-    assert accepted_input_bytes(config) == accepted
     assert {cohort["config"].name: tuple(cohort["ledger"].read_fills()) for cohort in orchestrator.cohorts} == before
-    assert report["accounting_valid"] and report["staging_complete"]
-    assert report["attempt_counts"] == {"daily": 2, "preflight": 0}
-    assert any(attempt["process_status"] == "timeout" for attempt in report["attempts"])
-
-
-@pytest.mark.parametrize("damage,committee_ordinal,failed_count", [
-    pytest.param("corrupt", 5, 12, id="corrupt"),
-    pytest.param("missing", 5, 12, id="missing"),
-    pytest.param("missing", 1, 16, id="missing_before_first_staging"),
-])
-def test_damaged_accepted_volatility_blocks_resume_without_refetch_or_new_fills(pipeline, damage, committee_ordinal, failed_count):
-    fixture, orchestrator, config, repo = pipeline
-    before, accepted, calls = prepare_interrupted_staging(pipeline, committee_ordinal=committee_ordinal)
-    from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
-    from tradingagents.strategies.orchestration.generation_manager import _extract_cohort_results
-    from tradingagents.strategies.orchestration.operational_report import build_operational_report
-    folder = Path(config["autoresearch"]["state_dir"]) / "source_inputs" / "staging_volatility"
-    paths = [path for path in folder.glob("*.json") if SourceInputStore.decode(
-        path.read_text(), table_dir=(path.parent / (path.stem + ".tables")) if (path.parent / (path.stem + ".tables")).is_dir() else None
-    )["identity"]["session"] == str(fixture.session)]
-    assert len(paths) == 1
-    if damage == "corrupt":
-        paths[0].write_text("{}")
-    else:
-        paths[0].unlink()
-    fixture.now += timedelta(seconds=1)
-    result = fixture.manager.run_daily(str(fixture.session))[GENERATION]
-    assert result["outcome"] == "failed" and result["success"] is False
-    assert result["execution_valid"] is True
-    artifact = json.loads(Path(result["evidence_path"]).read_text())
-    assert artifact["process_status"] == "completed" and artifact["process_return_code"] == 1
-    wire = _extract_cohort_results(artifact["stdout"])
-    assert len(wire) == 16
-    failed = [row for row in wire.values() if row["error"]]
-    assert len(failed) == failed_count and all(row["staging_valid"] is False for row in failed)
-    assert all("staging volatility" in row["invalid_reason"] for row in failed)
-    assert fixture.calls == calls
-    assert not fixture.blocked_calls
-    if damage == "missing":
-        assert not paths[0].exists()
-    else:
-        assert paths[0].read_text() == "{}"
-    assert {cohort["config"].name: tuple(cohort["ledger"].read_fills()) for cohort in orchestrator.cohorts} == before
-    current = accepted_input_bytes(config)
-    assert {key: value for key, value in current.items() if not key.startswith("staging_volatility/")} == {key: value for key, value in accepted.items() if not key.startswith("staging_volatility/")}
-    report = build_operational_report(repo, GENERATION, str(fixture.session), snapshot_guaranteed=True)
-    assert report["outcome"] == "failed" and report["accounting_valid"] is True
-    assert report["evidence_complete"] is False and report["performance_claims_withheld"] is True
-    assert any("volatility" in row["code"] for row in report["diagnostics"])
+    assert all(row["execution_valid"] and row["staging_valid"] for row in wire.values())

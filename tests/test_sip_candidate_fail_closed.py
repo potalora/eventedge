@@ -8,6 +8,7 @@ import pytest
 from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaBarFailure
 from tradingagents.strategies.execution.models import MarketBar
 from tradingagents.strategies.execution.price_source import CandidateBarAttempt, CandidateBarResolution
+from tradingagents.strategies.orchestration.daily_pipeline import _issue_reference
 from test_shared_policy_volatility_evidence import SESSION, _history, _run_staging_matrix
 
 
@@ -56,7 +57,7 @@ def test_unproven_sip_failure_cannot_stage_or_accept(tmp_path, monkeypatch, case
             for name, observation in staged.items():
                 assert observation['signals'] == (() if case == 'no_peer' else ('NCL',))
                 assert 'UI' not in observation['reference_bars']
-                assert results[name]['candidate_input_issues'] == [issues[0].reference()]
+                assert results[name]['candidate_input_issues'] == [_issue_reference(issues[0], sorted(results))]
                 assert 'candidate_input_acceptance' not in results[name]
             for cohort in owner.cohorts:
                 assert not cohort['ledger']._connection.execute(

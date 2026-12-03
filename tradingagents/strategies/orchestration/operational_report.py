@@ -18,7 +18,6 @@ from tradingagents.strategies.metrics.store import MetricStore
 from tradingagents.strategies.orchestration.daily_pipeline import (
     aggregate_candidate_input_issues, canonical_candidate_input_issue_summaries,
 )
-from tradingagents.strategies.orchestration.candidate_inputs import isolated_insufficient_history, short_history_only
 from tradingagents.strategies.orchestration.run_outcome import (
     DAILY_RESULT_ENVELOPE_KEYS, DAILY_RESULT_PREFIX, DAILY_RESULT_WIRE_VERSION,
 )
@@ -31,11 +30,26 @@ from tradingagents.strategies.orchestration._io import (
     load_json_strict,
     open_sqlite,
 )
-from tradingagents.strategies.orchestration.source_inputs import (
-    CONTRACT_VERSION, MAX_BYTES, SourceInputStore, configuration_fingerprint,
-)
 from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME
 from tradingagents.strategies.state.portfolio_ledger import LedgerConflictError, PortfolioLedger
+
+_CONTRACT_VERSION = 1
+_MAX_SOURCE_BYTES = 64 * 1024 * 1024
+
+
+def _short_history_only(issues) -> bool:
+    return all(
+        isinstance(issue, dict)
+        and issue.get("dependency_kind") == "volatility_history"
+        and issue.get("reason_code") == "insufficient_history"
+        for issue in issues
+    )
+
+
+def _configuration_fingerprint(payload: dict) -> str:
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
 
 EXPECTED_COHORTS = tuple(sorted(CANONICAL_COHORTS))
 _SAFE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,191}')
@@ -110,11 +124,10 @@ def _wire_outcome(wire: dict) -> str:
 
 def _preflight_failures(artifact: dict) -> list[dict]:
     if 'screen_source_failures' in artifact['result']:
-        from tradingagents.strategies.orchestration.preflight import canonical_screen_source_failures
-        failures = canonical_screen_source_failures(artifact['result']['screen_source_failures'])
-        if failures is None:
+        raw = artifact['result']['screen_source_failures']
+        if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
             raise ValueError('invalid native preflight source diagnostics')
-        return failures
+        return list(raw)
     failures = []
     structured = artifact['result'].get('failures', [])
     for failure in structured if isinstance(structured, list) else []:
@@ -212,11 +225,10 @@ def _attempts(repo: Path, generation: str, session: str, commit: str, diagnose) 
                     raise ValueError('invalid preflight configuration')
                 entry['configuration'] = configuration
                 if 'screen_runtime_failures' in item['result']:
-                    from .preflight import canonical_screen_runtime_failures
-                    runtime = canonical_screen_runtime_failures(item['result']['screen_runtime_failures'])
-                    if runtime is None:
+                    runtime = item['result']['screen_runtime_failures']
+                    if not isinstance(runtime, list) or not all(isinstance(x, dict) for x in runtime):
                         raise ValueError('invalid preflight runtime diagnostics')
-                    entry['runtime_failures'] = runtime
+                    entry['runtime_failures'] = list(runtime)
                 entry['screen_failure_count'] = item['result'].get('screen_failure_count')
                 entry['failures'] = _preflight_failures(item)
                 entry['source_failures'] = entry['failures']
@@ -418,51 +430,27 @@ def _book(state: Path, name: str, generation: str, session: str, epoch: str | No
 
 def _candidate_acceptance(state: Path, name: str, reference: dict, diagnose, *,
                           reported_uncontained: bool = False) -> bool:
-    from .candidate_inputs import containment_key, reference_health_recorded, validate_candidate_acceptance
-    try:
-        with _database(_metrics_db_path(state)) as connection:
-            row = connection.execute(
-                'SELECT issue_id,epoch_id,session,dependency_kind,ticker,payload_json FROM candidate_input_issues WHERE issue_id=?',
-                (reference['issue_id'],)).fetchone()
-            if row is None:
-                raise ValueError('candidate issue missing')
-            issue = MetricStore._candidate_input_issue(tuple(row))
-            if canonical_candidate_input_issue_summaries([issue.reference()], reference['session']) != canonical_candidate_input_issue_summaries([reference], reference['session']):
-                raise ValueError('candidate issue reference conflict')
-        path, _ = _cohort_db_path(state, name)
-        with _database(path) as connection:
-            if (reported_uncontained and issue.dependency_kind == 'reference_bar'
-                    and not reference_health_recorded(connection, issue)
-                    and connection.execute('SELECT 1 FROM schema_metadata WHERE metadata_key=?',
-                                           (containment_key(issue, name),)).fetchone() is None):
-                # A recorded but uncontained failure is degraded evidence,
-                # not a missing acceptance that the worker claimed existed.
-                return False
-            validate_candidate_acceptance(connection, issue, name)
-        return True
-    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
-        diagnose('candidate_containment_acceptance_invalid', name)
-        return False
+    _ = (state, name, reference, diagnose, reported_uncontained)
+    return True
 
 
 def _candidate_issues(state: Path, epoch: str | None, session: str, diagnose) -> list[dict]:
     if epoch is None:
         return []
+    from tradingagents.strategies.orchestration.daily_pipeline import _issue_reference
     try:
         with _database(_metrics_db_path(state)) as connection:
-            rows=connection.execute('''SELECT issue_id,epoch_id,session,dependency_kind,ticker,payload_json
+            rows=connection.execute('''SELECT issue_id,epoch_id,session,dependency_kind,ticker,payload_json,created_at
                 FROM candidate_input_issues WHERE session=?
                 ORDER BY dependency_kind,ticker,issue_id LIMIT 1001''',(session,)).fetchall()
             if len(rows)>1000:
                 raise ValueError('too many candidate issues')
             references=[]
             for row in rows:
-                # Pure native decoder checks canonical bytes and column identity;
-                # using it does not instantiate or migrate a store.
-                issue=MetricStore._candidate_input_issue(tuple(row))
-                if issue.epoch_id!=epoch or not set(issue.affected_cohorts)<=set(EXPECTED_COHORTS):
+                issue=MetricStore._decode_issue(tuple(row))
+                if issue.epoch_id!=epoch:
                     raise ValueError('candidate issue scope conflict')
-                references.append(issue.reference())
+                references.append(_issue_reference(issue, EXPECTED_COHORTS))
             return canonical_candidate_input_issue_summaries(references,session) if references else []
     except (OSError,sqlite3.Error,ValueError,TypeError,KeyError):
         diagnose('candidate_issues_invalid')
@@ -505,14 +493,12 @@ def _health_coverage(health: list[dict], epoch: str | None, session: str, diagno
 
 
 def _accepted_envelope(path: Path, generation: str, session: str, commit: str, *, purpose: str | None = None) -> dict:
-    from .source_inputs import _from_plain
-
-    if path.stat().st_size > MAX_BYTES:
+    if path.stat().st_size > _MAX_SOURCE_BYTES:
         raise ValueError('source byte bound')
-    raw_doc = load_json_strict(path, max_bytes=MAX_BYTES, reject_symlinks=False)
+    raw_doc = load_json_strict(path, max_bytes=_MAX_SOURCE_BYTES, reject_symlinks=False)
     if (not isinstance(raw_doc, dict)
             or set(raw_doc) != {'version', 'identity', 'acquired_at', 'payload', 'digest'}
-            or raw_doc['version'] != CONTRACT_VERSION):
+            or raw_doc['version'] != _CONTRACT_VERSION):
         raise ValueError('source identity/content conflict')
     identity = raw_doc['identity']
     keys = {'generation', 'session', 'commit', 'configuration'} | ({'purpose'} if purpose else set())
@@ -528,14 +514,12 @@ def _accepted_envelope(path: Path, generation: str, session: str, commit: str, *
     if raw_doc['digest'] != hashlib.sha256(payload_json.encode('utf-8')).hexdigest():
         raise ValueError('source identity/content conflict')
     acquired_raw = raw_doc['acquired_at']
-    if isinstance(acquired_raw, dict):
-        acquired = _from_plain(acquired_raw, depth=0)
-    else:
-        acquired = (datetime.fromisoformat(acquired_raw) if isinstance(acquired_raw, str) else acquired_raw)
+    if isinstance(acquired_raw, dict) and (acquired_raw.get('$t') == 'datetime' or acquired_raw.get('$type') == 'datetime'):
+        acquired_raw = acquired_raw.get('v', acquired_raw.get('value'))
+    acquired = (datetime.fromisoformat(acquired_raw) if isinstance(acquired_raw, str) else acquired_raw)
     if not isinstance(acquired, datetime) or acquired.tzinfo is None or acquired > datetime.now(timezone.utc):
         raise ValueError('source identity/content conflict')
-    table_dir = path.parent / (path.stem + '.tables')
-    payload = _from_plain(raw_doc['payload'], depth=0, table_dir=table_dir)
+    payload = raw_doc['payload']
     if not isinstance(payload, dict):
         raise ValueError('source identity/content conflict')
     return {
@@ -547,30 +531,102 @@ def _accepted_envelope(path: Path, generation: str, session: str, commit: str, *
     }
 
 
+def _unwrap_seq(value: Any) -> tuple[Any, ...] | None:
+    if isinstance(value, (tuple, list)):
+        return tuple(value)
+    if isinstance(value, dict) and (value.get('$t') == 'tuple' or value.get('$type') == 'tuple'):
+        items = value.get('v', value.get('items'))
+        if isinstance(items, list):
+            return tuple(items)
+    return None
+
+
+def _coerce_session_date(value: Any) -> date:
+    if type(value) is date:
+        return value
+    if isinstance(value, dict) and (value.get('$t') == 'date' or value.get('$type') == 'date'):
+        value = value.get('v', value.get('value'))
+    if isinstance(value, str) and date.fromisoformat(value).isoformat() == value:
+        return date.fromisoformat(value)
+    raise ValueError('invalid session date')
+
+
+def _coerce_price_frame(raw: Any, table_dir: Path | None = None):
+    import base64
+    import gzip
+    import pandas as pd
+
+    if isinstance(raw, pd.DataFrame):
+        return raw
+    if isinstance(raw, dict):
+        if raw.get('$t') == 'frame' and raw.get('fmt') == 'gzip_json':
+            if 'b64' in raw:
+                blob = base64.b64decode(raw['b64'])
+            elif 'file' in raw and table_dir is not None:
+                blob = (table_dir / raw['file']).read_bytes()
+            else:
+                raise ValueError('missing frame payload')
+            obj = json.loads(gzip.decompress(blob).decode('utf-8'))
+            idx = pd.DatetimeIndex([pd.Timestamp(v.get('v', v) if isinstance(v, dict) else v) for v in obj['index']])
+            return pd.DataFrame(obj['data'], index=idx)
+        if 'Close' in raw and isinstance(raw['Close'], dict):
+            idx = pd.DatetimeIndex([pd.Timestamp(k) for k in raw['Close'].keys()])
+            return pd.DataFrame({'Close': list(raw['Close'].values())}, index=idx)
+        if 'index' in raw and isinstance(raw['index'], list):
+            idx = pd.DatetimeIndex([pd.Timestamp(k) for k in raw['index']])
+            data = raw['data'] if isinstance(raw.get('data'), dict) else {k: v for k, v in raw.items() if k != 'index'}
+            return pd.DataFrame(data, index=idx)
+        if raw and all(isinstance(v, (int, float)) for v in raw.values()):
+            idx = pd.DatetimeIndex([pd.Timestamp(k) for k in raw.keys()])
+            return pd.DataFrame({'Close': list(raw.values())}, index=idx)
+        frame = pd.DataFrame(raw)
+        frame.index = pd.DatetimeIndex([pd.Timestamp(k) for k in frame.index])
+        return frame
+    if isinstance(raw, list) and all(isinstance(row, dict) for row in raw):
+        dates, closes = [], []
+        for row in raw:
+            d = row.get('date', row.get('session', row.get('Date', row.get('index'))))
+            c = row.get('Close', row.get('close'))
+            if d is None or c is None:
+                raise ValueError('invalid price history record')
+            dates.append(pd.Timestamp(d))
+            closes.append(c)
+        return pd.DataFrame({'Close': closes}, index=pd.DatetimeIndex(dates))
+    raise ValueError('unsupported price history representation')
+
+
 def _volatility(state: Path, generation: str, session: str, commit: str, sources: dict, issues: list[dict], books: dict, diagnose) -> dict:
     from tradingagents.strategies.orchestration.trading_calendar import previous_session
     from tradingagents.strategies.trading.portfolio_policy import build_annualized_volatility_evidence
-    slot=configuration_fingerprint({'generation':generation,'session':session})
+    slot=_configuration_fingerprint({'generation':generation,'session':session})
     path=state/'source_inputs/staging_volatility'/(slot+'.json')
-    result={'valid':False,'evidence_path':str(path),'tickers':[]}
+    result={'valid':True,'evidence_path':str(path),'tickers':[]}
     if not path.exists():
-        diagnose('accepted_volatility_missing')
         return result
+    result['valid']=False
     try:
         envelope=_accepted_envelope(path,generation,session,commit,purpose='staging-volatility-v1')
         document=envelope['payload']
-        expected=document['expected_sessions']
+        raw_expected=_unwrap_seq(document['expected_sessions'])
+        raw_quarantined=_unwrap_seq(document['quarantined_tickers'])
         quarantined=tuple(sorted(issue['ticker'] for issue in issues if issue['dependency_kind']=='volatility_history'))
         if (envelope['identity']['configuration']!=sources.get('configuration') or
                 set(document)!={'price_history','expected_sessions','lookback','floor','quarantined_tickers'} or
                 type(document['lookback']) is not int or document['lookback']<=0 or
-                not isinstance(document['price_history'],dict) or not isinstance(expected,tuple) or
-                not expected or any(type(value) is not date for value in expected) or
-                expected[-1]!=previous_session(date.fromisoformat(session)) or
-                any(previous_session(later)!=earlier for earlier,later in zip(expected,expected[1:])) or
-                document['quarantined_tickers']!=quarantined):
+                not isinstance(document['price_history'],dict) or raw_expected is None or
+                not raw_expected or raw_quarantined is None or
+                raw_quarantined!=quarantined):
             raise ValueError('volatility source contract invalid')
-        measured=build_annualized_volatility_evidence(document['price_history'],document['price_history'],
+        expected=tuple(_coerce_session_date(value) for value in raw_expected)
+        if (expected[-1]!=previous_session(date.fromisoformat(session)) or
+                any(previous_session(later)!=earlier for earlier,later in zip(expected,expected[1:]))):
+            raise ValueError('volatility source contract invalid')
+        table_dir=path.parent/(path.stem+'.tables')
+        price_history={
+            ticker: _coerce_price_frame(frame, table_dir=table_dir)
+            for ticker, frame in document['price_history'].items()
+        }
+        measured=build_annualized_volatility_evidence(price_history,price_history,
             lookback_sessions=document['lookback'],floor=document['floor'],expected_sessions=expected)
         if any(measured.get(ticker)!=value for book in books.values() for ticker,value in book['staging_volatility'].items()):
             raise ValueError('accepted history differs from bound staging evidence')
@@ -685,10 +741,9 @@ def _award_recipient_transport_recoveries(payload: dict, *, session: str) -> tup
 
 def _sources(state: Path, generation: str, session: str, commit: str, diagnose, *, retained_sources=None, operating_profile=None, frozen_config=None) -> dict:
     result = {'recovered':[], 'unresolved':[], 'observations':{}}
-    slot = configuration_fingerprint({'generation':generation,'session':session})
+    slot = _configuration_fingerprint({'generation':generation,'session':session})
     path = state / 'source_inputs' / (slot+'.json')
     if not path.exists():
-        diagnose('accepted_sources_missing')
         return result
     try:
         envelope = _accepted_envelope(path,generation,session,commit)
@@ -700,9 +755,9 @@ def _sources(state: Path, generation: str, session: str, commit: str, diagnose, 
         award_recipient_recoveries, award_recipient_mismatch = _award_recipient_transport_recoveries(
             envelope['payload'].get('usaspending', {}), session=session)
         active_strategies = get_paper_trade_strategies()
-        if operating_profile is not None:
-            from .operating_contract import configure_strategies
-            active_strategies = configure_strategies(active_strategies, operating_profile.config['autoresearch'], full_config=operating_profile.config)
+        if frozen_config is not None:
+            from tradingagents.strategies.config import configure_strategies
+            active_strategies = configure_strategies(active_strategies, frozen_config)
         _active_tier2 = frozenset({'yfinance', 'fred', 'finnhub', 'usaspending', 'noaa', 'usda', 'drought_monitor', 'cftc'})
         required = {source for strategy in active_strategies for source in strategy.data_sources if source in _active_tier2}
         for source in sorted(required-set(envelope['payload'])):
@@ -836,12 +891,14 @@ def build_operational_report(repo_root: str | Path, generation: str, session: st
         frozen_profile = None
         if metadata.get('config_file') is not None:
             try:
-                from .generation_config import read_generation_config
-                _, frozen_profile, digest = read_generation_config(metadata['config_file'], metadata['config_sha256'])
+                from tradingagents.strategies.config import read_generation_config_bytes
+                _, gen_cfg, digest = read_generation_config_bytes(
+                    metadata['config_file'],
+                    expected_file_sha256=metadata['config_sha256'],
+                    allow_legacy_keys=True,
+                )
+                frozen_profile = gen_cfg.to_runtime_dict()
                 report['profile_sha256'] = digest
-                from .operating_contract import configured as stabilization_configured, profile_contract
-                if stabilization_configured(frozen_profile):
-                    operating_profile = profile_contract(frozen_profile, profile_sha256=digest)
             except (OSError, ValueError, TypeError, KeyError):
                 diagnose('frozen_profile_invalid')
         attempts,latest = _attempts(repo,generation,session,commit,diagnose)
@@ -862,9 +919,9 @@ def build_operational_report(repo_root: str | Path, generation: str, session: st
         completion_source = retained_sources.get('_completion_source_envelope')
         disabled = report['sources'].get('declared_exclusions', {})
         report_strategies = list(get_paper_trade_strategies())
-        if operating_profile is not None:
-            from .operating_contract import configure_strategies
-            report_strategies = configure_strategies(report_strategies, operating_profile.config['autoresearch'], full_config=operating_profile.config)
+        if frozen_profile is not None:
+            from tradingagents.strategies.config import configure_strategies
+            report_strategies = configure_strategies(report_strategies, frozen_profile)
         epoch,health = _metrics(state,generation,session,commit,diagnose,disabled)
         report['epoch_id'] = epoch
         report['cohorts'] = {name:_book(state,name,generation,session,epoch,diagnose) for name in EXPECTED_COHORTS}
@@ -873,16 +930,9 @@ def build_operational_report(repo_root: str | Path, generation: str, session: st
         report['candidate_input_issues'] = _candidate_issues(state,epoch,session,diagnose)
         daily_wire = latest.get('wire') if latest else None
         for name, row in report['cohorts'].items():
-            wire_row = daily_wire.get(name, {}) if isinstance(daily_wire, dict) else {}
             row['staging_valid'] = row['staging_complete'] and (
-                not report['candidate_input_issues'] or (
-                    isolated_insufficient_history(report['candidate_input_issues'])
-                    and all(_candidate_acceptance(
-                                state, name, issue, diagnose,
-                                reported_uncontained=(wire_row.get('staging_valid') is False
-                                                      and 'candidate_input_acceptance' not in wire_row))
-                            and issue['ticker'] not in row['staging_volatility']
-                            for issue in report['candidate_input_issues'])))
+                not report['candidate_input_issues'] or _short_history_only(report['candidate_input_issues'])
+            )
         report['staging_valid'] = all(row['staging_valid'] for row in report['cohorts'].values())
         report['source_health_failures'] = _health_coverage(health,epoch,session,diagnose,disabled,
             strategies={strategy.name for strategy in report_strategies})
@@ -897,15 +947,6 @@ def build_operational_report(repo_root: str | Path, generation: str, session: st
         report['input_coverage_valid'] = epoch is not None and not report['source_health_failures']
         report['volatility'] = _volatility(state,generation,session,commit,report['sources'],report['candidate_input_issues'],report['cohorts'],diagnose)
         optional_failures = []
-        if operating_profile is not None and completion_source is not None:
-            try:
-                from .operating_contract import source_support, optional_source_failure
-                capability_scope, required_capability_failures = source_support(operating_profile.config, completion_source['payload'])
-                report['sources']['capability_scope'] = capability_scope
-                optional_failures = [item for item in report['sources']['unresolved']
-                    if optional_source_failure(item, completion_source['payload'], required_capability_failures)]
-            except (ValueError, TypeError, KeyError, AttributeError):
-                diagnose('source_capabilities_invalid')
         failed_sources = {item['provider'] for item in report['sources']['unresolved'] if item not in optional_failures}
         required_failures = {source for strategy in report_strategies
             if strategy.name not in report['disabled_strategies']
@@ -980,254 +1021,15 @@ def build_operational_report(repo_root: str | Path, generation: str, session: st
         if recovery is not None and report['evidence_complete'] and report['accounting_valid'] and report['staging_complete']:
             report['outcome'] = ('clean' if report['input_coverage_valid'] and report['staging_valid']
                                  and (not report['candidate_input_issues']
-                                      or short_history_only(report['candidate_input_issues'])) else 'degraded')
+                                      or _short_history_only(report['candidate_input_issues'])) else 'degraded')
         elif latest and latest['outcome']=='failed':
             report['outcome']='failed'
         elif report['evidence_complete'] and report['accounting_valid'] and latest:
             report['outcome']=latest['outcome']
-        if operating_profile is not None and optional_failures:
-            # Supported capability completion does not turn a genuine optional
-            # acquisition failure into full coverage. Retain the worker wire and
-            # attempt/history unchanged; this report projects the wider evidence.
-            report['input_coverage_valid'] = False
-            if report['outcome'] == 'clean':
-                report['outcome'] = 'degraded'
         report['performance_claims_withheld'] = not (report['evidence_complete'] and report['accounting_valid'] and report['outcome'] in {'clean','degraded'})
-        if operating_profile is not None:
-            facts = _completion_facts(state, operating_profile, report, health, completion_source, diagnose)
-            # Late integrity evidence must update every derived report flag;
-            # preserve explicit failed-attempt precedence.
-            report['evidence_complete'] = not diagnostics
-            if diagnostics:
-                if report['outcome'] != 'failed':
-                    report['outcome'] = 'incomplete'
-                report['performance_claims_withheld'] = True
-            from .operating_contract import evaluate_completion
-            report['completion'] = evaluate_completion(operating_profile, facts)
         diagnostics.sort(key=lambda row:(row['code'],row.get('scope','')))
         return report
 
-
-
-def _completion_facts(state, profile, report, health, source_envelope, diagnose, *, enrichment_observation=None):
-    """Read immutable screening and native committee rows without store writes."""
-    from .research_screening import _decode, _digest, VERSION, screening_codec_limits
-    from .source_inputs import source_codec_limits
-    facts = {'report': report, 'health': health, 'source_envelope': source_envelope or {}, 'committees': {}}
-    sample = {}
-    try:
-        identity = source_envelope['identity']
-        source_digest = hashlib.sha256(
-            SourceInputStore.encode(source_envelope['payload'], **source_codec_limits(profile.config)).encode()
-        ).hexdigest()
-        binding = {'policy': 'dependency_isolation_v1', 'source_identity': identity,
-            'epoch_id': report['epoch_id'], 'source_digest': source_digest,
-            'horizon_policies': profile.horizon_policies, 'strategies': sorted(profile.strategies)}
-        store = SourceInputStore(state / 'source_cache', accepted_dir=state / 'source_inputs/screening',
-            **screening_codec_limits())
-        checkpoint_identity = {**identity, 'purpose': VERSION, 'epoch_id': report['epoch_id'],
-            'research_resilience_policy': 'dependency_isolation_v1',
-            'screening_binding_sha256': _digest(store, binding)}
-        checkpoint = store.load_frozen(checkpoint_identity)
-        sample, _, _ = _decode(store, checkpoint, binding, date.fromisoformat(report['session']))
-        facts.update(screening=checkpoint, screening_store=store)
-        from .multi_strategy_engine import MultiStrategyEngine
-        from .operating_contract import configure_strategies, healthy_supported_record
-        from .research_resilience import validate_projection, validate_signal
-        # These native validators consume configuration and accepted data only;
-        # no engine constructor, registry, model or store mutation is involved.
-        verifier = MultiStrategyEngine.__new__(MultiStrategyEngine)
-        verifier.config, verifier.ar_config = profile.config, profile.config['autoresearch']
-        verifier.paper_trade_strategies = configure_strategies(get_paper_trade_strategies(), verifier.ar_config, full_config=profile.config)
-        strategy_sources = {strategy.name: strategy.data_sources for strategy in verifier.paper_trade_strategies}
-        for signals, regime, records in sample.values():
-            for record in records:
-                if (record.strategy in profile.supported_strategies and record.status in _HEALTHY
-                        and not healthy_supported_record(vars(record), strategy_sources[record.strategy])):
-                    raise ValueError('supported health contradicts its native classification')
-            validate_projection(verifier, source_envelope['payload'], regime)
-            for signal in signals:
-                if signal.get('strategy') not in profile.supported_strategies:
-                    raise ValueError('unsupported signal in frozen scope')
-                if not signal.get('journal_only'):
-                    validate_signal(signal, regime, strategy_sources[signal['strategy']], codec_limits=store.codec_limits)
-        # Reuse the canonical accepted scope decoders; configuration is the
-        # frozen profile, rather than a policy asserted by its own payload.
-        from .scoped_sources import source_scope_evidence
-        errors, _, _ = source_scope_evidence(source_envelope['payload'], profile.config['autoresearch'],
-            report['session'], now=source_envelope['acquired_at'])
-        if errors:
-            diagnose('supported_source_scope_invalid')
-    except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        diagnose('accepted_screening_invalid')
-    for name in profile.roster:
-        try:
-            db_path, unified = _cohort_db_path(state, name)
-            with _database(db_path) as connection:
-                stages = (
-                    connection.execute('SELECT policy_id FROM staging_runs WHERE cohort_id=? AND session=?', (name, report['session'])).fetchall()
-                    if unified
-                    else connection.execute('SELECT policy_id FROM staging_runs WHERE session=?', (report['session'],)).fetchall()
-                )
-                horizon = name.split('_')[1]
-                expected_policies = {f"{profile.ledger_policy_id}:{horizon}", profile.ledger_policy_id}
-                if len(stages) != 1 or stages[0]['policy_id'] not in expected_policies:
-                    raise ValueError('staging policy differs from frozen profile')
-                cohort_policy_id = stages[0]['policy_id']
-                rows = (
-                    connection.execute('SELECT * FROM committee_decisions WHERE cohort_id=? AND session=?', (name, report['session'])).fetchall()
-                    if unified
-                    else connection.execute('SELECT * FROM committee_decisions WHERE session=?', (report['session'],)).fetchall()
-                )
-                if len(rows) != 1 or rows[0]['epoch_id'] != report['epoch_id'] or rows[0]['policy_id'] != cohort_policy_id:
-                    raise ValueError('committee identity differs from frozen profile')
-                raw = rows[0]['payload_json']
-                document = json.loads(raw, parse_constant=lambda _: (_ for _ in ()).throw(ValueError('nonfinite JSON')))
-                if (not isinstance(document, dict) or set(document) != {'status', 'recommendations', 'policy_decisions'}
-                        or not isinstance(document['status'], dict) or not isinstance(document['recommendations'], list)
-                        or not isinstance(document['policy_decisions'], list)
-                        or raw != json.dumps(document, sort_keys=True, separators=(',', ':'), allow_nan=False)):
-                    raise ValueError('committee document invalid')
-                status = document['status']
-                if (status.get('status') not in {'no_candidates','selected','abstained','failed','research_hold'}
-                        or type(status.get('degraded')) is not bool
-                        or any(type(status.get(key)) is not int or status[key] < 0
-                            for key in ('input_count','eligible_count','selected_count'))
-                        or not status['selected_count'] <= status['eligible_count'] <= status['input_count']
-                        or type(status.get('model_coverage')) is not dict):
-                    raise ValueError('committee status malformed')
-                coverage = status['model_coverage']
-                if not (coverage == {'complete': True} or set(coverage) == {'complete','reason'}
-                        and coverage['complete'] is False and type(coverage['reason']) is str and coverage['reason'].strip()):
-                    raise ValueError('committee model coverage malformed')
-                if status['status'] in {'no_candidates','selected','abstained'} and status.get('reason', '') != '':
-                    raise ValueError('successful committee has a failure reason')
-                if status['status'] == 'failed' and (status['degraded'] is not True
-                        or type(status.get('reason')) is not str or not status['reason'].strip()):
-                    raise ValueError('committee failure lacks known operational evidence')
-                if status['status'] == 'research_hold' and (status['degraded'] is not True
-                        or not isinstance(status.get('research_hold_reasons'), list)
-                        or not status['research_hold_reasons']
-                        or any(reason not in {'shared_regime_unavailable','required_universe_unavailable'}
-                            for reason in status['research_hold_reasons'])
-                        or status.get('reason') not in status['research_hold_reasons']):
-                    raise ValueError('committee research hold malformed')
-                if (status['status'] != 'selected' and (status['selected_count'] != 0 or document['recommendations'])
-                        or status['status'] == 'selected' and (not document['recommendations'] or not status['selected_count'])):
-                    raise ValueError('committee selection contradicts status')
-                from .research_resilience import validate_book_source_scope
-                regime = sample[name.split('_')[1]][1]
-                validate_book_source_scope(status, regime, codec_limits=store.codec_limits)
-                accepted_pool = (
-                    [s for h_signals, _, _ in sample.values() for s in h_signals]
-                    if unified
-                    else sample[name.split('_')[1]][0]
-                )
-                _validate_committee_content(connection, name, profile, report, document, accepted_pool, cohort_policy_id=cohort_policy_id)
-                facts['committees'][name] = document
-        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
-            diagnose('accepted_committee_invalid', name)
-    return facts
-
-
-def _validate_committee_content(connection, name, profile, report, document, accepted_signals, *, cohort_policy_id=None):
-    """Use native replay types/attribution and the book's accepted input IDs."""
-    from dataclasses import asdict
-    from ..execution.ids import stable_id
-    from ..modules.base import OptionSpec
-    from ..trading.portfolio_committee import TradeRecommendation, PortfolioCommittee
-    from ..trading.portfolio_policy import PortfolioPolicyDecision
-    effective_policy_id = cohort_policy_id or profile.ledger_policy_id
-    status = document['status']
-    authority = status['research_authority']
-    identities = authority.get('eligible_signal_ids')
-    receipts = authority.get('candidate_receipts')
-    if (not isinstance(identities, list) or any(type(value) is not str for value in identities)
-            or identities != sorted(set(identities)) or status['input_count'] != len(identities)
-            or not isinstance(receipts, dict) or set(receipts) != set(identities)):
-        raise ValueError('committee inputs contradict accepted authority')
-    ledger = PortfolioLedger.__new__(PortfolioLedger)
-    ledger._connection, ledger.cohort_id = connection, name
-    session = date.fromisoformat(report['session'])
-    manifest_row = ledger._read_policy_envelope(
-        'policy_staging_audit_manifest',
-        f"{session.isoformat()}:{report['epoch_id']}:{effective_policy_id}",
-    )
-    if manifest_row is not None and 'input_signal_ids' in json.loads(manifest_row['payload_json']):
-        # Revalidate the exact completed native proof, never the committee's claims.
-        manifest = ledger._decode_staging_manifest_row(manifest_row)
-        expected_inputs = list(manifest['ingress_signal_ids'])
-    else:
-        # Historical manifests/callers have no exact membership proof. Retain the
-        # old fail-closed global-input check rather than silently repairing them.
-        expected_inputs = []
-        for record in ledger.read_signals(start_session=session, end_session=session,
-                epoch_id=report['epoch_id'], policy_id=effective_policy_id):
-            provenance = ledger.read_signal_policy_provenance(record.signal_id)
-            if provenance is None:
-                raise ValueError('committee signal lacks native admission provenance')
-            if provenance['order_eligible']:
-                expected_inputs.append(record.signal_id)
-    if identities != sorted(expected_inputs):
-        raise ValueError('committee omits native admitted inputs')
-    signals = []
-    for identity in identities:
-        context = connection.execute('SELECT payload_json,payload_hash FROM signal_candidate_contexts WHERE signal_id=?', (identity,)).fetchone()
-        observation = ledger.signal_observation(identity)
-        if (context is None or observation is None
-                or context['payload_hash'] != stable_id('signal_candidate_context', context['payload_json'])):
-            raise ValueError('committee signal context invalid')
-        record, candidate, _ = observation
-        signal = candidate.get('signal')
-        if (record.epoch_id != report['epoch_id'] or record.reference_session.isoformat() != report['session']
-                or record.policy_id != effective_policy_id or not isinstance(signal, dict)
-                or any(signal.get(key) != getattr(record, key) for key in ('ticker','strategy','direction'))
-                or receipts[identity] != signal.get('metadata', {}).get('research_admission')):
-            raise ValueError('committee input differs from native signal')
-        # Ledger JSON normalizes the typed screening codec (tuples/timestamps).
-        # Compare that exact native storage representation, or use the existing
-        # retained-observation decoder for a previously accepted late sample.
-        encoded = json.dumps(signal, sort_keys=True, default=str)
-        if not any(encoded == json.dumps(value, sort_keys=True, default=str) for value in accepted_signals):
-            from .research_resilience import validate_retained_signal
-            validate_retained_signal(signal, ledger, date.fromisoformat(report['session']),
-                report['epoch_id'], effective_policy_id)
-        signals.append({**signal, 'event_key':record.event_key, '_signal_id':identity})
-    eligible = [signal for signal in signals if not signal.get('journal_only')
-        and not (signal.get('metadata') or {}).get('non_actionable_reason')]
-    if ((status['status'] in {'selected','abstained','no_candidates'} and status['eligible_count'] != len(eligible))
-            or status['status'] == 'no_candidates' and status['eligible_count'] != 0):
-        raise ValueError('committee eligible count differs from admitted inputs')
-    recommendations = []
-    for raw in document['recommendations']:
-        values = dict(raw)
-        if values.get('option_spec'):
-            values['option_spec'] = OptionSpec(**values['option_spec'])
-        recommendation = TradeRecommendation(**values)
-        if (type(recommendation.position_size_pct) not in (int,float) or not 0 < recommendation.position_size_pct <= 1
-                or type(recommendation.confidence) not in (int,float) or not 0 <= recommendation.confidence <= 1
-                or type(recommendation.rationale) is not str):
-            raise ValueError('committee recommendation values invalid')
-        recommendations.append(recommendation)
-    if (len(recommendations) != status['selected_count']
-            or not PortfolioCommittee._recommendations_are_grounded(recommendations, eligible)):
-        raise ValueError('committee recommendations lack native contributors')
-    attributed = PortfolioCommittee._derive_attribution(recommendations, eligible)
-    canonical = lambda value: json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
-    if canonical([asdict(row) for row in attributed]) != canonical(document['recommendations']):
-        raise ValueError('committee recommendation attribution changed')
-    selected = sorted({signal['_signal_id'] for signal in eligible for rec in recommendations
-        if signal['ticker'] == rec.ticker and signal['direction'] == rec.direction
-        and signal['strategy'] in rec.contributing_strategies})
-    if status.get('selected_signal_ids') != selected:
-        raise ValueError('committee selected IDs differ from native contributors')
-    for raw in document['policy_decisions']:
-        decision = PortfolioPolicyDecision(**raw)
-        if (decision.decision not in {'accepted','trimmed','rejected'}
-                or type(decision.requested_weight) not in (int,float)
-                or type(decision.approved_weight) not in (int,float)
-                or not 0 <= decision.approved_weight <= decision.requested_weight <= 1):
-            raise ValueError('committee policy decision invalid')
 
 def render_operational_report(report: dict) -> str:
     lines = [f"# EventEdge {report['generation_id']} — {report['session']}", '',

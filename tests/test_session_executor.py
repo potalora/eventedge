@@ -29,11 +29,6 @@ from tradingagents.strategies.orchestration.session_executor import (
     SessionInputBundle,
     SessionExecutor,
 )
-from tradingagents.strategies.orchestration.governed_market_data import (
-    GOVERNED_BAR_RECOVERY_CONTRACT,
-    GovernedInputResolution,
-    GovernedRecoveryBinding,
-)
 from tradingagents.strategies.orchestration.multi_strategy_engine import (
     MultiStrategyEngine,
 )
@@ -50,7 +45,6 @@ from tradingagents.strategies.state.portfolio_ledger import (
     LedgerConflictError,
     PortfolioLedger,
 )
-from tradingagents.strategies.metrics.models import GovernedBarRecoveryRecord
 from tradingagents.strategies.metrics.store import MetricStore
 
 
@@ -168,101 +162,7 @@ def _sip_bar(*args, **kwargs):
     return replace(_bar(*args, **kwargs), source="alpaca-sip-1d-raw")
 
 
-def _recovery_binding(ticker: str) -> GovernedRecoveryBinding:
-    return GovernedRecoveryBinding(
-        ticker=ticker,
-        recovery_id=f"recovery-{ticker}",
-        contract_version="yfinance-60m-v1",
-        evidence_digest=f"digest-{ticker}",
-    )
-
-
-def _governed_record(
-    *, epoch_id: str = "epoch", cohorts: tuple[str, ...] = ("cohort",)
-) -> GovernedBarRecoveryRecord:
-    et = ZoneInfo("America/New_York")
-    starts = tuple(datetime(2026, 8, 3, hour, 30, tzinfo=et) for hour in range(9, 16))
-    rows = (
-        ("100", "101", "99", "100"),
-        ("100", "100", "98", "99"),
-        ("99", "100", "97", "98"),
-        ("98", "99", "96", "97"),
-        ("97", "99", "95", "98"),
-        ("98", "100", "97", "99"),
-        ("99", "100", "97", "98"),
-    )
-    return GovernedBarRecoveryRecord.create(
-        contract_version=GOVERNED_BAR_RECOVERY_CONTRACT,
-        epoch_id=epoch_id,
-        session=MONDAY,
-        ticker="ESS",
-        original_daily={
-            "open": Decimal("100"),
-            "high": Decimal("99"),
-            "low": Decimal("95"),
-            "close": Decimal("98"),
-            "source": "yfinance",
-            "fetched_at": PROCESSED,
-        },
-        original_validation_error=f"incoherent ESS/{MONDAY}",
-        expected_starts=starts,
-        observed_starts=starts,
-        intraday_rows=tuple(
-            {
-                "start": start,
-                "open": Decimal(values[0]),
-                "high": Decimal(values[1]),
-                "low": Decimal(values[2]),
-                "close": Decimal(values[3]),
-                "fetched_at": PROCESSED,
-            }
-            for start, values in zip(starts, rows)
-        ),
-        reconstructed_bar={
-            "open": Decimal("100"),
-            "high": Decimal("101"),
-            "low": Decimal("95"),
-            "close": Decimal("98"),
-            "source": "yfinance-60m-reconstruction",
-        },
-        final_validation_error=None,
-        affected_cohort_ids=cohorts,
-    )
-
-
-def _record_bar(record: GovernedBarRecoveryRecord) -> MarketBar:
-    return MarketBar(
-        ticker=record.ticker,
-        session=record.session,
-        open=Decimal(str(record.reconstructed_bar["open"])),
-        high=Decimal(str(record.reconstructed_bar["high"])),
-        low=Decimal(str(record.reconstructed_bar["low"])),
-        close=Decimal(str(record.reconstructed_bar["close"])),
-        source=str(record.reconstructed_bar["source"]),
-        fetched_at=PROCESSED,
-        adjusted=False,
-    )
-
-
-def _record_binding(record: GovernedBarRecoveryRecord) -> GovernedRecoveryBinding:
-    return GovernedRecoveryBinding(
-        ticker=record.ticker,
-        recovery_id=record.recovery_id,
-        contract_version=record.contract_version,
-        evidence_digest=record.evidence_digest,
-    )
-
-
 def test_session_input_bundle_scopes_immutable_governed_evidence():
-    aapl_summary = {
-        "ticker": "AAPL",
-        "session": MONDAY.isoformat(),
-        "recovery_id": "recovery-aapl",
-        "contract_version": GOVERNED_BAR_RECOVERY_CONTRACT,
-        "evidence_digest": "a" * 64,
-        "affected_cohort_ids": ("cohort-a",),
-    }
-    msft_summary = {**aapl_summary, "ticker": "MSFT", "recovery_id": "recovery-msft"}
     shared = SessionInputBundle(
         MONDAY,
         ("AAPL", "MSFT"),
@@ -272,50 +172,23 @@ def test_session_input_bundle_scopes_immutable_governed_evidence():
         },
         (),
         FakePriceSource().adjusted,
-        governed_recoveries={
-            "MSFT": _recovery_binding("MSFT"),
-            "AAPL": _recovery_binding("AAPL"),
-        },
         governed_failure_map={"MSFT": "invalid MSFT/2026-08-03"},
-        governed_recovery_summaries=(msft_summary, aapl_summary),
     )
 
     scoped = shared.for_tickers(("AAPL",))
 
-    assert tuple(shared.governed_recoveries) == ("AAPL", "MSFT")
-    assert scoped.governed_recoveries == {"AAPL": _recovery_binding("AAPL")}
     assert scoped.governed_failure_map == {}
-    assert scoped.governed_recovery_summaries == (aapl_summary,)
-    assert shared.governed_recovery_summaries[0]["ticker"] == "AAPL"
-    with pytest.raises(TypeError):
-        shared.governed_recoveries["AAPL"] = _recovery_binding("MSFT")
     with pytest.raises(TypeError):
         shared.governed_failure_map["AAPL"] = "invalid AAPL/2026-08-03"
 
 
 def test_fetch_input_bundle_uses_governed_coordinator_for_p0_tickers():
     source = FakePriceSource({("AAPL", MONDAY): _bar("AAPL")})
-    binding = _recovery_binding("AAPL")
-    resolved = GovernedInputResolution(
-        bars={"AAPL": _bar("AAPL")},
-        recovery_bindings={"AAPL": binding},
-        recovery_summaries=(
-            {
-                "ticker": "AAPL",
-                "session": MONDAY.isoformat(),
-                "recovery_id": binding.recovery_id,
-                "contract_version": binding.contract_version,
-                "evidence_digest": binding.evidence_digest,
-                "affected_cohort_ids": ("cohort",),
-            },
-        ),
-        failure_map={},
-    )
     store = MagicMock()
 
     with patch(
         "tradingagents.strategies.orchestration.session_executor.resolve_governed_bars",
-        return_value=resolved,
+        return_value={"AAPL": _bar("AAPL")},
     ) as coordinator:
         bundle = SessionExecutor.fetch_input_bundle(
             MONDAY,
@@ -329,19 +202,13 @@ def test_fetch_input_bundle_uses_governed_coordinator_for_p0_tickers():
         )
 
     coordinator.assert_called_once_with(
-        price_source=source,
-        metric_store=store,
-        epoch_id="epoch",
-        session=MONDAY,
-        tickers=("AAPL",),
-        cohort_ids_by_ticker={"AAPL": ("cohort",)},
-        processed_at=PROCESSED,
-        persist=True,
+        source,
+        ("AAPL",),
+        MONDAY,
+        now=PROCESSED,
     )
     assert source.raw_requests == []
     assert bundle.bars == {("AAPL", MONDAY): _bar("AAPL")}
-    assert bundle.governed_recoveries == {"AAPL": binding}
-    assert bundle.governed_recovery_summaries[0]["ticker"] == "AAPL"
 
 
 def test_fetch_input_bundle_normalizes_invalid_benchmark_failure():
@@ -362,12 +229,7 @@ def test_fetch_input_bundle_normalizes_invalid_benchmark_failure():
     with (
         patch(
             "tradingagents.strategies.orchestration.session_executor.resolve_governed_bars",
-            return_value=GovernedInputResolution(
-                bars={"AAPL": _bar("AAPL")},
-                recovery_bindings={},
-                recovery_summaries=(),
-                failure_map={},
-            ),
+            return_value={"AAPL": _bar("AAPL")},
         ),
         patch(
             "tradingagents.strategies.orchestration.session_executor._utc_now",
@@ -397,12 +259,7 @@ def _fetch_with_post_fetch_clock(
     with (
         patch(
             "tradingagents.strategies.orchestration.session_executor.resolve_governed_bars",
-            return_value=GovernedInputResolution(
-                bars={"AAPL": _bar("AAPL")},
-                recovery_bindings={},
-                recovery_summaries=(),
-                failure_map={},
-            ),
+            return_value={"AAPL": _bar("AAPL")},
         ),
         patch(
             "tradingagents.strategies.orchestration.session_executor._utc_now",
@@ -560,12 +417,7 @@ def test_probe_fetch_allows_complete_context_without_metric_store():
     source = FakePriceSource({("AAPL", MONDAY): _bar("AAPL")})
     with patch(
         "tradingagents.strategies.orchestration.session_executor.resolve_governed_bars",
-        return_value=GovernedInputResolution(
-            bars={"AAPL": _bar("AAPL")},
-            recovery_bindings={},
-            recovery_summaries=(),
-            failure_map={},
-        ),
+        return_value={"AAPL": _bar("AAPL")},
     ) as coordinator:
         SessionExecutor.fetch_input_bundle(
             MONDAY,
@@ -578,8 +430,7 @@ def test_probe_fetch_allows_complete_context_without_metric_store():
             persist=False,
         )
 
-    assert coordinator.call_args.kwargs["metric_store"] is None
-    assert coordinator.call_args.kwargs["persist"] is False
+    coordinator.assert_called_once_with(source, ("AAPL",), MONDAY, now=PROCESSED)
 
 
 def test_direct_execution_does_not_infer_governed_cohort_membership(tmp_path):
@@ -605,12 +456,6 @@ def test_direct_execution_does_not_infer_governed_cohort_membership(tmp_path):
         assert result.valid
         assert source.governed_calls == []
         assert source.raw_requests == [(("AAPL",), MONDAY, MONDAY, False)]
-        assert (
-            store.load_governed_bar_recovery(
-                epoch_id="epoch", session=MONDAY, ticker="AAPL"
-            )
-            is None
-        )
     finally:
         ledger.close()
 
@@ -648,34 +493,6 @@ def test_governed_failure_map_rejects_before_overdue_intent_cancellation(tmp_pat
                 connection.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0] == 0
             )
         assert not ledger.session_completed(MONDAY)
-    finally:
-        ledger.close()
-
-
-def test_reconstructed_bar_without_recovery_binding_fails_before_phases(tmp_path):
-    ledger = _ledger(tmp_path)
-    try:
-        intent = _intent(ledger, "ESS", "buy", MONDAY, 1)
-        record = _governed_record()
-        bundle = SessionInputBundle(
-            MONDAY,
-            ("ESS",),
-            {("ESS", MONDAY): _record_bar(record)},
-            (),
-            FakePriceSource().adjusted,
-        )
-
-        result = SessionExecutor(ledger, _config()).execute_open_and_mark(
-            MONDAY, "epoch", bundle, {}, PROCESSED
-        )
-
-        assert not result.valid
-        assert "governed recovery evidence conflict" in result.invalid_reason
-        assert not ledger.session_completed(MONDAY)
-        assert (
-            ledger.connection.execute("SELECT COUNT(*) FROM fills").fetchone()[0] == 0
-        )
-        assert ledger.intent(intent.intent_id).status == "cancelled"
     finally:
         ledger.close()
 
@@ -2521,7 +2338,7 @@ def test_short_cache_cannot_fabricate_floor_when_staging_evidence_is_absent(
     tmp_path,
 ):
     ledger, engine, call = _policy_enabled_staging_fixture(tmp_path)
-    engine._price_cache["AAPL"] = pd.DataFrame({"Close": [100.0] * 12})
+    engine.data_acquisition.price_cache["AAPL"] = pd.DataFrame({"Close": [100.0] * 12})
     try:
         with pytest.raises(ValueError, match="annualized volatility evidence"):
             engine.screen_and_stage(**call)
@@ -2679,7 +2496,7 @@ def test_profile_bound_policy_stages_with_provenance_and_revalidates_at_fill(
             state_manager=StateManager(state_dir),
             ledger=ledger,
         )
-        assert replay_engine._price_cache == {}
+        assert replay_engine.data_acquisition.price_cache == {}
         replay = replay_engine.screen_and_stage(
             FRIDAY.isoformat(),
             {"_execution_reference_bars": {}},

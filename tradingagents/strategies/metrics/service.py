@@ -604,13 +604,6 @@ class MetricsService:
                 "missing_headline_books": sorted(_HEADLINE_BOOKS),
                 "stress_tests": {},
                 "cohort_series": {},
-                "candidate_bar_recoveries": [],
-                "candidate_bar_recovery_scope": {
-                    "total_records": 0,
-                    "returned_records": 0,
-                    "truncated": False,
-                    "order": "newest_first",
-                },
                 "dependent_scenarios": True,
                 "policy_audit": {
                     "aggregation_prohibited": True,
@@ -633,18 +626,6 @@ class MetricsService:
         policy_audit = {
             cohort_id: self._policy_audit_for_cohort(cohort_id, epoch.epoch_id)
             for cohort_id in self.cohort_ids
-        }
-        candidate_records, candidate_total = (
-            self.store.read_candidate_bar_recovery_window(
-                epoch.epoch_id, limit=_CANDIDATE_RECOVERY_REPORT_LIMIT
-            )
-        )
-        candidate_bar_recoveries = [asdict(record) for record in candidate_records]
-        candidate_bar_recovery_scope = {
-            "total_records": candidate_total,
-            "returned_records": len(candidate_records),
-            "truncated": candidate_total > len(candidate_records),
-            "order": "newest_first",
         }
         final_epoch = self.store.load_epoch(epoch.epoch_id)
         self._assert_epoch_unchanged(epoch, final_epoch)
@@ -700,10 +681,6 @@ class MetricsService:
             # calculations.  Keep the raw persisted observations available so all
             # reporting surfaces use the same valuation and benchmark evidence.
             "cohort_series": series,
-            # Persisted candidate staging evidence only.  This reports recovery
-            # and quarantine without synthesizing portfolio performance.
-            "candidate_bar_recoveries": candidate_bar_recoveries,
-            "candidate_bar_recovery_scope": candidate_bar_recovery_scope,
             "dependent_scenarios": True,
             # Policy audit evidence is per dependent scenario only.  Never
             # aggregate it into a cross-cohort event count or alpha statistic.

@@ -147,22 +147,21 @@ def test_each_candidate_gets_fresh_diagnostic_state_within_worker():
 
 
 def test_analyzer_fork_isolates_diagnostics_and_config():
-    from openai import OpenAI
     from tradingagents.strategies.learning.llm_analyzer import LLMAnalyzer
-    parent = LLMAnalyzer({"autoresearch": {"autoresearch_model": "gpt-6-luna",
-                         "thesis_model": "gpt-6.2-sol", "llm_effort": "high",
+    from tradingagents.strategies.llm_utils import GeminiClient
+
+    parent = LLMAnalyzer({"autoresearch": {"autoresearch_model": "gemini-4-hydrogen",
+                         "thesis_model": "gemini-4-neon", "llm_effort": "high",
                          "thesis_effort": "xhigh", "llm_temperature": .25}})
     parent.last_call_provenance = {"response_id": "parent"}
     parent.last_call_failure = "parent_failure"
-    client = OpenAI(api_key="offline-private", base_url="https://offline.invalid/v1",
-                    organization="offline-org", project="offline-project",
-                    default_headers={"X-Private-Setting": "retained"})
+    client = GeminiClient(api_key="offline-private", base_url="https://offline.invalid/v1beta")
     parent._client = client
-    parent._provider_clients["openai"] = client
+    parent._provider_clients["gemini"] = client
     try:
         fork = parent.fork_for_parallel()
-        assert fork._client is client and fork._provider_clients["openai"] is client
-        assert fork._model_name == "gpt-6-luna" and fork._thesis_model == "gpt-6.2-sol"
+        assert fork._client is client and fork._provider_clients["gemini"] is client
+        assert fork._model_name == "gemini-4-hydrogen" and fork._thesis_model == "gemini-4-neon"
         assert fork._effort == "high" and fork._thesis_effort == "xhigh"
         assert fork._temperature == .25
         assert fork.get_prompt("supply_chain") == parent.get_prompt("supply_chain")
@@ -171,33 +170,35 @@ def test_analyzer_fork_isolates_diagnostics_and_config():
         fork._provider_clients.clear()
         fork.last_call_provenance["response_id"] = "worker"
         assert parent.config["autoresearch"]["llm_effort"] == "high"
-        assert parent._provider_clients["openai"] is client
+        assert parent._provider_clients["gemini"] is client
         assert parent.last_call_provenance == {"response_id": "parent"}
     finally:
         client.close()
 
 
 def test_parallel_native_transport_keeps_exact_client_settings_and_provenance(monkeypatch):
-    from openai import OpenAI
     from tradingagents.strategies.learning.llm_analyzer import LLMAnalyzer
-    parent = LLMAnalyzer({"autoresearch": {"autoresearch_model": "gpt-6-luna", "thesis_model": "gpt-6.2-sol"}})
-    client = OpenAI(api_key="offline-private", base_url="https://offline.invalid/custom/v1",
-                    organization="offline-org", project="offline-project",
-                    default_headers={"X-Private-Setting": "retained"})
+    from tradingagents.strategies.llm_utils import GeminiClient
+
+    parent = LLMAnalyzer({"autoresearch": {"autoresearch_model": "gemini-4-hydrogen", "thesis_model": "gemini-4-neon"}})
+    client = GeminiClient(api_key="offline-private", base_url="https://offline.invalid/custom/v1beta")
     parent._client = client
     barrier = Barrier(2)
-    def transport(payload, timeout):
-        assert payload["client"] == {"api_key": "offline-private", "base_url": "https://offline.invalid/custom/v1/",
-            "organization": "offline-org", "project": "offline-project", "default_headers":
-                {key: value for key, value in client.default_headers.items() if isinstance(value, str)}}
+
+    def direct(c, *, model, system, prompt, max_tokens, temperature, effort, provenance=None, timeout=120.0, http_client=None):
+        assert c is client
         assert 0 < timeout <= 120
         barrier.wait(5)
-        identity = payload["request"]["prompt"]
-        return {"text": identity, "provenance": {"response_id": identity}}
-    monkeypatch.setattr("tradingagents.strategies.llm_utils.bounded_transport", transport)
+        if provenance is not None:
+            provenance["response_id"] = prompt
+        return prompt
+
+    monkeypatch.setattr("tradingagents.strategies.llm_utils._call_gemini_direct", direct)
+
     def analyze(candidate, analyzer):
         candidate["text"] = analyzer._call_llm("same system", candidate["id"])
         candidate["provenance"] = dict(analyzer.last_call_provenance)
+
     try:
         with model_budget(time.monotonic() + 300):
             outcomes = run([{"id": "one"}, {"id": "two"}], analyze, analyzer=parent, max_workers=2)
@@ -234,10 +235,10 @@ def test_explicit_injected_client_fork_is_respected():
 
 def test_lazy_client_remains_worker_local_without_eager_unused_provider_init():
     from tradingagents.strategies.learning.llm_analyzer import LLMAnalyzer
-    parent = LLMAnalyzer({"autoresearch": {"autoresearch_model": "gpt-6-luna", "thesis_model": "claude-haiku-4-5-20251001"}})
+    parent = LLMAnalyzer({"autoresearch": {"autoresearch_model": "gemini-4-hydrogen", "thesis_model": "gemini-4-neon"}})
     fork = parent.fork_for_parallel()
     assert fork._client is None and parent._client is None
-    fork._provider_clients["anthropic"] = object()
+    fork._provider_clients["gemini"] = object()
     assert parent._provider_clients == {}
 
 
@@ -282,25 +283,6 @@ def test_collection_after_deadline_cannot_return_previously_completed_success(mo
     with model_budget(10):
         outcomes = run([1, 2], lambda candidate, analyzer: None, max_workers=2)
     assert [row.failure for row in outcomes] == ["model_deadline_exhausted", "model_deadline_exhausted"]
-
-
-def test_anthropic_existing_auth_and_mixed_provider_map_remain_exact():
-    from anthropic import Anthropic
-    from tradingagents.strategies.learning.llm_analyzer import LLMAnalyzer
-    parent = LLMAnalyzer({"autoresearch": {"autoresearch_model": "gpt-6-luna", "thesis_model": "claude-haiku-4-5-20251001"}})
-    client = Anthropic(api_key="offline-key", auth_token="offline-auth", base_url="https://offline.invalid/custom",
-                       default_headers={"X-Private-Setting": "retained"})
-    parent._provider_clients["anthropic"] = client
-    try:
-        clone = parent.fork_for_parallel()
-        assert clone._provider_clients["anthropic"] is client
-        assert clone._provider_clients["anthropic"].api_key == "offline-key"
-        assert clone._provider_clients["anthropic"].auth_token == "offline-auth"
-        assert str(clone._provider_clients["anthropic"].base_url) == "https://offline.invalid/custom/"
-        clone._provider_clients.clear()
-        assert parent._provider_clients["anthropic"] is client
-    finally:
-        client.close()
 
 
 def test_dispatch_never_queues_more_than_worker_bound(monkeypatch):

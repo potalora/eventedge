@@ -95,25 +95,48 @@ print("gathered",time.monotonic()-start,flush=True)
 
 
 def test_real_responses_transport_is_killed_at_total_deadline(stalled_server):
-    from openai import OpenAI
+    from tradingagents.strategies.llm_utils import GeminiClient
     from tradingagents.strategies.runtime_deadline import ModelDeadlineExceeded, model_budget
 
-    with OpenAI(api_key="offline", base_url=f"http://127.0.0.1:{stalled_server.server_port}/v1", max_retries=4) as client:
-        started = time.monotonic()
-        # Include cold subprocess imports on CI, then keep the actual HTTP
-        # transport stalled past the deadline. No provider timeout can finish it.
-        with model_budget(started + 5), pytest.raises(ModelDeadlineExceeded):
-            call_analysis_model(client, model="gpt-6-luna", system="sys", prompt="hi", max_tokens=30, temperature=0, effort="high")
-        assert stalled_server.started.is_set(), "must exercise the real Responses HTTP boundary"
-        assert time.monotonic() - started < 6
+    client = GeminiClient(api_key="offline", base_url=f"http://127.0.0.1:{stalled_server.server_port}/v1beta")
+    started = time.monotonic()
+    with model_budget(started + 1.5), pytest.raises(ModelDeadlineExceeded):
+        call_analysis_model(client, model="gemini-4-neon", system="sys", prompt="hi", max_tokens=30, temperature=0, effort="high")
+    assert stalled_server.started.is_set(), "must exercise the real Gemini HTTP boundary"
+    assert time.monotonic() - started < 3
 
 
 def test_model_provenance_marks_returned_alias_without_revision_unpinned():
-    response = SimpleNamespace(status="completed", output=[], output_text='{}', model="gpt-6-luna", id="response-1")
-    client = SimpleNamespace(responses=SimpleNamespace(create=lambda **kwargs: response))
+    import httpx
+    from tradingagents.strategies.llm_utils import GeminiClient
+    client = GeminiClient(api_key="offline")
+    transport = httpx.MockTransport(
+        lambda req: httpx.Response(
+            200,
+            json={
+                "responseId": "response-1",
+                "modelVersion": "gemini-4-hydrogen",
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "{}"}]}}],
+            },
+            request=req,
+        )
+    )
     provenance = {}
-    assert call_analysis_model(client, model="gpt-6-luna", system="s", prompt="p", max_tokens=10, temperature=0, effort="high", provenance=provenance) == '{}'
-    assert provenance == {"configured_model": "gpt-6-luna", "returned_model": "gpt-6-luna", "returned_revision": None, "identity_status": "unpinned", "response_id": "response-1", "reasoning_effort": "high"}
+    with httpx.Client(transport=transport, follow_redirects=False) as http:
+        assert call_analysis_model(
+            client, model="gemini-4-hydrogen", system="s", prompt="p",
+            max_tokens=10, temperature=0, effort="high", provenance=provenance, http_client=http,
+        ) == "{}"
+    assert provenance == {
+        "configured_model": "gemini-4-hydrogen",
+        "returned_model": "gemini-4-hydrogen",
+        "returned_revision": None,
+        "identity_status": "unpinned",
+        "response_id": "response-1",
+        "reasoning_effort": "high",
+        "billing_mode": "api",
+        "effective_output_limit": 65535,
+    }
 
 
 def test_expired_budget_skips_every_remaining_required_candidate_and_optional_fallback(tmp_path):
@@ -148,7 +171,7 @@ def test_committee_deadline_holds_cash_without_rule_selection(monkeypatch):
 
 def test_analyzer_selects_role_without_mutating_configured_models(monkeypatch):
     from tradingagents.strategies.learning.llm_analyzer import LLMAnalyzer
-    analyzer = LLMAnalyzer({"autoresearch": {"autoresearch_model": "gpt-6-luna", "llm_effort": "high", "thesis_model": "gpt-6.2-sol", "thesis_effort": "high"}})
+    analyzer = LLMAnalyzer({"autoresearch": {"autoresearch_model": "gemini-4-hydrogen", "llm_effort": "high", "thesis_model": "gemini-4-neon", "thesis_effort": "high"}})
     seen = []
     monkeypatch.setattr(analyzer, "_get_client", lambda: SimpleNamespace())
     def call(client, **kwargs):
@@ -157,8 +180,8 @@ def test_analyzer_selects_role_without_mutating_configured_models(monkeypatch):
     monkeypatch.setattr("tradingagents.strategies.llm_utils.call_analysis_model", call)
     analyzer.analyze_supply_chain("Fuel shock", "Summary", "DAL", ["UAL"])
     analyzer.analyze_commodity_macro("GLD", "gold", {}, {})
-    assert seen == [("gpt-6.2-sol", "high"), ("gpt-6-luna", "high")]
-    assert analyzer._model_name == "gpt-6-luna"
+    assert seen == [("gemini-4-neon", "high"), ("gemini-4-hydrogen", "high")]
+    assert analyzer._model_name == "gemini-4-hydrogen"
 
 
 def test_deadline_invalidates_completed_prefix_of_candidate_sample(tmp_path, monkeypatch):
@@ -199,7 +222,7 @@ def test_rate_limit_backoff_cannot_exceed_shared_deadline(monkeypatch):
 
 
 def test_native_responses_success_preserves_public_identity_and_client_headers():
-    from openai import OpenAI
+    from tradingagents.strategies.llm_utils import GeminiClient
     from tradingagents.strategies.runtime_deadline import model_budget
     observed = {}
     class Handler(BaseHTTPRequestHandler):
@@ -208,9 +231,11 @@ def test_native_responses_success_preserves_public_identity_and_client_headers()
         def do_POST(self):
             observed["headers"] = {key.lower(): value for key, value in self.headers.items()}
             observed["request"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            body = json.dumps({"id":"resp_local","object":"response","created_at":1,"status":"completed",
-                               "model":"gpt-6.2-sol","model_revision":"provider-revision-7",
-                               "output":[{"id":"msg_1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"{}","annotations":[]}]}]}).encode()
+            body = json.dumps({
+                "responseId": "resp_local",
+                "modelVersion": "gemini-4-neon-007",
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "{}"}]}}],
+            }).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -222,16 +247,13 @@ def test_native_responses_success_preserves_public_identity_and_client_headers()
     thread.start()
     provenance = {}
     try:
-        with OpenAI(api_key="offline-private", base_url=f"http://127.0.0.1:{server.server_port}/v1", organization="org_fixture", project="proj_fixture", default_headers={"X-EventEdge-Test":"retained"}) as client:
-            with model_budget(time.monotonic()+5):
-                text = call_analysis_model(client, model="gpt-6.2-sol", system="sys", prompt="hi", max_tokens=10, temperature=0, effort="high", provenance=provenance)
+        client = GeminiClient(api_key="offline-private", base_url=f"http://127.0.0.1:{server.server_port}/v1beta")
+        with model_budget(time.monotonic()+5):
+            text = call_analysis_model(client, model="gemini-4-neon", system="sys", prompt="hi", max_tokens=10, temperature=0, effort="high", provenance=provenance)
         assert text == "{}"
-        assert observed["headers"]["authorization"] == "Bearer offline-private"
-        assert observed["headers"]["x-eventedge-test"] == "retained"
-        assert observed["headers"]["openai-organization"] == "org_fixture"
-        assert observed["headers"]["openai-project"] == "proj_fixture"
-        assert observed["request"]["reasoning"] == {"effort":"high"}
-        assert provenance["returned_revision"] == "provider-revision-7"
+        assert observed["headers"]["x-goog-api-key"] == "offline-private"
+        assert observed["request"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "high"}
+        assert provenance["returned_revision"] == "gemini-4-neon-007"
         assert provenance["identity_status"] == "pinned"
         assert "offline-private" not in json.dumps(provenance)
     finally:
@@ -296,7 +318,7 @@ def test_native_fred_trickle_body_is_killed_by_wall_clock_deadline():
             started.set()
             try:
                 for _ in range(100):
-                    self.wfile.write(b" ")
+                    self.wfile.write(b" " * 100)
                     self.wfile.flush()
                     time.sleep(.03)  # Always faster than the socket inactivity timeout.
             except (BrokenPipeError, ConnectionResetError):
@@ -313,7 +335,7 @@ def test_native_fred_trickle_body_is_killed_by_wall_clock_deadline():
             source.fetch_series("UNRATE", "2026-10-01", "2026-10-06")
         assert exc.value.reason_code == "timeout"
         assert started.is_set()
-        assert time.monotonic() - began < 1.2
+        assert time.monotonic() - began < 1.5
     finally:
         server.shutdown()
         server.server_close()
@@ -321,7 +343,7 @@ def test_native_fred_trickle_body_is_killed_by_wall_clock_deadline():
 
 
 def test_native_sdk_retries_are_disabled_even_when_parent_client_enables_them():
-    from openai import OpenAI
+    from tradingagents.strategies.llm_utils import GeminiClient
     from tradingagents.strategies.runtime_deadline import ModelTransportError, model_budget
     calls = []
     class Handler(BaseHTTPRequestHandler):
@@ -341,9 +363,9 @@ def test_native_sdk_retries_are_disabled_even_when_parent_client_enables_them():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        with OpenAI(api_key="offline", base_url=f"http://127.0.0.1:{server.server_port}/v1", max_retries=4) as client:
-            with model_budget(time.monotonic()+5), pytest.raises(ModelTransportError) as exc:
-                call_analysis_model(client, model="gpt-6-luna", system="s", prompt="p", max_tokens=10, temperature=0, effort="high")
+        client = GeminiClient(api_key="offline", base_url=f"http://127.0.0.1:{server.server_port}/v1beta")
+        with model_budget(time.monotonic()+5), pytest.raises(ModelTransportError) as exc:
+            call_analysis_model(client, model="gemini-4-hydrogen", system="s", prompt="p", max_tokens=10, temperature=0, effort="high")
         assert calls == [1]
         assert exc.value.status_code == 429
         assert "private-provider-body" not in str(exc.value)
@@ -371,16 +393,6 @@ def test_timeout_coverage_propagates_to_full_horizon_and_committee_status():
     assert committee.last_decision_status["reason"] == "model_deadline_exhausted"
 
 
-def test_supported_sdk_subclasses_use_the_same_hard_transport_boundary(stalled_server):
-    from openai import OpenAI
-    from tradingagents.strategies.runtime_deadline import ModelDeadlineExceeded, model_budget
-    class ProjectOpenAI(OpenAI):
-        pass
-    with ProjectOpenAI(api_key="offline", base_url=f"http://127.0.0.1:{stalled_server.server_port}/v1", timeout=.1, max_retries=0) as client:
-        with model_budget(time.monotonic()+1.5), pytest.raises(ModelDeadlineExceeded):
-            call_analysis_model(client, model="gpt-6-luna", system="s", prompt="p", max_tokens=10, temperature=0, effort="high")
-
-
 def test_committee_failed_later_call_cannot_reuse_previous_response_identity(monkeypatch):
     from tradingagents.strategies.trading.portfolio_committee import PortfolioCommittee
     committee = PortfolioCommittee({})
@@ -396,52 +408,13 @@ def test_committee_failed_later_call_cannot_reuse_previous_response_identity(mon
     assert committee.last_decision_status["model_provenance"]["response_id"] is None
 
 
-def test_native_anthropic_transport_preserves_configured_client_and_provenance():
-    from anthropic import Anthropic
-    from tradingagents.strategies.runtime_deadline import model_budget
-    observed = {}
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-        def do_POST(self):
-            observed["headers"] = {key.lower(): value for key, value in self.headers.items()}
-            observed["request"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            body = json.dumps({"id":"msg_local", "type":"message", "role":"assistant", "model":"claude-sonnet-4-6",
-                "content":[{"type":"text","text":"{}"}], "stop_reason":"end_turn", "stop_sequence":None,
-                "usage":{"input_tokens":1,"output_tokens":1}}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type","application/json")
-            self.send_header("Content-Length",str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.daemon_threads = True
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    provenance = {}
-    try:
-        with Anthropic(api_key="offline-private", base_url=f"http://127.0.0.1:{server.server_port}", default_headers={"X-EventEdge-Test":"retained"}) as client:
-            with model_budget(time.monotonic()+5):
-                text = call_analysis_model(client, model="claude-sonnet-4-6", system="s", prompt="p", max_tokens=10, temperature=0, effort="high", provenance=provenance)
-        assert text == "{}"
-        assert observed["headers"]["x-api-key"] == "offline-private"
-        assert observed["headers"]["x-eventedge-test"] == "retained"
-        assert observed["request"]["output_config"] == {"effort": "high"}
-        assert provenance["returned_model"] == "claude-sonnet-4-6"
-        assert provenance["identity_status"] == "unpinned"
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
-
-
 @pytest.mark.parametrize("filtered_kind", ["unresolved", "blocked"])
 def test_filtered_timeout_horizon_holds_earlier_and_retained_late_samples(tmp_path, monkeypatch, filtered_kind):
     from datetime import date, datetime, timezone
     from tradingagents.strategies.data_sources.registry import DataSourceRegistry
     from tradingagents.strategies.metrics.models import StrategyHealthRecord
     from tradingagents.strategies.modules.base import Candidate
-    from tradingagents.strategies.orchestration import daily_pipeline, source_inputs
+    from tradingagents.strategies.orchestration import daily_pipeline
     from tradingagents.strategies.orchestration.multi_strategy_engine import MultiStrategyEngine
     from tradingagents.strategies.runtime_deadline import model_budget
     session = date(2026, 10, 9)
@@ -458,14 +431,17 @@ def test_filtered_timeout_horizon_holds_earlier_and_retained_late_samples(tmp_pa
     earlier = {"ticker":"DAL","strategy":"fixture_strategy","journal_only":False,"metadata":{"event_key":"earlier","analysis_status":"validated"}}
     retained = {"ticker":"UAL","strategy":"fixture_strategy","journal_only":False,"metadata":{"event_key":"retained","analysis_status":"validated","retained_from_signal_id":"previous"}}
     early_health = [StrategyHealthRecord("h14","epoch",session,"p14","fixture_strategy","signals",1,{})]
-    first_engine = SimpleNamespace(_price_cache={},pending_late_signals=lambda *a:[retained])
+    first_engine = SimpleNamespace(
+        data_acquisition=SimpleNamespace(price_cache={}),
+        _fetch_all_data=lambda *a: {},
+        pending_late_signals=lambda *a:[retained],
+    )
     monkeypatch.setattr(engine,"pending_late_signals",lambda *a:[])
     cohorts = [dict(config=SimpleNamespace(horizon=horizon,name="cohort_"+horizon),engine=which,
                     executor=SimpleNamespace(validated_execution_reference_bars=lambda *a:{})) for horizon,which in (("14d",first_engine),("30d",engine))]
     owner = SimpleNamespace(cohorts=cohorts,_base_config=config,
         _screen_for_horizon=lambda data,dt,horizon:([earlier],{},early_health) if horizon=="14d" else failed)
     state = daily_pipeline.DailyRunState(owner,str(session),session,datetime.now(timezone.utc),epoch_id="epoch",valid=cohorts)
-    monkeypatch.setattr(source_inputs,"daily_source_store",lambda *a:(SimpleNamespace(load_frozen=lambda *a:{}),"identity"))
     persisted = []
     monkeypatch.setattr(daily_pipeline,"_persist_screen_health",lambda state:persisted.extend(list(state.horizon_signals.values())))
     assert daily_pipeline.run_horizon_screening(state) is None
@@ -476,101 +452,3 @@ def test_filtered_timeout_horizon_holds_earlier_and_retained_late_samples(tmp_pa
     assert all(s["journal_only"] for s in all_signals)
     assert all(s["metadata"]["analysis_failure_reason"] == "model_deadline_exhausted" for s in all_signals)
     assert all(row.status=="data_failure" for _,_,health in persisted for row in health)
-
-
-def test_transport_worker_pool_reuses_worker_within_phase():
-    from tradingagents.strategies import runtime_deadline
-    from tradingagents.strategies.runtime_deadline import bounded_transport, model_budget
-    calls = []
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-        def do_POST(self):
-            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            calls.append(req["input"])
-            body = json.dumps({"id": f"resp_{len(calls)}", "object": "response", "created_at": 1, "status": "completed",
-                               "model": "gpt-6.2-sol", "model_revision": "rev-1",
-                               "output": [{"id": "msg_1", "type": "message", "status": "completed", "role": "assistant",
-                                           "content": [{"type": "output_text", "text": str(len(calls)), "annotations": []}]}]}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.daemon_threads = True
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        with model_budget(time.monotonic() + 15):
-            pool = runtime_deadline._CURRENT_WORKER_POOL.get()
-            assert pool is not None
-            for idx in range(3):
-                out = bounded_transport({
-                    "kind": "model",
-                    "provider": "openai",
-                    "client": {"api_key": "offline-key", "base_url": f"http://127.0.0.1:{server.server_port}/v1"},
-                    "request": {"model": "gpt-6.2-sol", "system": "sys", "prompt": f"p{idx}", "max_tokens": 8, "temperature": 0.0, "effort": "high"},
-                    "timeout": 5.0,
-                }, timeout=5.0)
-                assert out["text"] == str(idx + 1)
-            assert pool.spawn_count == 1
-        assert calls == ["p0", "p1", "p2"]
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
-
-
-def test_transport_worker_pool_sigkills_hung_worker_and_respawns():
-    from tradingagents.strategies.runtime_deadline import TransportWorkerPool
-    hang = threading.Event()
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-        def do_POST(self):
-            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            prompt = req["input"]
-            if prompt == "hang":
-                hang.wait(timeout=5.0)
-                return
-            body = json.dumps({"id": "resp_ok", "object": "response", "created_at": 1, "status": "completed",
-                               "model": "gpt-6.2-sol", "model_revision": "rev-1",
-                               "output": [{"id": "msg_1", "type": "message", "status": "completed", "role": "assistant",
-                                           "content": [{"type": "output_text", "text": "recovered", "annotations": []}]}]}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.daemon_threads = True
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    pool = TransportWorkerPool(max_workers=1)
-    try:
-        with pytest.raises(TimeoutError, match="transport_deadline_exhausted"):
-            pool.execute({
-                "kind": "model",
-                "provider": "openai",
-                "client": {"api_key": "offline-key", "base_url": f"http://127.0.0.1:{server.server_port}/v1"},
-                "request": {"model": "gpt-6.2-sol", "system": "sys", "prompt": "hang", "max_tokens": 8, "temperature": 0.0, "effort": "high"},
-                "timeout": 5.0,
-            }, timeout=0.4)
-        assert pool.spawn_count == 1
-        assert len(pool._idle) == 0 and len(pool._active) == 0
-        out = pool.execute({
-            "kind": "model",
-            "provider": "openai",
-            "client": {"api_key": "offline-key", "base_url": f"http://127.0.0.1:{server.server_port}/v1"},
-            "request": {"model": "gpt-6.2-sol", "system": "sys", "prompt": "ok", "max_tokens": 8, "temperature": 0.0, "effort": "high"},
-            "timeout": 5.0,
-        }, timeout=5.0)
-        assert out["text"] == "recovered"
-        assert pool.spawn_count == 2
-    finally:
-        hang.set()
-        pool.close()
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)

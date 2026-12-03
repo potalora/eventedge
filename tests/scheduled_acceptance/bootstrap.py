@@ -154,9 +154,7 @@ def _install():
             else {}
         )
         trace('http', method=method, url=url, params=safe_params, **boundary)
-        if fault == 'stall_transport' or (
-            fault == 'stall_transport_worker' and any('transport_worker.py' in arg for arg in sys.argv)
-        ):
+        if fault == 'stall_transport':
             trace('stalled_transport', url=url)
             time.sleep(120)
         if fault == 'midday_universe_503' and url.endswith('/v2/assets'):
@@ -371,15 +369,22 @@ def _install():
             request=request,
         )
 
-    httpx.HTTPTransport.handle_request = lambda transport, request: model_response(httpx, request)
-    # Current OpenAI SDKs can use the independently named HTTPX2 transport.
-    # Substitute the same physical response boundary, never the SDK request.
-    try:
-        import httpx2
-    except ImportError:
-        pass
-    else:
-        httpx2.HTTPTransport.handle_request = lambda transport, request: model_response(httpx2, request)
+    def handle_httpx(transport, req):
+        if req.url.host == 'generativelanguage.googleapis.com':
+            return model_response(httpx, req)
+        raw_url = str(req.url)
+        base_url = raw_url.split('?', 1)[0]
+        params = dict(req.url.params)
+        kwargs = {'params': params, 'headers': dict(req.headers), 'stream': True, 'allow_redirects': False}
+        if req.content:
+            try:
+                kwargs['json'] = json.loads(req.content.decode('utf-8'))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                kwargs['data'] = req.content
+        res = request(None, req.method, base_url, **kwargs)
+        return httpx.Response(res.status_code, headers=dict(res.headers), content=res.content, request=req)
+
+    httpx.HTTPTransport.handle_request = handle_httpx
     trace(
         'bootstrap',
         network_denied=True,

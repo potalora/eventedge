@@ -108,8 +108,7 @@ def test_history_missing_marker_is_plain_none_and_query_dates_are_exact(monkeypa
     assert len(calls) == 1
 
 
-def test_history_is_not_cached_and_clocks_survive_frozen_codec(monkeypatch):
-    from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
+def test_history_is_not_cached_and_clocks_survive_json_roundtrip(monkeypatch):
     pages = [{"count": 1, "offset": 0, "limit": 100000,
         "observations": [row("2026-07-01", "4.5", "2026-08-21", "2026-10-11")]}] * 2
     calls = install_pages(monkeypatch, pages)
@@ -118,7 +117,7 @@ def test_history_is_not_cached_and_clocks_survive_frozen_codec(monkeypatch):
     second = source.fetch_observation_history("TXUR", "2026-07-01", "2026-08-01", as_of="2026-10-11")
     assert len(calls) == 2
     assert first["observations"] == second["observations"]
-    assert SourceInputStore.decode(SourceInputStore.encode(first)) == first
+    assert json.loads(json.dumps(first)) == first
     assert not source._cache
 
 

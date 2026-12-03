@@ -62,8 +62,10 @@ def test_market_failure_retains_safe_origin_before_gap_replaces_results(
 ):
     import json
     import logging
-    from tradingagents.strategies.execution.price_source import BarValidationError
-    from tradingagents.strategies.orchestration.governed_market_data import GovernedMarketDataError
+    from tradingagents.strategies.execution.price_source import (
+        BarValidationError,
+        GovernedMarketDataError,
+    )
     from tradingagents.strategies.orchestration.session_executor import SessionExecutor
 
     orch, _ = _authoritative_orchestrator(tmp_path, cohorts=2, strategy_modules=[])
@@ -99,14 +101,12 @@ def test_market_failure_retains_safe_origin_before_gap_replaces_results(
             cohort["ledger"].close()
 
 
-@pytest.mark.parametrize("boundary,helper", [
-    ("candidate_identity", "_candidate_identity_scope_for_run"),
-    ("candidate_reference_replay", "_replay_candidate_reference_issues"),
-    ("candidate_reference_resolution", "_resolve_candidate_bars"),
-    ("staging_volatility", "_restore_staging_volatility"),
+@pytest.mark.parametrize("boundary", [
+    "candidate_reference_resolution",
+    "staging_volatility",
 ])
 def test_candidate_boundary_failure_logs_safe_origin_and_preserves_accounting(
-    tmp_path, caplog, monkeypatch, boundary, helper,
+    tmp_path, caplog, monkeypatch, boundary,
 ):
     import json
     import logging
@@ -127,7 +127,7 @@ def test_candidate_boundary_failure_logs_safe_origin_and_preserves_accounting(
         for _ in range(60):
             sessions.append(previous_session(sessions[-1]))
         for ticker in tickers:
-            engine._price_cache[ticker] = pd.DataFrame(
+            engine.data_acquisition.price_cache[ticker] = pd.DataFrame(
                 {"Close": [100.0 + index / 10 for index in range(61)]},
                 index=pd.DatetimeIndex(reversed(sessions)),
             )
@@ -143,7 +143,12 @@ def test_candidate_boundary_failure_logs_safe_origin_and_preserves_accounting(
 
     caplog.set_level(logging.ERROR)
     try:
-        with patch.object(daily_pipeline, helper, side_effect=secret_bearing_failure):
+        if boundary == "candidate_reference_resolution":
+            monkeypatch.setattr(daily_pipeline, "_all_signals", lambda _state: [{"ticker": "NVDA"}])
+            cm = patch("tradingagents.strategies.orchestration.session_executor.ensure_reference_bars", side_effect=secret_bearing_failure)
+        else:
+            cm = patch.object(orch.cohorts[0]["ledger"], "policy_open_lot_projection", side_effect=secret_bearing_failure)
+        with cm:
             results = orch.run_daily(session.isoformat())
         assert len(results) == 2
         assert all(row["error"] and row["execution_valid"] for row in results.values())

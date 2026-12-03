@@ -1,37 +1,45 @@
-"""Shared helpers for model-specific autoresearch LLM behavior."""
+"""Shared Gemini 4 REST transport, response memoization, and request receipts."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+import hashlib
+import json
+import math
 import os
 import re
+import threading
+import time
 from typing import Any
 
-from .runtime_deadline import (ModelDeadlineExceeded, ModelTransportError, bounded_transport, model_timeout)
+import httpx
 
-SOL_MODEL = "gpt-6.2-sol"
-LUNA_MODEL = "gpt-6-luna"
-RESPONSES_MODELS = frozenset({"gpt-6-luna", "gpt-6.1-sol", "gpt-6.2-sol"})
+from .data_sources.fetch_errors import SourceFetchError
+from .data_sources.request_policy import read_bounded_response
+from .http_client import build_timeout, get_http_client
+from .runtime_deadline import (
+    ModelDeadlineExceeded,
+    ModelTransportError,
+    extract_error_metadata,
+    model_timeout,
+)
 
 GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 GEMINI_DEFAULT_MAX_OUTPUT_TOKENS = 65535
 GEMINI_THESIS_MODEL = "gemini-4-neon"
 GEMINI_BOUNDED_MODEL = "gemini-4-hydrogen"
 GEMINI4_XHIGH_MODELS = frozenset({"gemini-4-neon", "gemini-4-hydrogen"})
+MAX_GEMINI_RESPONSE_BYTES = 16 * 1024 * 1024
+REQUEST_RECEIPT_VERSION = "research-model-request-v1"
+
 _GEMINI_MODEL_RE = re.compile(r"^gemini-[A-Za-z0-9._-]+$")
 _GEMINI_BASE_THINKING_LEVELS = frozenset({"low", "medium", "high"})
 _GEMINI_XHIGH_THINKING_LEVELS = frozenset({"low", "medium", "high", "xhigh"})
 _GEMINI_REFUSED_FINISH_REASONS = frozenset({
-    "SAFETY",
-    "RECITATION",
-    "PROHIBITED_CONTENT",
-    "BLOCKLIST",
-    "SPII",
+    "SAFETY", "RECITATION", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII",
 })
 _GEMINI_INCOMPLETE_FINISH_REASONS = frozenset({"MAX_TOKENS", "CONTINUATION"})
-
-
-def uses_responses(model: str) -> bool:
-    return model in RESPONSES_MODELS
 
 
 def is_gemini_model(model: str) -> bool:
@@ -39,15 +47,9 @@ def is_gemini_model(model: str) -> bool:
 
 
 def model_provider(model: str) -> str:
-    """Fail-closed provider mapping from model identifier."""
-    if not isinstance(model, str) or not model.strip():
-        raise ValueError(f"Unsupported model provider for {model!r}")
-    if is_gemini_model(model):
+    """Fail-closed provider mapping: only Gemini models are supported."""
+    if is_gemini_model(model) and _GEMINI_MODEL_RE.fullmatch(model) is not None:
         return "gemini"
-    if uses_responses(model) or model.startswith(("gpt-", "o1-", "o3-", "o4-")) or model in {"o1", "o3", "o4"}:
-        return "openai"
-    if model.startswith("claude-"):
-        return "anthropic"
     raise ValueError(f"Unsupported model provider for {model!r}")
 
 
@@ -84,8 +86,6 @@ def _gemini_http_error_code(status_code: int) -> str:
         return "model_unavailable"
     if status_code == 429:
         return "rate_limit_exceeded"
-    if 500 <= status_code <= 599:
-        return "provider_error"
     return "provider_error"
 
 
@@ -129,38 +129,72 @@ class GeminiClient:
         return "GeminiClient(<redacted>)"
 
     def close(self) -> None:
-        """No persistent connections are held in the parent process."""
+        """Shared transport pool is owned by http_client."""
 
 
-_VALID_EFFORTS = frozenset({"low", "medium", "high", "max"})
-_ANTHROPIC_EFFORT_MODELS = frozenset({"claude-sonnet-4-6", "claude-opus-4-6"})
+class ResponseMemo:
+    """Thread-safe per-invocation memo keyed by (model, effort, system, prompt)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, str, str, str], tuple[str, dict[str, Any]]] = {}
+
+    def get(self, key: tuple[str, str, str, str]) -> tuple[str, dict[str, Any]] | None:
+        with self._lock:
+            hit = self._entries.get(key)
+            return (hit[0], dict(hit[1])) if hit is not None else None
+
+    def put(self, key: tuple[str, str, str, str], text: str, provenance: dict[str, Any]) -> None:
+        with self._lock:
+            self._entries[key] = (text, dict(provenance))
 
 
-def anthropic_request_options(
-    *, model: str, temperature: float, effort: str
+_CURRENT_RESPONSE_MEMO: ContextVar[ResponseMemo | None] = ContextVar("response_memo", default=None)
+
+
+@contextmanager
+def response_memo_scope(memo: ResponseMemo | None = None):
+    token = _CURRENT_RESPONSE_MEMO.set(memo if memo is not None else ResponseMemo())
+    try:
+        yield _CURRENT_RESPONSE_MEMO.get()
+    finally:
+        _CURRENT_RESPONSE_MEMO.reset(token)
+
+
+def current_response_memo() -> ResponseMemo | None:
+    return _CURRENT_RESPONSE_MEMO.get()
+
+
+def _canonical_receipt(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+
+
+def request_receipt(
+    *, model: str, role: str, effort: str, max_tokens: int,
+    temperature: float, system: str, prompt: str,
 ) -> dict[str, Any]:
-    """Return request options that are valid for the selected Claude model."""
-    if model not in _ANTHROPIC_EFFORT_MODELS:
-        return {"temperature": temperature}
-    normalized_effort = str(effort or "medium").lower()
-    if normalized_effort not in _VALID_EFFORTS:
-        raise ValueError(
-            f"Invalid Claude effort {effort!r}; expected one of {sorted(_VALID_EFFORTS)}"
-        )
-    return {"output_config": {"effort": normalized_effort}}
-
-
-def anthropic_response_text(response: Any) -> str:
-    """Extract text even when adaptive-thinking blocks precede it."""
-    text_parts = [
-        str(getattr(block, "text", ""))
-        for block in getattr(response, "content", [])
-        if getattr(block, "type", None) == "text" and getattr(block, "text", None)
-    ]
-    text = "".join(text_parts).strip()
-    if not text:
-        raise RuntimeError("Anthropic response contained no text block")
-    return text
+    """Hash exact UTF-8 payloads and logical request fields without retaining prompt text."""
+    try:
+        if (
+            any(type(v) is not str or not v for v in (model, role, effort))
+            or type(system) is not str or type(prompt) is not str
+            or type(max_tokens) is not int or max_tokens <= 0
+            or type(temperature) not in (int, float) or not math.isfinite(temperature)
+        ):
+            raise ValueError()
+        system_bytes, prompt_bytes = system.encode("utf-8"), prompt.encode("utf-8")
+        fields = dict(model=model, role=role, effort=effort, max_tokens=max_tokens, temperature=temperature)
+        return {
+            "version": REQUEST_RECEIPT_VERSION,
+            **fields,
+            "system_sha256": hashlib.sha256(system_bytes).hexdigest(),
+            "system_bytes": len(system_bytes),
+            "prompt_sha256": hashlib.sha256(prompt_bytes).hexdigest(),
+            "prompt_bytes": len(prompt_bytes),
+            "request_sha256": hashlib.sha256(_canonical_receipt({**fields, "system": system, "prompt": prompt})).hexdigest(),
+        }
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError("invalid_research_model_request") from error
 
 
 def _call_gemini_direct(
@@ -176,11 +210,10 @@ def _call_gemini_direct(
     timeout: float = 120.0,
     http_client: Any = None,
 ) -> str:
-    """Call Google AI Studio :generateContent directly over httpx.Client.
+    """Call Google AI Studio :generateContent in-process over shared httpx.Client.
 
-    Omits deprecated Gemini 4 sampling parameters (temperature/topP/topK), enforces
-    thinkingConfig.thinkingLevel and maxOutputTokens >= 65535, filters thought parts,
-    and fails closed on blocked/truncated/empty responses.
+    Enforces thinkingConfig.thinkingLevel, maxOutputTokens >= 65535, monotonic
+    wall-clock streaming deadline, thought-part filtering, and fail-closed checks.
     """
     _ = temperature  # Retained in logical request signature/receipts; omitted on Gemini 4 wire.
     if not is_gemini_model(model) or _GEMINI_MODEL_RE.fullmatch(model) is None:
@@ -201,31 +234,43 @@ def _call_gemini_direct(
         body["systemInstruction"] = {"role": "system", "parts": [{"text": system}]}
 
     url = f"{client.base_url}/models/{model}:generateContent"
-    headers = {
-        "Content-Type": "application/json",
-        "x-goog-api-key": client.api_key,
-    }
+    headers = {"Content-Type": "application/json", "x-goog-api-key": client.api_key}
+    deadline = time.monotonic() + timeout
 
-    if http_client is None:
-        import httpx
-
-        httpx_timeout = httpx.Timeout(timeout, connect=min(10.0, timeout))
-        with httpx.Client(timeout=httpx_timeout, follow_redirects=False, trust_env=False) as session:
-            resp = session.post(url, headers=headers, json=body)
-    else:
+    if http_client is not None and not isinstance(http_client, httpx.Client):
         resp = http_client.post(url, headers=headers, json=body)
+        if resp.status_code != 200:
+            raise GeminiTransportError(_gemini_http_error_code(resp.status_code), status_code=resp.status_code, response=resp)
+        try:
+            data = resp.json()
+        except ValueError:
+            raise GeminiTransportError("stream_invalid", status_code=200, response=resp) from None
+    else:
+        session = http_client or get_http_client()
+        resp = None
+        try:
+            request = session.build_request("POST", url, headers=headers, json=body, timeout=build_timeout(timeout))
+            resp = session.send(request, stream=True)
+            if resp.status_code != 200:
+                raise GeminiTransportError(_gemini_http_error_code(resp.status_code), status_code=resp.status_code, response=resp)
+            raw = read_bounded_response(resp, max_bytes=MAX_GEMINI_RESPONSE_BYTES, deadline=deadline)
+        except SourceFetchError as exc:
+            if exc.reason_code == "timeout":
+                raise TimeoutError("model_deadline_exhausted") from None
+            if exc.reason_code == "invalid_response":
+                raise GeminiTransportError("response_too_large", status_code=200, response=resp) from None
+            raise GeminiTransportError("provider_error", status_code=None, response=resp) from None
+        finally:
+            if resp is not None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            raise GeminiTransportError("stream_invalid", status_code=200, response=resp) from None
 
-    if resp.status_code != 200:
-        raise GeminiTransportError(
-            _gemini_http_error_code(resp.status_code),
-            status_code=resp.status_code,
-            response=resp,
-        )
-
-    try:
-        data = resp.json()
-    except ValueError:
-        raise GeminiTransportError("stream_invalid", status_code=200, response=resp) from None
     if not isinstance(data, dict):
         raise GeminiTransportError("stream_invalid", status_code=200, response=resp)
 
@@ -281,21 +326,42 @@ def _call_gemini_direct(
     return text
 
 
-def _call_model_direct(
-    client: Any, *, model: str, system: str, prompt: str,
-    max_tokens: int, temperature: float, effort: str, provenance: dict | None = None,
+def call_analysis_model(
+    client: Any,
+    *,
+    model: str,
+    system: str,
+    prompt: str,
+    max_tokens: int,
+    temperature: float,
+    effort: str,
+    provenance: dict | None = None,
+    response_observer=None,
+    max_call_seconds: float | None = None,
+    http_client: Any = None,
 ) -> str:
-    """Route Gemini 4, OpenAI Responses, and Anthropic Messages calls fail-closed.
-
-    Reasoning models include hidden thoughts/reasoning in output budgets. Reserve
-    room beyond the short visible JSON budget and reject incomplete output before
-    JSON repair.
-    """
-    provider = model_provider(model)
-    if provider == "gemini":
-        if not isinstance(client, GeminiClient):
-            raise ValueError("Gemini model requires GeminiClient")
-        return _call_gemini_direct(
+    """Call Gemini 4 in-process via shared httpx.Client under the active model deadline."""
+    if max_call_seconds is not None:
+        if type(max_call_seconds) not in (int, float) or max_call_seconds != 120:
+            raise ValueError("invalid_model_call_cap")
+    model_provider(model)
+    _gemini_thinking_level(model, effort)
+    if not isinstance(client, GeminiClient):
+        raise ValueError(f"Model {model!r} requires GeminiClient, got {type(client).__name__!r}")
+    timeout = model_timeout() if max_call_seconds is None else model_timeout(max_call_seconds)
+    if provenance is not None:
+        provenance.clear()
+        provenance.update(
+            configured_model=model,
+            returned_model=None,
+            returned_revision=None,
+            identity_status="unpinned",
+            response_id=None,
+            reasoning_effort=effort,
+            billing_mode="api",
+        )
+    try:
+        text = _call_gemini_direct(
             client,
             model=model,
             system=system,
@@ -304,134 +370,17 @@ def _call_model_direct(
             temperature=temperature,
             effort=effort,
             provenance=provenance,
+            timeout=timeout,
+            http_client=http_client,
         )
-    if uses_responses(model):
-        if effort not in {"none", "low", "medium", "high", "xhigh", "max"}:
-            raise ValueError("Invalid Responses reasoning effort")
-        response = client.responses.create(
-            model=model, instructions=system, input=prompt,
-            reasoning={"effort": effort},
-            max_output_tokens=max(16384, max_tokens), store=False,
-        )
-        _record_provenance(provenance, response, model, effort)
-        if getattr(response, "status", None) != "completed":
-            raise RuntimeError("OpenAI analysis response did not complete")
-        for item in getattr(response, "output", []):
-            for block in getattr(item, "content", []) or []:
-                if getattr(block, "type", None) == "refusal":
-                    raise RuntimeError("OpenAI analysis response was refused")
-        text = getattr(response, "output_text", None)
-        if not isinstance(text, str) or not text.strip():
-            raise RuntimeError("OpenAI analysis response contained no text")
-        return text.strip()
-    if provider != "anthropic":
-        raise ValueError(f"Unsupported direct model {model!r}")
-    response = client.messages.create(
-        model=model, max_tokens=max_tokens, system=system,
-        messages=[{"role": "user", "content": prompt}],
-        **anthropic_request_options(model=model, temperature=temperature, effort=effort),
-    )
-    _record_provenance(provenance, response, model, effort)
-    return anthropic_response_text(response)
-
-
-def _record_provenance(destination, response, model, effort):
-    if destination is None:
-        return
-    # Only public returned fields; a mutable alias or response ID is not a revision.
-    def field(name):
-        value = getattr(response, name, None)
-        return value if isinstance(value, str) and value else None
-    revision = field("model_revision")
-    destination.update(configured_model=model, returned_model=field("model"),
-                       returned_revision=revision, identity_status="pinned" if revision else "unpinned",
-                       response_id=field("id"), reasoning_effort=effort)
-
-
-def call_analysis_model(
-    client: Any, *, model: str, system: str, prompt: str,
-    max_tokens: int, temperature: float, effort: str,
-    provenance: dict | None = None,
-    response_observer=None,
-    document_inputs=None,
-    max_call_seconds=None,
-    regulation_graphics_model_policy=None,
-) -> str:
-    """Bound real SDK/HTTP transport including startup, retries and response reading.
-
-    Injectable clients retain the same call primitive for deterministic tests.
-    Native supported clients run in a disposable process, with SDK retries off.
-    """
-    from .chatgpt_plan_client import ChatGPTPlanClient
-    if document_inputs is not None or regulation_graphics_model_policy is not None:
-        raise ValueError("invalid_request")
-    if max_call_seconds is not None:
-        if type(max_call_seconds) not in (int, float) or max_call_seconds != 120:
-            raise ValueError("invalid_model_call_cap")
-    expected_provider = model_provider(model)
-    timeout = model_timeout() if max_call_seconds is None else model_timeout(max_call_seconds)
-    request = dict(model=model, system=system, prompt=prompt, max_tokens=max_tokens,
-                   temperature=temperature, effort=effort)
-    if provenance is not None:
-        provenance.clear()
-        provenance.update(configured_model=model, returned_model=None, returned_revision=None,
-                          identity_status="unpinned", response_id=None, reasoning_effort=effort)
-    # Include supported SDK subclasses; injected call primitives are not SDKs.
-    native_bases = {base.__module__.split(".")[0] for base in type(client).__mro__}
-    module = (
-        "chatgpt_plan" if isinstance(client, ChatGPTPlanClient) else
-        "gemini" if isinstance(client, GeminiClient) else
-        "openai" if "openai" in native_bases else
-        "anthropic" if "anthropic" in native_bases else
-        None
-    )
-    if module == "chatgpt_plan":
-        if not uses_responses(model):
-            raise ValueError("chatgpt_plan_model_unsupported")
-    elif module is not None and module != expected_provider:
-        raise ValueError(
-            f"Model {model!r} requires provider {expected_provider!r}, got {module!r}"
-        )
-    if expected_provider == "gemini":
-        if _GEMINI_MODEL_RE.fullmatch(model) is None:
-            raise ValueError(f"Invalid Gemini model {model!r}")
-        _gemini_thinking_level(model, effort)
-    if module is None:
-        text = _call_model_direct(client, **request, provenance=provenance)
-        if response_observer is not None:
-            response_observer(text)
-        model_timeout()
-        return text
-    # These are supported public constructor properties; preserve explicit
-    # endpoint/auth/header configuration without placing it in argv or logs.
-    if module == "chatgpt_plan":
-        settings = {"auth_path": client.auth_path, "profile_identity": client.profile_identity}
-        if provenance is not None:
-            provenance.update(billing_mode="chatgpt_plan", effective_output_limit=None)
-    elif module == "gemini":
-        settings = {"api_key": client.api_key, "base_url": client.base_url}
-        if provenance is not None:
-            provenance.update(billing_mode="api")
-    else:
-        settings = {"api_key": client.api_key, "base_url": str(client.base_url),
-                    "default_headers": {key: value for key, value in client.default_headers.items() if isinstance(value, str)}}
-        if module == "openai":
-            settings.update(organization=client.organization, project=client.project)
-        else:
-            settings["auth_token"] = client.auth_token
-    try:
-        result = bounded_transport({"kind": "model", "provider": module, "client": settings,
-                                    "request": request, "timeout": timeout}, timeout)
-    except TimeoutError:
+    except (TimeoutError, httpx.TimeoutException):
         raise ModelDeadlineExceeded("model_deadline_exhausted") from None
-    if result.get("error") == "timeout":
-        raise ModelDeadlineExceeded("model_deadline_exhausted")
-    if result.get("error"):
-        raise ModelTransportError(result["error"], result.get("status_code"),
-                                  error_metadata=result.get("error_metadata"))
-    if provenance is not None:
-        provenance.update(result["provenance"])
+    except GeminiTransportError as exc:
+        status = exc.status_code if isinstance(exc.status_code, int) else None
+        raise ModelTransportError("provider_error", status, error_metadata=extract_error_metadata(exc)) from None
+    except httpx.HTTPError:
+        raise ModelTransportError("provider_error", None, error_metadata={"error_code": "provider_error"}) from None
     if response_observer is not None:
-        response_observer(result["text"])
-    model_timeout()  # A response arriving after the shared deadline is unusable.
-    return result["text"]
+        response_observer(text)
+    model_timeout()
+    return text

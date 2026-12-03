@@ -52,7 +52,7 @@ class YFinanceSource:
     requires_api_key: bool = False
 
     def __init__(self) -> None:
-        self._cache: dict[str, Any] = {}
+        pass
 
     # ------------------------------------------------------------------
     # Protocol methods
@@ -111,10 +111,6 @@ class YFinanceSource:
             DataFrame with MultiIndex columns (Price, Ticker) or single-level
             columns for a single ticker. Failures retain usable partial history.
         """
-        cache_key = f"prices|{'_'.join(sorted(tickers))}|{start}|{end}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
-
         import yfinance as yf
         ensure_yfinance_tz_cache()
 
@@ -160,7 +156,6 @@ class YFinanceSource:
                 partial = pd.concat(partial_frames, axis=1) if partial_frames else pd.DataFrame()
                 raise SourceFetchError("Yahoo symbol history incomplete", reason_code="invalid_response",
                                        failed_operations=failures, partial_data={"prices": partial})
-            self._cache[cache_key] = df
             return df
         except Exception as exc:
             raise source_fetch_error("Yahoo research history failed", exc) from None
@@ -181,10 +176,6 @@ class YFinanceSource:
         Returns:
             Dict mapping label to price return over the period (as a decimal).
         """
-        cache_key = f"etf_returns|{start}|{end}|{tuple(sorted((label, normalize_ticker(ticker)) for label, ticker in etf_map.items()))}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
-
         tickers = list(etf_map.values())
         df = self.fetch_prices(tickers, start, end)
         if df.empty:
@@ -200,7 +191,6 @@ class YFinanceSource:
                 results[label] = float(ret)
             except (KeyError, IndexError):
                 logger.warning("Could not compute return for %s (%s)", label, ticker)
-        self._cache[cache_key] = results
         return results
 
     def fetch_vix(self, start: str, end: str) -> pd.DataFrame:
@@ -209,10 +199,6 @@ class YFinanceSource:
         Returns:
             DataFrame with validated VIX closes; failures remain explicit.
         """
-        cache_key = f"vix|{start}|{end}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
-
         import yfinance as yf
         ensure_yfinance_tz_cache()
 
@@ -236,7 +222,6 @@ class YFinanceSource:
             if not usable.any() or (df["Close"].notna() & ~usable).any() or not usable.iloc[-1]:
                 raise SourceFetchError("Yahoo VIX observations invalid", reason_code="invalid_response",
                                        partial_data={"vix": df.loc[usable]})
-            self._cache[cache_key] = df
             return df
         except Exception as exc:
             raise source_fetch_error("Yahoo VIX history failed", exc) from None
@@ -253,10 +238,6 @@ class YFinanceSource:
             Dict mapping ticker to list of earnings records, each with
             keys: date, eps_estimate, reported_eps, surprise_pct.
         """
-        cache_key = f"earnings|{'_'.join(sorted(tickers))}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
-
         import yfinance as yf
         ensure_yfinance_tz_cache()
 
@@ -287,7 +268,6 @@ class YFinanceSource:
             raise SourceFetchError("Yahoo earnings coverage incomplete", reason_code="batch_failure",
                                    failed_operations=failures, failed_http_statuses=statuses,
                                    partial_data={"earnings_dates": results})
-        self._cache[cache_key] = results
         return results
 
     # ------------------------------------------------------------------
@@ -295,8 +275,7 @@ class YFinanceSource:
     # ------------------------------------------------------------------
 
     def clear_cache(self) -> None:
-        """Clear all cached data. Call between generation runs."""
-        self._cache.clear()
+        """No-op; per-session caching lives solely in SessionDataStore."""
 
     # ------------------------------------------------------------------
     # Internal dispatch helpers

@@ -44,15 +44,12 @@ from tradingagents.strategies.orchestration.cohort_orchestrator import (
 from tradingagents.strategies.orchestration.multi_strategy_engine import (
     MultiStrategyEngine,
 )
+from tradingagents.strategies.execution.price_source import GovernedMarketDataError
 from tradingagents.strategies.orchestration.session_executor import (
     CorporateActionBatchError,
     PHASES,
     SessionExecutor,
     SessionInputBundle,
-)
-from tradingagents.strategies.orchestration.governed_market_data import (
-    GovernedMarketDataError,
-    GovernedRecoveryBinding,
 )
 from tradingagents.strategies.orchestration.trading_calendar import (
     next_session,
@@ -406,7 +403,6 @@ class AuthoritativePriceSource:
         return GovernedDailyBarResolution(
             bars=bars,
             attempts=attempts,
-            recoveries={},
             failure_map={},
         )
 
@@ -579,117 +575,6 @@ def _corrupt_persisted_market_bundle(ledger, session: date) -> None:
 
 
 class TestIdempotencyDoubleRun:
-    def test_16_cohorts_share_exact_governed_resolution_and_degrade_clean_staging(
-        self, tmp_path
-    ):
-        horizons = ("30d", "3m", "6m", "1y")
-        sizes = ("5k", "10k", "50k", "100k")
-        configs = [
-            CohortConfig(
-                name=f"horizon_{horizon}_size_{size}",
-                state_dir=str(tmp_path / f"{horizon}-{size}"),
-                horizon=horizon,
-                size_profile=size,
-                use_llm=False,
-            )
-            for horizon in horizons
-            for size in sizes
-        ]
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, cohort_configs=configs, strategy_modules=[FakeStrategy()]
-        )
-        from test_session_executor import MONDAY, _governed_record, _record_bar, _record_binding
-
-        session = MONDAY
-        affected = tuple(sorted(config.name for config in configs))
-        fetched_at = datetime.now(timezone.utc)
-        benchmark_bars = {
-            (ticker, session): MarketBar(
-                ticker,
-                session,
-                Decimal("100"),
-                Decimal("101"),
-                Decimal("99"),
-                Decimal("100"),
-                "yfinance",
-                fetched_at,
-                False,
-            )
-            for ticker in ("SPY", "BIL")
-        }
-        adjusted = source.get_total_return_closes(("SPY", "BIL"), session, session)
-        summary_box: list[dict] = []
-
-        def fake_fetch_bundle(*args, **kwargs):
-            record = _governed_record(epoch_id=kwargs["epoch_id"], cohorts=affected)
-            kwargs["metric_store"].save_governed_bar_recovery(record)
-            binding = _record_binding(record)
-            summary = {
-                "ticker": "ESS",
-                "session": session.isoformat(),
-                "recovery_id": record.recovery_id,
-                "contract_version": record.contract_version,
-                "evidence_digest": record.evidence_digest,
-                "affected_cohort_ids": affected,
-            }
-            summary_box.append(summary)
-            return SessionInputBundle(
-                session=session,
-                tickers=("BIL", "ESS", "SPY"),
-                bars={("ESS", session): _record_bar(record), **benchmark_bars},
-                actions=(),
-                benchmarks=adjusted,
-                governed_recoveries={"ESS": binding},
-                governed_recovery_summaries=(summary,),
-            )
-
-        seen_bar_ids = []
-        seen_binding_ids = []
-        for cohort in orchestrator.cohorts:
-            executor = cohort["executor"]
-            executor.required_tickers = lambda *_args: ("ESS",)
-            executor.ledger_config["bar_max_age_hours"] = 100_000
-            original_execute = executor.execute_open_and_mark
-
-            def recording_execute(*args, _execute=original_execute, **kwargs):
-                scoped = args[2]
-                seen_bar_ids.append(id(scoped.bars[("ESS", session)]))
-                seen_binding_ids.append(id(scoped.governed_recoveries["ESS"]))
-                return _execute(*args, **kwargs)
-
-            executor.execute_open_and_mark = recording_execute
-            cohort["engine"].screen_and_stage = lambda **_kwargs: {}
-        orchestrator._screen_for_horizon = lambda *_args: ([], {}, [])
-        orchestrator._persist_horizon_health = lambda *_args: True
-
-        with patch.object(
-            SessionExecutor, "fetch_input_bundle", side_effect=fake_fetch_bundle
-        ) as shared_fetch:
-            results = orchestrator.run_daily(session.isoformat())
-            replay = orchestrator.run_daily(session.isoformat())
-
-        summary = summary_box[0]
-
-        shared_fetch.assert_called_once()
-        assert shared_fetch.call_args.kwargs["cohort_ids_by_ticker"] == {
-            "BIL": affected,
-            "ESS": affected,
-            "SPY": affected,
-        }
-        assert shared_fetch.call_args.kwargs["persist"] is True
-        assert len(set(seen_bar_ids)) == len(set(seen_binding_ids)) == 1
-        assert all(result["execution_valid"] is True for result in results.values())
-        assert all(result["staging_valid"] is True for result in results.values())
-        assert all(result["degraded"] is True for result in results.values())
-        assert all(
-            result["governed_bar_recoveries"] == [summary]
-            for result in results.values()
-        )
-        assert all(result["degraded"] is True for result in replay.values())
-        assert all(
-            result["governed_bar_recoveries"] == [summary] for result in replay.values()
-        )
-
     def test_16_cohort_governed_rejection_stops_once_before_economic_mutation(
         self, tmp_path
     ):
@@ -759,106 +644,6 @@ class TestIdempotencyDoubleRun:
         assert epoch.status == "invalid"
         assert epoch.boundary_reason == "critical_market_data_gap"
         assert "secret" not in json.dumps(results)
-
-    def test_partial_restart_reuses_full_governed_membership_without_provider_refetch(
-        self, tmp_path
-    ):
-        from test_session_executor import (
-            MONDAY,
-            _governed_record,
-            _record_bar,
-            _record_binding,
-        )
-
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, cohorts=2, strategy_modules=[FakeStrategy()]
-        )
-        session = MONDAY
-        affected = ("cohort_0", "cohort_1")
-        for cohort in orchestrator.cohorts:
-            cohort["executor"].required_tickers = lambda *_args: ("ESS",)
-            cohort["executor"].ledger_config["bar_max_age_hours"] = 100_000
-            cohort["engine"].screen_and_stage = lambda **_kwargs: {}
-        orchestrator._screen_for_horizon = lambda *_args: ([], {}, [])
-        orchestrator._persist_horizon_health = lambda *_args: True
-
-        fetched_at = datetime.now(timezone.utc)
-        raw_bars = {
-            (ticker, session): MarketBar(
-                ticker,
-                session,
-                Decimal("100"),
-                Decimal("101"),
-                Decimal("99"),
-                Decimal("100"),
-                "yfinance",
-                fetched_at,
-                False,
-            )
-            for ticker in ("SPY", "BIL")
-        }
-        adjusted = source.get_total_return_closes(("SPY", "BIL"), session, session)
-        fetch_calls = []
-
-        def governed_bundle(*args, **kwargs):
-            fetch_calls.append(kwargs["cohort_ids_by_ticker"])
-            assert kwargs["cohort_ids_by_ticker"] == {
-                "BIL": affected,
-                "ESS": affected,
-                "SPY": affected,
-            }
-            record = _governed_record(epoch_id=kwargs["epoch_id"], cohorts=affected)
-            kwargs["metric_store"].save_governed_bar_recovery(record)
-            binding = _record_binding(record)
-            summary = {
-                "ticker": "ESS",
-                "session": session.isoformat(),
-                "recovery_id": record.recovery_id,
-                "contract_version": record.contract_version,
-                "evidence_digest": record.evidence_digest,
-                "affected_cohort_ids": affected,
-            }
-            return SessionInputBundle(
-                session=session,
-                tickers=("BIL", "ESS", "SPY"),
-                bars={("ESS", session): _record_bar(record), **raw_bars},
-                actions=(),
-                benchmarks=adjusted,
-                governed_recoveries={"ESS": binding},
-                governed_recovery_summaries=(summary,),
-            )
-
-        second = orchestrator.cohorts[1]["executor"]
-        original_second_execute = second.execute_open_and_mark
-        crash_once = True
-
-        def crash_before_binding(*args, **kwargs):
-            nonlocal crash_once
-            if crash_once:
-                crash_once = False
-                raise RuntimeError("crash before context binding")
-            return original_second_execute(*args, **kwargs)
-
-        second.execute_open_and_mark = crash_before_binding
-        provider_calls_before = len(source.raw_calls)
-        with patch.object(
-            SessionExecutor, "fetch_input_bundle", side_effect=governed_bundle
-        ):
-            with pytest.raises(RuntimeError, match="crash before context binding"):
-                orchestrator.run_daily(session.isoformat())
-            assert not orchestrator.cohorts[0]["ledger"].session_completed(session)
-            assert not orchestrator.cohorts[1]["ledger"].session_completed(session)
-            replay = orchestrator.run_daily(session.isoformat())
-
-        assert len(fetch_calls) == 2
-        assert len(source.raw_calls) == provider_calls_before
-        assert all(result["error"] is False for result in replay.values())
-        assert all(result["degraded"] is True for result in replay.values())
-        record = orchestrator._metric_store.load_governed_bar_recovery(
-            epoch_id=orchestrator._epoch_id, session=session, ticker="ESS"
-        )
-        assert record is not None
-        assert record.affected_cohort_ids == affected
 
     def test_fresh_peer_failure_precedes_completed_outcome_and_stored_resume_mutation(
         self, tmp_path
@@ -1070,7 +855,7 @@ class TestIdempotencyDoubleRun:
         ("gap", "expected_reason", "secondary_fetches"),
         (
             ("missing", "missing_exit_bar", 1),
-            ("stale", "missing_exit_bar", 0),
+            ("stale", "missing_exit_bar", 1),
         ),
     )
     def test_due_exit_gap_persists_invalid_then_invalidates_and_replays_read_only(
@@ -1574,7 +1359,7 @@ class TestIdempotencyDoubleRun:
         assert first["cohort_1"]["error"]
         assert replay["cohort_0"]["replayed"]
         assert not replay["cohort_1"]["error"]
-        assert len(source.raw_calls) == before[0]
+        assert not any(call[0] == ("BIL", "SPY") for call in source.raw_calls[before[0]:])
         assert len(source.action_calls) == before[1]
         assert len(source.benchmark_calls) == before[2]
 

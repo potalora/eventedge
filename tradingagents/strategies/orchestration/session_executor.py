@@ -33,11 +33,13 @@ from tradingagents.strategies.execution.price_source import (
     AdjustedClose,
     BarValidationError,
     CorporateActionValidationError,
+    GovernedMarketDataError,
     PriceSource,
     SIPPriceError,
     SIP_PRICING_VERSION,
-    validate_adjusted_closes,
     paired_adjusted_closes,
+    resolve_governed_bars,
+    validate_adjusted_closes,
     validate_benchmark_pairs,
     validate_required_bars,
 )
@@ -47,14 +49,7 @@ from tradingagents.strategies.orchestration.trading_calendar import (
     session_close,
     session_open,
 )
-from tradingagents.strategies.orchestration.governed_market_data import (
-    GOVERNED_BAR_RECOVERY_CONTRACT,
-    GovernedMarketDataError,
-    GovernedRecoveryBinding,
-    _bar_from_record,
-    resolve_governed_bars,
-)
-from tradingagents.strategies.metrics.models import OUTCOME_WINDOWS, SignalMetricRecord, GOVERNED_SIP_RECOVERY_CONTRACT
+from tradingagents.strategies.metrics.models import OUTCOME_WINDOWS, SignalMetricRecord
 from tradingagents.strategies.metrics.epochs import EpochContext, EpochManager
 from tradingagents.strategies.metrics.models import MetricEpoch
 from tradingagents.strategies.metrics.outcomes import OutcomeCalculator
@@ -132,7 +127,7 @@ class SessionInputBundle:
     bars: dict[tuple[str, date], MarketBar]
     actions: tuple[CorporateAction, ...]
     benchmarks: dict[tuple[str, date], AdjustedClose]
-    governed_recoveries: Mapping[str, GovernedRecoveryBinding] = field(
+    governed_recoveries: Mapping[str, object] = field(
         default_factory=dict
     )
     governed_failure_map: Mapping[str, str] = field(default_factory=dict)
@@ -699,20 +694,17 @@ class SessionExecutor:
         ):
             raise ValueError("incomplete governed market-data governance context")
         if governed_context and tickers:
-            resolved = resolve_governed_bars(
-                price_source=price_source,
-                metric_store=metric_store,
-                epoch_id=epoch_id,
-                session=session,
-                tickers=tickers,
-                cohort_ids_by_ticker=cohort_ids_by_ticker,
-                processed_at=processed_at,
-                persist=persist,
-            )
-            bars = {(ticker, session): bar for ticker, bar in resolved.bars.items()}
-            recoveries = resolved.recovery_bindings
-            recovery_summaries = resolved.recovery_summaries
-            failure_map = dict(resolved.failure_map)
+            try:
+                resolved_bars = resolve_governed_bars(
+                    price_source, tickers, session, now=processed_at
+                )
+                bars = {(ticker, session): bar for ticker, bar in resolved_bars.items()}
+                failure_map = {}
+            except GovernedMarketDataError as exc:
+                bars = {}
+                failure_map = dict(exc.failure_map)
+            recoveries = {}
+            recovery_summaries = ()
         else:
             bars = (
                 price_source.get_daily_bars(
@@ -861,10 +853,10 @@ class SessionExecutor:
         session: date,
         epoch_id: str,
         bars: Mapping[str, MarketBar],
-        governed_recoveries: Mapping[str, GovernedRecoveryBinding],
+        governed_recoveries: Mapping[str, object],
     ) -> tuple[Mapping[str, object], ...]:
-        """Require every bound reconstruction to match its immutable record."""
-        summaries: list[Mapping[str, object]] = []
+        """Verify primary SIP provenance fail-closed; legacy 60m recovery is retired."""
+        _ = epoch_id
         if self.pricing_version == SIP_PRICING_VERSION:
             from tradingagents.strategies.execution.alpaca_daily_bar import (
                 HISTORICAL_DELAY,
@@ -881,56 +873,9 @@ class SessionExecutor:
                     "primary SIP price policy provenance conflict"
                 )
             return ()
-        unbound_reconstructions = sorted(
-            ticker
-            for ticker, bar in bars.items()
-            if bar.source in {"yfinance-60m-reconstruction", "alpaca-sip-1d-raw"}
-            and ticker not in governed_recoveries
-        )
-        if unbound_reconstructions:
-            raise _GovernedRecoveryConflictError(
-                "governed recovery evidence conflict for "
-                + ",".join(unbound_reconstructions)
-                + f"/{session}"
-            )
-        for ticker, binding in sorted(governed_recoveries.items()):
-            try:
-                record = self.metric_store.load_governed_bar_recovery_by_id(
-                    binding.recovery_id
-                )
-                if record is None:
-                    raise ValueError("record is missing")
-                record.validate_integrity()
-                if (
-                    binding.ticker != ticker
-                    or binding.contract_version not in {GOVERNED_BAR_RECOVERY_CONTRACT, GOVERNED_SIP_RECOVERY_CONTRACT}
-                    or record.contract_version not in {GOVERNED_BAR_RECOVERY_CONTRACT, GOVERNED_SIP_RECOVERY_CONTRACT}
-                    or record.recovery_id != binding.recovery_id
-                    or record.evidence_digest != binding.evidence_digest
-                    or record.contract_version != binding.contract_version
-                    or record.epoch_id != epoch_id
-                    or record.session != session
-                    or record.ticker != ticker
-                    or self.ledger.cohort_id not in record.affected_cohort_ids
-                    or ticker not in bars
-                    or _bar_from_record(record) != bars[ticker]
-                ):
-                    raise ValueError("record does not match binding")
-                summaries.append(
-                    {
-                        "ticker": record.ticker,
-                        "session": record.session.isoformat(),
-                        "recovery_id": record.recovery_id,
-                        "contract_version": record.contract_version,
-                        "evidence_digest": record.evidence_digest,
-                        "affected_cohort_ids": record.affected_cohort_ids,
-                    }
-                )
-            except Exception as error:
-                raise _GovernedRecoveryConflictError(
-                    f"governed recovery evidence conflict for {ticker}/{session}"
-                ) from error
-        return tuple(summaries)
+        if governed_recoveries:
+            raise _GovernedRecoveryConflictError("governed bar recovery is retired")
+        return ()
 
     def validated_execution_reference_bars(
         self,
@@ -1237,12 +1182,6 @@ class SessionExecutor:
             },
         }
         policy_document = self.portfolio_policy_document()
-        from .research_resilience import configured as research_resilience_configured, POLICY as RESEARCH_POLICY
-        if research_resilience_configured(self.ar_config):
-            semantic_inputs['research_resilience_policy'] = RESEARCH_POLICY
-        for policy_key in ("stabilization_profile_policy", "source_capability_policy"):
-            if policy_key in self.ar_config:
-                semantic_inputs[policy_key] = self.ar_config[policy_key]
         if self.pricing_version == SIP_PRICING_VERSION:
             # Bind current provider and benchmark semantics against same-session
             # source-policy substitution.

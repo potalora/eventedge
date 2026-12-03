@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib.util
+import json
 import socket
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,11 +18,10 @@ from tradingagents.strategies.orchestration.data_acquisition import (
     DataAcquisitionService,
     _tier2_failure_rank,
 )
-from tradingagents.strategies.orchestration.operational_report import _sources
-from tradingagents.strategies.orchestration.source_inputs import (
-    CONTRACT_VERSION,
-    SourceInputStore,
-    configuration_fingerprint,
+from tradingagents.strategies.orchestration.operational_report import (
+    _CONTRACT_VERSION,
+    _configuration_fingerprint,
+    _sources,
 )
 
 
@@ -250,10 +250,10 @@ def test_operational_report_sources_surfaces_unavailable_coverage_without_error_
     state = tmp_path / "state"
     source_dir = state / "source_inputs"
     source_dir.mkdir(parents=True, exist_ok=True)
-    slot = configuration_fingerprint({"generation": generation, "session": session})
-    encoded = SourceInputStore.encode(payload)
+    slot = _configuration_fingerprint({"generation": generation, "session": session})
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
     envelope = {
-        "version": CONTRACT_VERSION,
+        "version": _CONTRACT_VERSION,
         "identity": {
             "generation": generation,
             "session": session,
@@ -261,10 +261,12 @@ def test_operational_report_sources_surfaces_unavailable_coverage_without_error_
             "configuration": "b" * 64,
         },
         "acquired_at": f"{session}T23:03:43+00:00",
-        "digest": hashlib.sha256(encoded.encode()).hexdigest(),
+        "digest": hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
         "payload": payload,
     }
-    (source_dir / f"{slot}.json").write_text(SourceInputStore.encode(envelope))
+    (source_dir / f"{slot}.json").write_text(
+        json.dumps(envelope, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    )
 
     diagnostics: list = []
     projected = _sources(state, generation, session, commit, lambda *args: diagnostics.append(args))
@@ -354,7 +356,7 @@ def test_isolated_invalid_response_records_invalid_data_reason_code(tmp_path, mo
         assert issues[0].dependency_kind == "volatility_history"
         assert issues[0].reason_code == "invalid_data"
         assert len(staged) == 16
-        assert all(not row["error"] and row["staging_valid"] for row in results.values())
+        assert all(not row["error"] and row["degraded"] and not row["staging_valid"] for row in results.values())
     finally:
         for cohort in orchestrator.cohorts:
             cohort["ledger"].close()

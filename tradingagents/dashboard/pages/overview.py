@@ -127,7 +127,6 @@ def _render_gen_card(gen: dict) -> None:
         "signals and market data mean they are not independent observations."
     )
     _render_policy_audit(metrics)
-    _render_candidate_recovery(metrics)
     quality = [
         (
             f"{cohort_id}: {book.get('valid_sessions', 'unavailable')} valid sessions; "
@@ -139,43 +138,6 @@ def _render_gen_card(gen: dict) -> None:
         for cohort_id, book in sorted(headline.items())
     ]
     st.caption("Data quality — " + (" | ".join(quality) if quality else "unavailable"))
-
-
-def _render_candidate_recovery(metrics: dict) -> None:
-    """Show persisted candidate staging evidence without performance inference."""
-    records = metrics.get("candidate_bar_recoveries") or []
-    scope = metrics.get("candidate_bar_recovery_scope") or {}
-    if not records:
-        st.caption("Candidate market-data recovery — no persisted records.")
-        return
-    rows = []
-    for value in records:
-        record = value if isinstance(value, dict) else {}
-        attempts = record.get("attempts")
-        identities = record.get("signal_identities")
-        rows.append(
-            f"{record.get('session', 'unknown')} {record.get('ticker', 'unknown')}: "
-            f"{record.get('outcome', 'unknown')} "
-            f"({len(attempts) if isinstance(attempts, (list, tuple)) else 'unknown'} "
-            "attempts; "
-            f"{len(identities) if isinstance(identities, (list, tuple)) else 'unknown'} "
-            "signal identities)"
-        )
-    prefix = "Candidate market-data recovery — persisted staging evidence; "
-    if scope.get("truncated") is True:
-        prefix += (
-            "Showing newest "
-            f"{int(scope.get('returned_records', len(records))):,} of "
-            f"{int(scope.get('total_records', len(records))):,} persisted recovery "
-            "records; older evidence remains durable. "
-        )
-    st.caption(
-        prefix
-        + "quarantined "
-        "records are execution-valid degraded outcomes and do not revise portfolio "
-        "performance. "
-        + " | ".join(rows)
-    )
 
 
 def _render_policy_audit(metrics: dict) -> None:

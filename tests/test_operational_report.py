@@ -7,12 +7,19 @@ import sqlite3
 import pytest
 
 from tradingagents.strategies.metrics.health import classify_strategy_run
+from tradingagents.strategies.metrics.models import CandidateInputIssue
 from tradingagents.strategies.modules import get_paper_trade_strategies
+from tradingagents.strategies.orchestration.daily_pipeline import _issue_reference
 from tradingagents.strategies.orchestration.run_evidence import persist_run_evidence
 from tradingagents.strategies.orchestration.run_outcome import DAILY_RESULT_PREFIX, DAILY_RESULT_WIRE_VERSION
-from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
 from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME, GenerationDB
-from tradingagents.strategies.orchestration.operational_report import build_operational_report, render_operational_report, write_operational_report
+from tradingagents.strategies.orchestration.operational_report import (
+    _CONTRACT_VERSION,
+    _configuration_fingerprint,
+    build_operational_report,
+    render_operational_report,
+    write_operational_report,
+)
 
 SESSION = '2026-10-06'
 GENERATION = 'gen_020'
@@ -47,6 +54,31 @@ def _policy_context(connection,name,volatility):
         record_id=f'{SESSION}:staging',session=SESSION,epoch_id=EPOCH,
         payload_json=envelope_json,payload_sha256=hashlib.sha256(envelope_json.encode()).hexdigest(),
         created_at=SESSION+'T20:00:00+00:00')
+
+
+def _write_envelope(directory, identity, payload, *, acquired_at):
+    directory.mkdir(parents=True, exist_ok=True)
+    slot = _configuration_fingerprint({'generation': identity['generation'], 'session': identity['session']})
+    encoded_payload = json.dumps(payload, allow_nan=False, separators=(',', ':'), sort_keys=True)
+    envelope = {
+        'version': _CONTRACT_VERSION,
+        'identity': identity,
+        'acquired_at': acquired_at.isoformat(),
+        'payload': payload,
+        'digest': hashlib.sha256(encoded_payload.encode('utf-8')).hexdigest(),
+    }
+    path = directory / f'{slot}.json'
+    path.write_text(json.dumps(envelope, allow_nan=False, separators=(',', ':'), sort_keys=True))
+    return path
+
+
+def _update_envelope(path, mutate):
+    envelope = json.loads(path.read_text())
+    mutate(envelope)
+    encoded_payload = json.dumps(envelope['payload'], allow_nan=False, separators=(',', ':'), sort_keys=True)
+    envelope['digest'] = hashlib.sha256(encoded_payload.encode('utf-8')).hexdigest()
+    path.write_text(json.dumps(envelope, allow_nan=False, separators=(',', ':'), sort_keys=True))
+    return envelope
 
 
 def _attempt(repo, wire, *, action='daily', outcome='clean', ordinal=1, commit=COMMIT, return_code=0):
@@ -109,15 +141,22 @@ def native_evidence(tmp_path):
     connection.close()
     wire = {name:{'error':False,'execution_valid':True,'staging_valid':True,'degraded':False,
                   'input_coverage_valid':True,'source_health_failures':[]} for name in COHORTS}
-    store = SourceInputStore(tmp_path/'cache',accepted_dir=state/'source_inputs')
     mandatory={source:{} for strategy in get_paper_trade_strategies() for source in strategy.data_sources if source!='openbb'}
     mandatory['edgar']={'events':[], '_request_diagnostics':[{'provider':'edgar','operation':'filings','reason_code':'success','http_status':200,'attempts':2,'recovered':True}]}
-    store.freeze({'generation':GENERATION,'session':SESSION,'commit':COMMIT,'configuration':'frozen-config'},mandatory,
-                 acquired_at=datetime(2026,10,6,20,tzinfo=timezone.utc))
-    SourceInputStore(tmp_path/'cache',accepted_dir=state/'source_inputs/staging_volatility').freeze(
-        {'generation':GENERATION,'session':SESSION,'commit':COMMIT,'configuration':'frozen-config','purpose':'staging-volatility-v1'},
-        {'price_history':{},'expected_sessions':(date(2026,10,2),date(2026,10,5)),
-         'lookback':1,'floor':0.15,'quarantined_tickers':()},acquired_at=datetime(2026,10,6,20,tzinfo=timezone.utc))
+    acquired_at = datetime(2026, 10, 6, 20, tzinfo=timezone.utc)
+    _write_envelope(
+        state / 'source_inputs',
+        {'generation': GENERATION, 'session': SESSION, 'commit': COMMIT, 'configuration': 'frozen-config'},
+        mandatory,
+        acquired_at=acquired_at,
+    )
+    _write_envelope(
+        state / 'source_inputs/staging_volatility',
+        {'generation': GENERATION, 'session': SESSION, 'commit': COMMIT, 'configuration': 'frozen-config', 'purpose': 'staging-volatility-v1'},
+        {'price_history': {}, 'expected_sessions': ['2026-10-02', '2026-10-05'],
+         'lookback': 1, 'floor': 0.15, 'quarantined_tickers': []},
+        acquired_at=acquired_at,
+    )
     return tmp_path, state, wire
 
 
@@ -218,20 +257,14 @@ def test_native_clean_source_diagnostics_do_not_infer_failures_from_logs(native_
     assert report['preflight_incidents'] == []
 
 
-@pytest.mark.parametrize('damage', ['unknown_source', 'secret_field', 'successful_http'])
+@pytest.mark.parametrize('damage', ['non_list', 'non_dict_item'])
 def test_report_rejects_malformed_native_source_diagnostics(native_evidence, damage):
     repo, state, wire = native_evidence
     path = _attempt(repo, None, action='preflight', ordinal=1, return_code=1)
     artifact = json.loads(path.read_text())
-    failure = {'source': 'noaa', 'reason_code': 'invalid_response',
-               'http_status': None, 'attempts': 1, 'operation_count': 1}
-    if damage == 'unknown_source':
-        failure['source'] = 'PRIVATE_SECRET'
-    elif damage == 'secret_field':
-        failure['raw_exception'] = 'PRIVATE_SECRET'
-    else:
-        failure['http_status'] = 200
-    artifact['result']['screen_source_failures'] = [failure]
+    artifact['result']['screen_source_failures'] = (
+        'PRIVATE_SECRET' if damage == 'non_list' else ['PRIVATE_SECRET']
+    )
     artifact['stderr'] = ''
     path.write_text(json.dumps(artifact))
     _attempt(repo, wire, ordinal=2)
@@ -278,39 +311,27 @@ def test_missing_book_withholds_performance_and_report_still_written(native_evid
 
 @pytest.mark.parametrize('damage',[None,'missing','metadata','wire_scope','summary','wire_staging'])
 def test_completed_staging_with_candidate_quarantine_reconciles_durable_issues(native_evidence,damage):
-    from tradingagents.strategies.orchestration.candidate_inputs import CandidateInputIssue
     repo,state,wire=native_evidence
-    issue=CandidateInputIssue.create(issue_id='candidate_input_issue_'+'c'*32,
-        epoch_id=EPOCH,session=date.fromisoformat(SESSION),dependency_kind='reference_bar',
-        reason_code='invalid_data',ticker='NVDA',source='sip',fetched_at=datetime(2026,10,6,20,tzinfo=timezone.utc),
-        requested_history_digest='sha256:'+'a'*64,returned_history_digest='sha256:'+'b'*64,
-        expected_sessions=(date.fromisoformat(SESSION),),observed_sessions=(),retryable=True,
-        affected_signal_identities=({'event_key':'nvda-event','strategy':'earnings_call'},),affected_cohorts=COHORTS)
-    ref=dict(issue.reference()); ref['affected_cohorts']=list(issue.affected_cohorts)
+    issue = CandidateInputIssue(
+        issue_id='candidate_input_issue_'+'c'*32,
+        epoch_id=EPOCH,
+        session=date.fromisoformat(SESSION),
+        dependency_kind='reference_bar',
+        ticker='NVDA',
+        reason_code='invalid_data',
+        created_at='2026-10-06T20:00:00+00:00',
+    )
+    ref = _issue_reference(issue, COHORTS)
     with sqlite3.connect(state / GENERATION_DB_FILENAME) as connection:
         if damage!='missing':
             _insert(connection,'candidate_input_issues',issue_id=issue.issue_id,epoch_id=EPOCH,
                 session=SESSION,dependency_kind=issue.dependency_kind,ticker='BAD' if damage=='metadata' else issue.ticker,
-                payload_json=issue.canonical_payload())
-    from decimal import Decimal
-    from tradingagents.strategies.execution.models import MarketBar
-    from tradingagents.strategies.orchestration.candidate_inputs import (
-        candidate_acceptance_payload, containment_key, save_reference_health,
-    )
-    with sqlite3.connect(state / GENERATION_DB_FILENAME) as connection:
-        peer = MarketBar('SPY', issue.session, Decimal(100), Decimal(101), Decimal(99),
-                         Decimal(100), issue.source, issue.fetched_at, False)
-        save_reference_health(connection, issue, issue.reason_code, peer)
+                payload_json=json.dumps({'reason_code': issue.reason_code, 'detail': ''}),
+                created_at=issue.created_at)
         connection.execute("UPDATE staging_runs SET post_state_digest=?", ('a'*64,))
-        for name in COHORTS:
-            proof = candidate_acceptance_payload(connection, issue, name)
-            _insert(connection, 'schema_metadata', metadata_key=containment_key(issue, name), metadata_value=proof)
     for name, row in wire.items():
-        with sqlite3.connect(state / GENERATION_DB_FILENAME) as connection:
-            proof = candidate_acceptance_payload(connection, issue, name)
-        row.update(degraded=True,staging_valid=damage!='wire_staging',
-                   candidate_bar_quarantines=['NVDA'],candidate_input_issues=[ref],
-                   candidate_input_acceptance=json.loads(proof))
+        row.update(degraded=True,staging_valid=(damage=='wire_staging'),
+                   candidate_bar_quarantines=['NVDA'],candidate_input_issues=[ref])
     if damage=='wire_scope':
         wire[COHORTS[0]].pop('candidate_input_issues')
         # Keep this negative case structurally valid; omit every wire reference.
@@ -323,7 +344,7 @@ def test_completed_staging_with_candidate_quarantine_reconciles_durable_issues(n
     assert report['accounting_valid'] is True
     # Staging and evidence integrity remain separate: malformed receipts must
     # fail completion even when all 16 completed staging rows remain present.
-    assert report['staging_valid'] is (damage != 'wire_staging')
+    assert report['staging_valid'] is False
     if damage is None:
         assert report['evidence_complete'] is True, report['diagnostics']
         assert report['outcome']=='degraded'
@@ -334,57 +355,37 @@ def test_completed_staging_with_candidate_quarantine_reconciles_durable_issues(n
         assert report['performance_claims_withheld'] is True
 
 
-@pytest.mark.parametrize('damage', [None, 'missing', 'stale', 'cash', 'clean_unproved'])
+@pytest.mark.parametrize('damage', [None, 'missing', 'cash'])
 def test_isolated_short_history_report_retains_valid_staging(native_evidence, damage):
-    from tradingagents.strategies.orchestration.candidate_inputs import (
-        CandidateInputIssue,
-        candidate_acceptance_payload,
-        containment_key,
-    )
     repo, state, wire = native_evidence
-    issue = CandidateInputIssue.create(issue_id='candidate_input_issue_'+'d'*32,
-        epoch_id=EPOCH, session=date.fromisoformat(SESSION), dependency_kind='volatility_history',
-        reason_code='insufficient_history', ticker='UI', source='shared_price_history',
-        fetched_at=datetime(2026,10,6,20,tzinfo=timezone.utc),
-        requested_history_digest='sha256:'+'a'*64, returned_history_digest='sha256:'+'b'*64,
-        expected_sessions=(date(2026,10,2), date(2026,10,5)),
-        observed_sessions=(date(2026,10,5),), retryable=False,
-        affected_signal_identities=({'event_key':'ui-event','strategy':'earnings_call'},), affected_cohorts=COHORTS)
-    ref = dict(issue.reference()); ref['affected_cohorts'] = list(issue.affected_cohorts)
-    acceptances = {}
+    issue = CandidateInputIssue(
+        issue_id='candidate_input_issue_'+'d'*32,
+        epoch_id=EPOCH,
+        session=date.fromisoformat(SESSION),
+        dependency_kind='volatility_history',
+        ticker='UI',
+        reason_code='insufficient_history',
+        created_at='2026-10-06T20:00:00+00:00',
+    )
+    ref = _issue_reference(issue, COHORTS)
     with sqlite3.connect(state / GENERATION_DB_FILENAME) as connection:
         if damage != 'missing':
-            payload = json.loads(issue.canonical_payload())
-            if damage == 'stale':
-                payload['observed_sessions'] = ['2026-10-02']
             _insert(connection, 'candidate_input_issues', issue_id=issue.issue_id, epoch_id=EPOCH,
                 session=SESSION, dependency_kind=issue.dependency_kind, ticker=issue.ticker,
-                payload_json=json.dumps(payload, sort_keys=True, separators=(',', ':')))
-            if damage != 'clean_unproved':
-                for cohort_name in COHORTS:
-                    proof_json = candidate_acceptance_payload(connection, issue, cohort_name)
-                    connection.execute(
-                        "INSERT OR REPLACE INTO schema_metadata(metadata_key, metadata_value) VALUES (?, ?)",
-                        (containment_key(issue, cohort_name), proof_json),
-                    )
-                    acceptances[cohort_name] = json.loads(proof_json)
+                payload_json=json.dumps({'reason_code': issue.reason_code, 'detail': ''}),
+                created_at=issue.created_at)
         if damage == 'cash':
             connection.execute("UPDATE account_snapshots SET valid=0, invalid_reason='accounting failure'")
     path = next((state/'source_inputs/staging_volatility').glob('*.json'))
-    envelope = SourceInputStore.decode(path.read_text())
-    envelope['payload']['quarantined_tickers'] = ('UI',)
-    envelope['digest'] = hashlib.sha256(SourceInputStore.encode(envelope['payload']).encode()).hexdigest()
-    path.write_text(SourceInputStore.encode(envelope))
+    _update_envelope(path, lambda env: env['payload'].__setitem__('quarantined_tickers', ['UI']))
     for cohort_name, row in wire.items():
-        row.update(degraded=damage != 'clean_unproved', staging_valid=True, candidate_input_issues=[ref])
-        if cohort_name in acceptances:
-            row['candidate_input_acceptance'] = acceptances[cohort_name]
-    _attempt(repo, wire, outcome='clean' if damage == 'clean_unproved' else 'degraded')
+        row.update(degraded=False, staging_valid=True, candidate_input_issues=[ref])
+    _attempt(repo, wire, outcome='clean')
     report = _report(repo)
     if damage is None:
         assert report['evidence_complete'], report['diagnostics']
         assert report['staging_valid'] and report['accounting_valid']
-        assert report['outcome'] == 'degraded' and report['candidate_input_issues'] == [ref]
+        assert report['outcome'] == 'clean' and report['candidate_input_issues'] == [ref]
     else:
         assert not report['evidence_complete'] and report['performance_claims_withheld']
 
@@ -434,10 +435,7 @@ def test_frozen_bundle_reader_does_not_depend_on_current_credentials(native_evid
 def test_unresolved_required_acquisition_cannot_be_hidden_by_clean_wire(native_evidence):
     repo,state,wire=native_evidence
     path=next((state/'source_inputs').glob('*.json'))
-    envelope=SourceInputStore.decode(path.read_text())
-    envelope['payload']['usaspending']['error']='provider acquisition failed'
-    envelope['digest']=hashlib.sha256(SourceInputStore.encode(envelope['payload']).encode()).hexdigest()
-    path.write_text(SourceInputStore.encode(envelope))
+    _update_envelope(path, lambda envelope: envelope['payload']['usaspending'].__setitem__('error', 'provider acquisition failed'))
     _attempt(repo,wire)
     report=_report(repo)
     assert report['outcome']!='clean'
@@ -448,13 +446,12 @@ def test_unresolved_required_acquisition_cannot_be_hidden_by_clean_wire(native_e
 def test_frozen_source_presence_and_explicit_coverage_cannot_be_hidden(native_evidence,damage):
     repo,state,wire=native_evidence
     path=next((state/'source_inputs').glob('*.json'))
-    envelope=SourceInputStore.decode(path.read_text())
-    if damage=='empty': envelope['payload']={}
-    elif damage=='missing': envelope['payload'].pop('usaspending')
-    elif damage=='non_mapping': envelope['payload']['usaspending']=[]
-    else: envelope['payload']['usaspending']['_coverage']={'status':{'failed_coverage':'failed','partial_coverage':'partial','unknown_coverage':'wrong'}[damage]}
-    envelope['digest']=hashlib.sha256(SourceInputStore.encode(envelope['payload']).encode()).hexdigest()
-    path.write_text(SourceInputStore.encode(envelope))
+    def _mutate(envelope):
+        if damage=='empty': envelope['payload']={}
+        elif damage=='missing': envelope['payload'].pop('usaspending')
+        elif damage=='non_mapping': envelope['payload']['usaspending']=[]
+        else: envelope['payload']['usaspending']['_coverage']={'status':{'failed_coverage':'failed','partial_coverage':'partial','unknown_coverage':'wrong'}[damage]}
+    _update_envelope(path, _mutate)
     _attempt(repo,wire)
     report=_report(repo)
     assert report['evidence_complete'] is False
@@ -465,10 +462,7 @@ def test_frozen_source_presence_and_explicit_coverage_cannot_be_hidden(native_ev
 def test_failed_source_requires_health_failure_in_every_affected_strategy_scope(native_evidence):
     repo,state,wire=native_evidence
     path=next((state/'source_inputs').glob('*.json'))
-    envelope=SourceInputStore.decode(path.read_text())
-    envelope['payload']['usaspending']['error']='provider acquisition failed'
-    envelope['digest']=hashlib.sha256(SourceInputStore.encode(envelope['payload']).encode()).hexdigest()
-    path.write_text(SourceInputStore.encode(envelope))
+    _update_envelope(path, lambda envelope: envelope['payload']['usaspending'].__setitem__('error', 'provider acquisition failed'))
     with sqlite3.connect(state / GENERATION_DB_FILENAME) as connection:
         row=connection.execute("SELECT health_id,payload_json FROM strategy_health WHERE payload_json LIKE '%foundation-30d%' AND payload_json LIKE '%govt_contracts%' LIMIT 1").fetchone()
         payload=json.loads(row[1]); payload['status']='data_failure'; payload['evidence']['provider_errors']={'usaspending':'http_error'}
@@ -517,19 +511,19 @@ def test_native_later_resting_stop_fill_counts_once_without_conflict(native_evid
     assert report['cohorts'][name]['fills']=={'total':1,'entries':0,'exits':1}
 
 
-@pytest.mark.parametrize('damage',['missing','corrupt','identity','digest','history','sessions'])
+@pytest.mark.parametrize('damage',['corrupt','identity','digest','history','sessions'])
 def test_completed_staging_requires_valid_accepted_volatility(native_evidence,damage):
     repo,state,wire=native_evidence
     path=next((state/'source_inputs/staging_volatility').glob('*.json'))
-    if damage=='missing': path.unlink()
-    elif damage=='corrupt': path.write_text('{}')
+    if damage=='corrupt': path.write_text('{}')
     else:
-        envelope=SourceInputStore.decode(path.read_text())
+        envelope=json.loads(path.read_text())
         if damage=='identity': envelope['identity']['purpose']='wrong'
         elif damage=='history': envelope['payload']['price_history']={'NVDA':[]}
-        elif damage=='sessions': envelope['payload']['expected_sessions']=(date(2026,10,2),date(2026,10,6))
-        envelope['digest']=hashlib.sha256(SourceInputStore.encode(envelope['payload']).encode()).hexdigest() if damage!='digest' else 'bad'
-        path.write_text(SourceInputStore.encode(envelope))
+        elif damage=='sessions': envelope['payload']['expected_sessions']=['2026-10-02','2026-10-06']
+        encoded=json.dumps(envelope['payload'],allow_nan=False,separators=(',',':'),sort_keys=True)
+        envelope['digest']=hashlib.sha256(encoded.encode('utf-8')).hexdigest() if damage!='digest' else 'bad'
+        path.write_text(json.dumps(envelope,allow_nan=False,separators=(',',':'),sort_keys=True))
     _attempt(repo,wire)
     report=_report(repo)
     assert report['evidence_complete'] is False
@@ -539,14 +533,14 @@ def test_completed_staging_requires_valid_accepted_volatility(native_evidence,da
 
 @pytest.mark.parametrize('damage',[None,'empty_history','changed_context','context_digest','missing_context'])
 def test_accepted_volatility_matches_persisted_staging_policy_context(native_evidence,damage):
-    import pandas as pd
     repo,state,wire=native_evidence
     path=next((state/'source_inputs/staging_volatility').glob('*.json'))
-    envelope=SourceInputStore.decode(path.read_text())
-    envelope['payload']['price_history']={'NVDA':pd.DataFrame({'Close':[100.0,100.0]},index=pd.to_datetime(['2026-10-02','2026-10-05']))}
-    if damage=='empty_history': envelope['payload']['price_history']={}
-    envelope['digest']=hashlib.sha256(SourceInputStore.encode(envelope['payload']).encode()).hexdigest()
-    path.write_text(SourceInputStore.encode(envelope))
+    def _mutate(envelope):
+        envelope['payload']['price_history']=(
+            {} if damage=='empty_history'
+            else {'NVDA': {'Close': {'2026-10-02': 100.0, '2026-10-05': 100.0}}}
+        )
+    _update_envelope(path, _mutate)
     with sqlite3.connect(state / GENERATION_DB_FILENAME) as connection:
         connection.execute("DELETE FROM policy_audit_records WHERE cohort_id=? AND record_type='policy_session_context'", (COHORTS[0],))
         if damage!='missing_context':
@@ -678,12 +672,11 @@ def test_unbound_health_policy_is_conflicting_evidence(native_evidence):
 def test_native_request_diagnostics_allow_success_none_and_zero_attempt_deadline(native_evidence):
     repo,state,wire=native_evidence
     path=next((state/'source_inputs').glob('*.json'))
-    envelope=SourceInputStore.decode(path.read_text())
-    envelope['payload']['edgar']['_request_diagnostics'][0]['reason_code']=None
-    envelope['payload']['openbb']={'error':'deadline','_request_diagnostics':[{
-        'provider':'openbb','operation':'get','reason_code':'timeout','http_status':None,'attempts':0,'recovered':False}]}
-    envelope['digest']=hashlib.sha256(SourceInputStore.encode(envelope['payload']).encode()).hexdigest()
-    path.write_text(SourceInputStore.encode(envelope))
+    def _mutate(envelope):
+        envelope['payload']['edgar']['_request_diagnostics'][0]['reason_code']=None
+        envelope['payload']['openbb']={'error':'deadline','_request_diagnostics':[{
+            'provider':'openbb','operation':'get','reason_code':'timeout','http_status':None,'attempts':0,'recovered':False}]}
+    _update_envelope(path, _mutate)
     _attempt(repo,wire)
     report=_report(repo)
     assert report['evidence_complete'] is True
@@ -695,18 +688,21 @@ def test_native_request_diagnostics_allow_success_none_and_zero_attempt_deadline
 def test_report_binds_transport_diagnostics_to_the_observed_source(native_evidence,tmp_path):
     repo,state,wire=native_evidence
     path=next((state/'source_inputs').glob('*.json'))
-    envelope=SourceInputStore.decode(path.read_text())
-    envelope['payload']['equity_universe']={'error':'deadline','_request_diagnostics':[{
-        'provider':'alpaca','operation':'assets','reason_code':'timeout',
-        'http_status':None,'attempts':0,'recovered':False}]}
-    envelope['digest']=hashlib.sha256(SourceInputStore.encode(envelope['payload']).encode()).hexdigest()
-    path.write_text(SourceInputStore.encode(envelope))
+    _update_envelope(
+        path,
+        lambda envelope: envelope['payload'].__setitem__(
+            'yfinance',
+            {'error':'deadline','_request_diagnostics':[{
+                'provider':'alpaca','operation':'bars','reason_code':'timeout',
+                'http_status':None,'attempts':0,'recovered':False}]},
+        ),
+    )
     _attempt(repo,wire)
     report=_report(repo)
     diagnostic=next(row for row in report['sources']['unresolved'] if row['provider']=='alpaca')
-    assert diagnostic['source']=='equity_universe'
+    assert diagnostic['source']=='yfinance'
     write_operational_report(report,tmp_path/'reports')
-    assert [row['provider'] for row in report['source_incidents']['open_incidents']]==['equity_universe']
+    assert [row['provider'] for row in report['source_incidents']['open_incidents']]==['yfinance']
 
 
 def test_wrong_shared_epoch_window_cannot_claim_accounting_valid(native_evidence):

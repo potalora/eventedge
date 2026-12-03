@@ -841,7 +841,7 @@ class TestGenerationDailyRun:
             "ticker": "ESS",
             "session": "2026-08-10",
             "recovery_id": "governed_bar_recovery:" + "b" * 64,
-            "contract_version": "yfinance-60m-v1",
+            "contract_version": "governed_bar_recovery_v1",
             "evidence_digest": "sha256:" + "a" * 64,
             "affected_cohort_ids": ["cohort-a"],
         }
@@ -874,7 +874,7 @@ class TestGenerationDailyRun:
                 "ticker": ticker,
                 "session": "2026-08-06",
                 "recovery_id": "governed_bar_recovery:" + digest * 64,
-                "contract_version": "yfinance-60m-v1",
+                "contract_version": "governed_bar_recovery_v1",
                 "evidence_digest": "sha256:" + digest * 64,
                 "affected_cohort_ids": ["cohort-a", "cohort-b"],
             }
@@ -930,7 +930,7 @@ class TestGenerationDailyRun:
                 "ticker": ticker,
                 "session": "2026-08-06",
                 "recovery_id": "governed_bar_recovery:" + digest * 64,
-                "contract_version": "yfinance-60m-v1",
+                "contract_version": "governed_bar_recovery_v1",
                 "evidence_digest": "sha256:" + digest * 64,
                 "affected_cohort_ids": cohorts,
             }
@@ -1662,12 +1662,21 @@ def test_compare_opens_only_existing_state_under_shared_lock(tmp_path, monkeypat
         db_path = state / GENERATION_DB_FILENAME
         ledger = PortfolioLedger(db_path, cohort.name, Decimal('100000.0'))
         ledger.close()
-        MetricStore(db_path)
+        MetricStore(db_path).db.close()
     elif state_kind == 'old_schema':
         state.mkdir()
         with sqlite3.connect(state / GENERATION_DB_FILENAME) as connection:
             connection.execute('CREATE TABLE legacy(value TEXT)')
-    before = {p.relative_to(state): p.read_bytes() for p in state.rglob('*') if p.is_file()}
+    def _snapshot(root: Path) -> dict[Path, bytes]:
+        return {
+            p.relative_to(root): p.read_bytes()
+            for p in root.rglob('*')
+            if p.is_file()
+            and not p.name.endswith('.sqlite3-shm')
+            and not (p.name.endswith('.sqlite3-wal') and p.stat().st_size == 0)
+        }
+
+    before = _snapshot(state)
     args = SimpleNamespace(no_llm=True)
     if state_kind == 'busy':
         with runtime_lock(lock_path, exclusive=True):
@@ -1680,7 +1689,7 @@ def test_compare_opens_only_existing_state_under_shared_lock(tmp_path, monkeypat
         with pytest.raises((FileNotFoundError, sqlite3.DatabaseError, ValueError)):
             run_cohorts._run_compare(args, config, 'gen_001', 'a' * 40)
     assert lock_modes == [False]
-    after = {p.relative_to(state): p.read_bytes() for p in state.rglob('*') if p.is_file()}
+    after = _snapshot(state)
     assert after == before
 
 

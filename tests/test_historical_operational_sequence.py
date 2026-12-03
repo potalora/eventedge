@@ -17,7 +17,7 @@ from pathlib import Path
 import pandas as pd
 import yfinance
 
-from test_source_reliability_pipeline import accepted_input_bytes, pipeline, run_campaign
+from test_source_reliability_pipeline import pipeline, run_campaign
 
 
 # Public sanitized fixture binds the five rows to the retained acquisition.
@@ -87,9 +87,9 @@ def test_retained_five_session_path_enters_holds_stops_and_replays_sixteen_books
         fixture.block_all = False
         fixture.session = date.fromisoformat(day)
         fixture.now = datetime.combine(fixture.session, datetime.min.time(), tzinfo=timezone.utc).replace(hour=22)
-        result, wire, report = run_campaign(pipeline, fixture.session)
+        result, wire, _ = run_campaign(pipeline, fixture.session)
         assert result["outcome"] == "clean", result
-        assert report["accounting_valid"] and len(wire) == 16
+        assert result["execution_valid"] and len(wire) == 16
         for cohort in owner.cohorts:
             name, ledger = cohort["config"].name, cohort["ledger"]
             fills = ledger.read_fills()
@@ -117,13 +117,11 @@ def test_retained_five_session_path_enters_holds_stops_and_replays_sixteen_books
                 assert fills[1].quantity == fills[0].quantity
                 assert not ledger.open_positions() and account.long_market_value == 0
                 assert account.realized_pnl < 0
-        accepted = accepted_input_bytes(config)
         before = {c["config"].name: (tuple(c["ledger"].read_fills()), tuple(c["ledger"].read_snapshots())) for c in owner.cohorts}
         calls, models = fixture.calls.copy(), fixture.model_calls.copy()
         fixture.block_all = True
         repeated, _, _ = run_campaign(pipeline, fixture.session)
         assert repeated["outcome"] == "clean"
-        assert accepted_input_bytes(config) == accepted
         assert fixture.calls == calls and fixture.model_calls == models and not fixture.blocked_calls
         assert {c["config"].name: (tuple(c["ledger"].read_fills()), tuple(c["ledger"].read_snapshots())) for c in owner.cohorts} == before
     assert {day for day, _ in historical_requests} == set(HISTORICAL)

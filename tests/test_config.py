@@ -10,7 +10,6 @@ class TestAutoresearchConfig:
         ar = DEFAULT_CONFIG["autoresearch"]
         expected_keys = [
             "enabled_strategies",
-            "llm_billing_mode",
             "thesis_model",
             "thesis_effort",
             "portfolio_committee_model",

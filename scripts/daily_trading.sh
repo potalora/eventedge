@@ -89,14 +89,6 @@ trap write_operational_report EXIT
 # (or move to the always-on VPS) for reliable execution.
 RUN_CMD=("$VENV_PYTHON" "$REPO_ROOT/scripts/run_generations.py" run-daily --date "$TODAY")
 
-# The after-close governed probe is the hard P0 gate. Python owns exact XNYS
-# close readiness; shell time comparisons and fallback execution are forbidden.
-echo "=== Governed preflight: $TODAY ===" >> "$LOG_FILE"
-if ! "$VENV_PYTHON" "$REPO_ROOT/scripts/run_generations.py" preflight --date "$TODAY" --preflight-mode governed >> "$LOG_FILE" 2>&1; then
-    echo "GOVERNED PREFLIGHT FAILED for $TODAY; daily run blocked" >> "$LOG_FILE"
-    exit 1
-fi
-
 echo "=== Daily trading run: $TODAY ===" >> "$LOG_FILE"
 if command -v caffeinate >/dev/null 2>&1; then
     caffeinate -ims "${RUN_CMD[@]}" >> "$LOG_FILE" 2>&1

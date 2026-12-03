@@ -270,11 +270,6 @@ class CohortOrchestrator:
         )
         models["thesis_model"] = ar_config.get("thesis_model", ar_config.get("autoresearch_model"))
         models["thesis_effort"] = ar_config.get("thesis_effort", models["llm_effort"])
-        billing_mode = ar_config.get("llm_billing_mode", "api")
-        if billing_mode not in {"api", "chatgpt_plan"}:
-            raise ValueError("invalid llm billing mode")
-        if billing_mode == "chatgpt_plan":
-            models["llm_billing_mode"] = billing_mode
         for key, value in models.items():
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ValueError(f"model {key} must be non-empty text")
@@ -283,8 +278,8 @@ class CohortOrchestrator:
         if base_config.get("execution", {}).get("mode", "paper") != "paper":
             raise ValueError("CohortOrchestrator is paper-only")
         strategies = list(get_paper_trade_strategies())
-        from .operating_contract import configure_strategies as stabilization_strategies
-        strategies = stabilization_strategies(strategies, ar_config, full_config=base_config)
+        from tradingagents.strategies.config import configure_strategies
+        strategies = configure_strategies(strategies, ar_config, full_config=base_config)
         strategy_names = tuple(
             getattr(strategy, "name", None) for strategy in strategies
         )

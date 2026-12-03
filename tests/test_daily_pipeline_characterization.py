@@ -187,33 +187,6 @@ def _result(
             },
         ),
         (
-            (
-                lambda recovery: {
-                    name: _result(
-                        degraded=True,
-                        recoveries=[dict(recovery)],
-                    )
-                    for name in ("cohort-a", "cohort-b")
-                }
-            )(_governed_recovery(["cohort-a", "cohort-b"])),
-            {
-                "outcome": "degraded",
-                "total": 2,
-                "failed": (),
-                "degraded": ("cohort-a", "cohort-b"),
-                "execution_valid": True,
-                "candidate_bar_quarantines": (),
-                "governed_bar_recoveries": (
-                    _governed_recovery(["cohort-a", "cohort-b"]),
-                ),
-                "governed_failure_map": {},
-                "candidate_input_issues": (),
-                "input_coverage_valid": True,
-                "source_health_failures": (),
-                "degradation_label": "governed bar recovery",
-            },
-        ),
-        (
             {
                 "cohort-a": _result(
                     error=True,
@@ -245,7 +218,6 @@ def _result(
         "candidate-reference-degraded",
         "candidate-volatility-degraded",
         "candidate-plus-real-failure",
-        "governed-recovery-degraded",
         "governed-failure",
     ),
 )

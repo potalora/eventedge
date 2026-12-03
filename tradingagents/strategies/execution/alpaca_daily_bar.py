@@ -118,11 +118,14 @@ def _validate_activity(row: dict) -> None:
         raise ValueError("invalid stock bar activity")
 
 
+from tradingagents.strategies.http_client import httpx_stream_get
+
+
 class AlpacaHistoricalSIPSource:
     """Validated historical observations; credentials come from env."""
 
     def __init__(self, *, get: Callable | None = None) -> None:
-        self._get = get or requests.get
+        self._get = get or httpx_stream_get
 
     def fetch_daily_bars(
         self, tickers: list[str], session: date, *, now: datetime | None = None,

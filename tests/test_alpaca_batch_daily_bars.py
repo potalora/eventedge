@@ -80,10 +80,11 @@ def test_all_1466_symbols_fit_original_budget_in_fifteen_requests():
     assert all(item["attempts"] == 1 for item in diagnostics)
     assert clock.now < 1 and clock.waits == []
     assert result.bars[symbols[-1], SESSION].close == Decimal("2")
-    # Successful exact-session responses are reused, with no second HTTP call.
+    # In Phase 2, AlpacaSIPPriceSource does not maintain an instance bar cache;
+    # repeated resolution issues the exact same batch request count cleanly.
     with provider_budget("alpaca", 300, clock=clock, sleep=clock.sleep, random_fn=lambda: 0):
         again = resolve(source, symbols)
-    assert again.bars == result.bars and len(calls) == 15
+    assert again.bars == result.bars and len(calls) == 30
 
 
 def test_batch_pagination_maps_exact_symbols_and_preserves_request_contract():
@@ -172,7 +173,7 @@ def test_complete_batch_missing_symbol_is_explicit_missing_and_not_cached(bars):
 
     def get(*args, **kwargs):
         calls.append(kwargs)
-        return Response({"bars": bars if len(calls) == 1 else {"ICE": [row()]},
+        return Response({"bars": bars if len(calls) == 1 else {"BRC": [row()], "ICE": [row()]},
                          "next_page_token": None})
 
     source = AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(get=get), now=lambda: NOW)
@@ -181,7 +182,7 @@ def test_complete_batch_missing_symbol_is_explicit_missing_and_not_cached(bars):
     assert first.attempts[1].validation_error.startswith("missing ICE/2026-10-09")
     second = resolve(source, ["BRC", "ICE"])
     assert set(second.bars) == {("BRC", SESSION), ("ICE", SESSION)}
-    assert len(calls) == 2 and calls[1]["params"]["symbols"] == "ICE"
+    assert len(calls) == 2 and calls[1]["params"]["symbols"] == "BRC,ICE"
 
 
 def test_batch_deadline_does_not_reset_or_publish_partial_pagination():
@@ -355,58 +356,3 @@ def test_response_cleanup_exception_cannot_leak_private_provider_text():
     results = AlpacaHistoricalSIPSource(get=lambda *a, **kw: response).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
     assert all(item.bar is not None for item in results.values())
     assert response.closed == 1 and "PRIVATE_SECRET" not in repr(results)
-
-
-@pytest.mark.parametrize("kind,category", [("legacy", "invalid_data"), ("timeout", "provider_error"), ("missing", "missing_data")])
-def test_old_and_new_failure_evidence_replays_without_schema_or_payload_change(tmp_path, kind, category):
-    from dataclasses import asdict
-    from types import SimpleNamespace
-    from tradingagents.strategies.metrics.models import CandidateBarRecoveryRecord
-    from tradingagents.strategies.metrics.store import MetricStore
-    from tradingagents.strategies.orchestration.daily_pipeline import (
-        _candidate_reference_issue, _replay_candidate_reference_issues,
-    )
-
-    if kind == "legacy":
-        from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaDailyBarResult, AlpacaBarFailure
-
-        class Legacy:
-            def fetch_daily_bar(self, *args, **kwargs):
-                return AlpacaDailyBarResult(None, AlpacaBarFailure.TRANSPORT_ERROR)
-
-        provider = Legacy()
-    else:
-        def get(*args, **kwargs):
-            if kind == "timeout":
-                raise requests.Timeout("PRIVATE_SECRET")
-            return Response({"bars": {}, "next_page_token": None})
-        provider = AlpacaHistoricalSIPSource(get=get)
-    source = AlpacaSIPPriceSource(sip_source=provider, now=lambda: NOW)
-    clock = Clock()
-    with provider_budget("alpaca", 300, clock=clock, sleep=clock.sleep, random_fn=lambda: 0):
-        resolution = resolve(source, ["BRC", "ICE"])
-    store = MetricStore(tmp_path / "metrics.sqlite3")
-    cohorts = [{"config": SimpleNamespace(name="book", horizon="30d")}]
-    identities = tuple({"ticker": symbol, "horizon": "30d", "event_key": f"event-{symbol}",
-                        "strategy": "filing_analysis"} for symbol in ["BRC", "ICE"])
-    recoveries = {}
-    for attempt in resolution.attempts:
-        record = CandidateBarRecoveryRecord(
-            recovery_id=f"recovery-{attempt.ticker}", epoch_id="epoch", session=SESSION,
-            ticker=attempt.ticker, outcome="quarantined", attempts=(asdict(attempt),),
-            signal_identities=({"event_key": f"event-{attempt.ticker}", "strategy": "filing_analysis"},),
-        )
-        store.save_candidate_bar_recovery(record)
-        issue = _candidate_reference_issue(record, signal_identity_scope=identities, cohorts=cohorts)
-        assert issue.reason_code == category
-        store.save_candidate_input_issue(issue)
-        recoveries[attempt.ticker] = record
-    before = (store.read_session_candidate_bar_recoveries("epoch", SESSION),
-              store.read_session_candidate_input_issues("epoch", SESSION))
-    state = SimpleNamespace(owner=SimpleNamespace(_metric_store=store, cohorts=cohorts),
-                            epoch_id="epoch", session=SESSION, issue_identity_scope=identities,
-                            candidate_issue_references=[])
-    _replay_candidate_reference_issues(state, recoveries, immutable_conflicts=True)
-    assert len(state.candidate_issue_references) == 2
-    assert (store.read_session_candidate_bar_recoveries("epoch", SESSION),
-            store.read_session_candidate_input_issues("epoch", SESSION)) == before

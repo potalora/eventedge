@@ -98,10 +98,10 @@ def test_retry_after_and_provider_quota_share_deadline(monkeypatch):
     clock = Clock()
     replies = iter([response(429, {'Retry-After':'4'}), response()])
     monkeypatch.setattr(requests,'get',lambda *a,**kw: next(replies))
-    with p.provider_budget('courtlistener',10,clock=clock,sleep=clock.sleep,random_fn=lambda:0,limits=((1,5),)):
-        p.provider_request('courtlistener','GET','https://test')
+    with p.provider_budget('fred',10,clock=clock,sleep=clock.sleep,random_fn=lambda:0,limits=((1,5),)):
+        p.provider_request('fred','GET','https://test')
     assert sum(clock.waits) == 5
-    assert p.PROVIDER_LIMITS['courtlistener'] == ((5,60),(50,3600),(125,86400))
+    assert p.PROVIDER_LIMITS['fred'] == ((120,60),)
 
 
 def test_exhausted_deadline_never_starts_late_retry(monkeypatch):

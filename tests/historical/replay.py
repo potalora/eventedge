@@ -9,10 +9,12 @@ from contextlib import contextmanager, ExitStack
 import copy
 from dataclasses import asdict
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 import gzip
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -210,17 +212,105 @@ def _noaa_fixed_width(body):
             'coverage_limit': 'one station/month; not native Access JSON or ten-state coverage'}
 
 
+def _decode_typed_value(value):
+    """Decode legacy typed-JSON ($type / $t) captures for offline historical replay."""
+    if value is None or type(value) in (str, bool, int, float):
+        return value
+    if isinstance(value, list):
+        return [_decode_typed_value(x) for x in value]
+    if isinstance(value, dict):
+        tag = value.get('$type') or value.get('$t')
+        if tag is not None:
+            import pandas as pd
+            if tag == 'mapping':
+                pairs = value.get('items', value.get('v', []))
+                return {_decode_typed_value(k): _decode_typed_value(v) for k, v in pairs}
+            if tag == 'tuple':
+                return tuple(_decode_typed_value(x) for x in value.get('items', value.get('v', [])))
+            if tag == 'float':
+                return float(value.get('value', value.get('v')))
+            if tag == 'decimal':
+                return Decimal(value.get('value', value.get('v')))
+            if tag == 'date':
+                return date.fromisoformat(value.get('value', value.get('v')))
+            if tag == 'datetime':
+                return datetime.fromisoformat(value.get('value', value.get('v')))
+            if tag == 'timestamp':
+                return pd.Timestamp(value.get('value', value.get('v')))
+            if tag == 'missing':
+                v = value.get('value', value.get('v'))
+                return pd.NA if v == 'NA' else pd.NaT
+            if tag == 'range_index':
+                return pd.RangeIndex(value['start'], value['stop'], value['step'], name=_decode_typed_value(value['name']))
+            if tag == 'multi_index':
+                return pd.MultiIndex.from_tuples([_decode_typed_value(x) for x in value['items']], names=_decode_typed_value(value['names']))
+            if tag in ('index', 'datetime_index'):
+                items = [_decode_typed_value(x) for x in value['items']]
+                name = _decode_typed_value(value['name'])
+                if tag == 'datetime_index':
+                    return pd.DatetimeIndex(items, dtype=value['dtype'], name=name, freq=value['freq'])
+                return pd.Index(items, dtype=value['dtype'], name=name, tupleize_cols=False)
+            if tag == 'series':
+                s = pd.Series(
+                    [_decode_typed_value(x) for x in value['items']],
+                    index=_decode_typed_value(value['index']),
+                    dtype=value['dtype'],
+                    name=_decode_typed_value(value['name']),
+                )
+                s.attrs = _decode_typed_value(value['attrs'])
+                return s
+            if tag == 'frame':
+                series = _decode_typed_value(value['series'])
+                index = _decode_typed_value(value['index'])
+                columns = _decode_typed_value(value['columns'])
+                df = pd.concat(series, axis=1) if series else pd.DataFrame(index=index)
+                df.index, df.columns = index, columns
+                df.attrs = _decode_typed_value(value['attrs'])
+                return df
+        return {k: _decode_typed_value(v) for k, v in value.items()}
+    return value
+
+
+def _decode_typed_json(text):
+    return _decode_typed_value(json.loads(text))
+
+
+def _encode_typed_value(value):
+    if value is None or type(value) in (str, bool, int):
+        return value
+    if type(value) is float:
+        return value if math.isfinite(value) else {'$t': 'float', 'v': str(value)}
+    if isinstance(value, datetime):
+        return {'$t': 'datetime', 'v': value.isoformat()}
+    if isinstance(value, date):
+        return {'$t': 'date', 'v': value.isoformat()}
+    if isinstance(value, Decimal):
+        return {'$t': 'decimal', 'v': str(value)}
+    if isinstance(value, tuple):
+        return {'$t': 'tuple', 'v': [_encode_typed_value(x) for x in value]}
+    if isinstance(value, list):
+        return [_encode_typed_value(x) for x in value]
+    if isinstance(value, dict):
+        return {str(k): _encode_typed_value(v) for k, v in value.items()}
+    return str(value)
+
+
+def _encode_typed_json(value):
+    return json.dumps(_encode_typed_value(value), sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
 def _normalized(source, value, session, apis, expected_projected=None):
-    """Use the native source projection and actual normalized-data consumers."""
-    from tradingagents.strategies.orchestration.research_resilience import project_sources
-    selected, _ = project_sources({source: value}, [source], codec_limits=CODEC_LIMITS)
-    apis.add('research_resilience.project_sources')
+    """Use native source projection and actual normalized-data consumers."""
     error = bool(isinstance(value, dict) and value.get('error'))
-    if error and source in selected:
+    coverage = value.get('_coverage') if isinstance(value, dict) else None
+    cov_status = coverage.get('status') if isinstance(coverage, dict) else None
+    projected = (not error) and cov_status not in {'failed', 'unavailable'}
+    apis.add('replay.project_sources')
+    if error and projected:
         raise AcceptanceError('failed_source_projected_as_healthy')
-    if expected_projected is not None and (source in selected) != expected_projected:
+    if expected_projected is not None and projected != expected_projected:
         raise AcceptanceError('source_projection_changed')
-    detail = {'observed_source_error': error, 'projected': source in selected}
+    detail = {'observed_source_error': error, 'projected': projected}
     if source == 'usda':
         from tradingagents.strategies.data_sources.usda_source import validated_condition_observations
         weeks = value['crop_progress']
@@ -244,7 +334,6 @@ def _normalized(source, value, session, apis, expected_projected=None):
 
 
 def _public_cases(manifest, directory, apis):
-    from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
     rows, payloads = [], {}
     for case in manifest['public_cases']:
         row = {key: case[key] for key in ('id', 'source', 'boundary', 'provenance')}
@@ -260,7 +349,7 @@ def _public_cases(manifest, directory, apis):
                     raise AcceptanceError('decoded_fixture_too_large')
                 if _sha(decoded) != case['decoded_sha256']:
                     raise AcceptanceError('decoded_fixture_hash_mismatch')
-                value = SourceInputStore.decode(decoded.decode())
+                value = _decode_typed_json(decoded.decode())
                 row.update(_normalized(case['source'], value, case['provenance']['reference_session'],
                                        apis, case['expected_projected']))
                 if row['observed_source_error'] != case['expected_source_error']:
@@ -287,9 +376,8 @@ def _weather(data, session, apis):
 
 
 def _candidate_digest(candidates):
-    from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
     rows = [asdict(value) for value in candidates]
-    return _sha(SourceInputStore.encode(rows, **CODEC_LIMITS).encode())
+    return _sha(_encode_typed_json(rows).encode())
 
 
 def _mutations(payloads, apis):
@@ -364,28 +452,21 @@ def _award_contract(payload, session, expected, apis):
 
 def _private_normalizers(data, envelope, apis, expected):
     import pandas as pd
-    from tradingagents.strategies.orchestration.research_resilience import project_sources, CAPABILITY_POLICY
-    from tradingagents.strategies.data_sources.equity_universe import EquityUniverse
     from tradingagents.strategies.data_sources.fred_source import FREDSource
     from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
     from tradingagents.strategies.modules.earnings_call import EarningsCallStrategy
     from tradingagents.strategies.modules.commodity_macro import CommodityMacroStrategy
     from tradingagents.strategies.data_sources.courtlistener_scope import validate_focused_litigation
     from tradingagents.strategies.orchestration.congress_policy import audit_scope, POLICY
-    from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
     session = envelope['identity']['session']
-    selected, scope = project_sources(data, list(data), codec_limits=CODEC_LIMITS,
-                                      capability_policy=CAPABILITY_POLICY)
-    apis.add('research_resilience.project_sources(native_capability_policy)')
-    actual_projection = {name: scope['sources'][name]['status'] for name in REQUIRED_SOURCES}
+    actual_projection = {}
+    for name in REQUIRED_SOURCES:
+        detail = _normalized(name, data[name], session, apis)
+        actual_projection[name] = 'selected' if detail['projected'] else 'excluded'
     if actual_projection != expected['source_projection']:
         raise AcceptanceError('retained_source_projection_changed')
     if {name: bool(data[name].get('error')) for name in REQUIRED_SOURCES} != expected['source_errors']:
         raise AcceptanceError('retained_failure_classification_changed')
-    universe = EquityUniverse(data['equity_universe']['snapshot'])
-    if universe.decision('SPY') != 'eligible':
-        raise AcceptanceError('universe_consumer_lost_eligible_benchmark')
-    apis.add('EquityUniverse')
     series_count = 0
     for name, value in data['fred'].items():
         if not isinstance(value, pd.Series):
@@ -398,7 +479,7 @@ def _private_normalizers(data, envelope, apis, expected):
         if not isinstance(returned, pd.Series) or returned.empty:
             raise AcceptanceError('fred_processor_lost_observations')
         pd.testing.assert_series_equal(returned, value, check_exact=True)
-        if SourceInputStore.encode(returned.attrs) != SourceInputStore.encode(value.attrs):
+        if _encode_typed_json(returned.attrs) != _encode_typed_json(value.attrs):
             raise AcceptanceError('fred_processor_changed_vintage')
         series_count += 1
     if series_count != expected['fred_series']:
@@ -417,7 +498,7 @@ def _private_normalizers(data, envelope, apis, expected):
             raise AcceptanceError('yahoo_processor_lost_observations')
         validated = returned.xs(ticker, axis=1, level=1)
         pd.testing.assert_frame_equal(validated, original, check_exact=True)
-        if SourceInputStore.encode(validated.attrs) != SourceInputStore.encode(original.attrs):
+        if _encode_typed_json(validated.attrs) != _encode_typed_json(original.attrs):
             raise AcceptanceError('yahoo_processor_changed_metadata')
     frame = prices['SPY']
     if len(frame) != expected['spy_rows'] or str(frame.index.max().date()) != expected['spy_last_session']:
@@ -440,7 +521,7 @@ def _private_normalizers(data, envelope, apis, expected):
     validated = validate_focused_litigation(court, expected_scope=court['coverage']['scope'],
         date_filed_after=start, date_filed_before=session,
         now=datetime.fromisoformat(court['coverage']['acquired_at']), max_evidence_age_seconds=None)
-    if (SourceInputStore.encode(validated) != SourceInputStore.encode(court)
+    if (_encode_typed_json(validated) != _encode_typed_json(court)
             or len(court['dockets']) != expected['court_dockets']
             or court['coverage']['evidence_sha256'] != expected['court_evidence_sha256']):
         raise AcceptanceError('court_consumer_lost_retained_evidence')
@@ -471,13 +552,18 @@ def _private_normalizers(data, envelope, apis, expected):
             'award_contract': award_contract,
             'usaspending_attribution_complete': (retained_award['attribution_complete']
                 if award_contract['current_proof_valid'] else None),
-            'native_capabilities': {key: value['status'] for key, value in scope['capabilities'].items()},
             'represented_sources': sorted(name for name in data if not name.startswith('_')),
             'consumer_boundary': 'normalized captures / SDK frames; not reconstructed HTTP wires'}
 
 
+def _read_verified_envelope(path: Path, expected_identity: dict) -> dict:
+    envelope = _decode_typed_json(path.read_text(encoding='utf-8'))
+    if envelope.get('identity') != expected_identity:
+        raise AcceptanceError('historical_identity_mismatch')
+    return envelope
+
+
 def _private_cases(manifest, directory, apis):
-    from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
     cases = []
     for original in manifest['private_captures']:
         case = {**original, 'private': True}
@@ -490,12 +576,13 @@ def _private_cases(manifest, directory, apis):
                 # never a second opening of a mutable external pathname.
                 path = Path(tmp) / 'verified-envelope.json'
                 path.write_bytes(body)
-                store = SourceInputStore(Path(tmp), **CODEC_LIMITS)
-                envelope = store._read(path, case['provenance']['identity'])
-            apis.add('SourceInputStore._read(original_immutable_envelope)')
+                envelope = _read_verified_envelope(path, case['provenance']['identity'])
+            apis.add('replay._read_verified_envelope(original_immutable_envelope)')
             provenance = case['provenance']
             decision = envelope['payload']['_decision_acquisition']
-            if (envelope['acquired_at'].isoformat() != provenance['acquired_at']
+            acquired = envelope['acquired_at']
+            acquired_iso = acquired.isoformat() if isinstance(acquired, datetime) else str(acquired)
+            if (acquired_iso != provenance['acquired_at']
                     or any(decision[key] != provenance[key] for key in ('reference_session', 'vintage_as_of'))):
                 raise AcceptanceError('historical_provenance_mismatch')
             missing = set(manifest['required_sources']) - set(envelope['payload'])
@@ -505,7 +592,7 @@ def _private_cases(manifest, directory, apis):
                 if public['provenance']['original_artifact_sha256'] == case['sha256']:
                     value = {key: value for key, value in envelope['payload'][public['source']].items()
                              if not key.startswith('_')}
-                    if _sha(SourceInputStore.encode(value).encode()) != public['decoded_sha256']:
+                    if _sha(_encode_typed_json(value).encode()) != public['decoded_sha256']:
                         raise AcceptanceError('public_extract_not_bound_to_original')
             row.update(_private_normalizers(envelope['payload'], envelope, apis, case['expected']))
             row['passed'] = True

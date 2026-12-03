@@ -108,7 +108,7 @@ def launch(repo, row, session, action, *, heartbeat=None, expected_roster=None, 
         EVENTEDGE_GENERATION_ID=row['gen_id'], EVENTEDGE_GENERATION_COMMIT=row['git_commit'],
         EVENTEDGE_RECOVERY_REPO=str(repo), EVENTEDGE_GENERATION_CONFIG_FILE=row['config_file'],
         EVENTEDGE_GENERATION_CONFIG_SHA256=row['config_sha256'])
-    from tradingagents.strategies.orchestration.generation_config import CONFIG_FILE_ENV, CONFIG_SHA_ENV
+    from tradingagents.strategies.config import CONFIG_FILE_ENV, CONFIG_SHA_ENV
     env[CONFIG_FILE_ENV], env[CONFIG_SHA_ENV] = row['config_file'], row['config_sha256']
     env['PYTHONPATH'] = str(Path(row['worktree_path']).resolve())
     pass_fds = ()
@@ -142,16 +142,20 @@ def _root_code_identity(repo, expected_commit):
 
 def _prospective_row(repo, session, now, *, expected_generation, expected_commit,
                      expected_profile, expected_created, fresh):
-    from tradingagents.strategies.orchestration.decision_clock import require_reference, policy, PROSPECTIVE
-    from tradingagents.strategies.orchestration.generation_config import read_generation_config, FROZEN_CONFIG_NAME
+    from tradingagents.strategies.config import FROZEN_CONFIG_NAME, read_generation_config_bytes
+    from tradingagents.strategies.orchestration.trading_calendar import (
+        latest_completed_session,
+        next_session,
+        session_open,
+    )
     if (type(session) is not str or date.fromisoformat(session).isoformat() != session
             or now.tzinfo is None or now.utcoffset() is None):
         raise ValueError('prospective_reference_invalid')
     reference = date.fromisoformat(session)
     if not is_session(reference):
         raise ValueError('prospective_reference_invalid')
-    if fresh:
-        require_reference(reference, now)
+    if fresh and (reference != latest_completed_session(now) or now >= session_open(next_session(reference))):
+        raise ValueError('prospective_reference_invalid')
     rows = manifest_rows(repo, all_rows=True)
     if any(not re.fullmatch(r'gen_[0-9]{3,}', row['gen_id']) for row in rows):
         raise ValueError('identity_mismatch')
@@ -167,12 +171,12 @@ def _prospective_row(repo, session, now, *, expected_generation, expected_commit
     datetime.fromisoformat(expected_created)  # Exact identity; native creation may be naive.
     _root_code_identity(repo, expected_commit)
     identity = identity_for(repo, row, session)
-    _, config, _ = read_generation_config(row['config_file'], expected_profile)
-    ar, execution = config.get('autoresearch', {}), config.get('execution', {})
-    if (policy(config) != PROSPECTIVE or execution.get('mode') != 'paper'
-            or execution.get('execution_enabled') is not False
-            or ((ar.get('bounded_document_decision_policy') is not None or ar.get('bounded_document_registry'))
-                and ar.get('bounded_document_decision_policy') != 'verified_scoped_claims_next_open_v2')):
+    _, gen_cfg, _ = read_generation_config_bytes(
+        row['config_file'], expected_file_sha256=expected_profile, allow_legacy_keys=True
+    )
+    config = gen_cfg.to_runtime_dict()
+    execution = config.get('execution', {})
+    if execution.get('mode') != 'paper' or execution.get('execution_enabled') is not False:
         raise ValueError('prospective_profile_required')
     pending = repo/'data/generations/.pending-start.json'
     if pending.exists() or pending.is_symlink():
@@ -334,12 +338,17 @@ def _terminal_report(report):
     # New complete accepted evidence can prove recovery after an earlier
     # preflight source-access incident; keep that incident in the report, not as a sticky
     # blocker that contradicts the newer verified sample.
-    from tradingagents.strategies.orchestration.candidate_inputs import short_history_only
     candidate_issues = report.get('candidate_input_issues') or ()
+    short_only = all(
+        isinstance(issue, dict)
+        and issue.get('dependency_kind') == 'volatility_history'
+        and issue.get('reason_code') == 'insufficient_history'
+        for issue in candidate_issues
+    )
     degrading_candidate_issues = bool(candidate_issues) and not (
         report.get('staging_valid') is True
         and report.get('outcome') == 'clean'
-        and short_history_only(candidate_issues)
+        and short_only
     )
     if (report.get('accounting_valid') and report.get('staging_complete')
             and report.get('evidence_complete')
@@ -399,9 +408,9 @@ def tick(repo, now, *, launcher=launch, reporter=_report_only, discover=_discove
                 record.get('disposition') == 'retrying' or record.get('running')
                 for record in journal['incidents'].values()
             )
-            from tradingagents.strategies.orchestration.generation_config import (
+            from tradingagents.strategies.config import (
                 missing_gemini_credentials,
-                read_generation_config,
+                read_generation_config_bytes,
             )
             dotenv_path = repo / '.env'
             cred_environ = dict(os.environ)
@@ -413,8 +422,12 @@ def tick(repo, now, *, launcher=launch, reporter=_report_only, discover=_discove
             for row in rows:
                 config_file = row.get('config_file')
                 if isinstance(config_file, str) and config_file and Path(config_file).is_file():
-                    _, overlay, _ = read_generation_config(config_file, row.get('config_sha256'))
-                    if missing_gemini_credentials(overlay, environ=cred_environ):
+                    _, gen_cfg, _ = read_generation_config_bytes(
+                        config_file,
+                        expected_file_sha256=row.get('config_sha256'),
+                        allow_legacy_keys=True,
+                    )
+                    if missing_gemini_credentials(gen_cfg.to_runtime_dict(), environ=cred_environ):
                         projection = status_projection(journal, clock(), active_ids=by_id)
                         projection['status'] = 'operator_required'
                         projection['controller_reason_code'] = 'auth_required'

@@ -64,7 +64,7 @@ def release_rehearsal(tmp_path, monkeypatch):
     )
     _git(repo, "checkout", "--detach", commit)
     monkeypatch.setenv("GEMINI_API_KEY", "offline-dummy")
-    profile = repo / "config/profiles/gemini4-clean.json"
+    profile = source / "config/profiles/gemini4-clean.json"
     profile_bytes = profile.read_bytes()
 
     class Clock(datetime):

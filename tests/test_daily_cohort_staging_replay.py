@@ -32,9 +32,6 @@ def _completed_state(tmp_path, monkeypatch, *, policy=True):
                                       read_session_candidate_input_issues=lambda *args: ()))
     state = DailyRunState(owner, FRIDAY.isoformat(), FRIDAY,
         datetime(2026, 7, 31, 22, tzinfo=timezone.utc), epoch_id='epoch')
-    # This focused boundary test leaves decision-clock replay to its own suite.
-    monkeypatch.setattr('tradingagents.strategies.orchestration.decision_clock.validate_completed_replay',
-        lambda *args: None)
     return ledger, state, original
 
 

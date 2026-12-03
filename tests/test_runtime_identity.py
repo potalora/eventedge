@@ -33,13 +33,13 @@ def test_runtime_identity_records_absent_lock_without_inventing_one(tmp_path):
     assert identity["lock_sha256"] is None
 
 
-def test_runtime_identity_emitted_only_for_stabilization_profile(tmp_path, monkeypatch, capsys):
+def test_runtime_identity_emitted_only_for_configured_profile(tmp_path, monkeypatch, capsys):
     from scripts import run_cohorts
     monkeypatch.setenv("EVENTEDGE_GENERATION_CONFIG_SHA256", "b" * 64)
     run_cohorts._record_runtime_identity({}, "gen_900", "a" * 40)
     assert capsys.readouterr().err == ""
     run_cohorts._record_runtime_identity(
-        {"autoresearch": {"stabilization_profile_policy": "supported_sixteen_books_v1"}},
+        {"_generation_config": {}},
         "gen_900", "a" * 40,
     )
     captured = capsys.readouterr()

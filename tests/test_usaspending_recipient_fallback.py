@@ -15,8 +15,11 @@ from tradingagents.strategies.data_sources.award_attribution_policy import (
 from tradingagents.strategies.data_sources.request_policy import provider_budget
 from tradingagents.strategies.data_sources.usaspending_source import USASpendingSource
 from tradingagents.strategies.orchestration.multi_strategy_engine import MultiStrategyEngine
-from tradingagents.strategies.orchestration.source_inputs import SourceInputStore, successful_source
 from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
+
+
+def _successful_source(payload) -> bool:
+    return isinstance(payload, dict) and payload.get('error') in (None, '')
 
 BASE = 'https://api.usaspending.gov/api/v2/'
 FIXTURE = Path(__file__).parent / 'fixtures/usaspending-recipient-fallback-2026-10-23.json'
@@ -87,8 +90,8 @@ def test_real_404_recovers_recipient_only_through_frozen_scope_and_strategy(tran
     assert evidence['recipient_profile']['body']['parent_uei'] == 'X3TQE41XJCA6'
     scope = validate_attribution_scope(payload, session='2026-10-23')
     assert scope['counts'] == {'verified_listed_target': 0, 'verified_no_listed_target': 0, 'unresolved': 1}
-    assert successful_source(payload)
-    frozen = SourceInputStore.decode(SourceInputStore.encode(payload))
+    assert _successful_source(payload)
+    frozen = json.loads(json.dumps(payload))
     assert validate_attribution_scope(frozen, session='2026-10-23') == scope
     candidates = GovtContractsStrategy().screen({'usaspending': frozen}, '2026-10-23', {})
     assert len(candidates) == 1 and candidates[0].journal_only and candidates[0].ticker == ''
@@ -119,7 +122,7 @@ def test_complete_recorded_35_award_population_survives_the_real_detail_404(tran
     assert fallback[0]['issuer_attribution']['status'] == 'unresolved'
     assert fallback[0]['parent_recipient_uei'] == ''
     assert len(transport.seen) == 4
-    frozen = SourceInputStore.decode(SourceInputStore.encode(payload))
+    frozen = json.loads(json.dumps(payload))
     assert validate_attribution_scope(frozen, session='2026-10-23') == scope
 
 

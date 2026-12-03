@@ -14,9 +14,8 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError, source_fetch_error
-from tradingagents.strategies.data_sources.fred_source import FREDSource
+from tradingagents.strategies.data_sources.fred_source import FRED_GROUPS, FREDSource
 from tradingagents.strategies.data_sources.request_policy import provider_budget
-from tradingagents.strategies.orchestration.research_resilience import FRED_GROUPS
 
 
 def check_fred(as_of: str, *, budget_seconds=60, source=None, clock=time.monotonic):

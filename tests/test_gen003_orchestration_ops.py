@@ -12,14 +12,14 @@ from unittest.mock import MagicMock
 import pandas as pd
 import pytest
 
-from tradingagents.strategies.config import GenerationConfig
-from tradingagents.strategies.modules.base import Candidate
-from tradingagents.strategies.orchestration import (
-    data_acquisition as da,
-    operating_contract,
-    run_evidence,
-    source_inputs,
+from tradingagents.strategies.config import (
+    GenerationConfig,
+    apply_generation_config,
+    load_generation_config,
+    read_generation_config_bytes,
 )
+from tradingagents.strategies.modules.base import Candidate
+from tradingagents.strategies.orchestration import data_acquisition as da
 from tradingagents.strategies.orchestration.cohort_orchestrator import (
     CohortConfig,
     CohortOrchestrator,
@@ -30,7 +30,6 @@ from tradingagents.strategies.orchestration.data_acquisition import (
     evaluate_strategy_circuit_breaker,
 )
 from tradingagents.strategies.orchestration.multi_strategy_engine import MultiStrategyEngine
-from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -247,84 +246,31 @@ def test_dead_learning_methods_removed_from_multi_strategy_engine():
 
 
 # ---------------------------------------------------------------------------
-# 3. Parquet + Plain JSON SourceInputStore (no 500k node cap crashes!)
+# 3. Profile Config Validation + Recovery + One Committee Call Per Horizon
 # ---------------------------------------------------------------------------
 
 
-def test_source_inputs_parquet_roundtrips_large_dataframe_without_node_cap(tmp_path):
-    store = SourceInputStore(tmp_path / "cache", accepted_dir=tmp_path / "accepted")
-    # 150,000 rows x 5 cols = 750,000 cells (would have crashed the old 500k node cap!)
-    n = 150_000
-    df = pd.DataFrame(
-        {
-            "Open": [100.0] * n,
-            "High": [105.0] * n,
-            "Low": [99.0] * n,
-            "Close": [102.5] * n,
-            "Volume": list(range(n)),
-        },
-        index=pd.date_range("2020-01-01", periods=n, freq="h", tz="UTC", name="ts"),
-    )
-    identity = {"generation": "gen_003", "session": "2026-08-10", "commit": "a" * 40, "configuration": "c" * 64}
-    now = datetime(2026, 8, 10, 21, 0, tzinfo=timezone.utc)
-    restored = store.freeze(identity, {"yfinance": {"prices": {"SPY": df}}}, acquired_at=now)
-    pd.testing.assert_frame_equal(restored["yfinance"]["prices"]["SPY"], df)
-    # Verify Parquet sidecar file was actually written to disk!
-    parquet_files = list((tmp_path / "accepted").rglob("*.parquet"))
-    assert len(parquet_files) == 1
-
-
-def test_source_inputs_gzip_json_fallback_when_pyarrow_unavailable(tmp_path, monkeypatch):
-    monkeypatch.setattr(source_inputs, "_has_pyarrow", lambda: False)
-    store = SourceInputStore(tmp_path / "cache", accepted_dir=tmp_path / "accepted")
-    df = pd.DataFrame(
-        {"Close": [10.0, float("nan")], "Vol": [100, 200]},
-        index=pd.date_range("2026-08-01", periods=2, tz="UTC", name="day"),
-    )
-    identity = {"generation": "gen_003", "session": "2026-08-10", "commit": "a" * 40, "configuration": "c" * 64}
-    now = datetime(2026, 8, 10, 21, 0, tzinfo=timezone.utc)
-    restored = store.freeze(identity, {"prices": df}, acquired_at=now)
-    pd.testing.assert_frame_equal(restored["prices"], df)
-    assert list((tmp_path / "accepted").rglob("*.json.gz"))
-
-
-# ---------------------------------------------------------------------------
-# 4. Operating Contract + Worker IPC + Idle Recovery Short-Circuit + Dead CLI
-# ---------------------------------------------------------------------------
-
-
-def test_operating_contract_validates_gemini4_clean_profile():
+def test_generation_config_validates_gemini4_clean_profile():
     profile_path = REPO_ROOT / "config" / "profiles" / "gemini4-clean.json"
-    raw = profile_path.read_bytes()
+    raw, config, actual_digest = read_generation_config_bytes(profile_path)
     digest = hashlib.sha256(raw).hexdigest()
-    payload = json.loads(raw.decode("utf-8"))
-
-    assert operating_contract.configured(payload) is True
-    profile = operating_contract.profile_contract(payload, profile_sha256=digest)
-    assert profile.version == operating_contract.POLICY
-    assert profile.profile_sha256 == digest
-    assert len(profile.roster) == 16
-    assert isinstance(profile.generation_config, GenerationConfig)
-    assert profile.supported_strategies == (
+    assert actual_digest == digest
+    assert isinstance(config, GenerationConfig)
+    assert config.enabled_strategies == (
         "earnings_call",
         "supply_chain",
         "govt_contracts",
         "weather_ag",
         "commodity_macro",
     )
-    assert profile.config["autoresearch"]["award_attribution_policy"] == "verified_listed_targets_v1"
+    assert config.to_runtime_dict()["autoresearch"]["award_attribution_policy"] == "verified_listed_targets_v1"
 
 
 def test_gemini4_clean_applies_verified_listed_targets_policy():
     from tradingagents.default_config import DEFAULT_CONFIG
-    from tradingagents.strategies.orchestration.generation_config import (
-        apply_generation_config,
-        read_generation_config,
-    )
 
     profile_path = REPO_ROOT / "config" / "profiles" / "gemini4-clean.json"
-    _, _, digest = read_generation_config(profile_path)
-    applied = apply_generation_config(DEFAULT_CONFIG, profile_path, digest)
+    applied = apply_generation_config(DEFAULT_CONFIG, profile_path)
     assert applied["autoresearch"]["award_attribution_policy"] == "verified_listed_targets_v1"
 
 
@@ -491,11 +437,6 @@ def test_one_committee_call_per_horizon_across_size_tiers(monkeypatch):
         governed_summaries_by_cohort={},
         results={},
         finalize=lambda: dict(state.results),
-    )
-
-    monkeypatch.setattr(
-        "tradingagents.strategies.orchestration.decision_clock.prepare_decision_inputs",
-        lambda *a, **kw: ({}, None),
     )
 
     result = daily_pipeline.stage_daily_results(state)

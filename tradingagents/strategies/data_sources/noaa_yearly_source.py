@@ -110,24 +110,20 @@ def _invalid(message="NOAA station response invalid"):
     return SourceFetchError(message, reason_code="invalid_response")
 
 
-class _LocalHTTPResponse:
-    """A completed body with explicit ownership of its private directory."""
+class _BytesHTTPResponse:
+    """In-memory bounded HTTP response matching the _yearly_http_get hook contract."""
 
-    def __init__(self, status_code, headers, directory, body=None):
-        self.status_code, self.headers = status_code, headers
-        self.directory, self.body = directory, body
+    def __init__(self, status_code: int, headers: dict[str, str], body: bytes = b"") -> None:
+        self.status_code = status_code
+        self.headers = headers
+        self._body = body
 
-    def iter_content(self, chunk_size):
-        if self.body is not None:
-            while chunk := self.body.read(chunk_size):
-                yield chunk
+    def iter_content(self, chunk_size: int = CHUNK_BYTES):
+        for offset in range(0, len(self._body), chunk_size):
+            yield self._body[offset : offset + chunk_size]
 
-    def close(self):
-        try:
-            if self.body is not None:
-                self.body.close()
-        finally:
-            self.directory.cleanup()
+    def close(self) -> None:
+        self._body = b""
 
 
 def _attach_diagnostics(exc: SourceFetchError, diag: dict[str, Any]) -> SourceFetchError:
@@ -137,108 +133,54 @@ def _attach_diagnostics(exc: SourceFetchError, diag: dict[str, Any]) -> SourceFe
 
 
 def _yearly_http_get(url, *, stream, allow_redirects, timeout, headers, max_bytes):
-    """Acquire in a killable worker; preserves real transport diagnostics."""
+    """Bounded in-process httpx GET preserving the _yearly_http_get hook contract."""
+    from tradingagents.strategies.http_client import stream_bounded_bytes, strip_url_query
+
+    _ = stream
+    if allow_redirects:
+        raise _invalid("NOAA redirects unsupported")
     provider_timeout("noaa")
-    directory = tempfile.TemporaryDirectory(prefix="eventedge-noaa-http-")
-    child, owned = None, True
+    req_headers = {"Accept-Encoding": "identity"}
+    if isinstance(headers, dict):
+        if headers.get("If-None-Match"):
+            req_headers["If-None-Match"] = str(headers["If-None-Match"])[:128]
+        if headers.get("Accept-Encoding"):
+            req_headers["Accept-Encoding"] = str(headers["Accept-Encoding"])
     try:
-        output = Path(directory.name) / "body"
-        command = [
-            sys.executable,
-            str(Path(__file__).with_name("noaa_yearly_transport.py")),
-            "--url", url,
-            "--output", str(output),
-            "--max-bytes", str(max_bytes),
-            "--connect-timeout", str(timeout[0]),
-            "--read-timeout", str(timeout[1]),
-        ]
-        if isinstance(headers, dict) and headers.get("If-None-Match"):
-            command.extend(["--if-none-match", str(headers["If-None-Match"])])
-        child_env = {"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "PYTHONIOENCODING": "utf-8"}
-        child = subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=child_env,
-            close_fds=True,
+        status, raw_headers, body = stream_bounded_bytes(
+            url,
+            headers=req_headers,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            provider="noaa",
         )
-        try:
-            metadata, stderr_bytes = child.communicate(
-                timeout=provider_timeout("noaa", maximum=REGIONAL_BUDGET_SECONDS)
-            )
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.communicate()
-            raise _attach_diagnostics(
-                SourceFetchError("NOAA network acquisition deadline exhausted", reason_code="timeout"),
-                {"error_class": "TimeoutExpired", "error_message": "NOAA transport worker timed out"},
-            ) from None
-        provider_timeout("noaa")
-        stderr_excerpt = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()[:256]
-        if child.returncode or not metadata or len(metadata) > 4096:
-            raise _attach_diagnostics(
-                _invalid("NOAA network worker metadata invalid"),
-                {
-                    "error_class": "WorkerProcessError",
-                    "error_message": stderr_excerpt or f"returncode={child.returncode}",
-                },
-            )
-        try:
-            result = json.loads(metadata)
-            if not isinstance(result, dict):
-                raise ValueError
-            reason = result.get("reason_code")
-            if reason is not None:
-                if reason not in ("timeout", "transport_error", "invalid_response", "provider_error"):
-                    raise ValueError
-                diag = {
-                    k: str(result[k])[:200]
-                    for k in ("error_class", "error_message")
-                    if isinstance(result.get(k), str) and result.get(k)
-                }
-                if stderr_excerpt and "error_message" not in diag:
-                    diag["error_message"] = stderr_excerpt
-                raise _attach_diagnostics(
-                    SourceFetchError("NOAA network acquisition failed", reason_code=reason),
-                    diag,
-                )
-            status, safe_headers = result["status_code"], result["headers"]
-            if type(status) is not int or not 100 <= status <= 599 or not isinstance(safe_headers, dict):
-                raise ValueError
-            if set(safe_headers) - {"Content-Length", "Content-Encoding", "Retry-After", "ETag"} or any(
-                not isinstance(value, str) or len(value) > 128 for value in safe_headers.values()
-            ):
-                raise ValueError
-            body = None
-            if 200 <= status < 300:
-                count, digest = result["bytes"], result["sha256"]
-                if (
-                    type(count) is not int
-                    or not 0 < count <= max_bytes
-                    or not isinstance(digest, str)
-                    or not re.fullmatch("[0-9a-f]{64}", digest)
-                ):
-                    raise ValueError
-                if output.stat().st_size != count:
-                    raise ValueError
-                body = output.open("rb")
-            response = _LocalHTTPResponse(status, safe_headers, directory, body)
-            owned = False
-            return response
-        except SourceFetchError:
-            raise
-        except (ValueError, TypeError, KeyError, OSError) as exc:
-            raise _attach_diagnostics(
-                _invalid("NOAA network worker metadata invalid"),
-                {"error_class": type(exc).__name__, "error_message": stderr_excerpt or str(exc)[:200]},
-            ) from None
-    finally:
-        if child is not None and child.poll() is None:
-            child.kill()
-            child.communicate()
-        if owned:
-            directory.cleanup()
+    except SourceFetchError as exc:
+        raise _attach_diagnostics(
+            SourceFetchError("NOAA network acquisition failed", reason_code=exc.reason_code, http_status=exc.http_status),
+            {"error_class": type(exc).__name__, "error_message": strip_url_query(str(exc))},
+        ) from None
+    except Exception as exc:
+        raise _attach_diagnostics(
+            source_fetch_error("NOAA network acquisition failed", exc),
+            {"error_class": type(exc).__name__, "error_message": strip_url_query(str(exc))},
+        ) from None
+
+    header_lookup = {k.lower(): v for k, v in raw_headers.items()}
+    safe_headers = {
+        name: header_lookup[name.lower()]
+        for name in ("Content-Length", "Content-Encoding", "Retry-After", "ETag")
+        if name.lower() in header_lookup and len(header_lookup[name.lower()]) <= 128
+    }
+    if status == 304 or not 200 <= status < 300:
+        return _BytesHTTPResponse(status, safe_headers)
+    if safe_headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
+        raise _invalid("NOAA response encoding unsupported")
+    declared = safe_headers.get("Content-Length")
+    if declared is not None and (not declared.isascii() or not declared.isdigit() or len(declared) > 12 or int(declared) > max_bytes):
+        raise _invalid("NOAA response length invalid")
+    if not body or (declared is not None and len(body) != int(declared)):
+        raise _invalid("NOAA response incomplete")
+    return _BytesHTTPResponse(status, safe_headers, body)
 
 
 class NOAAYearlySource:

@@ -262,53 +262,36 @@ def _generation_identity(parser: argparse.ArgumentParser) -> tuple[str, str]:
 def _build_config(args: argparse.Namespace) -> dict:
     from dotenv import load_dotenv
     from tradingagents.default_config import DEFAULT_CONFIG
-
-    from tradingagents.strategies.orchestration.generation_config import (
-        CONFIG_FILE_ENV, CONFIG_SHA_ENV, apply_generation_config,
+    from tradingagents.strategies.config import (
+        CONFIG_FILE_ENV,
+        CONFIG_SHA_ENV,
+        apply_generation_config,
     )
 
-    # A frozen generation receives credentials from its explicit launcher.
-    # Implicit discovery could inject unfrozen behavior into a later session.
     if CONFIG_FILE_ENV not in os.environ and CONFIG_SHA_ENV not in os.environ:
         load_dotenv()
     profile = os.environ.get(CONFIG_FILE_ENV)
     digest = os.environ.get(CONFIG_SHA_ENV)
     if CONFIG_FILE_ENV in os.environ or CONFIG_SHA_ENV in os.environ:
         if not profile or not digest:
-            raise ValueError('generation_config_invalid')
-        config = apply_generation_config(DEFAULT_CONFIG, profile, digest)
+            raise ValueError("generation_config_invalid")
+        config = apply_generation_config(DEFAULT_CONFIG, profile, digest, allow_legacy_keys=True)
     else:
         config = dict(DEFAULT_CONFIG)
     config["autoresearch"] = dict(config.get("autoresearch", {}))
-    from tradingagents.strategies.orchestration.operating_contract import configured as stabilization_configured
-    frozen_behavior = stabilization_configured(config)
+    frozen_behavior = "_generation_config" in config
     if frozen_behavior:
-        # The supported generation freezes behavior in reviewed bytes. Secret
-        # credentials remain launcher-owned; ambient trade/contact settings may
-        # only repeat the frozen values, never change their source identity.
-        for declared in (args.block_tickers, os.environ.get('BLOCKED_TICKERS')):
+        for declared in (args.block_tickers, os.environ.get("BLOCKED_TICKERS")):
             if declared:
-                selected = [ticker.strip().upper() for ticker in declared.split(',') if ticker.strip()]
-                if selected != config['autoresearch'].get('blocked_tickers'):
-                    raise ValueError('generation_config_behavior_conflict')
-        contact = os.environ.get('EDGAR_USER_AGENT')
-        if contact and contact != config['autoresearch'].get('edgar_user_agent'):
-            raise ValueError('generation_config_behavior_conflict')
+                selected = [ticker.strip().upper() for ticker in declared.split(",") if ticker.strip()]
+                if selected != config["autoresearch"].get("blocked_tickers"):
+                    raise ValueError("generation_config_behavior_conflict")
     state_dir_override = os.environ.get("AUTORESEARCH_STATE_DIR")
     if state_dir_override:
         config["autoresearch"]["state_dir"] = state_dir_override
-    for key in (
-        "finnhub_api_key",
-        "fred_api_key",
-        "regulations_api_key",
-        "courtlistener_token",
-        "edgar_user_agent",
-        "noaa_cdo_token",
-        "usda_nass_api_key",
-        "fmp_api_key",
-    ):
+    for key in ("finnhub_api_key", "fred_api_key", "usda_nass_api_key"):
         env_val = os.environ.get(key.upper(), "")
-        if env_val and not (frozen_behavior and key == 'edgar_user_agent'):
+        if env_val:
             config["autoresearch"][key] = env_val
     blocked = args.block_tickers or os.environ.get("BLOCKED_TICKERS", "")
     if blocked and not frozen_behavior:
@@ -362,52 +345,21 @@ def _write_result_file(result_file: str | None, payload: object) -> None:
 def _run_preflight(
     config: dict, trading_date: str, mode: str, *, result_file: str | None = None
 ) -> None:
-    from tradingagents.strategies.orchestration.preflight import run_preflight
-    from tradingagents.strategies.orchestration.generation_manager import (
-        normalize_preflight_report,
-    )
+    from tradingagents.strategies.orchestration.data_acquisition import check_sources
 
-    def operation():
-        start = time.time()
-        report = run_preflight(config, trading_date, mode=mode)
-        return report, time.time() - start
-
-    report, elapsed = _run_locked(False, operation)
-    normalized = normalize_preflight_report(
-        report, mode=mode, trading_date=trading_date
-    )
-    payload = (
-        normalized
-        if normalized is not None
-        else {
-            "ok": False,
-            "preflight_mode": mode,
-            "error": "malformed preflight report",
-        }
-    )
+    start = time.time()
+    report = check_sources(config, trading_date)
+    elapsed = time.time() - start
+    payload = {**report, "preflight_mode": mode}
     _write_result_file(result_file, payload)
     print(json.dumps(payload, indent=2, default=str))
-    exit_code, message = _preflight_exit_status(report, mode, trading_date)
-    rendered = f"{message} ({trading_date}, {elapsed:.1f}s)"
-    if exit_code == 0:
+    status = "OK" if report["ok"] else "FAILED"
+    rendered = f"PREFLIGHT {mode.upper()} {status} ({trading_date}, {elapsed:.1f}s)"
+    if report["ok"]:
         print(rendered)
         return
     print(rendered, file=sys.stderr)
-    if normalized is not None:
-        for failure in normalized.get("screen_runtime_failures", []):
-            print(
-                f"PREFLIGHT RUNTIME FAILED: {failure['phase']} {failure['reason_code']}",
-                file=sys.stderr,
-            )
-        for failure in normalized.get("screen_source_failures", []):
-            status = failure["http_status"] or "unknown"
-            print(
-                f"PREFLIGHT SOURCE FAILED: {failure['source']} "
-                f"{failure['reason_code']}; HTTP {status}; "
-                f"attempts {failure['attempts']}; operations {failure['operation_count']}",
-                file=sys.stderr,
-            )
-    raise SystemExit(exit_code)
+    raise SystemExit(1)
 
 
 def _run_compare(
@@ -513,8 +465,7 @@ def _run_daily(
 
 
 def _record_runtime_identity(config: dict, generation_id: str, generation_commit: str) -> None:
-    from tradingagents.strategies.orchestration.operating_contract import configured
-    if not configured(config):
+    if "_generation_config" not in config:
         return
     from pathlib import Path
     from tradingagents.strategies.orchestration.run_evidence import worker_runtime_identity

@@ -14,31 +14,21 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from tradingagents.strategies import llm_utils, transport_worker
-from tradingagents.strategies.candidate_response_reuse import (
-    _Memo,
-    _client_namespace,
-    begin_candidate_response,
-    candidate_response_memo,
-    commit_candidate_response,
-    end_candidate_response,
-    retain_candidate_response,
-    reused_candidate_response,
-)
-from tradingagents.strategies.config import GenerationConfig
+from tradingagents.strategies import llm_utils
+from tradingagents.strategies.config import GenerationConfig, missing_gemini_credentials
 from tradingagents.strategies.learning.llm_analyzer import LLMAnalyzer
 from tradingagents.strategies.llm_utils import (
     GEMINI_DEFAULT_BASE_URL,
     GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
     GeminiClient,
     GeminiTransportError,
+    ResponseMemo,
     _call_gemini_direct,
     call_analysis_model,
+    current_response_memo,
     is_gemini_model,
     model_provider,
-)
-from tradingagents.strategies.orchestration.generation_config import (
-    missing_gemini_credentials,
+    response_memo_scope,
 )
 from tradingagents.strategies.orchestration.run_evidence import (
     sanitize_evidence_text,
@@ -46,13 +36,11 @@ from tradingagents.strategies.orchestration.run_evidence import (
 from tradingagents.strategies.runtime_deadline import (
     ModelDeadlineExceeded,
     ModelTransportError,
-    model_budget,
-)
-from tradingagents.strategies.trading.portfolio_committee import PortfolioCommittee
-from tradingagents.strategies.transport_worker import (
     extract_error_metadata,
+    model_budget,
     validate_error_metadata,
 )
+from tradingagents.strategies.trading.portfolio_committee import PortfolioCommittee
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GEMINI4_PROFILE = REPO_ROOT / "config" / "profiles" / "gemini4-clean.json"
@@ -85,12 +73,8 @@ def test_is_gemini_model_and_fail_closed_model_provider():
 
     assert model_provider("gemini-4-neon") == "gemini"
     assert model_provider("gemini-4-hydrogen") == "gemini"
-    assert model_provider("gpt-6.2-sol") == "openai"
-    assert model_provider("gpt-6-luna") == "openai"
-    assert model_provider("gpt-6-astra") == "openai"
-    assert model_provider("claude-sonnet-4-6") == "anthropic"
 
-    for bad in ("gemini_4_neon", "unknown-model", "", "   ", None):
+    for bad in ("gpt-6.2-sol", "gpt-6-luna", "claude-sonnet-4-6", "gemini_4_neon", "unknown-model", "", "   ", None):
         with pytest.raises(ValueError, match="Unsupported model provider"):
             model_provider(bad)  # type: ignore[arg-type]
 
@@ -159,7 +143,7 @@ def test_gemini_thinking_level_valid_mappings(model, effort, expected):
 def test_gemini_thinking_level_fails_closed_before_transport(model, bad_effort, monkeypatch):
     client = GeminiClient(api_key="AIzaSyOfflineTestKey12345")
     called = []
-    monkeypatch.setattr(llm_utils, "bounded_transport", lambda *a, **kw: called.append(a))
+    monkeypatch.setattr(llm_utils, "_call_gemini_direct", lambda *a, **kw: called.append(a))
     with pytest.raises(ValueError, match="Gemini"):
         call_analysis_model(
             client,
@@ -174,35 +158,27 @@ def test_gemini_thinking_level_fails_closed_before_transport(model, bad_effort, 
 
 
 def test_call_analysis_model_rejects_mismatched_provider_and_model(monkeypatch):
-    from anthropic import Anthropic
-    from openai import OpenAI
-
     called = []
-    monkeypatch.setattr(llm_utils, "bounded_transport", lambda *a, **kw: called.append(a))
+    monkeypatch.setattr(llm_utils, "_call_gemini_direct", lambda *a, **kw: called.append(a))
     gemini = GeminiClient(api_key="AIzaSyOfflineTestKey12345")
-    with (
-        OpenAI(api_key="offline", base_url="https://offline.invalid/v1") as oai,
-        Anthropic(api_key="offline", base_url="https://offline.invalid") as ant,
-    ):
-        for client, model in [
-            (gemini, "gpt-6.2-sol"),
-            (gemini, "claude-sonnet-4-6"),
-            (oai, "gemini-4-neon"),
-            (oai, "claude-sonnet-4-6"),
-            (ant, "gemini-4-neon"),
-            (ant, "gpt-6-luna"),
-            (gemini, "gemini_4_neon"),
-        ]:
-            with pytest.raises(ValueError):
-                call_analysis_model(
-                    client,
-                    model=model,
-                    system="sys",
-                    prompt="prompt",
-                    max_tokens=1024,
-                    temperature=0.0,
-                    effort="high",
-                )
+    other_client = SimpleNamespace(api_key="offline")
+    for client, model in [
+        (gemini, "gpt-6.2-sol"),
+        (gemini, "claude-sonnet-4-6"),
+        (other_client, "gemini-4-neon"),
+        (other_client, "claude-sonnet-4-6"),
+        (gemini, "gemini_4_neon"),
+    ]:
+        with pytest.raises(ValueError):
+            call_analysis_model(
+                client,
+                model=model,
+                system="sys",
+                prompt="prompt",
+                max_tokens=1024,
+                temperature=0.0,
+                effort="high",
+            )
     assert called == []
 
 
@@ -482,28 +458,6 @@ def test_gemini_transport_worker_end_to_end_roundtrip_and_secret_isolation(monke
     server, thread = _start_local_server(Handler)
     try:
         base_url = f"http://127.0.0.1:{server.server_port}/v1beta"
-        # Direct worker execute()
-        worker_out = transport_worker.execute({
-            "kind": "model",
-            "provider": "gemini",
-            "client": {"api_key": secret, "base_url": base_url},
-            "request": {
-                "model": "gemini-4-neon",
-                "system": "sys",
-                "prompt": "prompt",
-                "max_tokens": 512,
-                "temperature": 0.0,
-                "effort": "high",
-            },
-            "timeout": 5.0,
-        })
-        assert worker_out["text"] == '{"direction":"long","conviction":0.85}'
-        assert worker_out["provenance"]["identity_status"] == "pinned"
-        assert worker_out["provenance"]["returned_model"] == "gemini-4-neon-002"
-        assert worker_out["provenance"]["billing_mode"] == "api"
-        assert secret not in json.dumps(worker_out)
-
-        # Full call_analysis_model through killable TransportWorkerPool
         client = GeminiClient(api_key=secret, base_url=base_url)
         provenance: dict = {}
         with model_budget(time.monotonic() + 10):
@@ -524,6 +478,7 @@ def test_gemini_transport_worker_end_to_end_roundtrip_and_secret_isolation(monke
         assert observed["body"]["generationConfig"]["maxOutputTokens"] == GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
         assert observed["body"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "high"}
         assert provenance["identity_status"] == "pinned"
+        assert provenance["returned_model"] == "gemini-4-neon-002"
         assert provenance["billing_mode"] == "api"
         assert secret not in json.dumps(provenance)
 
@@ -624,66 +579,28 @@ def test_gemini_stalled_server_is_killed_at_model_budget():
 # ---------------------------------------------------------------------------
 
 
-def test_gemini_candidate_response_reuse_namespace_limit_and_secret_safety(monkeypatch):
-    import tradingagents.strategies.candidate_response_reuse as reuse_mod
-
-    secret = "AIzaSyReuseSecretKey123456"
-    c1 = GeminiClient(api_key=secret, base_url="https://generativelanguage.googleapis.com/v1beta")
-    c2 = GeminiClient(api_key="AIzaSyOtherKey98765432100", base_url="https://generativelanguage.googleapis.com/v1beta")
-    c3 = GeminiClient(api_key=secret, base_url="https://other.invalid/v1beta")
-
-    memo = _Memo()
-    ns1 = _client_namespace(memo, c1)
-    assert ns1 == 0
-    assert _client_namespace(memo, GeminiClient(api_key=secret)) == 0
-    assert _client_namespace(memo, c2) != ns1
-    assert _client_namespace(memo, c3) != ns1
-
-    serialized: list[str] = []
-    orig_dumps = reuse_mod.json.dumps
-    monkeypatch.setattr(reuse_mod.json, "dumps", lambda v, *a, **kw: (s := orig_dumps(v, *a, **kw), serialized.append(s))[0])
-
-    kwargs = dict(
-        model="gemini-4-neon",
-        system="sys",
-        prompt="prompt",
-        max_tokens=1024,
-        temperature=0.0,
-        effort="high",
-        role="thesis",
-    )
-    with candidate_response_memo():
-        tok = begin_candidate_response("earnings_call", "earnings_call", "disc-1", False)
-        try:
-            assert reused_candidate_response(c1, **kwargs) is None
-            retain_candidate_response('{"direction":"long"}', {"billing_mode": "api"})
-            committed = commit_candidate_response()
-        finally:
-            end_candidate_response(tok)
-
-        tok = begin_candidate_response("earnings_call", "earnings_call", "disc-1", False)
-        try:
-            hit = reused_candidate_response(c1, **kwargs)
-            assert hit is not None
-            assert hit[0] == '{"direction":"long"}'
-            assert hit[1]["request_reuse"]["request_digest"] == committed["request_digest"]
-            # Different credential misses
-            assert reused_candidate_response(c2, **kwargs) is None
-        finally:
-            end_candidate_response(tok)
-
-    # Effective limit 65535 was hashed into key, and api_key never appeared in serialized key
-    assert any("65535" in item for item in serialized)
-    assert all(secret not in item for item in serialized)
+def test_gemini_response_memo_scope_and_analyzer_reuse():
+    assert current_response_memo() is None
+    with response_memo_scope() as memo:
+        assert isinstance(memo, ResponseMemo)
+        assert current_response_memo() is memo
+        key = ("gemini-4-neon", "high", "sys", "prompt")
+        assert memo.get(key) is None
+        memo.put(key, '{"direction":"long"}', {"billing_mode": "api"})
+        hit = memo.get(key)
+        assert hit == ('{"direction":"long"}', {"billing_mode": "api"})
+        # Mutating returned provenance copy does not corrupt stored memo
+        hit[1]["billing_mode"] = "tampered"
+        assert memo.get(key)[1]["billing_mode"] == "api"
+    assert current_response_memo() is None
 
 
-def test_analyzer_gemini_fork_and_mixed_provider_routing(monkeypatch):
+def test_analyzer_gemini_fork_and_role_routing(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyAnalyzerKey12345678")
     parent = LLMAnalyzer({
         "autoresearch": {
-            "llm_billing_mode": "api",
             "bounded_model": "gemini-4-hydrogen",
-            "thesis_model": "claude-sonnet-4-6",
+            "thesis_model": "gemini-4-neon",
         }
     })
     client = parent._get_client()
@@ -697,11 +614,9 @@ def test_analyzer_gemini_fork_and_mixed_provider_routing(monkeypatch):
         "tradingagents.strategies.llm_utils.call_analysis_model",
         lambda c, **kw: (seen_clients.append((type(c).__name__, kw["model"])), "{}")[1],
     )
-    fake_anthropic = SimpleNamespace(name="anthropic-client")
-    with patch("anthropic.Anthropic", return_value=fake_anthropic):
-        assert parent._call_llm("sys", "u", role="bounded") == "{}"
-        assert parent._call_llm("sys", "u", role="thesis") == "{}"
-    assert seen_clients == [("GeminiClient", "gemini-4-hydrogen"), ("SimpleNamespace", "claude-sonnet-4-6")]
+    assert parent._call_llm("sys", "u", role="bounded") == "{}"
+    assert parent._call_llm("sys", "u", role="thesis") == "{}"
+    assert seen_clients == [("GeminiClient", "gemini-4-hydrogen"), ("GeminiClient", "gemini-4-neon")]
 
 
 def test_portfolio_committee_retries_on_503_for_gemini(monkeypatch):
@@ -740,19 +655,9 @@ def test_missing_gemini_credentials_matrix():
     assert missing_gemini_credentials(profile, {"GOOGLE_API_KEY": "AIzaSyValidKey"}) is False
     assert missing_gemini_credentials(GenerationConfig(), {}) is True
     assert missing_gemini_credentials(GenerationConfig(), {"GEMINI_API_KEY": "k"}) is False
-    # Legacy chatgpt_plan or empty dicts must not trip Gemini guard
-    assert missing_gemini_credentials({}, {}) is False
-    assert missing_gemini_credentials({"autoresearch": {"llm_billing_mode": "chatgpt_plan"}}, {}) is False
+    assert missing_gemini_credentials(None, {}) is False
+    assert missing_gemini_credentials({}, {}) is True
     assert missing_gemini_credentials({"autoresearch": {"thesis_model": "gemini-4-neon"}}, {}) is True
-    assert missing_gemini_credentials(
-        GenerationConfig(
-            llm_billing_mode="api",
-            bounded_model="gpt-6-luna",
-            thesis_model="gpt-6.2-sol",
-            portfolio_committee_model="gpt-6.2-sol",
-        ),
-        {},
-    ) is False
 
 
 def test_run_generations_start_fails_closed_without_gemini_key_and_succeeds_with_key(tmp_path, monkeypatch):

@@ -85,7 +85,7 @@ def test_proven_local_miss_with_healthy_peer_remains_isolated(tmp_path, monkeypa
         issues = owner._metric_store.read_candidate_input_issues(owner._epoch_id, SESSION)
         assert len(issues) == 1 and issues[0].ticker == "UI"
         assert len(staged) == 16
-        assert all(not row["error"] and row["staging_valid"] for row in results.values())
+        assert all(not row["error"] and row["degraded"] and not row["staging_valid"] for row in results.values())
     finally:
         for cohort in owner.cohorts:
             cohort["ledger"].close()

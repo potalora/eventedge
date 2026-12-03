@@ -1,26 +1,19 @@
 """Unified SQLite persistence for derived metrics-v2 records.
 
 Backed by ``GenerationDB`` (``generation.sqlite3``) via ``open_sqlite`` /
-``closing()`` with ``PRAGMA busy_timeout=10000``. Market-data bar-recovery
-and candidate-input-issue evidence live in
-``execution/recovery_evidence.py`` (``RecoveryEvidenceStore``).
+``closing()`` with ``PRAGMA busy_timeout=10000``.
 """
 
 from __future__ import annotations
 
 from dataclasses import asdict, replace
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
 from pathlib import Path
 import sqlite3
 
-from tradingagents.strategies.execution.recovery_evidence import (
-    RecoveryEvidenceStore,
-    _decode_candidate_bar_recovery,
-    _decode_candidate_input_issue,
-)
-from tradingagents.strategies.orchestration.candidate_inputs import CandidateInputIssue
+from tradingagents.strategies.execution.ids import stable_id
 from tradingagents.strategies.state.generation_db import (
     DEFAULT_BUSY_TIMEOUT_MS,
     GenerationDB,
@@ -28,9 +21,7 @@ from tradingagents.strategies.state.generation_db import (
 
 from .calendar import XNYSCalendar
 from .models import (
-    CandidateBarRecoveryRecord,
-    CandidateSignalIdentityBinding,
-    GovernedBarRecoveryRecord,
+    CandidateInputIssue,
     MetricEpoch,
     OutcomeRecord,
     StrategyHealthRecord,
@@ -72,9 +63,6 @@ class MetricStore:
         with self.db.transaction(immediate=True) as conn:
             for stmt in _AUXILIARY_METRIC_DDL:
                 conn.execute(stmt)
-        self.recovery_evidence = RecoveryEvidenceStore(
-            self.db, read_only=False, busy_timeout_ms=busy_timeout_ms
-        )
 
     @classmethod
     def open_existing(
@@ -100,9 +88,6 @@ class MetricStore:
         store._calendar = XNYSCalendar()
         store._read_only = True
         store._immutable = bool(immutable or db.immutable)
-        store.recovery_evidence = RecoveryEvidenceStore.open_existing(
-            db, immutable=store._immutable, busy_timeout_ms=busy_timeout_ms
-        )
         return store
 
     @property
@@ -440,120 +425,126 @@ class MetricStore:
         return tuple(self._health(row[0]) for row in rows)
 
     # ------------------------------------------------------------------
-    # Thin delegators to RecoveryEvidenceStore (for existing callers)
+    # Lightweight skipped-candidate input issues
     # ------------------------------------------------------------------
 
-    def save_candidate_bar_recovery(
-        self, record: CandidateBarRecoveryRecord
-    ) -> None:
-        self.recovery_evidence.save_candidate_bar_recovery(record)
-
-    def save_governed_bar_recovery(self, record: GovernedBarRecoveryRecord) -> None:
-        self.recovery_evidence.save_governed_bar_recovery(record)
-
-    def _validate_governed_bar_recovery(
-        self, record: GovernedBarRecoveryRecord
-    ) -> None:
-        evidence = getattr(self, "recovery_evidence", None)
-        if evidence is not None:
-            evidence._validate_governed_bar_recovery(record)
-            return
-        validator = RecoveryEvidenceStore.__new__(RecoveryEvidenceStore)
-        validator._calendar = getattr(self, "_calendar", XNYSCalendar())
-        validator._validate_governed_bar_recovery(record)
-
-    def load_governed_bar_recovery(
-        self, *, epoch_id: str, session: date, ticker: str
-    ) -> GovernedBarRecoveryRecord | None:
-        return self.recovery_evidence.load_governed_bar_recovery(
-            epoch_id=epoch_id, session=session, ticker=ticker
+    @staticmethod
+    def _decode_issue(row: tuple) -> CandidateInputIssue:
+        issue_id, epoch_id, session_str, dep_kind, ticker, payload_json, created_at = row
+        payload = json.loads(payload_json) if payload_json else {}
+        if (
+            not isinstance(payload, dict)
+            or not (set(payload) <= {"reason_code", "detail"})
+            or not isinstance(payload.get("reason_code"), str)
+            or not payload["reason_code"]
+            or not isinstance(payload.get("detail", ""), str)
+        ):
+            raise ValueError("tampered candidate_input_issues payload")
+        return CandidateInputIssue(
+            issue_id=str(issue_id),
+            epoch_id=str(epoch_id),
+            session=date.fromisoformat(str(session_str)),
+            dependency_kind=str(dep_kind),
+            ticker=str(ticker),
+            reason_code=str(payload["reason_code"]),
+            created_at=str(created_at),
+            detail=str(payload.get("detail") or ""),
         )
 
-    def load_governed_bar_recovery_by_id(
-        self, recovery_id: str
-    ) -> GovernedBarRecoveryRecord | None:
-        return self.recovery_evidence.load_governed_bar_recovery_by_id(recovery_id)
-
-    def save_candidate_input_issue(self, record: CandidateInputIssue) -> None:
-        self.recovery_evidence.save_candidate_input_issue(record)
-
-    def load_candidate_input_issue(
+    def record_candidate_input_issue(
         self,
         *,
         epoch_id: str,
         session: date,
         dependency_kind: str,
         ticker: str,
-    ) -> CandidateInputIssue | None:
-        return self.recovery_evidence.load_candidate_input_issue(
+        reason_code: str,
+        detail: str = "",
+        created_at: str | None = None,
+    ) -> CandidateInputIssue:
+        """Idempotently persist one skipped non-held candidate input issue."""
+        norm_ticker = str(ticker).strip().upper()
+        stamp = created_at or datetime.now(timezone.utc).isoformat()
+        issue_id = stable_id(
+            "candidate_input_issue",
+            epoch_id,
+            session.isoformat(),
+            dependency_kind,
+            norm_ticker,
+        )
+        record = CandidateInputIssue(
+            issue_id=issue_id,
             epoch_id=epoch_id,
             session=session,
             dependency_kind=dependency_kind,
-            ticker=ticker,
+            ticker=norm_ticker,
+            reason_code=reason_code,
+            created_at=stamp,
+            detail=detail[:256],
         )
+        self.save_candidate_input_issue(record)
+        return record
 
-    def load_candidate_input_issue_by_id(
-        self, issue_id: str
+    def save_candidate_input_issue(self, record: CandidateInputIssue) -> None:
+        payload = json.dumps(
+            {"reason_code": record.reason_code, "detail": record.detail},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        with self.db.transaction(immediate=True) as conn:
+            conn.execute(
+                """INSERT OR IGNORE INTO candidate_input_issues (
+                       issue_id, epoch_id, session, dependency_kind, ticker, payload_json, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    record.issue_id,
+                    record.epoch_id,
+                    record.session.isoformat(),
+                    record.dependency_kind,
+                    record.ticker,
+                    payload,
+                    record.created_at,
+                ),
+            )
+
+    def load_candidate_input_issue(
+        self, *, epoch_id: str, session: date, dependency_kind: str, ticker: str
     ) -> CandidateInputIssue | None:
-        return self.recovery_evidence.load_candidate_input_issue_by_id(issue_id)
+        with self.db.connect(readonly=True) as conn:
+            row = conn.execute(
+                """SELECT issue_id, epoch_id, session, dependency_kind, ticker, payload_json, created_at
+                   FROM candidate_input_issues
+                   WHERE epoch_id = ? AND session = ? AND dependency_kind = ? AND ticker = ?""",
+                (epoch_id, session.isoformat(), dependency_kind, str(ticker).strip().upper()),
+            ).fetchone()
+        return self._decode_issue(row) if row is not None else None
 
     def read_candidate_input_issues(
-        self,
-        epoch_id: str,
-        session: date | None = None,
-        *,
-        limit: int = 1_000,
+        self, epoch_id: str, session: date | None = None, *, limit: int = 1_000
     ) -> tuple[CandidateInputIssue, ...]:
-        return self.recovery_evidence.read_candidate_input_issues(
-            epoch_id, session, limit=limit
-        )
+        self._validate_limit(limit)
+        with self.db.connect(readonly=True) as conn:
+            if session is None:
+                rows = conn.execute(
+                    """SELECT issue_id, epoch_id, session, dependency_kind, ticker, payload_json, created_at
+                       FROM candidate_input_issues
+                       WHERE epoch_id = ?
+                       ORDER BY session DESC, dependency_kind, ticker
+                       LIMIT ?""",
+                    (epoch_id, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """SELECT issue_id, epoch_id, session, dependency_kind, ticker, payload_json, created_at
+                       FROM candidate_input_issues
+                       WHERE epoch_id = ? AND session = ?
+                       ORDER BY dependency_kind, ticker
+                       LIMIT ?""",
+                    (epoch_id, session.isoformat(), limit),
+                ).fetchall()
+        return tuple(self._decode_issue(r) for r in rows)
 
     def read_session_candidate_input_issues(
         self, epoch_id: str, session: date
     ) -> tuple[CandidateInputIssue, ...]:
-        return self.recovery_evidence.read_session_candidate_input_issues(
-            epoch_id, session
-        )
-
-    def read_session_candidate_bar_recoveries(
-        self, epoch_id: str, session: date
-    ) -> tuple[CandidateBarRecoveryRecord, ...]:
-        return self.recovery_evidence.read_session_candidate_bar_recoveries(
-            epoch_id, session
-        )
-
-    def read_candidate_bar_recoveries(
-        self,
-        epoch_id: str,
-        session: date | None = None,
-        *,
-        limit: int = 1_000,
-    ) -> tuple[CandidateBarRecoveryRecord, ...]:
-        return self.recovery_evidence.read_candidate_bar_recoveries(
-            epoch_id, session, limit=limit
-        )
-
-    def read_candidate_bar_recovery_window(
-        self,
-        epoch_id: str,
-        *,
-        limit: int = 1_000,
-    ) -> tuple[tuple[CandidateBarRecoveryRecord, ...], int]:
-        return self.recovery_evidence.read_candidate_bar_recovery_window(
-            epoch_id, limit=limit
-        )
-
-    def save_candidate_signal_identity_binding(
-        self, record: CandidateSignalIdentityBinding
-    ) -> None:
-        self.recovery_evidence.save_candidate_signal_identity_binding(record)
-
-    def read_candidate_signal_identity_binding(
-        self, epoch_id: str, session: date
-    ) -> CandidateSignalIdentityBinding | None:
-        return self.recovery_evidence.read_candidate_signal_identity_binding(
-            epoch_id, session
-        )
-
-    _candidate_bar_recovery = staticmethod(_decode_candidate_bar_recovery)
-    _candidate_input_issue = staticmethod(_decode_candidate_input_issue)
+        return self.read_candidate_input_issues(epoch_id, session, limit=10_000)

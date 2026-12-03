@@ -12,9 +12,8 @@ from .trading_calendar import is_session, previous_session
 
 POLICY = 'source_incidents_v1'
 MAX_REPORT_BYTES = 2 * 1024 * 1024
-_PROVIDERS = frozenset({'alpaca', 'edgar', 'fred', 'finnhub', 'congress', 'regulations',
-    'courtlistener', 'noaa', 'usda', 'drought_monitor', 'usaspending', 'cftc',
-    'yfinance', 'openbb', 'bounded_documents', 'equity_universe'})
+_PROVIDERS = frozenset({'alpaca', 'fred', 'finnhub', 'noaa', 'usda',
+    'drought_monitor', 'usaspending', 'cftc', 'yfinance', 'openbb'})
 _REASONS = frozenset({'timeout', 'transport_error', 'http_error', 'invalid_response',
     'provider_error', 'provider_maintenance', 'batch_failure', 'missing_source_evidence'})
 _FIELDS = {'provider', 'status', 'observation', 'reason_code', 'http_status',

@@ -191,16 +191,6 @@ class Harness:
             command = ['/bin/bash', str(self.repo / 'scripts' / name)]
         elif entrypoint == 'controller':
             command = [str(self.python), str(self.repo / 'scripts/recover_runtime.py'), '--repo-root', str(self.repo)]
-        elif entrypoint == 'governed':
-            command = [
-                str(self.python),
-                str(self.repo / 'scripts/run_generations.py'),
-                'preflight',
-                '--date',
-                scenario['session'],
-                '--preflight-mode',
-                'governed',
-            ]
         else:
             raise ValueError(entrypoint)
         process = subprocess.Popen(
@@ -233,42 +223,11 @@ class Harness:
     def report(self, session):
         return json.loads((self.repo / 'docs/reports' / f'{session}-{GENERATION}-operational-report.json').read_text())
 
-    def readiness(self, session, *, sessions):
-        """Run the public checker against the same disposable native evidence."""
-        code = '''import json,sys
-from datetime import date
-from pathlib import Path
-from tradingagents.strategies.orchestration.release_readiness import assess_generation
-print(json.dumps(assess_generation(Path(sys.argv[1]),sys.argv[2],sys.argv[3],
-    date.fromisoformat(sys.argv[4]),sessions=int(sys.argv[5]))))
-'''
-        result = subprocess.run(
-            [str(self.python), '-c', code, str(self.repo), GENERATION, self.commit, session, str(sessions)],
-            cwd=self.repo,
-            env=self.env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
-        return json.loads(result.stdout)
-
     def attempts(self):
         return [json.loads(path.read_text()) for path in sorted((self.repo / 'data/logs/run_attempts').rglob('*.json'))]
 
     def trace(self):
         return [json.loads(line) for line in self.trace_path.read_text().splitlines()] if self.trace_path.exists() else []
-
-    def accepted_screening(self, session):
-        from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
-
-        records = [
-            SourceInputStore.decode(path.read_text())
-            for path in (self.state / 'source_inputs/screening').glob('*.json')
-        ]
-        matches = [row['payload'] for row in records if row['identity']['session'] == session]
-        assert len(matches) == 1
-        return matches[0]
 
     def effective_config_proof(self):
         """Bind the real worker config from the frozen gemini4-clean profile."""
@@ -280,10 +239,9 @@ print(json.dumps(assess_generation(Path(sys.argv[1]),sys.argv[2],sys.argv[3],
             'EVENTEDGE_GENERATION_CONFIG_SHA256': self.audit['fixture_sha256'],
             'AUTORESEARCH_STATE_DIR': str(self.state),
         }
-        code = '''import json
+        code = '''import hashlib, json
 from types import SimpleNamespace
 from scripts.run_cohorts import _build_config
-from tradingagents.strategies.orchestration.source_inputs import source_configuration_fingerprint
 config = _build_config(SimpleNamespace(block_tickers=''))
 ar = config['autoresearch']
 print(json.dumps({
@@ -291,7 +249,7 @@ print(json.dumps({
     'enabled_strategies': ar['enabled_strategies'],
     'thesis_model': ar['thesis_model'],
     'portfolio_committee_model': ar['paper_trade']['portfolio_committee_model'],
-    'source_configuration': source_configuration_fingerprint(config),
+    'source_configuration': hashlib.sha256(json.dumps(ar, sort_keys=True, default=str).encode()).hexdigest(),
 }))
 '''
         result = subprocess.run([str(self.python), '-c', code], cwd=self.repo, env=env, capture_output=True, text=True, timeout=20)
@@ -387,7 +345,7 @@ def create_harness(tmp_path, *, created_at='2026-10-14T00:00:00+00:00'):
         'dotenv_isolation': 'explicit empty disposable repository .env prevents ancestor discovery',
         'source_files_sha256': source_files_sha256,
         'external_fixtures': [
-            'requests HTTP responses',
+            'requests & HTTPX HTTP provider responses',
             'Yahoo SDK download and earnings dates',
             'inert cot_reports availability module; real native archive parser',
             'HTTPX physical Gemini generateContent response',

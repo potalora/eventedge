@@ -113,7 +113,7 @@ def source_fetch_error(message: str, error: Exception) -> SourceFetchError:
             current, (json.JSONDecodeError, requests.exceptions.JSONDecodeError)
         ):
             return SourceFetchError(message, reason_code="invalid_response")
-        if isinstance(current, (requests.RequestException, httpx.TransportError, ProtocolError, URLError, OSError)):
+        if isinstance(current, (requests.RequestException, httpx.TransportError, httpx.HTTPError, ProtocolError, URLError, OSError)):
             return SourceFetchError(message, reason_code="transport_error")
         current = current.__cause__ or current.__context__
     return SourceFetchError(message, reason_code="provider_error")

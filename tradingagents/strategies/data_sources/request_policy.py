@@ -24,13 +24,10 @@ from .fetch_errors import SourceFetchError, source_fetch_error
 
 PROVIDER_LIMITS = {
     "alpaca": ((200, 60),),
-    "courtlistener": ((5, 60), (50, 3600), (125, 86400)),
-    "edgar": ((1, 0.1),),
     "noaa": ((5, 1), (10000, 86400)),
     "finnhub": ((60, 60),),
     # Official FRED API errors policy: 120 requests per minute.
     "fred": ((120, 60),),
-    "regulations": ((1, 0.5),),
     "usaspending": ((1, 0.5),),
 }
 _RETRY_STATUS = {429, 500, 502, 503, 504}
@@ -132,19 +129,27 @@ def provider_timeout(provider, maximum=15):
     return min(maximum, remaining)
 
 
-def read_bounded_response(response, *, provider: str, max_bytes: int,
-                          chunk_size: int = 65536) -> bytes:
+def read_bounded_response(response, *, provider: str | None = None, max_bytes: int,
+                          chunk_size: int = 65536, deadline: float | None = None) -> bytes:
     """Read streamed, decompressed bytes within the caller's active budget.
 
-    The request must use stream=True. The caller owns response.close in a
-    finally block. Checks surround every read; an existing socket inactivity
-    timeout remains cooperative, but a late chunk is never accepted.
+    Supports both ``httpx.Response`` (``iter_bytes``) and ``requests.Response``
+    (``iter_content``). The caller owns ``response.close`` in a finally block.
+    Monotonic deadline checks surround every chunk so slow trickle streams never
+    bypass wall-clock bounds.
     """
     if type(max_bytes) is not int or max_bytes < 0:
         raise ValueError("invalid response byte limit")
     if type(chunk_size) is not int or not 1 <= chunk_size <= 65536:
         raise ValueError("invalid response chunk size")
-    provider_timeout(provider)
+
+    def _check_deadline() -> None:
+        if provider is not None:
+            provider_timeout(provider)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise SourceFetchError("Provider acquisition deadline exhausted", reason_code="timeout")
+
+    _check_deadline()
     length = response.headers.get("Content-Length")
     if isinstance(length, str) and length.isascii() and length.isdigit():
         # A declared over-limit wire body can be rejected before acquisition.
@@ -153,23 +158,29 @@ def read_bounded_response(response, *, provider: str, max_bytes: int,
             raise SourceFetchError("Provider response exceeds byte limit", reason_code="invalid_response")
     content = bytearray()
     try:
-        chunks = iter(response.iter_content(chunk_size=chunk_size))
+        if hasattr(response, "iter_bytes") and callable(response.iter_bytes):
+            # Pass chunk_size=None so httpx yields decoded wire chunks immediately
+            # instead of buffering up to chunk_size (64 KiB) in ByteChunker, allowing
+            # _check_deadline() to abort slow trickle bodies on every chunk.
+            chunks = iter(response.iter_bytes(chunk_size=None))
+        else:
+            chunks = iter(response.iter_content(chunk_size=chunk_size))
         while True:
-            provider_timeout(provider)
+            _check_deadline()
             try:
                 chunk = next(chunks)
             except StopIteration:
-                provider_timeout(provider)
+                _check_deadline()
                 break
-            provider_timeout(provider)
+            _check_deadline()
             if not isinstance(chunk, bytes):
                 raise SourceFetchError("Provider response chunk invalid", reason_code="invalid_response")
             if len(content) + len(chunk) > max_bytes:
                 raise SourceFetchError("Provider response exceeds byte limit", reason_code="invalid_response")
             content.extend(chunk)
-        provider_timeout(provider)
+        _check_deadline()
         result = bytes(content)
-        provider_timeout(provider)
+        _check_deadline()
         return result
     except Exception as error:
         # requests wraps urllib3 body-read timeouts in ConnectionError or

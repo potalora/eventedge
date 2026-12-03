@@ -11,7 +11,6 @@ import pytest
 from tradingagents.strategies.orchestration import runtime_recovery as recovery
 from scripts import recover_runtime as controller
 from test_source_reliability_pipeline import pipeline, SESSION, InterruptedWorker
-from tradingagents.strategies.orchestration import decision_clock
 
 
 def tick(repo, now, **kwargs):
@@ -20,54 +19,8 @@ def tick(repo, now, **kwargs):
 
 def prospective(pipeline, monkeypatch):
     fixture, owner, config, repo = pipeline
-    for target in (config, owner._base_config):
-        target['autoresearch']['decision_clock_policy'] = decision_clock.PROSPECTIVE
-        target['autoresearch']['research_resilience_policy'] = 'dependency_isolation_v1'
-    for cohort in owner.cohorts:
-        cohort['engine'].config['autoresearch']['decision_clock_policy'] = decision_clock.PROSPECTIVE
-        cohort['engine'].config['autoresearch']['research_resilience_policy'] = 'dependency_isolation_v1'
     fixture.now = datetime(2026, 10, 3, 18, tzinfo=timezone.utc)
-    monkeypatch.setattr(decision_clock, 'utc_now', lambda: fixture.now)
     return fixture, owner, config, repo
-
-
-def test_frozen_committee_resumes_staging_without_provider_model_or_shadow(pipeline, monkeypatch):
-    fixture, owner, config, repo = prospective(pipeline, monkeypatch)
-    ledger = owner.cohorts[-1]['ledger']
-    original = ledger.complete_staging
-    def interrupt(*args, **kwargs):
-        raise InterruptedWorker('process stopped after accepted committee before staging')
-    monkeypatch.setattr(ledger, 'complete_staging', interrupt)
-    with pytest.raises(InterruptedWorker):
-        owner.run_daily(SESSION.isoformat())
-    monkeypatch.setattr(ledger, 'complete_staging', original)
-    before_calls, before_models = fixture.calls.copy(), fixture.model_calls.copy()
-    fixture.block_all = True
-    result = recovery.recover_owner(owner, SESSION, now=fixture.now)
-    assert result['disposition'] == 'recovered', result
-    assert all(c['ledger'].staging_completed(SESSION, owner._epoch_id,
-        owner._policy_id_for_horizon(c['config'].horizon)) for c in owner.cohorts)
-    assert fixture.calls == before_calls and fixture.model_calls == before_models
-    assert not fixture.blocked_calls
-    fixture.now = datetime(2026, 10, 6, 20, tzinfo=timezone.utc)
-    assert recovery.recover_owner(owner, SESSION, now=fixture.now)['disposition'] == 'recovered'
-    assert fixture.calls == before_calls and fixture.model_calls == before_models
-
-
-def test_expired_partial_staging_is_missed_without_fresh_historical_synthesis(pipeline, monkeypatch):
-    fixture, owner, config, repo = prospective(pipeline, monkeypatch)
-    ledger = owner.cohorts[-1]['ledger']
-    original = ledger.complete_staging
-    monkeypatch.setattr(ledger, 'complete_staging', lambda *a, **kw: (_ for _ in ()).throw(InterruptedWorker()))
-    with pytest.raises(InterruptedWorker):
-        owner.run_daily(SESSION.isoformat())
-    monkeypatch.setattr(ledger, 'complete_staging', original)
-    before_calls, before_models = fixture.calls.copy(), fixture.model_calls.copy()
-    fixture.block_all = True
-    result = recovery.recover_owner(owner, SESSION, now=datetime(2026, 10, 5, 13, 30, tzinfo=timezone.utc))
-    assert result['disposition'] == 'wait_next_session' and result['reason_code'] == 'missed_staging'
-    assert not ledger.staging_completed(SESSION, owner._epoch_id, owner._policy_id_for_horizon(owner.cohorts[-1]['config'].horizon))
-    assert fixture.calls == before_calls and fixture.model_calls == before_models
 
 
 @pytest.fixture

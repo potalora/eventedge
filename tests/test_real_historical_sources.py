@@ -121,7 +121,6 @@ def test_manifest_cannot_relabel_normalized_observations_as_raw_wire(tmp_path):
 
 def test_verified_original_bytes_are_pinned_before_native_envelope_read(tmp_path, monkeypatch):
     from historical import replay
-    from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
     manifest = json.loads(MANIFEST.read_text())
     original = (PUBLIC / 'noaa-usw00014933-2020-10-original.dly').read_bytes()
     external = tmp_path / 'mutable-external-original'
@@ -133,12 +132,12 @@ def test_verified_original_bytes_are_pinned_before_native_envelope_read(tmp_path
         # Controlled IO mutation, not a fabricated accepted source baseline.
         external.write_bytes(b'changed after verified read')
         return original, external
-    def inspect_native_read(self, path, identity):
+    def inspect_native_read(path, identity):
         observed.append(Path(path).read_bytes())
         assert Path(path) != external
         raise AcceptanceError('controlled_stop_before_parsing_fixed_width_as_envelope')
     monkeypatch.setattr(replay, '_read_fixture', replaced_after_hash)
-    monkeypatch.setattr(SourceInputStore, '_read', inspect_native_read)
+    monkeypatch.setattr(replay, '_read_verified_envelope', inspect_native_read)
     replay._private_cases(manifest, tmp_path, set())
     assert observed == [original] * len(manifest['private_captures'])
 
@@ -154,8 +153,8 @@ def test_candidate_contract_digest_includes_session_and_event_identity():
 
 
 def test_healthy_native_projection_cannot_silently_drop_real_inputs(monkeypatch):
-    from tradingagents.strategies.orchestration import research_resilience
-    monkeypatch.setattr(research_resilience, 'project_sources', lambda *args, **kwargs: ({}, {}))
+    from historical import replay
+    monkeypatch.setattr(replay, '_normalized', lambda *args, **kwargs: {'observed_source_error': False, 'projected': False})
     report = run_acceptance(MANIFEST, PUBLIC)
     assert report['public_scope_passed'] is False
 

@@ -23,6 +23,7 @@ from unittest.mock import patch
 import pandas as pd
 import pytest
 
+from tradingagents.strategies.orchestration.daily_pipeline import _issue_reference
 from tradingagents.strategies.orchestration.multi_strategy_engine import (
     MultiStrategyEngine,
 )
@@ -462,7 +463,6 @@ class _CandidateRecoveryPriceSource:
         return GovernedDailyBarResolution(
             bars=bars,
             attempts=attempts,
-            recoveries={},
             failure_map={},
         )
 
@@ -625,7 +625,7 @@ class TestCandidateBarLifecycle:
         assert all(
             item["error"] is False
             and item["candidate_bar_quarantines"] == ["UI"]
-            and item["candidate_input_issues"] == [issues[0].reference()]
+            and item["candidate_input_issues"] == [_issue_reference(issues[0], sorted(result))]
             for item in result.values()
         )
 
@@ -671,13 +671,6 @@ class TestCandidateBarLifecycle:
             and cohort_result["candidate_bar_quarantines"] == ["ALX"]
             for cohort_result in result.values()
         )
-        records = orchestrator._metric_store.read_candidate_bar_recoveries(
-            orchestrator._epoch_id, next_session(first_session)
-        )
-        assert [(record.ticker, record.outcome) for record in records] == [
-            ("ALX", "quarantined"),
-            ("MSFT", "accepted"),
-        ]
         issues = orchestrator._metric_store.read_candidate_input_issues(
             orchestrator._epoch_id, next_session(first_session)
         )
@@ -686,24 +679,8 @@ class TestCandidateBarLifecycle:
         assert issue.dependency_kind == "reference_bar"
         assert issue.reason_code == "invalid_data"
         assert issue.ticker == "ALX"
-        assert issue.expected_sessions == (next_session(first_session),)
-        assert issue.observed_sessions == (
-            next_session(first_session),
-            next_session(first_session),
-        )
-        assert issue.retryable is False
-        assert tuple(map(dict, issue.affected_signal_identities)) == (
-            {
-                "event_key": (
-                    "candidate-lifecycle:ALX:"
-                    f"{next_session(first_session).isoformat()}"
-                ),
-                "strategy": "candidate_lifecycle",
-            },
-        )
-        assert issue.affected_cohorts == ("horizon_30d", "horizon_3m")
         assert all(
-            cohort_result["candidate_input_issues"] == [issue.reference()]
+            cohort_result["candidate_input_issues"] == [_issue_reference(issue, sorted(result))]
             for cohort_result in result.values()
         )
         epoch = orchestrator._metric_store.load_epoch(orchestrator._epoch_id)
@@ -786,13 +763,6 @@ class TestCandidateBarLifecycle:
 
         assert staged == ["ALX", "MSFT"]
         assert all(item["staging_valid"] is True for item in result.values())
-        records = orchestrator._metric_store.read_candidate_bar_recoveries(
-            orchestrator._epoch_id, next_session(first_session)
-        )
-        assert [(record.ticker, record.outcome) for record in records] == [
-            ("ALX", "recovered"),
-            ("MSFT", "accepted"),
-        ]
 
     def test_governed_bar_failure_retains_critical_gap_path(self, tmp_path):
         from test_30day_simulation import _authoritative_committee
@@ -969,9 +939,6 @@ class TestCandidateBarLifecycle:
             and item["staging_valid"] is False
             for item in result.values()
         )
-        assert orchestrator._metric_store.read_candidate_bar_recoveries(
-            orchestrator._epoch_id, session
-        ) == ()
         assert orchestrator._metric_store.read_candidate_input_issues(
             orchestrator._epoch_id, session
         ) == ()
@@ -1044,9 +1011,6 @@ class TestCandidateBarLifecycle:
             and item["staging_valid"] is False
             for item in result.values()
         )
-        assert orchestrator._metric_store.read_candidate_bar_recoveries(
-            orchestrator._epoch_id, session
-        ) == ()
         assert orchestrator._metric_store.read_candidate_input_issues(
             orchestrator._epoch_id, session
         ) == ()
@@ -1189,13 +1153,6 @@ class TestCandidateBarLifecycle:
             and result["candidate_bar_quarantines"] == ["ALX"]
             for result in replay.values()
         )
-        records = orchestrator._metric_store.read_candidate_bar_recoveries(
-            orchestrator._epoch_id, session
-        )
-        assert [(record.ticker, record.outcome) for record in records] == [
-            ("ALX", "quarantined"),
-            ("MSFT", "accepted"),
-        ]
         regime = orchestrator.cohorts[0]["state"].load_latest_regime()
         assert regime["staging_valid"] is False
         assert regime["candidate_bar_quarantines"] == ["ALX"]
@@ -1290,105 +1247,6 @@ class TestCandidateBarLifecycle:
         )
         assert orchestrator._metric_store.load_epoch(orchestrator._epoch_id).status == "open"
 
-    @pytest.mark.parametrize(
-        ("source_outcome", "ticker", "expected_outcome", "tamper_kind"),
-        (
-            ("quarantined", "MSFT", "accepted", "invalid"),
-            ("quarantined", "MSFT", "accepted", "incoherent"),
-            ("quarantined", "MSFT", "accepted", "coherent"),
-            ("recovered", "ALX", "recovered", "pre_close"),
-        ),
-    )
-    def test_partial_replay_revalidates_durable_candidate_bar_semantics(
-        self,
-        tmp_path,
-        source_outcome,
-        ticker,
-        expected_outcome,
-        tamper_kind,
-    ):
-        from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
-
-        source = _CandidateRecoveryPriceSource(source_outcome)
-        orchestrator, first_session = _candidate_lifecycle_orchestrator(
-            tmp_path, source
-        )
-        session = next_session(first_session)
-        second = orchestrator.cohorts[1]
-        original_stage = second["engine"].screen_and_stage
-        stage_calls = 0
-        fail_once = True
-
-        def fail_first_stage(*args, **kwargs):
-            nonlocal fail_once, stage_calls
-            if kwargs["trading_date"] == session.isoformat():
-                stage_calls += 1
-                if fail_once:
-                    fail_once = False
-                    raise RuntimeError("post-resolution staging failure")
-            return original_stage(*args, **kwargs)
-
-        second["engine"].screen_and_stage = fail_first_stage
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            orchestrator.run_daily(first_session.isoformat())
-            orchestrator.run_daily(session.isoformat())
-            recovery = next(
-                record
-                for record in orchestrator._metric_store.read_candidate_bar_recoveries(
-                    orchestrator._epoch_id, session
-                )
-                if record.ticker == ticker
-            )
-            assert recovery.outcome == expected_outcome
-            with sqlite3.connect(orchestrator._metric_store.path) as connection:
-                payload = json.loads(
-                    connection.execute(
-                        "SELECT payload_json FROM bar_recoveries "
-                        "WHERE recovery_id = ?",
-                        (recovery.recovery_id,),
-                    ).fetchone()[0]
-                )
-                final_attempt = payload["attempts"][-1]
-                if tamper_kind == "invalid":
-                    final_attempt["open"] = "-1"
-                elif tamper_kind == "incoherent":
-                    final_attempt["high"] = "1"
-                elif tamper_kind == "coherent":
-                    final_attempt.update(
-                        {"open": "200", "high": "203", "low": "199", "close": "202"}
-                    )
-                else:
-                    final_attempt["fetched_at"] = "2026-03-31 19:00:00+00:00"
-                connection.execute(
-                    "UPDATE bar_recoveries SET payload_json = ? "
-                    "WHERE recovery_id = ?",
-                    (
-                        json.dumps(payload, sort_keys=True, separators=(",", ":")),
-                        recovery.recovery_id,
-                    ),
-                )
-            candidate_calls = len(source.candidate_calls)
-            stage_calls_before_replay = stage_calls
-            source.resolve_candidate_daily_bars = (
-                lambda *_args, **_kwargs: (_ for _ in ()).throw(
-                    AssertionError("candidate resolver called for durable replay")
-                )
-            )
-            replay = orchestrator.run_daily(session.isoformat())
-
-        assert len(source.candidate_calls) == candidate_calls
-        assert stage_calls == stage_calls_before_replay
-        failed = replay["horizon_3m"]
-        assert failed["error"] is True
-        assert failed["execution_valid"] is True
-        assert failed["staging_valid"] is False
-        assert "candidate reference-bar validation failed" in failed["invalid_reason"]
-        assert orchestrator._metric_store.load_epoch(orchestrator._epoch_id).status == "open"
-
     def test_resolver_exception_text_is_not_exposed_or_persisted(
         self, tmp_path, caplog
     ):
@@ -1424,26 +1282,13 @@ class TestCandidateBarLifecycle:
             and "candidate_input_issues" not in item
             for item in result.values()
         )
-        assert orchestrator._metric_store.read_candidate_bar_recoveries(
-            orchestrator._epoch_id, session
-        ) == ()
         assert orchestrator._metric_store.read_candidate_input_issues(
             orchestrator._epoch_id, session
         ) == ()
         with sqlite3.connect(orchestrator._metric_store.path) as connection:
             durable_candidate_payloads = " ".join(
                 row[0]
-                for table in (
-                    "bar_recoveries",
-                    "candidate_input_issues",
-                )
-                for row in connection.execute(f"SELECT payload_json FROM {table}")
-            ) + " " + " ".join(
-                str(value)
-                for row in connection.execute(
-                    "SELECT horizon, ticker, event_key, strategy FROM candidate_signal_identity_rows"
-                )
-                for value in row
+                for row in connection.execute("SELECT payload_json FROM candidate_input_issues")
             )
         assert sentinel not in durable_candidate_payloads
         assert orchestrator._metric_store.load_epoch(orchestrator._epoch_id).status == "open"
@@ -1505,196 +1350,6 @@ class TestCandidateBarLifecycle:
         assert failed["candidate_input_issues"] == [issue_reference]
         assert "candidate reference-bar validation failed" in failed["invalid_reason"]
         assert orchestrator._metric_store.load_epoch(orchestrator._epoch_id).status == "open"
-
-    def test_issue_replay_with_binding_missing_recovery_ticker_returns_failure(
-        self, tmp_path
-    ):
-        from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
-
-        source = _CandidateRecoveryPriceSource("quarantined")
-        orchestrator, first_session = _candidate_lifecycle_orchestrator(
-            tmp_path, source
-        )
-        session = next_session(first_session)
-        second = orchestrator.cohorts[1]
-        original_stage = second["engine"].screen_and_stage
-        fail_once = True
-
-        def fail_first_stage(*args, **kwargs):
-            nonlocal fail_once
-            if kwargs["trading_date"] == session.isoformat() and fail_once:
-                fail_once = False
-                raise RuntimeError("post-resolution staging failure")
-            return original_stage(*args, **kwargs)
-
-        second["engine"].screen_and_stage = fail_first_stage
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            orchestrator.run_daily(first_session.isoformat())
-            first = orchestrator.run_daily(session.isoformat())
-            issue_reference = first["horizon_3m"]["candidate_input_issues"][0]
-            issue_payload = orchestrator._metric_store.load_candidate_input_issue(
-                epoch_id=orchestrator._epoch_id,
-                session=session,
-                dependency_kind="reference_bar",
-                ticker="ALX",
-            ).canonical_payload()
-            with sqlite3.connect(orchestrator._metric_store.path) as connection:
-                row = connection.execute(
-                    "SELECT binding_id "
-                    "FROM candidate_signal_identity_bindings "
-                    "WHERE epoch_id = ? AND session = ?",
-                    (orchestrator._epoch_id, session.isoformat()),
-                ).fetchone()
-                connection.execute(
-                    "DELETE FROM candidate_signal_identity_rows "
-                    "WHERE binding_id = ? AND ticker = ?",
-                    (row[0], "ALX"),
-                )
-            candidate_calls = len(source.candidate_calls)
-            source.resolve_candidate_daily_bars = (
-                lambda *_args, **_kwargs: (_ for _ in ()).throw(
-                    AssertionError("candidate resolver called with tampered binding")
-                )
-            )
-            replay = orchestrator.run_daily(session.isoformat())
-
-        assert len(source.candidate_calls) == candidate_calls
-        failed = replay["horizon_3m"]
-        assert failed["error"] is True
-        assert failed["execution_valid"] is True
-        assert failed["staging_valid"] is False
-        assert failed["candidate_input_issues"] == [issue_reference]
-        assert "candidate reference-bar validation failed" in failed["invalid_reason"]
-        assert orchestrator._metric_store.load_candidate_input_issue(
-            epoch_id=orchestrator._epoch_id,
-            session=session,
-            dependency_kind="reference_bar",
-            ticker="ALX",
-        ).canonical_payload() == issue_payload
-        assert orchestrator._metric_store.load_epoch(orchestrator._epoch_id).status == "open"
-
-    def test_partial_candidate_issue_write_backfills_from_recovery_without_io(
-        self, tmp_path, monkeypatch
-    ):
-        from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
-
-        source = _CandidateRecoveryPriceSource("quarantined")
-        orchestrator, first_session = _candidate_lifecycle_orchestrator(
-            tmp_path, source
-        )
-        session = next_session(first_session)
-        store = orchestrator._metric_store
-        for cohort in orchestrator.cohorts:
-            cohort["engine"].paper_trade_strategies[0]._later_tickers = ("ALX",)
-        real_save_issue = store.save_candidate_input_issue
-        fail_once = True
-
-        def fail_generic_issue(record):
-            nonlocal fail_once
-            if fail_once:
-                fail_once = False
-                raise RuntimeError("generic issue write interrupted")
-            return real_save_issue(record)
-
-        monkeypatch.setattr(store, "save_candidate_input_issue", fail_generic_issue)
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            orchestrator.run_daily(first_session.isoformat())
-            interrupted = orchestrator.run_daily(session.isoformat())
-            assert all(item["error"] is True for item in interrupted.values())
-            recoveries = store.read_candidate_bar_recoveries(
-                orchestrator._epoch_id, session
-            )
-            assert [(record.ticker, record.outcome) for record in recoveries] == [
-                ("ALX", "quarantined")
-            ]
-            assert store.read_candidate_input_issues(
-                orchestrator._epoch_id, session
-            ) == ()
-            candidate_calls = len(source.candidate_calls)
-            source.resolve_candidate_daily_bars = (
-                lambda *_args, **_kwargs: (_ for _ in ()).throw(
-                    AssertionError("candidate resolver called during partial-write replay")
-                )
-            )
-            replay = orchestrator.run_daily(session.isoformat())
-
-        assert len(source.candidate_calls) == candidate_calls
-        issues = store.read_candidate_input_issues(orchestrator._epoch_id, session)
-        assert [(issue.ticker, issue.dependency_kind) for issue in issues] == [
-            ("ALX", "reference_bar")
-        ]
-        assert all(
-            item["error"] is False
-            and item["degraded"] is True
-            and item["candidate_input_issues"] == [issues[0].reference()]
-            for item in replay.values()
-        )
-
-    def test_recovery_only_replay_does_not_backfill_before_identity_validation(
-        self, tmp_path, monkeypatch
-    ):
-        from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
-
-        source = _CandidateRecoveryPriceSource("quarantined")
-        orchestrator, first_session = _candidate_lifecycle_orchestrator(
-            tmp_path, source
-        )
-        session = next_session(first_session)
-        store = orchestrator._metric_store
-        for cohort in orchestrator.cohorts:
-            cohort["engine"].paper_trade_strategies[0]._later_tickers = ("ALX",)
-        real_save_issue = store.save_candidate_input_issue
-        fail_once = True
-
-        def interrupt_issue_save(record):
-            nonlocal fail_once
-            if fail_once:
-                fail_once = False
-                raise RuntimeError("generic issue write interrupted")
-            return real_save_issue(record)
-
-        monkeypatch.setattr(store, "save_candidate_input_issue", interrupt_issue_save)
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            orchestrator.run_daily(first_session.isoformat())
-            orchestrator.run_daily(session.isoformat())
-            with sqlite3.connect(store.path) as connection:
-                connection.execute(
-                    "DELETE FROM candidate_signal_identity_bindings "
-                    "WHERE epoch_id = ? AND session = ?",
-                    (orchestrator._epoch_id, session.isoformat()),
-                )
-            candidate_calls = len(source.candidate_calls)
-            source.resolve_candidate_daily_bars = (
-                lambda *_args, **_kwargs: (_ for _ in ()).throw(
-                    AssertionError("candidate resolver called with invalid replay scope")
-                )
-            )
-            replay = orchestrator.run_daily(session.isoformat())
-
-        assert len(source.candidate_calls) == candidate_calls
-        assert store.read_candidate_input_issues(
-            orchestrator._epoch_id, session
-        ) == ()
-        assert all(
-            item["error"] is True
-            and item["execution_valid"] is True
-            and item["staging_valid"] is False
-            and "deterministic candidate replay identity conflict"
-            in item["invalid_reason"]
-            for item in replay.values()
-        )
 
     def test_partial_replay_uses_completed_cohort_p0_bars_as_session_governance(
         self, tmp_path

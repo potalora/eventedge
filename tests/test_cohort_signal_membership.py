@@ -12,7 +12,6 @@ from test_portfolio_policy_ledger import _signal, _bind_policy_context, _ledger,
 from test_session_executor import _policy_enabled_staging_fixture, FRIDAY
 from tradingagents.strategies.orchestration.session_executor import PHASES
 from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger, LedgerConflictError
-from tradingagents.strategies.orchestration.operational_report import _validate_committee_content
 
 
 def test_later_cohort_stages_its_exact_inputs_despite_foreign_signals(tmp_path):
@@ -198,95 +197,36 @@ def _committee_case(tmp_path, *, rejected=False):
     document = ledger.committee_decision(FRIDAY, 'epoch', 'shared-policy')
     ids = list(manifest['ingress_signal_ids'])
     accepted = [ledger.signal_observation(sid)[1]['signal'] for sid in ids]
-    document['status']['research_authority'] = {
-        'eligible_signal_ids': ids,
-        'candidate_receipts': {sid: None for sid in ids},
-    }
     return ledger, document, accepted
 
 
-def _validate(ledger, document, accepted):
-    return _validate_committee_content(
-        ledger.connection, ledger.cohort_id,
-        SimpleNamespace(ledger_policy_id='shared-policy'),
-        {'session': FRIDAY.isoformat(), 'epoch_id': 'epoch'}, document, accepted,
-    )
-
-
-def test_earlier_30d_committee_stays_valid_after_foreign_inputs_arrive(tmp_path):
-    ledger, document, accepted = _committee_case(tmp_path)
-    foreign = PortfolioLedger(tmp_path / 'state' / 'portfolio.db', 'horizon_1y_size_5k', Decimal('5000'))
-    try:
-        _validate(ledger, document, accepted)
-        foreign.record_signal(replace(_signal('foreign-only'), epoch_id='epoch', policy_id='shared-policy'))
-        _validate(ledger, document, accepted)
-    finally:
-        foreign.close()
-        ledger.close()
-
-
-@pytest.mark.parametrize('eligible', [False, True])
-@pytest.mark.parametrize('reader', ['manifest', 'committee'])
-def test_explicit_membership_fails_closed_on_missing_owned_companion(tmp_path, eligible, reader):
-    ledger, document, accepted = _committee_case(tmp_path, rejected=True)
+def test_explicit_membership_fails_closed_on_missing_owned_companion(tmp_path):
+    ledger, _, _ = _committee_case(tmp_path, rejected=True)
     try:
         manifest, = ledger.read_policy_staging_audit_manifests()
-        targets = set(manifest['ingress_signal_ids']) if eligible else (
-            set(manifest['input_signal_ids']) - set(manifest['ingress_signal_ids']))
-        target, = targets
-        ledger.connection.execute(
-            "DELETE FROM policy_audit_records WHERE cohort_id=? "
-            "AND record_type='signal_policy_provenance' AND record_id=?",
-            (ledger.cohort_id, target),
-        )
-        with pytest.raises(LedgerConflictError, match='missing staging signal policy provenance'):
-            if reader == 'manifest':
+        for targets in (
+            set(manifest['ingress_signal_ids']),
+            set(manifest['input_signal_ids']) - set(manifest['ingress_signal_ids']),
+        ):
+            target, = targets
+            ledger.connection.execute(
+                "DELETE FROM policy_audit_records WHERE cohort_id=? "
+                "AND record_type='signal_policy_provenance' AND record_id=?",
+                (ledger.cohort_id, target),
+            )
+            with pytest.raises(LedgerConflictError, match='missing staging signal policy provenance'):
                 ledger.read_policy_staging_audit_manifests()
-            else:
-                _validate(ledger, document, accepted)
-    finally:
-        ledger.close()
-
-
-def test_committee_cannot_claim_an_empty_subset_of_manifested_ingress(tmp_path):
-    ledger, document, accepted = _committee_case(tmp_path)
-    try:
-        document['status'].update(input_count=0, eligible_count=0, selected_count=0,
-            selected_signal_ids=[], status='no_candidates',
-            research_authority={'eligible_signal_ids': [], 'candidate_receipts': {}})
-        document.update(recommendations=[], policy_decisions=[])
-        with pytest.raises(ValueError, match='omits native admitted inputs'):
-            _validate(ledger, document, accepted)
     finally:
         ledger.close()
 
 
 def test_manifest_cannot_omit_owned_rejected_input_even_with_a_valid_digest(tmp_path):
-    ledger, document, accepted = _committee_case(tmp_path, rejected=True)
+    ledger, _, _ = _committee_case(tmp_path, rejected=True)
     try:
         _rewrite_manifest(ledger, lambda payload: payload.update(
             input_signal_ids=payload['ingress_signal_ids']))
         with pytest.raises(LedgerConflictError, match='input membership mismatch'):
             ledger.read_policy_staging_audit_manifests()
-        with pytest.raises(LedgerConflictError, match='input membership mismatch'):
-            _validate(ledger, document, accepted)
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize('proof', ['legacy', 'absent'])
-def test_historical_committee_without_exact_proof_keeps_global_failure(tmp_path, proof):
-    ledger, document, accepted = _committee_case(tmp_path)
-    try:
-        if proof == 'legacy':
-            _rewrite_manifest(ledger, lambda payload: payload.pop('input_signal_ids'))
-            assert 'input_signal_ids' not in ledger.read_policy_staging_audit_manifests()[0]
-        else:
-            ledger.connection.execute("DELETE FROM policy_audit_records "
-                "WHERE cohort_id=? AND record_type='policy_staging_audit_manifest'", (ledger.cohort_id,))
-        ledger.record_signal(replace(_signal('foreign-only'), epoch_id='epoch', policy_id='shared-policy'))
-        with pytest.raises(ValueError, match='lacks native admission provenance'):
-            _validate(ledger, document, accepted)
     finally:
         ledger.close()
 
@@ -400,22 +340,5 @@ def test_writer_keeps_missing_owned_proof_fail_closed(tmp_path, legacy):
         ledger.record_signal(_signal('owned'))
         with pytest.raises(LedgerConflictError, match='missing staging signal policy provenance'):
             _record_manifest(ledger, ('owned',), (), legacy=legacy)
-    finally:
-        ledger.close()
-
-
-def test_historical_manifest_does_not_claim_missing_rejected_proof_is_repaired(tmp_path):
-    ledger, document, accepted = _committee_case(tmp_path, rejected=True)
-    try:
-        manifest, = ledger.read_policy_staging_audit_manifests()
-        rejected, = set(manifest['input_signal_ids']) - set(manifest['ingress_signal_ids'])
-        _rewrite_manifest(ledger, lambda payload: payload.pop('input_signal_ids'))
-        ledger.connection.execute("DELETE FROM policy_audit_records WHERE cohort_id=? "
-            "AND record_type='signal_policy_provenance' AND record_id=?", (ledger.cohort_id, rejected))
-        # Preserve the old reader, but don't let its weak evidence authorize a report.
-        historical, = ledger.read_policy_staging_audit_manifests()
-        assert 'input_signal_ids' not in historical
-        with pytest.raises(ValueError, match='lacks native admission provenance'):
-            _validate(ledger, document, accepted)
     finally:
         ledger.close()

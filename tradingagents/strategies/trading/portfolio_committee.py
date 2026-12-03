@@ -210,11 +210,8 @@ class PortfolioCommittee:
                 status="failed", degraded=True, reason="model_deadline_exhausted"
             )
             return []
-        from tradingagents.strategies.orchestration.research_resilience import (
-            configured as resilience_configured,
-        )
         holds = (regime or {}).get("research_hold_reasons", [])
-        if resilience_configured(self.config.get("autoresearch", {})) and holds:
+        if holds:
             if not isinstance(holds, list) or any(
                 type(reason) is not str or not reason for reason in holds
             ):
@@ -345,9 +342,8 @@ class PortfolioCommittee:
             (s.get("metadata") or {}).get("analysis_failure_reason") == "model_deadline_exhausted" for s in signals):
             self.last_decision_status.update(status="failed", degraded=True, reason="model_deadline_exhausted")
             return []
-        from tradingagents.strategies.orchestration.research_resilience import configured as resilience_configured
         holds = (regime_context or {}).get('research_hold_reasons', [])
-        if resilience_configured(self.config.get('autoresearch', {})) and holds:
+        if holds:
             if not isinstance(holds, list) or any(type(reason) is not str or not reason for reason in holds):
                 raise ValueError('invalid_research_hold')
             self.last_decision_status.update(status='research_hold', degraded=True,
@@ -1228,52 +1224,27 @@ Synthesize into ranked trade list. Return JSON array."""
         return recommendations
 
     def _get_client(self):
-        """Lazy-init the selected provider."""
+        """Lazy-init the Gemini 4 client."""
         if self._client is None:
-            from tradingagents.strategies.chatgpt_plan_client import configured_plan_client
-            plan_client = configured_plan_client(self.config, self._model_name)
-            if plan_client is not None:
-                self._client = plan_client
-                return self._client
             try:
                 from tradingagents.strategies.llm_utils import GeminiClient, model_provider
-                provider = model_provider(self._model_name)
-                if provider == "gemini":
-                    self._client = GeminiClient.from_env()
-                    return self._client
-                if provider == "openai":
-                    import httpx
-                    from openai import OpenAI
-                    self._client = OpenAI(
-                        timeout=httpx.Timeout(120.0, connect=10.0), max_retries=0,
-                    )
-                    return self._client
-                import anthropic
-                import httpx
-                # Force IPv4 — IPv6 connections to Anthropic hang on some networks
-                transport = httpx.HTTPTransport(local_address="0.0.0.0")
-                self._client = anthropic.Anthropic(
-                    timeout=httpx.Timeout(60.0, connect=10.0), max_retries=0,
-                    http_client=httpx.Client(transport=transport),
-                )
-            except (ImportError, Exception):
+                model_provider(self._model_name)
+                self._client = GeminiClient.from_env()
+            except Exception:
                 return None
         return self._client
 
     def _call_llm(self, *, system: str, prompt: str, max_tokens: int = 1024):
-        """SDK retries are off; rate-limit backoff consumes one shared deadline."""
-        from tradingagents.strategies.orchestration.research_resilience import configured as resilience_configured
-        from tradingagents.strategies.orchestration.research_model_attempt import request_receipt
-        self.last_research_request = None
-        if resilience_configured(self.config.get('autoresearch', {})):
-            self.last_research_request = request_receipt(model=self._model_name, role='committee',
-                effort=self._effort, max_tokens=max_tokens, temperature=self._temperature,
-                system=system, prompt=prompt)
-        from tradingagents.strategies.llm_utils import call_analysis_model
-        from tradingagents.strategies.chatgpt_plan_client import require_configured_billing
+        """Rate-limit backoff consumes one shared deadline."""
+        from tradingagents.strategies.llm_utils import call_analysis_model, request_receipt
         from tradingagents.strategies.runtime_deadline import (
             model_phase_budget_seconds, ModelDeadlineExceeded, current_model_deadline,
             model_backoff, model_budget, model_timeout,
+        )
+        self.last_research_request = request_receipt(
+            model=self._model_name, role="committee",
+            effort=self._effort, max_tokens=max_tokens, temperature=self._temperature,
+            system=system, prompt=prompt,
         )
         allowance = model_phase_budget_seconds(self.config)
         deadline = current_model_deadline()
@@ -1286,7 +1257,6 @@ Synthesize into ranked trade list. Return JSON array."""
             raise RuntimeError("No LLM client")
         for attempt in range(5):
             try:
-                require_configured_billing(client, self.config, self._model_name)
                 return call_analysis_model(
                     client, model=self._model_name, max_tokens=max_tokens,
                     system=system, prompt=prompt, temperature=self._temperature,

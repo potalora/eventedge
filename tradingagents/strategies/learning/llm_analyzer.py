@@ -107,12 +107,8 @@ class LLMAnalyzer:
         def fork_client(client):
             if client is None:
                 return None
-            from tradingagents.strategies.chatgpt_plan_client import ChatGPTPlanClient
             from tradingagents.strategies.llm_utils import GeminiClient
-            if isinstance(client, (ChatGPTPlanClient, GeminiClient)):
-                return client
-            native_bases = {base.__module__.split(".")[0] for base in type(client).__mro__}
-            if native_bases & {"openai", "anthropic"}:
+            if isinstance(client, GeminiClient):
                 return client
             fork = getattr(client, "fork_for_parallel", None)
             if callable(fork):
@@ -138,34 +134,14 @@ class LLMAnalyzer:
         return _DEFAULT_PROMPTS.get(strategy_name, _DEFAULT_PROMPTS.get(alias or "", ""))
 
     def _get_client(self):
-        """Lazy-init the selected provider; credentials stay in its environment."""
+        """Lazy-init the Gemini 4 client; credentials stay in environment."""
         if self._client is None:
-            from tradingagents.strategies.chatgpt_plan_client import configured_plan_client
-            plan_client = configured_plan_client(self.config, self._model_name)
-            if plan_client is not None:
-                self._client = plan_client
-                return self._client
             try:
                 from tradingagents.strategies.llm_utils import GeminiClient, model_provider
-                provider = model_provider(self._model_name)
-                if provider == "gemini":
-                    self._client = GeminiClient.from_env()
-                    return self._client
-                if provider == "openai":
-                    from openai import OpenAI
-                    self._client = OpenAI(
-                        timeout=httpx.Timeout(120.0, connect=10.0), max_retries=0,
-                    )
-                    return self._client
-                import anthropic
-                self._client = anthropic.Anthropic(
-                    timeout=httpx.Timeout(60.0, connect=10.0), max_retries=0,
-                )
-            except ImportError:
-                logger.error("Selected LLM provider package not installed")
-                return None
+                model_provider(self._model_name)
+                self._client = GeminiClient.from_env()
             except Exception:
-                logger.error("Failed to create LLM client", exc_info=True)
+                logger.error("Failed to create Gemini LLM client", exc_info=True)
                 return None
         return self._client
 
@@ -186,39 +162,31 @@ class LLMAnalyzer:
         )
 
     def _call_llm(self, system: str, user: str, max_tokens: int = 4096, *, role: str = "thesis") -> str:
-        """Make a single LLM call. Returns response text or empty string."""
-        from tradingagents.strategies.candidate_response_reuse import (
-            retain_candidate_response,
-            reused_candidate_response,
-        )
-        from tradingagents.strategies.chatgpt_plan_client import (
-            configured_plan_client,
-            require_configured_billing,
-        )
-        from tradingagents.strategies.llm_utils import GeminiClient, call_analysis_model, model_provider
-        from tradingagents.strategies.orchestration.research_model_attempt import request_receipt
-        from tradingagents.strategies.orchestration.research_resilience import (
-            configured as resilience_configured,
+        """Make a single Gemini LLM call. Returns response text or empty string."""
+        from tradingagents.strategies.llm_utils import (
+            call_analysis_model,
+            current_response_memo,
+            model_provider,
+            request_receipt,
         )
         from tradingagents.strategies.runtime_deadline import (
             ModelDeadlineExceeded,
             ModelTransportError,
             model_timeout,
+            validate_error_metadata,
         )
 
         model = self._model_name if role == "bounded" else self._thesis_model
         effort = self._effort if role == "bounded" else self._thesis_effort
-        self.last_research_request = None
-        if resilience_configured(self.config.get("autoresearch", {})):
-            self.last_research_request = request_receipt(
-                model=model,
-                role=role,
-                effort=effort,
-                max_tokens=max_tokens,
-                temperature=self._temperature,
-                system=system,
-                prompt=user,
-            )
+        self.last_research_request = request_receipt(
+            model=model,
+            role=role,
+            effort=effort,
+            max_tokens=max_tokens,
+            temperature=self._temperature,
+            system=system,
+            prompt=user,
+        )
         self.last_call_response = {"received": False, "text": None}
 
         def observed_response(text):
@@ -238,43 +206,21 @@ class LLMAnalyzer:
         }
         try:
             model_timeout()
-            plan_client = configured_plan_client(self.config, model)
-            provider = model_provider(model)
-            mixed_provider = provider != model_provider(self._model_name)
-            if plan_client is not None and mixed_provider:
-                client = self._provider_clients.setdefault("chatgpt_plan", plan_client)
-            elif mixed_provider:
-                if provider not in self._provider_clients:
-                    if provider == "gemini":
-                        self._provider_clients[provider] = GeminiClient.from_env()
-                    elif provider == "openai":
-                        from openai import OpenAI
-                        self._provider_clients[provider] = OpenAI(timeout=120, max_retries=0)
-                    else:
-                        from anthropic import Anthropic
-                        self._provider_clients[provider] = Anthropic(timeout=60, max_retries=0)
-                client = self._provider_clients[provider]
-            else:
-                client = self._get_client()
+            model_provider(model)
+            client = self._get_client()
             if client is None:
                 self.last_call_failure = "model_unavailable"
                 return ""
-            require_configured_billing(client, self.config, model)
-            reused = reused_candidate_response(
-                client,
-                model=model,
-                system=system,
-                prompt=user,
-                max_tokens=max_tokens,
-                temperature=self._temperature,
-                effort=effort,
-                role=role,
-            )
-            if reused is not None:
-                text, self.last_call_provenance = reused
-                observed_response(text)
-                model_timeout()
-                return text
+            memo = current_response_memo()
+            memo_key = (model, effort, system, user)
+            if memo is not None:
+                hit = memo.get(memo_key)
+                if hit is not None:
+                    text, prov = hit
+                    self.last_call_provenance = {**prov, "role": role}
+                    observed_response(text)
+                    model_timeout()
+                    return text
             text = call_analysis_model(
                 client,
                 model=model,
@@ -287,13 +233,13 @@ class LLMAnalyzer:
                 response_observer=observed_response,
             )
             self.last_call_provenance["role"] = role
-            retain_candidate_response(text, self.last_call_provenance)
+            if memo is not None:
+                memo.put(memo_key, text, self.last_call_provenance)
             return text
         except ModelDeadlineExceeded:
             self.last_call_failure = "model_deadline_exhausted"
             return ""
         except ModelTransportError as exc:
-            from tradingagents.strategies.transport_worker import validate_error_metadata
             status = exc.status_code
             self.last_call_transport_failure = {
                 "status_code": status if type(status) is int and 100 <= status <= 599 else None,

@@ -321,14 +321,14 @@ def _main():
         _exit_runtime_lock_error(error)
 
     if args.command == "start":
-        from tradingagents.strategies.config import GenerationConfig
-        from tradingagents.strategies.orchestration.generation_config import (
+        from tradingagents.strategies.config import (
+            GenerationConfig,
+            load_generation_config,
             missing_gemini_credentials,
-            read_generation_config,
         )
 
         if args.config_file is not None:
-            _, target_config, _ = read_generation_config(args.config_file)
+            target_config = load_generation_config(args.config_file)
         else:
             target_config = GenerationConfig()
         if missing_gemini_credentials(target_config):
@@ -393,9 +393,10 @@ def _main():
             raise SystemExit(1)
 
     elif args.command == "preflight":
-        from tradingagents.strategies.orchestration.trading_calendar import is_session
+        from tradingagents.strategies.config import GenerationConfig, load_generation_config
+        from tradingagents.strategies.orchestration.data_acquisition import check_sources
+        from tradingagents.strategies.orchestration.trading_calendar import exchange_date, is_session
 
-        from tradingagents.strategies.orchestration.trading_calendar import exchange_date
         requested = args.date or exchange_date().isoformat()
         try:
             trading_session = date.fromisoformat(requested)
@@ -404,33 +405,23 @@ def _main():
         if not is_session(trading_session):
             parser.error(f"{requested} is not an XNYS session")
         trading_date = trading_session.isoformat()
-        if not args.date:
-            logger.info("Using XNYS session: %s", trading_date)
-        try:
-            results = manager.run_preflight(trading_date, mode=args.preflight_mode)
-        except (RuntimeLockBusy, RuntimeLockInvalid) as error:
-            _exit_runtime_lock_error(error)
-        if not results:
+        active_gens = [g for g in manager.list_generations() if g.status == "active"]
+        if not active_gens:
             print("No active generations to preflight.")
-            if args.preflight_mode in {"all", "governed"}:
-                raise SystemExit(1)
             return
-        for gen_id, result in results.items():
-            status = (
-                "OK"
-                if result["success"]
-                else "UNSUPPORTED"
-                if result.get("unsupported")
-                else "FAILED"
+        any_failed = False
+        for gen in active_gens:
+            cfg = (
+                load_generation_config(gen.config_file, allow_legacy_keys=True)
+                if getattr(gen, "config_file", None) and Path(gen.config_file).is_file()
+                else GenerationConfig()
             )
-            elapsed = result.get("elapsed_s", 0)
-            print(f"  {gen_id}: PREFLIGHT {status} ({elapsed:.1f}s)")
-            if not result["success"] and result.get("error"):
-                error_lines = result["error"].strip().split("\n")
-                for line in error_lines[:5]:
-                    print(f"    {line}")
-            _print_run_evidence(result)
-        if any(not result["success"] for result in results.values()):
+            report = check_sources(cfg, trading_date)
+            status = "OK" if report["ok"] else "FAILED"
+            print(f"  {gen.gen_id}: PREFLIGHT {status} (missing={report['missing']})")
+            if not report["ok"]:
+                any_failed = True
+        if any_failed:
             raise SystemExit(1)
 
     elif args.command == "compare":

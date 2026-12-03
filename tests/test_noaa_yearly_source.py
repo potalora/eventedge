@@ -201,7 +201,7 @@ def test_transport_preserves_diagnostics_and_never_uses_devnull(monkeypatch):
             res = module.NOAAYearlySource().fetch({"date": "2026-07-18"})
         assert res["_coverage"]["reason_code"] == "http_error"
         assert res["_coverage"]["http_status"] == 503
-        assert spawned and all(p.poll() is not None for p in spawned)
+        assert not spawned
     finally:
         server.shutdown()
         server.server_close()

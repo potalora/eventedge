@@ -43,7 +43,7 @@ def test_yahoo_mixed_invalid_history_is_partial_not_cached(monkeypatch, method, 
     partial = exc.value.partial_data[method]
     assert len(partial) == 1
     assert float(partial.iloc[0, 0]) == 20.0
-    assert not source._cache
+    assert not hasattr(source, '_cache')
 
 
 @pytest.mark.parametrize('bad', [float('inf'), float('-inf'), 'invalid', float('nan')])

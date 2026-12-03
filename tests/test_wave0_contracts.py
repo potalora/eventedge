@@ -64,14 +64,12 @@ class TestGenerationConfig:
             "weather_ag",
             "commodity_macro",
         )
-        assert cfg.llm_billing_mode == "api"
         assert cfg.thesis_model == "gemini-4-neon"
         assert cfg.thesis_effort == "high"
         assert cfg.portfolio_committee_model == "gemini-4-neon"
         assert cfg.portfolio_committee_effort == "high"
         assert cfg.bounded_model == "gemini-4-hydrogen"
         assert cfg.bounded_effort == "high"
-        assert cfg.chatgpt_plan_auth_path is None
         assert cfg.blocked_tickers == ("GOOGL", "GOOG")
 
         pl = cfg.paper_ledger
@@ -430,15 +428,16 @@ class TestGenerationDB:
         assert db.check_integrity() is True
 
         tables = db.table_names()
-        assert len(SHARED_TABLES) == 13
+        assert len(SHARED_TABLES) == 12
         assert len(COHORT_TABLES) == 15
-        assert len(ALL_TABLES) == 28
+        assert len(ALL_TABLES) == 27
         assert tables == ALL_TABLES
         for retired in (
             "session_shared_seals",
             "session_phases",
             "session_execution_contexts",
             "critical_gap_markers",
+            "bar_recoveries",
         ):
             assert retired not in tables
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import socket
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -16,14 +17,24 @@ from tradingagents.strategies.data_sources.usda_source import (
     WHEAT_CLASS_STATES,
 )
 from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
-from tradingagents.strategies.orchestration.operational_report import _sources
-from tradingagents.strategies.orchestration.source_incidents import assess_source_incidents
-from tradingagents.strategies.orchestration.source_inputs import (
-    CONTRACT_VERSION,
-    SourceInputStore,
-    configuration_fingerprint,
-    successful_source,
+from tradingagents.strategies.orchestration.operational_report import (
+    _configuration_fingerprint,
+    _sources,
 )
+from tradingagents.strategies.orchestration.source_incidents import assess_source_incidents
+
+
+def successful_source(payload) -> bool:
+    if not isinstance(payload, dict) or payload.get("error") not in (None, ""):
+        return False
+    cov = payload.get("_coverage")
+    if "_coverage" in payload and (not isinstance(cov, dict) or cov.get("status") not in ("ok", "success", "success_empty", "complete")):
+        return False
+    return True
+
+
+def _encode(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 @pytest.fixture(autouse=True)
@@ -55,10 +66,10 @@ def _write_accepted_envelope(
     state = tmp_path / "state"
     source_dir = state / "source_inputs"
     source_dir.mkdir(parents=True, exist_ok=True)
-    slot = configuration_fingerprint({"generation": generation, "session": session})
-    encoded_payload = SourceInputStore.encode(payload)
+    slot = _configuration_fingerprint({"generation": generation, "session": session})
+    encoded_payload = _encode(payload)
     envelope = {
-        "version": CONTRACT_VERSION,
+        "version": 1,
         "identity": {
             "generation": generation,
             "session": session,
@@ -69,7 +80,7 @@ def _write_accepted_envelope(
         "digest": hashlib.sha256(encoded_payload.encode()).hexdigest(),
         "payload": payload,
     }
-    (source_dir / f"{slot}.json").write_text(SourceInputStore.encode(envelope))
+    (source_dir / f"{slot}.json").write_text(_encode(envelope))
     return state
 
 

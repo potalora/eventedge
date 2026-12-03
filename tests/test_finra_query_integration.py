@@ -113,12 +113,11 @@ def test_query_timeout_does_not_fall_back_or_exceed_two_attempts(query):
 
 def test_committee_replay_keeps_original_schema4_after_different_acquisition(query, tmp_path):
     from test_session_executor import _policy_enabled_staging_fixture, FRIDAY
-    from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
     first_batch = query.source.fetch_short_interest(['AAPL'])
     ledger, engine, call = _policy_enabled_staging_fixture(tmp_path / 'staging')
     call['annualized_volatility_evidence'] = {'AAPL': .31}
     call['enrichment']['short_interest_acquisition'] = deepcopy(first_batch['acquisition'])
-    assert SourceInputStore.decode(SourceInputStore.encode(first_batch)) == first_batch
+    assert json.loads(json.dumps(first_batch)) == first_batch
     try:
         first = engine.screen_and_stage(**call)
         expected = deepcopy(first['committee_decision_status']['short_interest_acquisition'])

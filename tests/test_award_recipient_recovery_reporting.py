@@ -13,8 +13,11 @@ from test_usaspending_recipient_fallback import transport, acquire, BASE as USA_
 from test_source_reliability_pipeline import pipeline
 from tradingagents.strategies.data_sources.award_attribution_policy import apply_attribution_policy
 from tradingagents.strategies.modules import get_paper_trade_strategies
-from tradingagents.strategies.orchestration.operational_report import _sources
-from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
+from tradingagents.strategies.orchestration.operational_report import (
+    _CONTRACT_VERSION,
+    _configuration_fingerprint,
+    _sources,
+)
 
 SESSION = '2026-10-23'
 
@@ -24,11 +27,24 @@ def report_sources(tmp_path, usaspending, *, extra=None):
             for name in strategy.data_sources if name != 'openbb'}
     data.update(usaspending=usaspending, **(extra or {}))
     state = tmp_path / 'state'
-    SourceInputStore(tmp_path / 'cache', accepted_dir=state / 'source_inputs').freeze(
-        {'generation': 'gen_022', 'session': SESSION, 'commit': 'a' * 40,
-         'configuration': 'fixture'}, data,
-        acquired_at=datetime(2026, 10, 23, 6, 1, tzinfo=timezone.utc))
-    path = next((state / 'source_inputs').glob('*.json'))
+    source_dir = state / 'source_inputs'
+    source_dir.mkdir(parents=True, exist_ok=True)
+    slot = _configuration_fingerprint({'generation': 'gen_022', 'session': SESSION})
+    encoded = json.dumps(data, sort_keys=True, separators=(',', ':'), allow_nan=False)
+    envelope = {
+        'version': _CONTRACT_VERSION,
+        'identity': {
+            'generation': 'gen_022',
+            'session': SESSION,
+            'commit': 'a' * 40,
+            'configuration': 'fixture',
+        },
+        'acquired_at': '2026-10-23T06:01:00+00:00',
+        'digest': hashlib.sha256(encoded.encode('utf-8')).hexdigest(),
+        'payload': data,
+    }
+    path = source_dir / f'{slot}.json'
+    path.write_text(json.dumps(envelope, sort_keys=True, separators=(',', ':'), allow_nan=False))
     before = path.read_bytes()
     errors = []
     result = _sources(state, 'gen_022', SESSION, 'a' * 40,
@@ -325,61 +341,3 @@ def test_failed_source_preserves_independent_successful_transport_retry(tmp_path
         'reason_code': failed_fallback_payload['_coverage']['reason_code'],
         'http_status': failed_fallback_payload['_coverage']['http_status'],
     } in result['unresolved']
-
-
-def test_mixed_recipient_fallback_failure_preserves_full_pipeline_health_and_replay(pipeline, monkeypatch, proof):
-    from test_prospective_pipeline import enable_activity_pipeline
-    from test_source_reliability_pipeline import run_campaign, accepted_input_bytes, SESSION as session
-    fixture, owner, config = enable_activity_pipeline(pipeline, monkeypatch)
-    raw = deepcopy(proof['recipient_identity_evidence']['search_award'])
-    raw.update({'Base Obligation Date': '2026-10-01', 'Start Date': '2026-10-01',
-                'Last Modified Date': '2026-10-01 15:23:04'})
-    failed = deepcopy(raw)
-    failed.update({'Award ID': 'FAILED-FIXTURE', 'generated_internal_id': 'CONT_AWD_FAILED_FIXTURE',
-                   'internal_id': 42, 'Recipient UEI': 'UNKNOWN00001'})
-    failed.pop('recipient_id')
-    transactions = deepcopy(proof['recipient_identity_evidence']['transaction_pages'][0]['body'])
-    transactions['results'][0]['Action Date'] = '2026-10-01'
-    original = fixture.http
-    def http(method, url, **kwargs):
-        if url.startswith(USA_BASE) and not fixture.block_all:
-            fixture.calls[url] += 1
-            if url.endswith('search/spending_by_award/'):
-                return fixture.response({'results': [raw, failed],
-                                         'page_metadata': {'page': 1, 'hasNext': False}})
-            if '/awards/' in url:
-                key = url.removesuffix('/').rsplit('/', 1)[-1]
-                return fixture.response({'detail': 'No Award found with: ' +
-                    repr({'generated_unique_award_id_legacy': key})}, status=404)
-            if url.endswith('search/spending_by_transaction/'):
-                return fixture.response(transactions)
-            if '/recipient/' in url:
-                return fixture.response(proof['recipient_identity_evidence']['recipient_profile']['body'])
-            raise AssertionError('unexpected USAspending route')
-        return original(method, url, **kwargs)
-    fixture.http = http
-    result, _, report = run_campaign(pipeline)
-    assert result['outcome'] == 'degraded' and report['evidence_complete']
-    assert not [row for row in report['sources']['recovered'] if row.get('source') == 'usaspending']
-    assert [row for row in report['sources']['unresolved'] if row.get('provider') == 'usaspending']
-    envelopes = [
-        SourceInputStore.decode(
-            path.read_text(),
-            table_dir=path.parent / (path.stem + ".tables"),
-        )
-        for path in (Path(config['autoresearch']['state_dir']) / 'source_inputs').rglob('*.json')
-    ]
-    acquired = [envelope['payload']['usaspending'] for envelope in envelopes
-                if 'usaspending' in envelope['payload']]
-    assert len(acquired) == 1 and acquired[0]['error']
-    assert [row['recipient_identity_status'] for row in acquired[0]['data']['contracts']] == [
-        'native_recipient_verified', 'lookup_failed']
-    health = [row for row in owner._metric_store.read_strategy_health(session=session)
-              if row.strategy == 'govt_contracts']
-    assert len(health) == 4 and all(row.status == 'data_failure' for row in health)
-    before, calls = accepted_input_bytes(config), fixture.calls.copy()
-    fixture.block_all = True
-    repeated, _, replay_report = run_campaign(pipeline)
-    assert repeated['outcome'] == 'degraded' and replay_report['evidence_complete']
-    assert accepted_input_bytes(config) == before and fixture.calls == calls
-    assert not fixture.blocked_calls

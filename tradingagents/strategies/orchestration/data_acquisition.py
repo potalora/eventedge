@@ -13,12 +13,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import logging
 import math
 import os
+from pathlib import Path
 import time
 from typing import Any
 
@@ -34,6 +36,7 @@ from tradingagents.strategies.data_sources.registry import (
 )
 from tradingagents.strategies.data_sources.request_policy import provider_budget
 from tradingagents.strategies.orchestration._io import SOURCE_TAXONOMY
+from tradingagents.strategies.orchestration.trading_calendar import exchange_date
 
 logger = logging.getLogger(__name__)
 
@@ -407,6 +410,139 @@ def evaluate_strategy_circuit_breaker(
     return decisions
 
 
+@dataclass
+class SessionDataStore:
+    """Single per-session in-memory data container (optional plain JSON dev-replay cache)."""
+
+    session: date | None = None
+    sources: dict[str, Any] = field(default_factory=dict)
+    prices: dict[tuple[str, date, date], pd.DataFrame] = field(default_factory=dict)
+    bars: dict[tuple[str, date], Any] = field(default_factory=dict)
+    cache_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        if self.cache_dir is not None:
+            self.cache_dir = Path(self.cache_dir)
+
+    def get_source(self, name: str) -> Any | None:
+        return self.sources.get(name)
+
+    def set_source(self, name: str, payload: Any) -> Any:
+        self.sources[name] = payload
+        return payload
+
+    def get_price(self, ticker: str, start: date, end: date) -> pd.DataFrame | None:
+        return self.prices.get((ticker, start, end))
+
+    def set_price(self, ticker: str, start: date, end: date, df: pd.DataFrame) -> pd.DataFrame:
+        self.prices[(ticker, start, end)] = df
+        return df
+
+    def get_bar(self, ticker: str, session: date) -> Any | None:
+        return self.bars.get((ticker, session))
+
+    def set_bar(self, ticker: str, session: date, bar: Any) -> Any:
+        self.bars[(ticker, session)] = bar
+        return bar
+
+    def clear(self) -> None:
+        self.sources.clear()
+        self.prices.clear()
+        self.bars.clear()
+
+    def _replay_path(self, name: str, session_key: str) -> Path | None:
+        if self.cache_dir is None:
+            return None
+        safe_name = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in name)
+        return self.cache_dir / f"{session_key}-{safe_name}.json"
+
+    def load_dev_replay(self, name: str, session_key: str) -> dict[str, Any] | None:
+        path = self._replay_path(name, session_key)
+        if path is None or not path.is_file():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            return payload if isinstance(payload, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def save_dev_replay(self, name: str, session_key: str, payload: Any) -> None:
+        path = self._replay_path(name, session_key)
+        if path is None or not isinstance(payload, Mapping):
+            return
+        try:
+            # Strict JSON only (no default=str): skip payloads containing pandas
+            # DataFrames/Series (e.g. yfinance, fred) instead of stringifying them
+            # into corrupt replay text.
+            serialized = json.dumps(dict(payload), sort_keys=True, allow_nan=False)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(serialized, encoding="utf-8")
+        except (OSError, TypeError, ValueError):
+            pass
+
+
+def check_sources(
+    config: Mapping[str, Any] | Any,
+    session: date | str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Lightweight credential and Tier-2 source availability check (no DB backup, no Alpaca double-fetch)."""
+    from tradingagents.strategies.config import GenerationConfig, missing_gemini_credentials
+
+    env = os.environ if environ is None else environ
+    session_str = (
+        session.isoformat()
+        if isinstance(session, date)
+        else (str(session) if session is not None else exchange_date().isoformat())
+    )
+    if isinstance(config, GenerationConfig):
+        ar_cfg = config.to_runtime_dict().get("autoresearch", {})
+    elif isinstance(config, Mapping):
+        ar_cfg = dict(config.get("autoresearch", config))
+    else:
+        ar_cfg = {}
+
+    enabled = tuple(ar_cfg.get("enabled_strategies") or STRATEGY_REQUIRED_SOURCES.keys())
+    required_tier2: set[str] = {"yfinance", "fred"}
+    for strat in enabled:
+        required_tier2.update(STRATEGY_REQUIRED_SOURCES.get(str(strat), ()))
+
+    credentials: dict[str, bool] = {
+        "gemini": not missing_gemini_credentials(config, environ=env),
+        "alpaca": bool(str(env.get("ALPACA_API_KEY", "")).strip() and str(env.get("ALPACA_SECRET_KEY", "")).strip()),
+        "finnhub": bool(str(env.get("FINNHUB_API_KEY", "")).strip()),
+        "fred": bool(str(env.get("FRED_API_KEY", "")).strip()),
+        "usda": bool(str(env.get("USDA_NASS_API_KEY", "")).strip()),
+    }
+    registry = build_default_registry(ar_cfg)
+    sources: dict[str, dict[str, Any]] = {}
+    missing_required: list[str] = []
+    if not credentials["gemini"]:
+        missing_required.append("gemini_credentials")
+    if not credentials["alpaca"]:
+        missing_required.append("alpaca_credentials")
+
+    for name in sorted(required_tier2):
+        src = registry.get(name)
+        available = bool(src is not None and src.is_available())
+        sources[name] = {
+            "available": available,
+            "tier": source_tier(name),
+            "requires_api_key": bool(getattr(src, "requires_api_key", False)) if src is not None else False,
+        }
+        if not available:
+            missing_required.append(f"source:{name}")
+
+    return {
+        "ok": not missing_required,
+        "session": session_str,
+        "credentials": credentials,
+        "sources": sources,
+        "missing": missing_required,
+    }
+
+
 class DataAcquisitionService:
     """Single-instance Tier-2 research data acquisition service."""
 
@@ -415,10 +551,15 @@ class DataAcquisitionService:
         config: Mapping[str, Any] | None = None,
         *,
         registry: DataSourceRegistry | None = None,
+        session_store: SessionDataStore | None = None,
     ) -> None:
         self.config: dict[str, Any] = dict(config or {})
         self.ar_config: dict[str, Any] = dict(self.config.get("autoresearch", {}))
         self.registry: DataSourceRegistry = registry or build_default_registry(self.ar_config)
+        cache_dir = self.ar_config.get("source_cache_dir") or os.environ.get("EVENTEDGE_SOURCE_CACHE_DIR")
+        self.session_store: SessionDataStore = session_store or SessionDataStore(
+            cache_dir=Path(cache_dir) if cache_dir else None
+        )
         self.price_cache: dict[str, pd.DataFrame] = {}
         self.last_source_status: dict[str, dict[str, Any]] = {}
 
@@ -433,30 +574,11 @@ class DataAcquisitionService:
         fetcher_overrides: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Fetch all Tier-2 research data once per session with circuit-breaker isolation."""
-        from tradingagents.strategies.orchestration.decision_clock import (
-            PROSPECTIVE,
-            mutable_vintage,
-            policy as decision_clock_policy,
-        )
-        from tradingagents.strategies.orchestration.source_inputs import (
-            SourceInputError,
-            SourceInputStore,
-            cache_identity,
-            registered_source_fingerprint,
-            source_configuration_fingerprint,
-        )
-        from tradingagents.strategies.orchestration.trading_calendar import exchange_date
-
         acquisition_start = time.monotonic()
         acquisition_cutoff = datetime.now(timezone.utc)
         if acquisition_purpose not in {"decision", "screen_diagnostic"}:
             raise ValueError("invalid source acquisition purpose")
-        decision_policy = decision_clock_policy(self.config)
-        diagnostic = acquisition_purpose == "screen_diagnostic"
-        if diagnostic:
-            vintage = exchange_date(acquisition_cutoff).isoformat()
-        else:
-            vintage = mutable_vintage(self.config, date.fromisoformat(end_date), now=acquisition_cutoff)
+        vintage = exchange_date(acquisition_cutoff).isoformat() if acquisition_purpose == "screen_diagnostic" else end_date
 
         fetch_timeout_s = max(0.0, _fetch_timeout_s())
         if acquisition_deadline is not None:
@@ -465,24 +587,11 @@ class DataAcquisitionService:
                 or not isinstance(acquisition_deadline, (int, float))
                 or not math.isfinite(acquisition_deadline)
             ):
-                raise SourceInputError("invalid source acquisition deadline")
+                raise ValueError("invalid source acquisition deadline")
         effective_deadline = min(
             acquisition_start + fetch_timeout_s,
             acquisition_deadline if acquisition_deadline is not None else float("inf"),
         )
-
-        cache_dir = self.ar_config.get("source_cache_dir") or os.environ.get(
-            "EVENTEDGE_SOURCE_CACHE_DIR"
-        )
-        cache_store: SourceInputStore | None = None
-        config_fp = ""
-        if cache_dir:
-            cache_store = SourceInputStore(
-                cache_dir, ttl_s=self.ar_config.get("source_cache_ttl_s", 300)
-            )
-            config_fp = source_configuration_fingerprint(self.config, exclude_horizon=True)
-            if diagnostic:
-                config_fp += ":screen-diagnostic-v1"
 
         overrides = dict(fetcher_overrides or {})
         available = set(self.registry.available_sources())
@@ -498,7 +607,6 @@ class DataAcquisitionService:
             return overrides.get(name, default_fn)
 
         def _acquire(name: str, fetcher: Any, args: tuple[Any, ...]) -> dict[str, Any]:
-            # Tier-1 sources must never be silently swallowed here.
             canonical = canonical_taxonomy_source(name)
             if canonical in SOURCE_TAXONOMY.accounting_sources:
                 raise ValueError(f"Tier-1 accounting source {name!r} cannot be acquired via Tier-2 service")
@@ -509,32 +617,18 @@ class DataAcquisitionService:
                 }
             diagnostics: list[dict[str, Any]] = []
             try:
-                budget_name = "alpaca" if name == "equity_universe" else name
-                with provider_budget(budget_name, deadline=effective_deadline, diagnostics=diagnostics):
-                    cache_id = None
-                    if cache_store is not None:
-                        registered = self.registry.get(name)
-                        cache_id = cache_identity(
-                            name,
-                            start_date,
-                            end_date,
-                            registered_source_fingerprint(config_fp, registered),
-                        )
-                        cached = cache_store.load_cached(
-                            cache_id, now=datetime.now(timezone.utc), cutoff=acquisition_cutoff
-                        )
-                        if cached is not None:
-                            if diagnostics and isinstance(cached, dict):
-                                cached = {**cached, "_request_diagnostics": list(diagnostics)}
-                            return cached
-                    acquired_at = datetime.now(timezone.utc)
+                with provider_budget(name, deadline=effective_deadline, diagnostics=diagnostics):
+                    cached = self.session_store.load_dev_replay(name, end_date)
+                    if cached is not None:
+                        self.session_store.set_source(name, cached)
+                        return cached
                     payload = fetcher(*args)
                     if not isinstance(payload, dict):
                         payload = {"data": payload}
                     if diagnostics:
                         payload["_request_diagnostics"] = list(diagnostics)
-                    if cache_store is not None and cache_id is not None:
-                        cache_store.save_cached(cache_id, payload, acquired_at=acquired_at)
+                    self.session_store.set_source(name, payload)
+                    self.session_store.save_dev_replay(name, end_date, payload)
                     return payload
             except Exception as exc:
                 safe = source_fetch_error(f"{name} acquisition failed", exc)
@@ -546,20 +640,6 @@ class DataAcquisitionService:
                 )
 
         data: dict[str, Any] = {}
-        universe_policy = self.ar_config.get("equity_universe_policy")
-        if universe_policy:
-            from tradingagents.strategies.data_sources.equity_universe import (
-                POLICY as UNIVERSE_POLICY,
-                fetch_equity_universe,
-            )
-            if universe_policy == UNIVERSE_POLICY:
-                data["equity_universe"] = _acquire(
-                    "equity_universe",
-                    _fn("equity_universe", fetch_equity_universe),
-                    (),
-                )
-            else:
-                data["equity_universe"] = {"error": "unsupported equity universe policy"}
         # Sequential yfinance batch first (shared regime + weather_ag core prices)
         if "yfinance" in requested and ("yfinance" in available or "yfinance" in overrides):
             data["yfinance"] = _acquire(
@@ -618,14 +698,6 @@ class DataAcquisitionService:
 
             fetched = _gather_with_timeout(api_tasks, remaining, _err)
             data.update(fetched)
-
-        if decision_clock_policy(self.config) == PROSPECTIVE and not diagnostic:
-            data["_decision_acquisition"] = {
-                "policy": PROSPECTIVE,
-                "reference_session": end_date,
-                "started_at": acquisition_cutoff.isoformat(),
-                "vintage_as_of": vintage,
-            }
 
         # Record Tier-2 circuit-breaker source health snapshot
         self.last_source_status = {}
@@ -692,22 +764,12 @@ class DataAcquisitionService:
     def fetch_yfinance_data(self, start_date: str, end_date: str) -> dict[str, Any]:
         """Fetch Yahoo research prices for the 13 live core tickers + VIX."""
         from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
-        from tradingagents.strategies.orchestration.research_resilience import (
-            _project_capabilities,
-            acquisition_group,
-            acquisition_manifest,
-            capability_configured,
-        )
-        from tradingagents.strategies.orchestration.source_inputs import source_codec_limits
 
         source = self.registry.get("yfinance")
         if not isinstance(source, YFinanceSource):
             logger.warning("yfinance research source not available")
             return {}
 
-        capability = capability_configured(self.ar_config)
-        started_at = datetime.now(timezone.utc).isoformat()
-        groups: dict[str, Any] = {}
         core_tickers = list(YAHOO_RESEARCH_CORE_TICKERS)
         result: dict[str, Any] = {}
         failures: list[str] = []
@@ -716,14 +778,10 @@ class DataAcquisitionService:
         logger.info("Fetching Yahoo research prices for %d live core tickers", len(core_tickers))
         try:
             prices_df = source.fetch_prices(core_tickers, start_date, end_date)
-            if capability:
-                groups["research_prices"] = acquisition_group(core_tickers)
         except Exception as exc:
             error = source_fetch_error("Yahoo research history failed", exc)
             failures.append(str(error))
             failure_details.append((error.reason_code, error.http_status, error.attempts))
-            if capability:
-                groups["research_prices"] = acquisition_group(core_tickers, error=error)
             prices_df = error.partial_data.get("prices", pd.DataFrame())
 
         prices: dict[str, pd.DataFrame] = {}
@@ -739,20 +797,18 @@ class DataAcquisitionService:
             prices[core_tickers[0]] = prices_df
 
         result["prices"] = prices
-        if not capability:
-            self.price_cache.update(prices)
+        self.price_cache.update(prices)
+        s_date, e_date = date.fromisoformat(start_date), date.fromisoformat(end_date)
+        for tk, df in prices.items():
+            self.session_store.set_price(tk, s_date, e_date, df)
 
         try:
             vix_df = source.fetch_vix(start_date, end_date)
-            if capability:
-                groups["vix"] = acquisition_group(["^VIX"])
         except Exception as exc:
             error = source_fetch_error("Yahoo VIX history failed", exc)
             failures.append(str(error))
             failure_details.append((error.reason_code, error.http_status, error.attempts))
-            if capability:
-                groups["vix"] = acquisition_group(["^VIX"], error=error)
-            vix_df = error.partial_data.get("vix", pd.DataFrame()) if capability else pd.DataFrame()
+            vix_df = pd.DataFrame()
         if not vix_df.empty:
             result["vix"] = vix_df
 
@@ -762,21 +818,6 @@ class DataAcquisitionService:
                 failure_details,
                 has_partial=bool(prices or "vix" in result),
             )
-        if capability:
-            result["_capability_acquisition"] = acquisition_manifest(
-                "yfinance",
-                groups,
-                start_date,
-                end_date,
-                started_at,
-                datetime.now(timezone.utc).isoformat(),
-            )
-            accepted, _, _ = _project_capabilities(
-                result,
-                "yfinance",
-                codec_limits=source_codec_limits(self.config or {"autoresearch": self.ar_config}),
-            )
-            self.price_cache.update(accepted.get("prices", {}))
         return result
 
     def fetch_finnhub_data(
@@ -984,12 +1025,6 @@ class DataAcquisitionService:
     def fetch_fred_data(self, start_date: str, end_date: str) -> dict[str, Any]:
         """Fetch FRED credit spreads and economic indicators."""
         from tradingagents.strategies.data_sources.fred_source import SERIES_MAP
-        from tradingagents.strategies.orchestration.research_resilience import (
-            FRED_GROUPS,
-            acquisition_group,
-            acquisition_manifest,
-            capability_configured,
-        )
 
         source = self.registry.get("fred")
         if source is None:
@@ -997,55 +1032,33 @@ class DataAcquisitionService:
         start_date = min(
             start_date, (pd.Timestamp(end_date) - pd.DateOffset(months=18)).date().isoformat()
         )
-        capability = capability_configured(self.ar_config)
-        started_at = datetime.now(timezone.utc).isoformat()
-        groups: dict[str, Any] = {}
         result: dict[str, Any] = {}
         failures: list[str] = []
         failure_details: list[tuple[str, int | None, int]] = []
 
-        for label, group_key, method_name in (
-            ("credit spreads", "credit_spreads", "fetch_credit_spreads"),
-            ("economic indicators", "economic_indicators", "fetch_economic_indicators"),
+        for label, method_name in (
+            ("credit spreads", "fetch_credit_spreads"),
+            ("economic indicators", "fetch_economic_indicators"),
         ):
             try:
                 series_map = getattr(source, method_name)(start_date, end_date)
-                if capability:
-                    groups[group_key] = acquisition_group(FRED_GROUPS[group_key])
                 if isinstance(series_map, Mapping):
                     result.update(series_map)
             except SourceFetchError as exc:
                 result.update(exc.partial_data)
                 failures.append(str(exc))
                 failure_details.append((exc.reason_code, exc.http_status, exc.attempts))
-                if capability:
-                    groups[group_key] = acquisition_group(
-                        FRED_GROUPS[group_key], error=exc, independent=True
-                    )
             except Exception as exc:
                 logger.warning("FRED %s fetch failed: %s", label, exc)
                 failures.append(f"FRED {label} [provider_error]")
                 failure_details.append(("provider_error", None, 0))
-                if capability:
-                    groups[group_key] = acquisition_group(
-                        FRED_GROUPS[group_key], error_text=failures[-1]
-                    )
 
-        if capability:
-            result["_capability_acquisition"] = acquisition_manifest(
-                "fred",
-                groups,
-                start_date,
-                end_date,
-                started_at,
-                datetime.now(timezone.utc).isoformat(),
-            )
         if failures:
             result["error"] = "; ".join(failures)
             result["_coverage"] = _tier2_aggregated_coverage(
                 failure_details,
                 has_partial=any(
-                    key not in {"_capability_acquisition", "error", "vintage", "_coverage"}
+                    key not in {"error", "vintage", "_coverage"}
                     for key in result
                 ),
             )

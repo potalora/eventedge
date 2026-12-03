@@ -114,11 +114,11 @@ def test_original_native_50_awards_remain_unchanged_with_exact_reviewed_partitio
     import hashlib
     import json
     from pathlib import Path
-    from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
+    from historical.replay import _decode_typed_json
     path=Path(__file__).parent/'fixtures/usaspending-native-50-awards.json'
     original_bytes=path.read_bytes();document=json.loads(original_bytes)
     encoded=document['encoded_native_payload']
-    native=SourceInputStore.decode(encoded)
+    native=_decode_typed_json(encoded)
     assert hashlib.sha256(encoded.encode()).hexdigest()=='fbde445402b1db329cc6a12e8145c432a2940f0b5e445611edf9b3b74ebf696f'
     rows=CoverageRecords(native['data']['contracts'],coverage=native['coverage'])
     original=deepcopy(rows)
@@ -135,9 +135,8 @@ def test_original_native_50_awards_remain_unchanged_with_exact_reviewed_partitio
 
 
 def test_scoped_complete_acquisition_can_be_cached_without_hiding_attribution_gap():
-    from tradingagents.strategies.orchestration.source_inputs import successful_source
     payload=fetch(acquisition(records()))
-    assert successful_source(payload)
+    assert payload.get('error') in (None, '')
     assert payload['issuer_attribution_evidence']=={'complete':False,'unresolved':1}
     assert payload['coverage']['attribution_scope']['attribution_complete'] is False
 

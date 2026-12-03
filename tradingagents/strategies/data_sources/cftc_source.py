@@ -58,28 +58,20 @@ def _zip_freshness_scope(as_of: str, assessed_at: str) -> dict[str, Any]:
 
 
 def _archive_get(url: str, **options) -> requests.Response:
-    """One killable HTTP operation; the shared request policy owns retries."""
-    from tradingagents.strategies.runtime_deadline import bounded_transport
+    """Bounded in-process httpx stream; the shared request policy owns retries."""
+    from tradingagents.strategies.http_client import stream_bounded_bytes
 
-    result = bounded_transport({'kind': 'http_get_bytes', 'url': url,
-        'timeout': options['timeout'], 'max_bytes': MAX_ARCHIVE_BYTES}, options['timeout'])
-    error = result.get('error')
-    if error == 'timeout':
-        raise requests.Timeout()
-    if error == 'transport_error':
-        raise requests.ConnectionError()
-    if error or type(result.get('status_code')) is not int:
-        raise SourceFetchError('CFTC archive transport invalid', reason_code='invalid_response')
+    status_code, resp_headers, body = stream_bounded_bytes(
+        url,
+        timeout=options["timeout"],
+        max_bytes=MAX_ARCHIVE_BYTES,
+        provider="cftc",
+    )
     response = requests.Response()
-    response.status_code = result['status_code']
-    response.headers.update(result.get('headers', {}))
-    try:
-        response._content = base64.b64decode(result['body_base64'], validate=True)
-        response._content_consumed = True
-        if len(response.content) > MAX_ARCHIVE_BYTES:
-            raise ValueError('oversized archive')
-    except (KeyError, TypeError, ValueError):
-        raise SourceFetchError('CFTC archive transport invalid', reason_code='invalid_response') from None
+    response.status_code = status_code
+    response.headers.update(resp_headers)
+    response._content = body
+    response._content_consumed = True
     return response
 
 

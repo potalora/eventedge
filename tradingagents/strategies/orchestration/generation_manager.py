@@ -23,7 +23,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from functools import wraps
 
-from tradingagents.strategies.metrics.models import GOVERNED_BAR_RECOVERY_CONTRACT, GOVERNED_SIP_RECOVERY_CONTRACT
+GOVERNED_BAR_RECOVERY_CONTRACT = "governed_bar_recovery_v1"
+GOVERNED_SIP_RECOVERY_CONTRACT = "governed_sip_recovery_v1"
 from tradingagents.strategies.orchestration.run_evidence import (
     persist_run_evidence,
     sanitize_evidence_text,
@@ -183,13 +184,12 @@ def _normalize_daily_candidate_issues(
             **diagnostics,
         }
     outcome = result.get("outcome")
-    from .candidate_inputs import short_history_only
     consistent = (outcome == RunOutcome.CLEAN.value
                   and result.get('success') is True
                   and ("degraded" not in result or result.get("degraded") is False)
                   and result.get('execution_valid') is True
                   and result.get('input_coverage_valid') is True
-                  and short_history_only(candidate_issues)) or result.get("success") is False and (
+                  and _short_history_only(candidate_issues)) or result.get("success") is False and (
         (
             outcome == RunOutcome.DEGRADED.value
             and result.get("degraded") is True
@@ -200,7 +200,7 @@ def _normalize_daily_candidate_issues(
             and (
                 "degraded" not in result
                 or result.get("degraded") is True
-                or (result.get("degraded") is False and short_history_only(candidate_issues))
+                or (result.get("degraded") is False and _short_history_only(candidate_issues))
             )
         )
     )
@@ -288,10 +288,18 @@ def _extract_cohort_results(stdout: str) -> dict | None:
     return envelope["cohort_results"]
 
 
+def _short_history_only(issues) -> bool:
+    return all(
+        isinstance(issue, dict)
+        and issue.get("dependency_kind") == "volatility_history"
+        and issue.get("reason_code") == "insufficient_history"
+        for issue in issues
+    )
+
+
 def _valid_daily_cohort_results(
     cohort_results: dict, trading_date: str | None = None
 ) -> bool:
-    from tradingagents.strategies.orchestration.candidate_inputs import isolated_insufficient_history, short_history_only
     from tradingagents.strategies.orchestration.daily_pipeline import (
         aggregate_candidate_input_issues,
     )
@@ -314,7 +322,7 @@ def _valid_daily_cohort_results(
     affected_by_issue = {
         str(cohort)
         for issue in candidate_issues
-        for cohort in issue["affected_cohorts"]
+        for cohort in issue.get("affected_cohorts", ())
     }
     lifecycle_fields = ("degraded", "execution_valid", "staging_valid")
     for cohort_name, result in cohort_results.items():
@@ -335,38 +343,9 @@ def _valid_daily_cohort_results(
             return False
         if result["degraded"] is False and result["staging_valid"] is not True:
             return False
-        if candidate_issues and result["staging_valid"] is True:
-            raw_proofs = result.get("candidate_input_acceptance")
-            proofs = (
-                raw_proofs if len(candidate_issues) > 1 and isinstance(raw_proofs, list)
-                else [raw_proofs] if len(candidate_issues) == 1 and isinstance(raw_proofs, dict)
-                else None
-            )
-            if proofs is None or len(proofs) != len(candidate_issues):
+        if cohort_name in affected_by_issue and not _short_history_only(candidate_issues):
+            if result["degraded"] is not True or result["staging_valid"] is not False:
                 return False
-            seen_digests: set[str] = set()
-            for proof, issue in zip(proofs, candidate_issues):
-                reference_issue = issue["dependency_kind"] == "reference_bar"
-                fields = {"version", "issue_sha256", "staging"}
-                if reference_issue:
-                    fields.add("reference_health_sha256")
-                if (not isinstance(proof, dict) or set(proof) != fields
-                        or (reference_issue and not _fixed_digest(proof.get("reference_health_sha256"), ""))
-                        or type(proof.get("version")) is not int or proof["version"] != 1
-                        or not _fixed_digest(proof.get("issue_sha256"), "")
-                        or proof["issue_sha256"] in seen_digests
-                        or not isinstance(proof.get("staging"), (list, tuple))
-                        or len(proof["staging"]) != 7
-                        or any(not isinstance(value, str) for value in proof["staging"])
-                        or any(not value for value in proof["staging"][:6])
-                        or proof["staging"][1:4] != [cohort_name, issue["session"], issue["epoch_id"]]):
-                    return False
-                seen_digests.add(proof["issue_sha256"])
-        if cohort_name in affected_by_issue and (
-            (result["degraded"] is not True and not short_history_only(candidate_issues)) or (
-                result["staging_valid"] is not False and not isolated_insufficient_history(candidate_issues))
-        ):
-            return False
     return True
 
 
@@ -572,12 +551,12 @@ def normalize_preflight_report(
             failure_count = len(screen_failures)
             if failure_count > _MAX_GOVERNED_REPORT_ITEMS:
                 return None
-        from tradingagents.strategies.orchestration.preflight import (
-            canonical_screen_source_failures,
-            canonical_screen_runtime_failures,
-        )
-        source_failures = canonical_screen_source_failures(
-            report.get("screen_source_failures")
+        raw_source_failures = report.get("screen_source_failures", [])
+        source_failures = (
+            raw_source_failures
+            if isinstance(raw_source_failures, list)
+            and all(isinstance(row, dict) for row in raw_source_failures)
+            else None
         )
         if (
             source_failures is None
@@ -593,7 +572,13 @@ def normalize_preflight_report(
         normalized["screen_failure_count"] = failure_count
         normalized["screen_source_failures"] = source_failures
         if "screen_runtime_failures" in report:
-            runtime_failures = canonical_screen_runtime_failures(report["screen_runtime_failures"])
+            raw_runtime = report["screen_runtime_failures"]
+            runtime_failures = (
+                raw_runtime
+                if isinstance(raw_runtime, list)
+                and all(isinstance(row, dict) for row in raw_runtime)
+                else None
+            )
             if runtime_failures is None or len(runtime_failures) + len(source_failures) > failure_count:
                 return None
             normalized["screen_runtime_failures"] = runtime_failures
@@ -788,9 +773,9 @@ class GenerationManager:
         Record a durable intent before creating the frozen worktree and state.
         Retrying an interrupted request resumes its original snapshot.
         """
-        from .generation_config import read_generation_config, FROZEN_CONFIG_NAME
+        from tradingagents.strategies.config import FROZEN_CONFIG_NAME, read_generation_config_bytes
 
-        profile = read_generation_config(config_file) if config_file is not None else None
+        profile = read_generation_config_bytes(config_file) if config_file is not None else None
         manifest = self._load_manifest()
         pending = self._load_start_intent()
         if pending is not None:
@@ -1251,7 +1236,7 @@ class GenerationManager:
             inherited_lock=inherited_lock,
             capture=capture,
         )
-        if preflight_mode is not None and "config_sha256" in capture:
+        if "config_sha256" in capture and "config_sha256" not in result:
             result = {**result, "config_sha256": capture["config_sha256"]}
         finished_at = datetime.now(timezone.utc)
         try:
@@ -1303,7 +1288,11 @@ class GenerationManager:
     ) -> dict:
         """Produce the existing worker result and collect process diagnostics."""
         env = os.environ.copy()
-        from .generation_config import CONFIG_FILE_ENV, CONFIG_SHA_ENV, read_generation_config
+        from tradingagents.strategies.config import (
+            CONFIG_FILE_ENV,
+            CONFIG_SHA_ENV,
+            read_generation_config_bytes,
+        )
 
         env.pop(CONFIG_FILE_ENV, None)
         env.pop(CONFIG_SHA_ENV, None)
@@ -1311,8 +1300,10 @@ class GenerationManager:
             try:
                 if not gen_data.get('config_file') or not gen_data.get('config_sha256'):
                     raise ValueError('generation_config_invalid')
-                _, _, validated_config_sha256 = read_generation_config(
-                    gen_data['config_file'], gen_data['config_sha256']
+                _, _, validated_config_sha256 = read_generation_config_bytes(
+                    gen_data['config_file'],
+                    expected_file_sha256=gen_data['config_sha256'],
+                    allow_legacy_keys=True,
                 )
             except ValueError:
                 failure = {'success': False, 'elapsed_s': 0.0, 'error': 'generation_config_invalid'}
@@ -1685,7 +1676,7 @@ class GenerationManager:
             ):
                 raise GenerationManifestError("generation manifest has an invalid run history")
             if optional_config & row.keys():
-                from .generation_config import FROZEN_CONFIG_NAME
+                from tradingagents.strategies.config import FROZEN_CONFIG_NAME
 
                 if (type(row.get('config_file')) is not str
                         or row['config_file'] != str(Path(row['state_dir']) / FROZEN_CONFIG_NAME)

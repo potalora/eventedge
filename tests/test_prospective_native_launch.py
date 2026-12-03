@@ -9,10 +9,9 @@ import subprocess
 import pytest
 
 from scripts import recover_runtime as controller
+from tradingagents.strategies.config import GenerationConfig
 from tradingagents.strategies.orchestration import runtime_recovery as recovery
 from tradingagents.strategies.orchestration.runtime_lock import RuntimeLockBusy, RuntimeLockInvalid, runtime_lock
-from test_source_reliability_pipeline import pipeline, SESSION as PIPELINE_SESSION, InterruptedWorker
-from test_runtime_recovery import prospective
 
 NOW = datetime(2026, 10, 16, 5, tzinfo=timezone.utc)
 SESSION = '2026-10-15'
@@ -24,9 +23,7 @@ def fresh(tmp_path, monkeypatch):
     repo = tmp_path
     state = repo/'data/generations/gen_023'
     state.mkdir(parents=True)
-    config = {'autoresearch': {'decision_clock_policy': 'prospective_next_open_v1',
-        'bounded_document_decision_policy': 'verified_scoped_claims_next_open_v2'},
-        'execution': {'mode': 'paper', 'execution_enabled': False}}
+    config = GenerationConfig().to_dict()
     profile = state/'generation-config.json'
     profile.write_text(json.dumps(config))
     row = {'gen_id': 'gen_023', 'git_commit': 'a'*40, 'status': 'active',
@@ -81,6 +78,7 @@ def test_partial_checkpoint_is_not_accepted_and_keeps_local_recovery_semantics()
 
 @pytest.mark.scheduled_acceptance
 def test_failed_native_controller_outcome_blocks_next_tick_and_exit_is_nonzero(fresh,monkeypatch):
+    monkeypatch.setenv('GEMINI_API_KEY','offline-dummy')
     report=json.loads((Path(__file__).parent/'fixtures/native_failed_controller_report.json').read_text())['report']
     now=datetime(2026,10,15,22,tzinfo=timezone.utc);calls=[]
     launcher=lambda *a,**kw:(calls.append(a[3]) or (1,''))
@@ -92,25 +90,6 @@ def test_failed_native_controller_outcome_blocks_next_tick_and_exit_is_nonzero(f
     monkeypatch.setattr('sys.argv',['recover_runtime.py','--repo-root',str(fresh[0])])
     with pytest.raises(SystemExit) as stopped:controller.main()
     assert stopped.value.code==1
-
-
-@pytest.mark.scheduled_acceptance
-def test_configured_profile_recovery_uses_ledger_policy_not_health_policy(pipeline,monkeypatch):
-    fixture,owner,config,repo=prospective(pipeline,monkeypatch)
-    ledger_policy='generation-config-'+'e'*64
-    for target in (config,owner._base_config,*[c['engine'].config for c in owner.cohorts]):
-        target['autoresearch'].setdefault('paper_ledger',{})['policy_id']=ledger_policy
-    ledger=owner.cohorts[-1]['ledger'];complete=ledger.complete_staging
-    monkeypatch.setattr(ledger,'complete_staging',lambda *a,**kw:(_ for _ in ()).throw(InterruptedWorker()))
-    with pytest.raises(InterruptedWorker):owner.run_daily(PIPELINE_SESSION.isoformat())
-    monkeypatch.setattr(ledger,'complete_staging',complete)
-    before_calls,before_models=fixture.calls.copy(),fixture.model_calls.copy();fixture.block_all=True
-    assert all(c['ledger'].committee_decision(PIPELINE_SESSION,owner._epoch_id,ledger_policy) is not None for c in owner.cohorts)
-    assert all(owner._policy_id_for_horizon(c['config'].horizon)!=ledger_policy for c in owner.cohorts)
-    result=recovery.recover_owner(owner,PIPELINE_SESSION,now=fixture.now)
-    assert result==recovery._result('recovered','complete')
-    assert all(c['ledger'].staging_completed(PIPELINE_SESSION,owner._epoch_id,ledger_policy) for c in owner.cohorts)
-    assert fixture.calls==before_calls and fixture.model_calls==before_models and not fixture.blocked_calls
 
 
 def once(fresh, monkeypatch, *, now=NOW, process=None, reporter=accepted_report, session=SESSION, **overrides):
@@ -162,7 +141,7 @@ def test_valid_friday_reference_on_actual_weekend(fresh, monkeypatch):
 
 
 @pytest.mark.parametrize('fault', ['generation','commit','profile','created','malformed_created',
-    'history','partial','pending','newer','multiple','historical_clock','legacy_document','live'])
+    'history','partial','pending','newer','multiple','unknown_key','live_mode'])
 def test_fresh_identity_guards_refuse_without_launch(fresh, monkeypatch, fault):
     repo,row,config,args,lock=fresh
     override={}
@@ -175,10 +154,9 @@ def test_fresh_identity_guards_refuse_without_launch(fresh, monkeypatch, fault):
     elif fault in {'newer','multiple'}:
         newer=row|{'gen_id':'gen_024','status':'paused' if fault=='newer' else 'active'}
         (repo/'data/generations/manifest.json').write_text(json.dumps({'generations':[row,newer]}))
-    elif fault in {'historical_clock','legacy_document','live'}:
-        if fault=='historical_clock': config['autoresearch']['decision_clock_policy']='session_close_v1'
-        elif fault=='legacy_document': config['autoresearch']['bounded_document_decision_policy']='verified_scoped_claims_v1'
-        else: config['execution']['execution_enabled']=True
+    elif fault in {'unknown_key','live_mode'}:
+        if fault=='unknown_key': config['unexpected_key']='bad'
+        else: config['execution_mode']='live'
         Path(row['config_file']).write_text(json.dumps(config));row['config_sha256']=hashlib.sha256(Path(row['config_file']).read_bytes()).hexdigest();args['expected_profile']=row['config_sha256']
     if fault not in {'newer','multiple'}: (repo/'data/generations/manifest.json').write_text(json.dumps({'generations':[row]}))
     calls=[]
@@ -342,7 +320,7 @@ def test_native_shell_propagates_selected_reference_and_reports_failure(tmp_path
     env=os.environ|{'EVENTEDGE_PYTHON':str(stub),'EVENTEDGE_LOG_DIR':str(tmp_path/'logs'),'CALLS':str(calls)}
     result=subprocess.run(['bash',str(repo/'scripts/daily_trading.sh'),*args],env=env,capture_output=True,text=True)
     assert result.returncode==1
-    lines=calls.read_text().splitlines();assert len(lines)==5
+    lines=calls.read_text().splitlines();assert len(lines)==4
     assert all('--validate-prospective-launch' in line for line in lines[:2])
     assert all('--date '+SESSION in line for line in lines[2:])
     calls.unlink();env['VALIDATE_RC']='2'

@@ -49,7 +49,7 @@ def test_start_retries_disk_full_without_reusing_historical_state(repo, monkeypa
     historical.write_bytes(b'{"equity": 100017, "history": [1, 2, 3]}\n')
     before = historical.read_bytes()
     config = repo / "profile.json"
-    config.write_bytes(b'{"autoresearch": {"filing_research_policy": "disabled_v1"}}\n')
+    config.write_bytes(b'{"bounded_effort": "high"}\n')
     with monkeypatch.context() as patcher:
         _full_disk_manifest_replace(patcher)
         with pytest.raises(OSError, match="disk full"):
@@ -125,7 +125,7 @@ elif boundary == "manifest":
 config = None
 if boundary == "config":
     config = Path(repo) / "profile.json"
-    config.write_bytes(b'{"autoresearch": {"filing_research_policy": "disabled_v1"}}\n')
+    config.write_bytes(b'{"bounded_effort": "high"}\n')
 manager.start_generation("interrupted", config_file=config)
 '''
 

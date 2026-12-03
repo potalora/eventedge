@@ -45,7 +45,7 @@ _DIAGNOSTIC_HOLDING_SESSIONS = 5
 
 
 # Shared fetch uses OpenBB/enrichment only for optional enrichment/expansion, not
-# for required screen inputs. Keep this distinction consistent with preflight.
+# for required screen inputs.
 OPTIONAL_ENRICHMENT_SOURCES = frozenset({"openbb", "enrichment"})
 
 
@@ -72,9 +72,6 @@ def _enrichment_failures(enrichment: Mapping[str, Any]) -> list[dict]:
     return sorted(failures, key=lambda item: (item["operation"], item["symbol"] or "", item["reason_code"]))
 
 
-_RETIRED_GEN003_SOURCES = frozenset({"edgar", "congress", "regulations", "courtlistener"})
-
-
 def _provider_errors(
     data: Mapping[str, Any], sources: Iterable[str], *, include_optional: bool = False
 ) -> dict[str, str]:
@@ -84,8 +81,6 @@ def _provider_errors(
         if source in OPTIONAL_ENRICHMENT_SOURCES and not include_optional:
             continue
         if source not in data:
-            if source in _RETIRED_GEN003_SOURCES:
-                continue
             errors[str(source)] = "missing from shared data"
             continue
         payload = data[source]
@@ -100,7 +95,7 @@ def _provider_errors(
 
 def _fetch_timeout_s() -> float:
     """Caller wait ceiling for the parallel API-key-source fetch fan-out
-    (finnhub, fred, edgar, congress, regulations, etc.).
+    (finnhub, fred, usaspending, noaa, usda, drought_monitor, cftc).
 
     A thread already running when this expires cannot be cancelled safely.
     Cooperative source deadlines therefore prevent follow-on calls in normal
@@ -280,8 +275,6 @@ def hold_incomplete_model_sample(signals, health, *, incomplete=False):
         signal["journal_only"] = True
         signal.setdefault("metadata", {}).update(analysis_status="failed",
             analysis_failure_reason="model_deadline_exhausted", non_actionable_reason="model_sample_incomplete")
-    from .research_resilience import hold_signals
-    hold_signals(signals, 'model_sample_incomplete')
     for record in health:
         for event in record.evidence.get('state_economic_events', []):
             event.update(journal_only=True, analysis_status='failed',
@@ -316,17 +309,12 @@ class MultiStrategyEngine:
         self.config = config or {}
         self.ar_config = self.config.get("autoresearch", {})
         from .data_acquisition import DataAcquisitionService
-        from .research_resilience import configured as research_resilience_configured
-        research_resilience_configured(self.ar_config)
-        from .research_resilience import capability_configured
-        capability_configured(self.ar_config)
+        from tradingagents.strategies.config import configure_strategies
 
         # Load strategies (active paper-trade strategies only)
         self._all_strategies = list(strategies or get_paper_trade_strategies())
         self.paper_trade_strategies = list(self._all_strategies)
-
-        from .operating_contract import configured as profile_configured, configure_strategies
-        if profile_configured(self.config) or self.ar_config.get("enabled_strategies") or self.ar_config.get("disabled_strategies"):
+        if self.ar_config.get("enabled_strategies") or self.ar_config.get("disabled_strategies"):
             self.paper_trade_strategies = configure_strategies(
                 self.paper_trade_strategies, self.ar_config, full_config=self.config
             )
@@ -354,8 +342,6 @@ class MultiStrategyEngine:
 
             self._analyzer = LLMAnalyzer(self.config)
 
-        # Shared price cache owned by DataAcquisitionService
-        self._price_cache: dict[str, pd.DataFrame] = self.data_acquisition.price_cache
         self.ledger = ledger
 
         # Signal journal (shared across methods)
@@ -478,99 +464,19 @@ class MultiStrategyEngine:
         strategies or invalidates clean Tier-1 accounting.
         """
         from tradingagents.strategies.metrics.identity import _stable_id
-        from tradingagents.strategies.modules.admission import (
-            admit_candidates,
-            candidate_universe,
-        )
+        from tradingagents.strategies.modules.admission import admit_candidates
         from .data_acquisition import evaluate_strategy_circuit_breaker
-        from .research_resilience import (
-            configured as resilience_configured,
-            digest as research_digest,
-            project_sources,
-            strategy_capability_holds,
-        )
-        from .source_inputs import source_codec_limits
 
-        resilience = resilience_configured(self.ar_config)
-        research_scope = None
-        research_hold_reasons: list[str] = []
         signal_data = dict(data)
-        cfg = self.__dict__.get("config") or {"autoresearch": self.ar_config}
-        codec_limits = source_codec_limits(cfg)
-
-        if resilience:
-            names = set(data) | {"fred", "yfinance"}
-            if self.ar_config.get("equity_universe_policy"):
-                names.add("equity_universe")
-            names.update(
-                source for strategy in self.paper_trade_strategies for source in strategy.data_sources
-            )
-            projected_sources, research_scope = project_sources(
-                data,
-                names,
-                codec_limits=codec_limits,
-                capability_policy=self.ar_config.get("source_capability_policy"),
-            )
-            signal_data = {
-                key: projected_sources[key] for key in signal_data if key in projected_sources
-            }
-
-        from .scoped_sources import accepted_attribution_limitation, source_scope_evidence
-
-        scope_errors, scope_limits, scope_proofs = source_scope_evidence(
-            data, self.ar_config, trading_date
-        )
-        if resilience and any(
-            not isinstance(data.get(source), dict)
-            or not isinstance(data[source].get("error"), str)
-            or not data[source]["error"].strip()
-            for source in scope_errors
-        ):
-            raise ValueError("invalid_scoped_source_evidence")
-
         regime_model = self._build_regime_model(signal_data)
-        if resilience:
-            if any(
-                regime_model[key] is None
-                for key in ("vix_level", "credit_spread_bps", "yield_curve_slope")
-            ):
-                research_hold_reasons.append("shared_regime_unavailable")
-            regime_model["research_source_scope"] = research_scope
-            regime_model["research_hold_reasons"] = research_hold_reasons
-            regime_model["research_projection_sha256"] = research_digest(
-                signal_data, codec_limits=codec_limits
-            )
         regime_model.setdefault("timestamp", datetime.now().isoformat())
 
-        universe = None
-        universe_failure = False
-        if self.ar_config.get("equity_universe_policy"):
-            from tradingagents.strategies.data_sources.equity_universe import (
-                POLICY as UNIVERSE_POLICY,
-                EquityUniverse,
-            )
-
-            if self.ar_config["equity_universe_policy"] != UNIVERSE_POLICY:
-                raise ValueError("unsupported equity universe policy")
-            selected = signal_data if resilience else data
-            universe_data = selected.get("equity_universe", {})
-            if isinstance(universe_data, Mapping) and not universe_data.get("error") and universe_data.get("snapshot") is not None:
-                try:
-                    universe = EquityUniverse(universe_data.get("snapshot"))
-                except (ValueError, TypeError, AttributeError):
-                    universe_failure = True
-            else:
-                universe_failure = True
-        if resilience and universe_failure:
-            research_hold_reasons.append("required_universe_unavailable")
-
-        # Strict Tier-2 per-strategy circuit breaker (when capability resilience is not active)
+        # Strict Tier-2 per-strategy circuit breaker
         circuit_breaker = evaluate_strategy_circuit_breaker(
-            signal_data if resilience else data, self.paper_trade_strategies
+            signal_data, self.paper_trade_strategies
         )
         regime_model["strategy_circuit_breaker"] = circuit_breaker
 
-        analysis_inputs: dict[int, str] = {}
         all_signals: list[dict] = []
         health: list[StrategyHealthRecord] = []
         session_date = date.fromisoformat(trading_date)
@@ -602,11 +508,7 @@ class MultiStrategyEngine:
                 continue
 
             breaker_state = circuit_breaker.get(strategy.name, {"available": True, "failed_sources": []})
-            if (
-                not breaker_state["available"]
-                and not resilience
-                and not any(s in scope_errors for s in strategy.data_sources)
-            ):
+            if not breaker_state["available"]:
                 failed_sources = list(breaker_state.get("failed_sources", []))
                 provider_errors = _provider_errors(data, strategy.data_sources)
                 logger.warning(
@@ -644,26 +546,9 @@ class MultiStrategyEngine:
 
             try:
                 params = strategy.get_default_params(horizon=horizon)
-                capability_holds = (
-                    strategy_capability_holds(research_scope, strategy.name, strategy.data_sources)
-                    if resilience
-                    else []
-                )
-                with candidate_universe(universe):
-                    missing_projected = (
-                        resilience
-                        and not all(src in signal_data for src in strategy.data_sources)
-                    )
-                    scope_blocked = any(
-                        source in scope_errors for source in strategy.data_sources
-                    )
-                    candidates = (
-                        admit_candidates(strategy.name, [], budget=None)
-                        if (capability_holds or missing_projected or scope_blocked)
-                        else strategy.screen(signal_data, trading_date, params)
-                    )
-                    if not hasattr(candidates, "admission_manifest"):
-                        candidates = admit_candidates(strategy.name, candidates, budget=None)
+                candidates = strategy.screen(signal_data, trading_date, params)
+                if not hasattr(candidates, "admission_manifest"):
+                    candidates = admit_candidates(strategy.name, candidates, budget=None)
                 admission_manifest = candidates.admission_manifest
                 error = None
             except Exception as exc:
@@ -672,73 +557,12 @@ class MultiStrategyEngine:
                 error = exc
                 logger.exception("Strategy %s screen failed", strategy.name)
 
-            if resilience:
-                for candidate in candidates:
-                    analysis_inputs[id(candidate)] = research_digest(
-                        {
-                            "candidate": asdict(candidate),
-                            "strategy": strategy.name,
-                            "regime": regime_model,
-                            "projection_sha256": regime_model["research_projection_sha256"],
-                        },
-                        codec_limits=codec_limits,
-                    )
-            if research_hold_reasons:
-                for candidate in candidates:
-                    candidate.journal_only = True
-                    candidate.metadata["non_actionable_reason"] = research_hold_reasons[0]
-            if candidates and not research_hold_reasons:
+            if candidates:
                 candidates = self._enrich_with_llm(
                     candidates, strategy.name, regime_context=regime_model
                 )
 
-            universe_assessments = []
-            if universe is not None:
-                for candidate in candidates:
-                    decision = universe.decision(candidate.ticker)
-                    assessment = {
-                        "discovery_id": candidate.metadata.get("discovery_id"),
-                        "symbol": candidate.ticker,
-                        "decision": decision,
-                        "policy": universe.evidence["policy"],
-                        "assets_sha256": universe.evidence["assets_sha256"],
-                    }
-                    universe_assessments.append(assessment)
-                    candidate.metadata["equity_universe_post_analysis"] = assessment
-                    if decision in {
-                        "outside_sip_exchange_universe",
-                        "inactive_asset",
-                        "absent_from_asset_master",
-                    }:
-                        candidate.metadata["equity_universe_excluded"] = True
-                    elif decision != "eligible":
-                        candidate.metadata.setdefault(
-                            "non_actionable_reason", "equity_universe_unresolved"
-                        )
-                        candidate.journal_only = True
-
             provider_errors = _provider_errors(data, strategy.data_sources)
-            if resilience and self.ar_config.get("source_capability_policy"):
-                for source in ("fred", "yfinance"):
-                    if (
-                        source in strategy.data_sources
-                        and source in signal_data
-                        and not any(name.startswith(source + ".") for name in capability_holds)
-                    ):
-                        provider_errors.pop(source, None)
-            if resilience and research_hold_reasons:
-                provider_errors = dict(provider_errors, shared_regime=research_hold_reasons[0])
-            provider_errors.update(
-                {
-                    source: reason
-                    for source, reason in scope_errors.items()
-                    if source in strategy.data_sources
-                }
-            )
-            if universe_failure:
-                provider_errors = dict(
-                    provider_errors, equity_universe="universe_evidence_unavailable"
-                )
             non_actionable = sorted(
                 {
                     c.metadata["non_actionable_reason"]
@@ -746,11 +570,7 @@ class MultiStrategyEngine:
                     if c.metadata.get("non_actionable_reason")
                 }
             )
-            if any(
-                c.metadata.get("non_actionable_reason")
-                and not accepted_attribution_limitation(c, strategy.name, scope_proofs)
-                for c in candidates
-            ):
+            if any(c.metadata.get("non_actionable_reason") for c in candidates):
                 provider_errors = dict(
                     provider_errors, analysis="required_evidence_unavailable"
                 )
@@ -772,9 +592,6 @@ class MultiStrategyEngine:
                 exception=error,
                 admission_manifest=admission_manifest,
             )
-            if universe is not None:
-                health_record.evidence["universe_assessments"] = universe_assessments
-                health_record.evidence["universe_policy"] = universe.evidence["policy"]
             if non_actionable:
                 health_record.evidence["non_actionable_reasons"] = non_actionable
                 health_record.evidence["actionable_candidate_count"] = sum(
@@ -787,21 +604,9 @@ class MultiStrategyEngine:
             }
             if source_coverage:
                 health_record.evidence["source_coverage"] = source_coverage
-            selected_limits = {
-                source: value
-                for source, value in scope_limits.items()
-                if source in strategy.data_sources
-            }
-            if selected_limits:
-                health_record.evidence["source_scope_limits"] = selected_limits
-            if resilience:
-                health_record.evidence["research_source_scope"] = research_scope
-                health_record.evidence["research_hold_reasons"] = list(research_hold_reasons)
             health.append(health_record)
 
             for c in candidates:
-                if c.metadata.get("equity_universe_excluded"):
-                    continue
                 sig_dict: dict[str, Any] = {
                     "ticker": c.ticker,
                     "direction": c.direction,
@@ -817,22 +622,6 @@ class MultiStrategyEngine:
                     "journal_only": c.journal_only,
                 }
                 all_signals.append(sig_dict)
-            if resilience:
-                from .research_resilience import bind_signal
-
-                for candidate in candidates:
-                    if candidate.metadata.get("equity_universe_excluded"):
-                        continue
-                    signal = next(
-                        row for row in reversed(all_signals) if row["metadata"] is candidate.metadata
-                    )
-                    bind_signal(
-                        signal,
-                        regime_model,
-                        strategy.data_sources,
-                        analysis_inputs[id(candidate)],
-                        codec_limits=codec_limits,
-                    )
             self._emit("strategy_done", name=strategy.name, num_signals=len(candidates))
 
         all_signals, health = hold_incomplete_model_sample(all_signals, health)
@@ -863,14 +652,7 @@ class MultiStrategyEngine:
         initial candidate set, even after staging today's timely observation.
         """
         from tradingagents.strategies.orchestration.trading_calendar import session_close
-        from tradingagents.strategies.orchestration.decision_clock import policy, PROSPECTIVE, require_reference
-
-        if policy(self.config) == PROSPECTIVE:
-            if information_cutoff is None:
-                raise ValueError('prospective retained-signal cutoff required')
-            require_reference(session, information_cutoff)
-        else:
-            information_cutoff = session_close(session)
+        information_cutoff = information_cutoff or session_close(session)
 
         if self.ledger is None:
             raise ValueError("pending_late_signals requires an authoritative ledger")
@@ -992,37 +774,13 @@ class MultiStrategyEngine:
             )
         )
         epoch_id = marked_account.epoch_id
-        from .research_resilience import configured as resilience_configured
-        resilience = resilience_configured(self.ar_config)
         exit_data = data
         original_enrichment = enrichment
-        enrichment_scope = None
-        if resilience:
-            from .research_resilience import validate_projection, validate_signal, validate_retained_signal, project_enrichment
-            from .source_inputs import source_codec_limits
-            exit_data = validate_projection(self, data, shared_regime)
-            enrichment, enrichment_scope = project_enrichment(enrichment, codec_limits=source_codec_limits(self.config),
-                capability_config=self.ar_config)
-            strategy_sources = {strategy.name: strategy.data_sources for strategy in self.paper_trade_strategies}
-            for signal in shared_signals:
-                if signal.get('journal_only') or signal.get('metadata', {}).get('non_actionable_reason'):
-                    continue
-                if shared_regime['research_hold_reasons']:
-                    raise ValueError('invalid_research_candidate_during_hold')
-                if signal.get('metadata', {}).get('retained_from_signal_id'):
-                    validate_retained_signal(signal, self.ledger, session, epoch_id, policy_id)
-                else:
-                    validate_signal(signal, shared_regime, strategy_sources.get(signal.get('strategy'), ()),
-                                    codec_limits=source_codec_limits(self.config))
-        from tradingagents.strategies.orchestration.decision_clock import resolve_cutoff, policy, PROSPECTIVE, require_live_staging
-        decision_context = data.get('_decision_context')
-        cutoff = resolve_cutoff(self.config, session, decision_context)
+        cutoff = session_close(session)
         eligible_session = next_session(session)
         if not self.ledger.session_completed(session):
             raise LedgerConflictError(f"missing completed P0 session for {session}")
         replaying = self.ledger.staging_completed(session, epoch_id, policy_id)
-        if decision_context is not None and not replaying:
-            require_live_staging(self.config, session, decision_context)
 
         raw_bars = data.get("_execution_reference_bars", {})
         if not isinstance(raw_bars, dict):
@@ -1039,8 +797,6 @@ class MultiStrategyEngine:
             if policy_enabled
             else None
         )
-        if policy(self.config) == PROSPECTIVE and policy_config is None:
-            raise ValueError('prospective decision clock requires governed staging policy')
         if replaying and policy_config is None:
             persisted_binding = self.ledger.read_policy_session_context(
                 session, binding_kind="staging"
@@ -1079,8 +835,6 @@ class MultiStrategyEngine:
                     raise LedgerConflictError(
                         "staging policy binding mismatch on replay"
                     )
-                if policy_binding['context'].get('decision_clock') != decision_context:
-                    raise LedgerConflictError('staging decision clock binding mismatch on replay')
                 risk_context = portfolio_risk_context_from_document(
                     policy_binding["context"], policy_config
                 )
@@ -1182,18 +936,10 @@ class MultiStrategyEngine:
                     epoch_id=epoch_id,
                     policy_version=policy_config.version,
                     policy_config=portfolio_policy_config_document(policy_config),
-                    context={**portfolio_risk_context_document(risk_context),
-                             **({'decision_clock': decision_context} if decision_context is not None else {})},
+                    context=portfolio_risk_context_document(risk_context),
                     bound_at=cutoff,
                 )
         if replaying:
-            if resilience:
-                from .research_resilience import validate_book_source_scope
-                accepted_decision = self.ledger.committee_decision(session, epoch_id, policy_id)
-                status = accepted_decision.get('status', {}) if isinstance(accepted_decision, dict) else {}
-                validate_book_source_scope(status, shared_regime, codec_limits=source_codec_limits(self.config))
-                if status.get('research_enrichment_scope') != enrichment_scope:
-                    raise ValueError('research_enrichment_scope_conflict')
             records = (
                 self.ledger.read_policy_staging_signals(session, epoch_id, policy_id)
                 if policy_config is not None
@@ -1267,7 +1013,6 @@ class MultiStrategyEngine:
                 or bar.session != session
                 or bar.adjusted
                 or bar.fetched_at < session_close(session)
-                or (decision_context is not None and bar.fetched_at > cutoff)
             ):
                 raise ValueError(
                     f"missing exact raw reference bar for {ticker}/{session}"
@@ -1510,25 +1255,9 @@ class MultiStrategyEngine:
         # coverage remains independent of the surviving selection input.
         incomplete_model_phase = model_sample_incomplete(shared_signals) or (
             model_coverage is not None and model_coverage.get("complete") is False)
-        if resilience and 'model_deadline_exhausted' in enrichment_scope['hold_reasons']:
-            incomplete_model_phase = True
         phase_model_coverage = {"complete": not incomplete_model_phase}
         if incomplete_model_phase:
             phase_model_coverage["reason"] = "model_deadline_exhausted"
-        research_authority = None
-        if resilience:
-            from .research_resilience import digest as research_digest, POLICY as RESEARCH_POLICY
-            research_authority = {'version': 'research-book-authority-v1', 'policy': RESEARCH_POLICY,
-                'source_bundle_sha256': shared_regime['research_source_scope']['source_bundle_sha256'],
-                'source_scope_sha256': research_digest(shared_regime['research_source_scope'], codec_limits=source_codec_limits(self.config)),
-                'projection_sha256': shared_regime['research_projection_sha256'],
-                'shared_context_sha256': research_digest(shared_regime, codec_limits=source_codec_limits(self.config)),
-                'entry_hold': bool(incomplete_model_phase or shared_regime['research_hold_reasons']),
-                'hold_reasons': (['model_deadline_exhausted'] if incomplete_model_phase else list(shared_regime['research_hold_reasons'])),
-                'eligible_signal_ids': sorted(record.signal_id for _, record in timely),
-                'candidate_receipts': {record.signal_id: signal['metadata']['research_admission'] for signal, record in timely},
-                'retained_origins': {record.signal_id: signal['metadata']['retained_from_signal_id']
-                    for signal, record in timely if signal['metadata'].get('retained_from_signal_id')}}
         committee = PortfolioCommittee(self.config, size_profile=size_profile)
         frozen_decision = self.ledger.committee_decision(session, epoch_id, policy_id)
         if frozen_decision is None:
@@ -1611,9 +1340,6 @@ class MultiStrategyEngine:
                     model_coverage=phase_model_coverage,
                 )
                 decision_status = dict(committee.last_decision_status)
-            if research_authority is not None:
-                decision_status['research_authority'] = research_authority
-                decision_status['research_enrichment_scope'] = enrichment_scope
             failures = _enrichment_failures(original_enrichment or {})
             if failures:
                 decision_status["enrichment_failures"] = failures
@@ -1631,10 +1357,6 @@ class MultiStrategyEngine:
                 "policy_decisions": [asdict(row) for row in committee.last_policy_decisions]}
             self.ledger.record_committee_decision(session, epoch_id, policy_id, frozen_decision)
         else:
-            if resilience and frozen_decision['status'].get('research_authority') != research_authority:
-                raise ValueError('research_book_authority_conflict')
-            if resilience and frozen_decision['status'].get('research_enrichment_scope') != enrichment_scope:
-                raise ValueError('research_enrichment_scope_conflict')
             from tradingagents.strategies.modules.base import OptionSpec
             from tradingagents.strategies.trading.portfolio_committee import TradeRecommendation
             from tradingagents.strategies.trading.portfolio_policy import PortfolioPolicyDecision
@@ -1726,18 +1448,14 @@ class MultiStrategyEngine:
             )
             rec_specs.append((recommendation, contributor_records))
 
-        exit_specs, cancellations = (self._build_exit_specs(
+        exit_specs, cancellations = self._build_exit_specs(
             session, cutoff, eligible_session, raw_bars, exit_data, horizon
-        ) if decision_context is None else ([], []))
+        )
         staged_ids: list[str] = []
 
         def persist_staging() -> None:
             publication_at = cutoff
             current_exit_specs, current_cancellations = exit_specs, cancellations
-            if decision_context is not None:
-                publication_at = require_live_staging(self.config, session, decision_context)
-                current_exit_specs, current_cancellations = self._build_exit_specs(
-                    session, publication_at, eligible_session, raw_bars, exit_data, horizon)
             zero_share_candidates: set[tuple[str, str]] = set()
             for intent in current_cancellations:
                 self.ledger.cancel_intent(
@@ -1849,8 +1567,6 @@ class MultiStrategyEngine:
                     committee_not_selected_ids=nonselected_ids,
                     recorded_at=cutoff,
                 )
-            if decision_context is not None:
-                require_live_staging(self.config, session, decision_context)
 
         executed, _ = self.ledger.complete_staging(
             session,
@@ -2202,24 +1918,15 @@ class MultiStrategyEngine:
     def _analyze_candidate(self, c: Candidate, strategy_name: str, regime_context: dict | None, analyzer, *,
                            filing_data: dict | None = None, universe=None) -> None:
         """Validate one assessment using this worker's independent analyzer state."""
-        from copy import deepcopy
-        import hashlib
-        from .research_resilience import configured as resilience_configured
+        _ = (filing_data, universe)
         from tradingagents.strategies.runtime_deadline import ModelDeadlineExceeded, model_timeout
-        from tradingagents.strategies.candidate_response_reuse import begin_candidate_response, commit_candidate_response, end_candidate_response
-        resilience = resilience_configured(self.ar_config)
-        if resilience:
-            # A refusal before the call boundary must not inherit the preceding
-            # candidate's request, returned text, or transport provenance.
-            analyzer.last_research_request = None
-            analyzer.last_call_response = {'received': False, 'text': None}
-            analyzer.last_call_provenance = {}
-            analyzer.last_call_failure = ''
+        analyzer.last_research_request = None
+        analyzer.last_call_response = {"received": False, "text": None}
+        analyzer.last_call_provenance = {}
+        analyzer.last_call_failure = ""
         analysis_type = c.metadata.get("analysis_type", "")
         llm_result = {}
         optional = analysis_type in {"commodity_macro", "ag_weather"} and c.metadata.get("deterministic_evidence_complete") is True
-
-        reuse_token = begin_candidate_response(strategy_name, analysis_type, c.metadata.get("discovery_id", ""), optional)
 
         try:
             model_timeout()
@@ -2272,13 +1979,6 @@ class MultiStrategyEngine:
             else:
                 raise ValueError(f"unsupported_required_analysis:{analysis_type}")
             model_timeout()
-            if resilience:
-                observed = getattr(analyzer, 'last_call_response', None)
-                if isinstance(observed, dict) and observed.get('received') is True and type(observed.get('text')) is str:
-                    try:
-                        observed['text'].encode('utf-8')
-                    except UnicodeEncodeError as error:
-                        raise ValueError('invalid_response_encoding') from error
             provenance = getattr(analyzer, "last_call_provenance", None)
             if isinstance(provenance, dict) and provenance:
                 c.metadata["model_provenance"] = dict(provenance)
@@ -2330,16 +2030,7 @@ class MultiStrategyEngine:
                     raise ValueError("invalid_secondary_impacts")
             ticker = c.ticker
             if not ticker:
-                ticker = llm_result.get("defendant_ticker") or next(iter(llm_result.get("affected_tickers", [])), "")
-                ticker = ticker.strip().upper()
-                edgar = self.registry.get("edgar")
-                if not ticker or edgar is None or not edgar.validate_ticker(ticker):
-                    raise ValueError("unresolved_issuer")
-            # Commit fields only after full schema and entity validation.
-            reuse = commit_candidate_response()
-            if reuse is not None:
-                analyzer.last_call_provenance["request_reuse"] = reuse
-                c.metadata["model_provenance"] = dict(analyzer.last_call_provenance)
+                raise ValueError("unresolved_issuer")
             c.ticker, c.direction, c.score = ticker, llm_result["direction"], score
             c.metadata["llm_analysis"] = llm_result
             c.metadata["analysis_status"] = "validated"
@@ -2358,33 +2049,3 @@ class MultiStrategyEngine:
                 c.journal_only = True
                 c.metadata.setdefault("non_actionable_reason", "required_analysis_failed")
             logger.warning("LLM analysis failed for %s/%s: %s", strategy_name, c.ticker, reason)
-        finally:
-            if resilience:
-                observed = getattr(analyzer, 'last_call_response', None)
-                text = observed.get('text') if isinstance(observed, dict) and observed.get('received') is True else None
-                raw, encoding = None, None
-                if type(text) is str:
-                    encoding = 'utf-8'
-                    try:
-                        raw = text.encode('utf-8')
-                    except UnicodeEncodeError:
-                        # Keep invalid scalars losslessly and explicitly. They
-                        # cannot become a validated assessment or memo entry.
-                        raw = text.encode('utf-8', errors='surrogatepass')
-                        encoding = 'utf-8-surrogatepass'
-                status = c.metadata.get('analysis_status', 'failed')
-                request = getattr(analyzer, 'last_research_request', None)
-                provenance = getattr(analyzer, 'last_call_provenance', None)
-                c.metadata['research_model_outcome'] = {
-                    'version': 'research-model-outcome-v1',
-                    'model_request': deepcopy(request) if isinstance(request, dict) else None,
-                    'response_received': raw is not None,
-                    'response_sha256': hashlib.sha256(raw).hexdigest() if raw is not None else None,
-                    'response_bytes': len(raw) if raw is not None else None, 'response_encoding': encoding,
-                    # This records this assessment, before any later timeout
-                    # holds the complete sample through final candidate flags.
-                    'analysis_status': status,
-                    'analysis_failure_reason': c.metadata.get('analysis_failure_reason') if status == 'failed' else None,
-                    'model_provenance': deepcopy(provenance) if isinstance(provenance, dict) else {},
-                }
-            end_candidate_response(reuse_token)

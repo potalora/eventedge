@@ -38,7 +38,6 @@ SHARED_TABLES: frozenset[str] = frozenset(
         "strategy_health",
         "regime_snapshots",
         "outcomes",
-        "bar_recoveries",
         "candidate_input_issues",
     }
 )
@@ -181,18 +180,6 @@ DDL_STATEMENTS: tuple[str, ...] = (
         exit_session TEXT NOT NULL,
         horizon_sessions INTEGER NOT NULL,
         payload_json TEXT NOT NULL
-    )""",
-    """CREATE TABLE IF NOT EXISTS bar_recoveries (
-        recovery_id TEXT PRIMARY KEY,
-        recovery_kind TEXT NOT NULL CHECK(recovery_kind IN ('candidate', 'governed')),
-        contract_version TEXT NOT NULL,
-        evidence_digest TEXT NOT NULL,
-        epoch_id TEXT NOT NULL,
-        session TEXT NOT NULL,
-        ticker TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        UNIQUE(recovery_kind, epoch_id, session, ticker)
     )""",
     """CREATE TABLE IF NOT EXISTS candidate_input_issues (
         issue_id TEXT PRIMARY KEY,
@@ -399,8 +386,6 @@ DDL_STATEMENTS: tuple[str, ...] = (
         ON regime_snapshots(epoch_id, session)""",
     """CREATE INDEX IF NOT EXISTS ix_outcomes_epoch_strategy
         ON outcomes(epoch_id, strategy, entry_session)""",
-    """CREATE INDEX IF NOT EXISTS ix_bar_recoveries_epoch_session
-        ON bar_recoveries(epoch_id, session)""",
     """CREATE INDEX IF NOT EXISTS ix_candidate_input_issues_epoch_session
         ON candidate_input_issues(epoch_id, session)""",
     # ------------------------------------------------------------------

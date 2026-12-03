@@ -231,16 +231,6 @@ def test_missing_current_configuration_preserves_known_incident_as_unavailable()
     assert [alert['kind'] for alert in result['alerts']] == ['observation_lost']
 
 
-def test_asset_master_transport_alias_does_not_create_unrecoverable_duplicate():
-    prior = report(observations={'equity_universe': 'failed'}, unresolved=[
-        {'provider': 'alpaca', 'source': 'equity_universe', 'reason_code': 'http_error', 'http_status': 403},
-        {'provider': 'equity_universe', 'reason_code': 'provider_error'}])
-    result = assess(prior)
-    assert [row['provider'] for row in result['open_incidents']] == ['equity_universe']
-    current = report('2026-10-07', {'equity_universe': 'complete'})
-    assert assess(current, prior)['open_incidents'] == []
-
-
 def test_configuration_survives_unavailable_sessions_and_recovery():
     prior = failure(reason='invalid_response'); assess(prior)
     missing = report('2026-10-07'); missing['sources'].pop('configuration')
