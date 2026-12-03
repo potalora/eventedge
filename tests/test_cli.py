@@ -546,6 +546,7 @@ def test_systemd_units_portable_and_install_sh_upgrades_cleanly(tmp_path: Path) 
     for body in (service, timer):
         assert "/home/hermes/trading_agents" not in body
         assert "%h" not in body
+    assert "EnvironmentFile=" not in service
     assert "@REPO_ROOT@" in service
     assert "@RUN_USER@" in service
     assert "-m tradingagents.cli run --repo-root @REPO_ROOT@" in service
@@ -595,3 +596,59 @@ def test_systemd_units_portable_and_install_sh_upgrades_cleanly(tmp_path: Path) 
     log_lines = systemctl_log.read_text(encoding="utf-8").splitlines()
     assert "daemon-reload" in log_lines
     assert "enable --now trade.timer" in log_lines
+
+
+def test_relative_config_file_resolves_against_repo_root_from_other_cwd(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    repo = tmp_path / "repo"
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    _init_git_repo(repo)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-secret")
+    assert cli.main(["start", "rel config", "--config-file", str(GEMINI4_PROFILE), "--repo-root", str(repo)]) == 0
+    capsys.readouterr()
+
+    manifest_path = repo / "data" / "generations" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["generations"][0]["state_dir"] = "data/generations/gen_001"
+    manifest["generations"][0]["config_file"] = "data/generations/gen_001/generation-config.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    state_dir = repo / "data" / "generations" / "gen_001"
+    _seed_complete_session(state_dir, gen_id="gen_001", session="2026-10-14")
+
+    monkeypatch.chdir(other_cwd)
+
+    # 1. `run` resolves relative config_file against repo_root (already complete -> exit 0, zero stdout)
+    assert cli.main(["run", "--repo-root", str(repo), "--date", "2026-10-14"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    report_json = repo / "docs" / "reports" / "2026-10-14-gen_001-operational-report.json"
+    assert report_json.is_file()
+    report_payload = json.loads(report_json.read_text(encoding="utf-8"))
+    assert report_payload["profile_sha256"] == manifest["generations"][0]["config_sha256"]
+    assert not any(d["code"] == "frozen_profile_invalid" for d in report_payload["diagnostics"])
+
+    # 2. `report` re-renders cleanly without frozen_profile_invalid
+    assert cli.main(["report", "--repo-root", str(repo), "--date", "2026-10-14"]) == 0
+    assert "gen_001 2026-10-14 (clean)" in capsys.readouterr().out
+
+    # 3. `check-sources` loads the relative frozen config cleanly
+    seen_cfgs: list[object] = []
+    monkeypatch.setattr(
+        cli,
+        "check_sources",
+        lambda cfg, session: (
+            seen_cfgs.append(cfg),
+            {"ok": True, "session": session or "2026-10-14", "credentials": {}, "sources": {}, "missing": []},
+        )[1],
+    )
+    assert cli.main(["check-sources", "--repo-root", str(repo), "--date", "2026-10-14"]) == 0
+    capsys.readouterr()
+    assert len(seen_cfgs) == 1
+    from tradingagents.strategies.config import GenerationConfig
+
+    assert isinstance(seen_cfgs[0], GenerationConfig)
+    assert "earnings_call" in seen_cfgs[0].enabled_strategies
+

@@ -129,8 +129,10 @@ def build_operational_report(
 
     if metadata and metadata.get("config_file"):
         try:
+            raw_cfg = Path(str(metadata["config_file"]))
+            cfg_path = raw_cfg if raw_cfg.is_absolute() else (repo / raw_cfg)
             _, _, digest = read_generation_config_bytes(
-                metadata["config_file"],
+                cfg_path,
                 expected_file_sha256=metadata.get("config_sha256"),
                 allow_legacy_keys=True,
             )

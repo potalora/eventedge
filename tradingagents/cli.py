@@ -177,6 +177,11 @@ def _resolve_state_dir(repo_root: Path, gen: GenerationInfo) -> Path:
     return path.resolve() if path.is_absolute() else (repo_root / path).resolve()
 
 
+def _resolve_config_file(repo_root: Path, raw_path: str) -> Path:
+    path = Path(raw_path)
+    return path if path.is_absolute() else (repo_root / path)
+
+
 def _session_already_complete(state_dir: Path, trading_date: str) -> bool:
     """Return True iff all 16 cohorts have valid ``session_runs`` and ``staging_runs`` for ``trading_date``."""
     db_path = state_dir / GENERATION_DB_FILENAME
@@ -208,7 +213,7 @@ def _build_runtime_config(repo_root: Path, gen: GenerationInfo) -> dict[str, Any
     if gen.config_file:
         config = apply_generation_config(
             DEFAULT_CONFIG,
-            gen.config_file,
+            _resolve_config_file(repo_root, gen.config_file),
             gen.config_sha256,
             allow_legacy_keys=True,
         )
@@ -548,12 +553,14 @@ def _cmd_check_sources(args: argparse.Namespace) -> int:
         cfg = DEFAULT_CONFIG
         mgr = GenerationManager(repo_root)
         active = mgr.active_generations()
-        if active and active[0].config_file and Path(active[0].config_file).is_file():
-            _, cfg, _ = read_generation_config_bytes(
-                active[0].config_file,
-                expected_file_sha256=active[0].config_sha256,
-                allow_legacy_keys=True,
-            )
+        if active and active[0].config_file:
+            cfg_path = _resolve_config_file(repo_root, active[0].config_file)
+            if cfg_path.is_file():
+                _, cfg, _ = read_generation_config_bytes(
+                    cfg_path,
+                    expected_file_sha256=active[0].config_sha256,
+                    allow_legacy_keys=True,
+                )
     result = check_sources(cfg, args.date)
     print(json.dumps(result, sort_keys=True, indent=2))
     return 0 if result.get("ok") else 1

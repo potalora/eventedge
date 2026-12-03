@@ -7,7 +7,6 @@ Wants=network-online.target
 Type=oneshot
 User=@RUN_USER@
 WorkingDirectory=@REPO_ROOT@
-EnvironmentFile=-@REPO_ROOT@/.env
 ExecStart=@REPO_ROOT@/.venv/bin/python -m tradingagents.cli run --repo-root @REPO_ROOT@
 MemoryMax=4G
 TimeoutStartSec=90min
