@@ -8,7 +8,6 @@ Refresh this reviewed calendar before using it outside calendar year 2026.
 from __future__ import annotations
 
 from datetime import date, datetime
-import re
 from zoneinfo import ZoneInfo
 
 from .fetch_errors import SourceFetchError
@@ -52,9 +51,6 @@ _PUBLICATIONS = dict(pair.split() for pair in '''
 2026-12-15 2026-12-24
 2026-12-31 2027-01-12
 '''.strip().splitlines())
-# SDK 1.6.1 adjusts weekends but misses these holidays. The corrected dates are
-# independently corroborated by Nasdaq's official 2024 settlement announcements.
-_SDK_CORRECTIONS = {'2024-01-15': '2024-01-12', '2024-03-29': '2024-03-28'}
 
 
 def _invalid():
@@ -110,12 +106,6 @@ def _context(*, acquired_at, as_of=None):
     }
 
 
-def eligible_settlement_dates(*, acquired_at: datetime, as_of: date | datetime | None = None) -> list[str]:
-    """Return reviewed cycles published strictly before both reference clocks."""
-    context = _context(acquired_at=acquired_at, as_of=as_of)
-    return sorted(day for day, published in _PUBLICATIONS.items() if published < context['effective_as_of'])
-
-
 def validate_current_settlement(settlement_date: str | date | None, *, acquired_at: datetime,
                                 as_of: date | datetime | None = None) -> dict:
     """Classify missing/stale/current rows without treating old rows as zero."""
@@ -143,46 +133,3 @@ def validate_current_settlement(settlement_date: str | date | None, *, acquired_
     else:
         status = 'stale'
     return {**context, 'status': status}
-
-
-def correct_archive_dates(sdk_dates: list[str], *, acquired_at: datetime,
-                          as_of: date | datetime | None = None) -> list[str]:
-    """Correct inspected SDK holidays and include the published current cycle.
-
-    Historical inventory is the SDK's requested history, not an invented proof
-    that all historical exchange coverage is complete. Current-cycle freshness
-    is independently required even when the SDK omits the entire current month.
-    """
-    context = _context(acquired_at=acquired_at, as_of=as_of)
-    if type(sdk_dates) is not list or len(sdk_dates) > 1024:
-        raise _invalid()
-    corrected = set()
-    for compact in sdk_dates:
-        if type(compact) is not str or not re.fullmatch(r'[0-9]{8}', compact):
-            raise _invalid()
-        try:
-            day = date.fromisoformat(f'{compact[:4]}-{compact[4:6]}-{compact[6:]}').isoformat()
-        except ValueError:
-            raise _invalid() from None
-        day = _SDK_CORRECTIONS.get(day, day)
-        if day >= min(_PUBLICATIONS):
-            if day not in _PUBLICATIONS:
-                raise _invalid()
-            if _PUBLICATIONS[day] >= context['effective_as_of']:
-                continue
-        corrected.add(day)
-    corrected.add(context['required_settlement_date'])
-    return sorted(corrected)
-
-
-def assess_archive_inventory(required: list[str], cached: list[str], *, acquired_at: datetime,
-                             as_of: date | datetime | None = None) -> dict:
-    """Keep a present latest archive distinct from gaps in requested history."""
-    context = _context(acquired_at=acquired_at, as_of=as_of)
-    missing = set(required) - set(cached)
-    latest = context['required_settlement_date']
-    historical = sorted(missing - {latest})
-    return {**context, 'current_complete': latest in cached,
-            'historical_complete': not historical,
-            'history_scope': 'sdk_requested_archives_with_reviewed_holiday_corrections',
-            'missing_historical_archive_dates': historical}

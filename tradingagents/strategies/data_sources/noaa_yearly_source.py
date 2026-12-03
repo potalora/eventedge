@@ -16,9 +16,6 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
-import sys
-import tempfile
 import time
 from typing import Any
 from urllib.parse import urlencode
@@ -75,8 +72,6 @@ HEAT_STRESS_F = 95  # Corn/soy stress threshold
 FROST_THRESHOLD_F = 32  # Killing frost
 
 NCEI_ACCESS_URL = "https://www.ncei.noaa.gov/access/services/data/v1"
-CATALOG_URL = "https://www.ncei.noaa.gov/pub/data/ghcn/daily"
-YEARLY_URL = CATALOG_URL + "/by_year"
 DELIVERY_POLICY = "ghcnd_yearly_v1"
 NUMERIC_POLICY = "ghcnd_metric_exact_to_standard_v1"
 REGIONAL_BUDGET_SECONDS = 60

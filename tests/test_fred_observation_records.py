@@ -69,58 +69,6 @@ def test_snapshot_retains_plain_records_and_forward_capture_clock(monkeypatch):
     assert result.attrs["availability_basis"] == "forward_acquisition_time"
 
 
-def test_history_preserves_initial_and_revised_values_as_distinct_dated_records(monkeypatch):
-    calls = install_pages(monkeypatch, [{"count": 2, "offset": 0, "limit": 100000,
-        "observations": [row("2026-07-01", "4.5", "2026-08-21", "2026-09-17"),
-                         row("2026-07-01", "4.4", "2026-09-18", "2026-10-11")]}])
-    result = FREDSource("offline").fetch_observation_history("TXUR", "2026-07-01", "2026-08-01", as_of="2026-10-11")
-    assert calls[0]["realtime_start"] == "1776-07-04"
-    assert calls[0]["realtime_end"] == "2026-10-11"
-    assert result["vintage_date"] == "2026-10-11"
-    assert result["series_id"] == "TXUR"
-    assert [r["value"] for r in result["observations"]] == [4.5, 4.4]
-    assert [r["realtime_start"] for r in result["observations"]] == ["2026-08-21", "2026-09-18"]
-    assert result["available_at"] == result["acquired_at"]
-    assert result["coverage"] == {"complete": True, "observation_count": 2}
-    json.dumps(result, allow_nan=False)
-
-
-@pytest.mark.parametrize("broken", [
-    row("2026-07-01", "4.5", "not-a-date"),
-    row("2026-07-01", "4.5", "2026-09-18", "2026-08-20"),
-    row("2026-07-01", "Infinity"),
-    {"date": "2026-07-01", "value": "4.5"},
-])
-def test_history_requires_valid_original_realtime_bounds_and_finite_values(monkeypatch, broken):
-    install_pages(monkeypatch, [{"count": 1, "offset": 0, "limit": 100000, "observations": [broken]}])
-    with pytest.raises(SourceFetchError, match="invalid_response"):
-        FREDSource("offline").fetch_observation_history("TXUR", "2026-07-01", "2026-08-01", as_of="2026-10-11")
-
-
-def test_history_missing_marker_is_plain_none_and_query_dates_are_exact(monkeypatch):
-    calls = install_pages(monkeypatch, [{"count": 1, "offset": 0, "limit": 100000,
-        "observations": [row("2026-07-01", ".", "2026-08-21", "2026-10-11")]}])
-    source = FREDSource("offline")
-    result = source.fetch_observation_history("TXUR", "2026-07-01", "2026-08-01", as_of="2026-10-11")
-    assert result["observations"][0]["value"] is None
-    with pytest.raises(SourceFetchError, match="invalid_response"):
-        source.fetch_observation_history("TXUR", "2026-07-01T00:00:00", "2026-08-01", as_of="2026-10-11")
-    assert len(calls) == 1
-
-
-def test_history_is_not_cached_and_clocks_survive_json_roundtrip(monkeypatch):
-    pages = [{"count": 1, "offset": 0, "limit": 100000,
-        "observations": [row("2026-07-01", "4.5", "2026-08-21", "2026-10-11")]}] * 2
-    calls = install_pages(monkeypatch, pages)
-    source = FREDSource("offline")
-    first = source.fetch_observation_history("TXUR", "2026-07-01", "2026-08-01", as_of="2026-10-11")
-    second = source.fetch_observation_history("TXUR", "2026-07-01", "2026-08-01", as_of="2026-10-11")
-    assert len(calls) == 2
-    assert first["observations"] == second["observations"]
-    assert json.loads(json.dumps(first)) == first
-    assert not source._cache
-
-
 def test_later_page_deadline_failure_cannot_cache_a_successful_prefix(monkeypatch):
     import tradingagents.strategies.data_sources.fred_source as fred
     calls = []
@@ -207,14 +155,6 @@ def test_unrecognized_html_or_invalid_json_is_terminal_not_maintenance(monkeypat
         FREDSource('offline').fetch_series('UNRATE', '2026-07-01', '2026-10-11')
     assert caught.value.reason_code == 'invalid_response'
     assert len(calls) == 1 and diagnostics[0]['reason_code'] == 'invalid_response'
-
-
-def test_history_preserves_maintenance_retry_evidence(monkeypatch):
-    _, budget = install_responses(monkeypatch, [MAINTENANCE_HTML] * 3)
-    with budget, pytest.raises(SourceFetchError) as caught:
-        FREDSource('offline').fetch_observation_history('TXUR', '2026-07-01', '2026-08-01', as_of='2026-10-11')
-    assert (caught.value.reason_code, caught.value.attempts) == ('provider_maintenance', 3)
-    assert caught.value.failed_http_statuses == {'TXUR': 200}
 
 
 def test_batch_keeps_independent_maintenance_operation_evidence(monkeypatch):

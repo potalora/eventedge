@@ -215,25 +215,6 @@ def test_finnhub_earnings_prioritizes_by_surprise_and_retains_zero_news_numeric_
     assert "pqc_news" not in res
 
 
-def test_resolve_signals_preserves_disagreement_and_evidence():
-    signals = [
-        {"strategy": "supply_chain", "ticker": "NVDA", "direction": "long", "score": 0.85, "metadata": {"thesis": "AI server surge"}},
-        {"strategy": "supply_chain", "ticker": "NVDA", "direction": "long", "score": 0.75, "metadata": {"thesis": "TSMC capacity expansion"}},
-        {"strategy": "supply_chain", "ticker": "NVDA", "direction": "short", "score": 0.60, "metadata": {"thesis": "Export curb risk"}},
-    ]
-    resolved = MultiStrategyEngine._resolve_signals(signals)
-    assert len(resolved) == 1
-    item = resolved[0]
-    assert item["ticker"] == "NVDA"
-    assert item["direction"] == "long"
-    assert item["long_count"] == 2
-    assert item["short_count"] == 1
-    assert item["disagreement"] is True
-    assert item["net_conviction"] == pytest.approx((0.85 + 0.75 - 0.60) / 3.0, rel=1e-4)
-    assert item["bull_evidence"] == ["AI server surge", "TSMC capacity expansion"]
-    assert item["bear_evidence"] == ["Export curb risk"]
-
-
 def test_dead_learning_methods_removed_from_multi_strategy_engine():
     for dead_attr in (
         "run_learning_loop",
@@ -342,6 +323,7 @@ def test_one_committee_call_per_horizon_across_size_tiers(monkeypatch):
     owner = SimpleNamespace(
         _base_config={"autoresearch": {}},
         _fetch_openbb_enrichment=lambda _sigs: {},
+        generation_db=SimpleNamespace(save_regime_snapshot=lambda *a, **kw: None),
     )
     state = SimpleNamespace(
         owner=owner,

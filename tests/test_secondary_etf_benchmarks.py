@@ -224,7 +224,7 @@ def test_native_yahoo_multi_ticker_adjusted_shape_supports_all_four_etf_pairs(mo
         return frame
 
     monkeypatch.setattr(prices.yf, "download", download)
-    closes = prices.YFinancePriceSource(now=lambda: observed).get_total_return_closes(
+    closes = prices.YahooActionsBenchmarksSource(now=lambda: observed).get_total_return_closes(
         list(SYMBOLS), prior, session)
     paired = prices.paired_adjusted_closes(closes, SYMBOLS, session)
     prices.validate_benchmark_pairs(paired, set(SYMBOLS), session)

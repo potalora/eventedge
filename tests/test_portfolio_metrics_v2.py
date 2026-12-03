@@ -648,3 +648,38 @@ def test_paired_comparison_uses_only_common_sessions_and_rejects_duplicates() ->
             candidate_returns=[DatedReturn(date(2026, 8, 4), -1.0)],
             baseline_returns=[DatedReturn(date(2026, 8, 4), 0.1)],
         )
+
+
+def test_snapshot_with_unsettled_dividend_receivable_reconciles_and_ddl_has_column(
+    tmp_path,
+) -> None:
+    from tradingagents.strategies.state.generation_db import GenerationDB
+
+    # Fresh GenerationDB DDL includes dividend_receivable directly on account_snapshots
+    db = GenerationDB.for_state_dir(tmp_path)
+    with db.connect() as conn:
+        cols = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(account_snapshots)").fetchall()
+        }
+    assert "dividend_receivable" in cols
+
+    # Unsettled ex-dividend receivable is included in net_equity reconciliation
+    day1 = replace(
+        _snapshot(date(2026, 8, 3), "100"),
+        cash=Decimal("45"),
+        dividend_receivable=Decimal("5"),
+    )
+    day2 = _snapshot(date(2026, 8, 4), "110")
+    returns = daily_net_returns([day1, day2])
+    assert returns == (DatedReturn(date(2026, 8, 4), pytest.approx(0.1)),)
+
+    # Mismatched net_equity still fails closed
+    bad_reconcile = replace(day1, net_equity=Decimal("95"))
+    with pytest.raises(ValueError, match="does not reconcile"):
+        daily_net_returns([bad_reconcile, day2])
+
+    # Non-finite dividend_receivable fails closed
+    bad_finite = replace(day1, dividend_receivable=Decimal("NaN"))
+    with pytest.raises(ValueError, match="must be finite"):
+        daily_net_returns([bad_finite, day2])

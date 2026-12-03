@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import inspect
 import logging
-from dataclasses import dataclass, fields as dataclass_fields, replace
+from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -41,12 +40,6 @@ from tradingagents.strategies.trading.risk_gate import (
 
 logger = logging.getLogger(__name__)
 
-DIRECT_SUBMISSION_DISABLED = (
-    "Direct price submission is disabled; stage and execute a ledger intent"
-)
-
-_FILL_RESULT_FIELDS = frozenset(f.name for f in dataclass_fields(FillResult))
-
 _TRIMMABLE_RISK_PREFIXES = (
     "max_position_pct:",
     "buying_power:",
@@ -79,71 +72,6 @@ def _is_trimmable_rejection(reason: str) -> bool:
         if policy_reason.startswith(("strategy:", "risk_tag:")):
             return True
     return False
-
-
-def _make_fill_result(
-    status: str,
-    fill: Fill | None,
-    reason: str,
-    *,
-    trimmed_at_open: bool = False,
-    requested_qty: int | None = None,
-) -> FillResult:
-    """Construct FillResult, populating trim metadata when supported by FillResult."""
-    if "trimmed_at_open" in _FILL_RESULT_FIELDS and "requested_qty" in _FILL_RESULT_FIELDS:
-        return FillResult(
-            status,
-            fill,
-            reason,
-            trimmed_at_open=trimmed_at_open,
-            requested_qty=requested_qty,
-        )
-    return FillResult(status, fill, reason)
-
-
-def _build_costed_fill(
-    cost_model: PaperCostModel,
-    intent: OrderIntent,
-    reference_price: Decimal,
-    effective_at: datetime,
-    processing_at: datetime,
-    *,
-    quantity: int | None = None,
-) -> Fill:
-    """Build a Fill via PaperCostModel, supporting trimmed quantities cleanly."""
-    if quantity is None or quantity == intent.requested_qty:
-        return cost_model.fill(intent, reference_price, effective_at, processing_at)
-    sig = inspect.signature(cost_model.fill)
-    if "quantity" in sig.parameters:
-        return cost_model.fill(
-            intent,
-            reference_price,
-            effective_at,
-            processing_at,
-            quantity=quantity,
-        )
-    return cost_model.fill(
-        replace(intent, requested_qty=quantity),
-        reference_price,
-        effective_at,
-        processing_at,
-    )
-
-
-@dataclass
-class OrderResult:
-    order_id: str
-    status: str
-    filled_qty: float = 0
-    filled_price: float = 0.0
-    message: str = ""
-
-
-@dataclass
-class AccountInfo:
-    cash: float
-    portfolio_value: float
-    buying_power: float
 
 
 class ZeroShareIntentError(ValueError):
@@ -180,8 +108,6 @@ class ExecutionBridge:
     ) -> OrderIntent:
         """Persist a deterministic next-open intent without mutating accounting."""
         self._require_aware(decision_at, "decision_at")
-        if recommendation.vehicle != "equity":
-            raise ValueError("only equity recommendations can become stock intents")
         if not signal_records:
             raise ValueError("at least one persisted signal is required")
         if marked_account != self.ledger.account_state(
@@ -357,8 +283,8 @@ class ExecutionBridge:
         if risk_context.get("intraday"):
             effective_at = session_close(opening_bar.session)
         self.last_open_trim = None
-        fill = _build_costed_fill(
-            cost_model, intent, reference_price, effective_at, processing_at
+        fill = cost_model.fill(
+            intent, reference_price, effective_at, processing_at
         )
         trimmed_at_open = False
         direction = "short" if intent.side == "short" else "long"
@@ -620,8 +546,7 @@ class ExecutionBridge:
                             processing_at,
                             reason if not passed else "max_position_pct: trimmed below 1 share",
                         )
-                    trimmed_fill = _build_costed_fill(
-                        cost_model,
+                    trimmed_fill = cost_model.fill(
                         intent,
                         reference_price,
                         effective_at,
@@ -631,8 +556,7 @@ class ExecutionBridge:
                     trim_ok, trim_reason, _, _, _ = _evaluate_qty(trimmed_fill)
                     if not trim_ok and _is_trimmable_rejection(trim_reason) and fill_qty > 1:
                         fill_qty -= 1
-                        trimmed_fill = _build_costed_fill(
-                            cost_model,
+                        trimmed_fill = cost_model.fill(
                             intent,
                             reference_price,
                             effective_at,
@@ -684,46 +608,20 @@ class ExecutionBridge:
         if persisted != [fill]:
             raise RuntimeError("authoritative fill persistence failed")
         if trimmed_at_open:
-            return _make_fill_result(
+            return FillResult(
                 "filled",
                 fill,
                 f"trimmed_at_open:requested={intent.requested_qty},filled={fill.quantity}",
                 trimmed_at_open=True,
                 requested_qty=intent.requested_qty,
             )
-        return _make_fill_result("filled", fill, "")
+        return FillResult("filled", fill, "")
 
     def _reject(
         self, intent: OrderIntent, occurred_at: datetime, reason: str
     ) -> FillResult:
         self.ledger.reject_intent(intent.intent_id, occurred_at, reason)
-        return _make_fill_result("rejected", None, reason)
-
-    def execute_recommendation(self, *args: object, **kwargs: object) -> OrderResult:
-        del args, kwargs
-        raise RuntimeError(DIRECT_SUBMISSION_DISABLED)
-
-    def close_position(self, *args: object, **kwargs: object) -> OrderResult:
-        del args, kwargs
-        raise RuntimeError(DIRECT_SUBMISSION_DISABLED)
-
-    def get_account(self) -> AccountInfo:
-        state = self.ledger.account_state()
-        return AccountInfo(
-            cash=float(state.cash),
-            portfolio_value=float(state.net_equity),
-            buying_power=float(state.buying_power),
-        )
-
-    def get_positions(self) -> list[dict]:
-        return [
-            {**position, "avg_price": float(position["avg_price"])}
-            for position in self.ledger.open_positions()
-        ]
-
-    @property
-    def is_live(self) -> bool:
-        return False
+        return FillResult("rejected", None, reason)
 
     @staticmethod
     def _require_aware(value: datetime, label: str) -> None:

@@ -9,7 +9,6 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
-from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from tradingagents.strategies.execution import AccountState
@@ -43,40 +42,6 @@ def _estimate_borrow_cost(si_pct: float) -> float:
     return 0.10
 
 
-def compute_cooling_tickers(
-    closed_trades: list[dict],
-    trading_date: str,
-    cooldown_days: int,
-) -> set[str]:
-    """Tickers with a stop_loss exit within ``cooldown_days`` of ``trading_date``.
-
-    Used to block re-entry into names just stopped out (they tend to keep
-    falling and get re-bought into the downtrend). Returns an empty set when
-    ``cooldown_days <= 0`` so callers get baseline (gen_001) behavior.
-    """
-    if cooldown_days <= 0:
-        return set()
-    try:
-        td = datetime.strptime(trading_date, "%Y-%m-%d")
-    except (ValueError, TypeError):
-        return set()
-    cooling: set[str] = set()
-    for t in closed_trades:
-        if t.get("exit_reason") != "stop_loss":
-            continue
-        exit_date = t.get("exit_date")
-        ticker = t.get("ticker", "")
-        if not exit_date or not ticker:
-            continue
-        try:
-            xd = datetime.strptime(exit_date, "%Y-%m-%d")
-        except (ValueError, TypeError):
-            continue
-        if 0 <= (td - xd).days < cooldown_days:
-            cooling.add(ticker)
-    return cooling
-
-
 @dataclass
 class RiskGateConfig:
     """Portfolio risk parameters."""
@@ -101,8 +66,6 @@ class RiskGateConfig:
         0.0  # Max margin as % of total capital (0 = disabled)
     )
     short_squeeze_stop_pct: float = 0.15  # Stop-loss % for short squeeze protection
-    short_squeeze_window_days: int = 5  # Days to look back for squeeze detection
-    premium_decay_floor_pct: float = 0.20  # Options premium decay floor
 
     @classmethod
     def from_dict(cls, config: dict) -> RiskGateConfig:
@@ -126,8 +89,6 @@ class RiskGateConfig:
             max_borrow_cost_pct=rg.get("max_borrow_cost_pct", 0.0),
             max_margin_utilization_pct=rg.get("max_margin_utilization_pct", 0.0),
             short_squeeze_stop_pct=rg.get("short_squeeze_stop_pct", 0.15),
-            short_squeeze_window_days=rg.get("short_squeeze_window_days", 5),
-            premium_decay_floor_pct=rg.get("premium_decay_floor_pct", 0.20),
         )
 
 
@@ -156,18 +117,15 @@ class RiskGate:
     def __init__(
         self,
         config: RiskGateConfig,
-        broker: Any = None,
         *,
         ledger: Any = None,
     ) -> None:
         """
         Args:
             config: Risk parameters.
-            broker: Optional legacy broker view (only for standalone tests).
-            ledger: Authoritative PortfolioLedger (preferred).
+            ledger: Authoritative PortfolioLedger.
         """
         self.config = config
-        self.broker = broker
         self.ledger = ledger
         self._high_water_mark: float = config.total_capital
         self._daily_losses: float = 0.0
@@ -181,17 +139,12 @@ class RiskGate:
                 {**position, "avg_price": float(position["avg_price"])}
                 for position in self.ledger.open_positions()
             ]
-        if self.broker is not None:
-            return list(self.broker.get_positions())
         return []
 
     def _read_account_values(self) -> tuple[float, float]:
         if self.ledger is not None:
             state = self.ledger.account_state()
             return float(state.net_equity), float(state.buying_power)
-        if self.broker is not None:
-            account = self.broker.get_account()
-            return float(account.portfolio_value), float(account.buying_power)
         return float(self.config.total_capital), float(self.config.total_capital)
 
     def set_cooling_tickers(self, tickers: set[str]) -> None:
@@ -425,19 +378,3 @@ class RiskGate:
             raise ValueError(f"{label} must be finite and non-negative") from error
         if not valid:
             raise ValueError(f"{label} must be finite and non-negative")
-
-    def record_daily_loss(self, loss_amount: float) -> None:
-        """Record a realized loss for daily limit tracking."""
-        self._daily_losses += abs(loss_amount)
-
-    def reset_daily(self, date: str) -> None:
-        """Reset daily loss counter for a new trading day."""
-        if date != self._daily_date:
-            self._daily_losses = 0.0
-            self._daily_date = date
-
-    def update_high_water_mark(self) -> None:
-        """Update high-water mark from current portfolio value."""
-        portfolio_value, _ = self._read_account_values()
-        if portfolio_value > self._high_water_mark:
-            self._high_water_mark = portfolio_value

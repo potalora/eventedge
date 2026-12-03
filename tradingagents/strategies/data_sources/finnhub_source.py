@@ -9,7 +9,6 @@ from __future__ import annotations
 import logging
 import math
 import os
-import random
 import re
 import time
 from collections.abc import Callable, Mapping
@@ -18,8 +17,6 @@ from datetime import datetime, timezone
 from typing import Any
 
 import requests
-from urllib3.exceptions import ProtocolError as Urllib3ProtocolError
-from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
 
 logger = logging.getLogger(__name__)
 
@@ -242,7 +239,6 @@ class FinnhubSource:
     ) -> None:
         self._api_key = api_key or os.environ.get("FINNHUB_API_KEY", "")
         self._cache: dict[str, Any] = {}
-        self._client = None
         reliability = (
             reliability_config if isinstance(reliability_config, Mapping) else {}
         )
@@ -250,11 +246,6 @@ class FinnhubSource:
             endpoint: _build_policy(reliability, endpoint)
             for endpoint in ("earnings_calendar", "company_peers", "company_news")
         }
-        self._rate_delay_s = _bounded_float(
-            reliability.get("rate_delay_s"),
-            _DEFAULT_RELIABILITY["rate_delay_s"],
-            maximum=10.0,
-        )
         self._workflow_budget_s = _bounded_float(
             reliability.get("workflow_budget_s"),
             _DEFAULT_RELIABILITY["workflow_budget_s"],
@@ -270,13 +261,6 @@ class FinnhubSource:
             session,
             base_url=http_base_url,
         )
-
-    def _get_client(self):
-        if self._client is None:
-            import finnhub
-
-            self._client = finnhub.Client(api_key=self._api_key)
-        return self._client
 
     def _sleep(self, delay: float) -> None:
         if delay > 0:
@@ -312,13 +296,6 @@ class FinnhubSource:
 
     def _has_budget(self, deadline: float) -> bool:
         return deadline - self._monotonic() > _MIN_REQUEST_BUDGET_S
-
-    def _jitter(self, maximum: float) -> float:
-        if maximum <= 0:
-            return 0.0
-        if self._jitter_fn is not None:
-            return min(max(self._jitter_fn(maximum), 0.0), maximum)
-        return random.uniform(0.0, maximum)
 
     def _safe_error_message(self, exc: BaseException) -> str:
         """Return a bounded exception message with API credentials redacted."""
@@ -805,56 +782,6 @@ class FinnhubSource:
                                    failed_operations=failures, failed_http_statuses=statuses,
                                    partial_data=chains)
         return chains
-
-    def fetch_earnings_transcript(
-        self,
-        symbol: str,
-        year: int,
-        quarter: int,
-    ) -> str | None:
-        """Fetch real earnings call transcript from Finnhub.
-
-        Returns full transcript text, or None if unavailable (paid-tier, not found, etc).
-        """
-        cache_key = f"transcript|{symbol}|{year}|{quarter}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
-
-        client = self._get_client()
-        self._sleep(self._rate_delay_s)
-        try:
-            result = client.earnings_call_transcripts(symbol, year, quarter)
-        except Exception as exc:
-            # 403 / payment-required / network errors
-            logger.debug(
-                "Transcript unavailable for %s %dQ%d: %s",
-                symbol,
-                year,
-                quarter,
-                exc,
-            )
-            return None
-
-        if not result:
-            return None
-
-        # Response is a list of segments: [{name, speech}, ...]
-        transcript = (
-            result if isinstance(result, list) else result.get("transcript", [])
-        )
-        if not transcript:
-            return None
-
-        text = "\n".join(
-            f"{seg.get('name', 'Speaker')}: {seg.get('speech', '')}"
-            for seg in transcript
-            if seg.get("speech")
-        )
-        if not text:
-            return None
-
-        self._cache[cache_key] = text
-        return text
 
     def clear_cache(self) -> None:
         self._cache.clear()

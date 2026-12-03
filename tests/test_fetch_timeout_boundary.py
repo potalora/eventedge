@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 from unittest.mock import patch
 
-from tradingagents.strategies.orchestration.multi_strategy_engine import (
+from tradingagents.strategies.orchestration.data_acquisition import (
     _gather_with_timeout,
 )
 
@@ -99,11 +99,20 @@ def _run_boundary_scenario(
         yield  # pragma: no cover - preserve as_completed's iterator protocol
 
     with (
-        patch("concurrent.futures.ThreadPoolExecutor", return_value=executor),
-        patch("concurrent.futures.wait", new=synthetic_wait),
-        patch("concurrent.futures.as_completed", new=synthetic_as_completed),
+        patch("tradingagents.strategies.orchestration.data_acquisition.ThreadPoolExecutor", return_value=executor),
+        patch("tradingagents.strategies.orchestration.data_acquisition.wait", new=synthetic_wait),
     ):
-        output = _gather_with_timeout(fetches, timeout_s=timeout_s, max_workers=3)
+        output = _gather_with_timeout(
+            fetches,
+            timeout_s=timeout_s,
+            error_factory=lambda _name, exc: {
+                "error": (
+                    f"timeout after {timeout_s:g}s"
+                    if isinstance(exc, TimeoutError)
+                    else f"{type(exc).__name__}: {exc}"
+                )
+            },
+        )
 
     # The current implementation uses as_completed and the fixed implementation
     # uses wait. Exactly one deadline primitive should own the snapshot.

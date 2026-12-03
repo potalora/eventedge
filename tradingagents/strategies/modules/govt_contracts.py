@@ -10,6 +10,10 @@ from pathlib import Path
 import re
 from typing import Any, Mapping
 
+from tradingagents.strategies.data_sources.award_identity import (
+    native_uei,
+    resolve_award_issuer,
+)
 from tradingagents.strategies.orchestration._io import load_json_strict
 
 from .base import Candidate
@@ -17,17 +21,10 @@ from .admission import admit_candidates
 
 logger = logging.getLogger(__name__)
 
-_UEI_RE = re.compile(r"^[A-Z0-9]{12}$")
-
 DEFAULT_CROSSWALK_PATH = (
     Path(__file__).resolve().parents[3] / "config" / "govt_contracts_uei_crosswalk.json"
 )
 CROSSWALK_SHA256 = "05cfc4ea0171d0cfce439c45724105130e016bfd2bc3c1b356d2021edb26cbc8"
-
-
-def _native_uei(value: object) -> str:
-    """UEIs are twelve uppercase alphanumeric characters, with no coercion."""
-    return value if isinstance(value, str) and _UEI_RE.fullmatch(value) else ""
 
 
 def _canonical_legal_name(value: object) -> str:
@@ -104,71 +101,27 @@ def resolve_govt_contract_issuer(
        already resolved the recipient/parent. Substring matching is never used.
     """
     cw = crosswalk if crosswalk is not None else load_govt_contracts_crosswalk()
-    uei_issuers = cw["verified_uei_issuers"]
-    uei_no_listed = cw["verified_uei_no_listed_target"]
     legal_issuers = cw["verified_legal_name_issuers"]
     cw_version = str(cw.get("base_crosswalk_version") or cw["version"])
     cw_sha = str(cw.get("_crosswalk_sha256") or "")
 
-    recipient = _native_uei(contract.get("recipient_uei"))
-    identity_status = str(contract.get("recipient_identity_status") or "")
-    parent = (
-        _native_uei(contract.get("parent_recipient_uei"))
-        if identity_status == "native_award_verified"
-        else ""
+    uei_resolution = resolve_award_issuer(
+        contract,
+        verified_uei_issuers=cw["verified_uei_issuers"],
+        verified_uei_no_listed_target=cw["verified_uei_no_listed_target"],
+        crosswalk_version=cw_version,
     )
-
-    def _reviewed_uei(uei: str) -> dict[str, Any] | None:
-        if not uei:
-            return None
-        if uei in uei_issuers:
-            return {**uei_issuers[uei], "status": "verified_listed_target"}
-        if uei in uei_no_listed:
-            return {
-                **uei_no_listed[uei],
-                "status": "verified_no_listed_target",
-                "ticker": "",
-                "cik": "",
-            }
-        return None
-
-    direct, ultimate = _reviewed_uei(recipient), _reviewed_uei(parent)
-    if direct and ultimate and (
-        direct["status"] != ultimate["status"]
-        or (direct["status"] == "verified_listed_target" and direct["cik"] != ultimate["cik"])
-        or (
-            direct["status"] == "verified_no_listed_target"
-            and direct["ultimate_owner"] != ultimate["ultimate_owner"]
-        )
-    ):
+    if uei_resolution.get("resolved"):
         return {
-            "verified": False,
-            "resolved": False,
-            "status": "unresolved",
-            "reason": "conflicting_recipient_issuer",
-        }
-
-    identity = direct or ultimate
-    if identity is not None:
-        return {
-            **identity,
-            "provenance": list(identity["provenance"]),
-            "verified": identity["status"] == "verified_listed_target",
-            "resolved": True,
-            **(
-                {"reason": "verified_no_listed_target"}
-                if identity["status"] == "verified_no_listed_target"
-                else {}
-            ),
-            "matched_uei": recipient if direct else parent,
+            **uei_resolution,
             "match_method": "native_uei",
-            "relationship": "recipient" if direct else "parent",
-            "crosswalk_version": cw_version,
             "crosswalk_sha256": cw_sha,
-            "reviewed_on": identity["reviewed_on"],
-            "temporal_scope": "prospective_current_ownership",
-            "relationship_source": contract.get("recipient_identity_source", ""),
         }
+    if uei_resolution.get("reason") == "conflicting_recipient_issuer":
+        return uei_resolution
+
+    recipient = native_uei(contract.get("recipient_uei"))
+    identity_status = str(contract.get("recipient_identity_status") or "")
 
     # Exact legal-name matching requires a valid native recipient UEI and a
     # non-failed native lookup so name-only / tampered rows remain unverified.
@@ -238,19 +191,6 @@ class GovtContractsStrategy:
     name = "govt_contracts"
     track = "paper_trade"
     data_sources = ["yfinance", "usaspending"]
-
-    def get_param_space(self, horizon: str = "30d") -> dict[str, tuple]:
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            HORIZON_PARAMS,
-        )
-
-        hp = HORIZON_PARAMS.get(horizon, HORIZON_PARAMS["30d"])
-        return {
-            "hold_days": hp["hold_days_range"],
-            "stop_loss_pct": (0.05, 0.15),
-            "profit_target_pct": (0.05, 0.25),
-            "max_positions": (2, 5),
-        }
 
     def get_default_params(self, horizon: str = "30d") -> dict[str, Any]:
         from tradingagents.strategies.orchestration.cohort_orchestrator import (
@@ -410,36 +350,3 @@ class GovtContractsStrategy:
             return True, "hold_period"
 
         return False, ""
-
-    def build_propose_prompt(self, context: dict) -> str:
-        current = context.get("current_params", self.get_default_params())
-        results = context.get("recent_results", [])
-
-        results_text = ""
-        if results:
-            for r in results[-5:]:
-                results_text += (
-                    f"  params={r.get('params', {})}, "
-                    f"sharpe={r.get('sharpe', 0):.2f}, "
-                    f"return={r.get('total_return', 0):.2%}, "
-                    f"trades={r.get('num_trades', 0)}\n"
-                )
-
-        return f"""You are optimizing a Government Contract Awards strategy that buys
-defense/government contractor stocks after large contract announcements.
-
-Investment horizon: 30 days. Government contract repricing takes 30-60 days
-for mid/small-caps. The market underreacts to award announcements.
-
-Current parameters: {current}
-
-Parameter ranges:
-- hold_days: 20-45 (holding period, target ~30 days)
-- stop_loss_pct: 0.05-0.15 (stop loss percentage)
-- profit_target_pct: 0.05-0.25 (take profit percentage)
-- max_positions: 2-5 (max concurrent positions)
-
-Recent backtest results:
-{results_text or "  No results yet."}
-
-Suggest 3 new parameter combinations. Return JSON array of 3 param dicts."""

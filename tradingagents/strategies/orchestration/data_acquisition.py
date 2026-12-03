@@ -217,10 +217,12 @@ def _fetch_timeout_s() -> float:
 def _gather_with_timeout(
     tasks: dict[str, tuple[Any, tuple[Any, ...]]],
     timeout_s: float,
-    error_factory: Any,
+    error_factory: Any = None,
 ) -> dict[str, Any]:
     if not tasks:
         return {}
+    if error_factory is None:
+        error_factory = lambda _name, exc: {"error": str(exc)}
     results: dict[str, Any] = {}
     executor = ThreadPoolExecutor(max_workers=min(len(tasks), 8))
     futures = {
@@ -242,7 +244,7 @@ def _gather_with_timeout(
             )
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
-    return results
+    return {name: results[name] for name in tasks}
 
 
 def _resolve_supply_chain_universe(ar_config: Mapping[str, Any]) -> list[str]:

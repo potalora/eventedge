@@ -389,16 +389,6 @@ class MetricStore:
                 ),
             )
 
-    def load_strategy_health(self, health_id: str) -> StrategyHealthRecord:
-        with self.db.connect(readonly=True) as conn:
-            row = conn.execute(
-                "SELECT payload_json FROM strategy_health WHERE health_id = ?",
-                (health_id,),
-            ).fetchone()
-        if row is None:
-            raise KeyError(health_id)
-        return self._health(row[0])
-
     def read_strategy_health(
         self,
         epoch_id: str | None = None,

@@ -22,7 +22,6 @@ from tradingagents.strategies.orchestration.daily_pipeline import (
     count_degraded_cohorts,  # noqa: F401
     count_failed_cohorts,  # noqa: F401
 )
-from tradingagents.strategies.orchestration.learning_policy import LearningPolicy
 
 if TYPE_CHECKING:
     from tradingagents.strategies.metrics.models import (
@@ -54,10 +53,6 @@ class PortfolioSizeProfile:
     max_single_short_pct: float = 0.05  # max single short position as % of capital
     margin_cash_buffer_pct: float = 0.0  # cash buffer required for margin
     max_correlated_shorts: int = 0  # max simultaneous correlated short positions
-
-    # Options eligibility
-    options_eligible: list[str] = field(default_factory=list)  # e.g. ["covered_call"]
-    max_options_premium_pct: float = 0.0  # max options premium spend as % of capital
 
     # Commodity eligibility
     commodity_eligible: bool = False
@@ -97,9 +92,6 @@ SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
         max_event_cluster_exposure_pct=0.20,
         max_position_risk_contribution_pct=0.35,
         risk_contribution_min_positions=4,
-        # Options: covered calls only, no short selling
-        options_eligible=["covered_call"],
-        max_options_premium_pct=0.05,
         # Commodities
         commodity_eligible=True,
         max_commodity_allocation_pct=0.10,
@@ -123,9 +115,6 @@ SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
         max_single_short_pct=0.05,
         margin_cash_buffer_pct=0.20,
         max_correlated_shorts=2,
-        # Options: covered calls
-        options_eligible=["covered_call"],
-        max_options_premium_pct=0.05,
         # Commodities
         commodity_eligible=True,
         max_commodity_allocation_pct=0.10,
@@ -149,9 +138,6 @@ SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
         max_single_short_pct=0.05,
         margin_cash_buffer_pct=0.15,
         max_correlated_shorts=4,
-        # Options: covered calls
-        options_eligible=["covered_call"],
-        max_options_premium_pct=0.08,
         # Commodities
         commodity_eligible=True,
         max_commodity_allocation_pct=0.10,
@@ -205,7 +191,6 @@ class CohortConfig:
     horizon: str  # "30d", "3m", "6m", "1y"
     size_profile: str  # "5k", "10k", "50k", "100k"
     use_llm: bool = True
-    learning_policy: LearningPolicy = field(default_factory=LearningPolicy)
 
 
 class CohortOrchestrator:
@@ -239,7 +224,6 @@ class CohortOrchestrator:
             build_epoch_context,
         )
         from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
-        from tradingagents.strategies.state.state import StateManager
         from tradingagents.strategies.modules import get_paper_trade_strategies
 
         if not isinstance(generation_id, str) or not generation_id.strip():
@@ -304,13 +288,6 @@ class CohortOrchestrator:
             raise ValueError("cohort names must be non-empty text")
         if len(set(cohort_names)) != len(cohort_names):
             raise ValueError("duplicate cohort name")
-        for cfg in cohort_configs:
-            if type(cfg.learning_policy) is not LearningPolicy:
-                raise ValueError(
-                    "cohort learning_policy must be exactly LearningPolicy"
-                )
-            if cfg.learning_policy.mode != "disabled":
-                raise ValueError("cohort learning_policy mode must be disabled")
         configured_policy_id = (
             base_config.get("autoresearch", {}).get("paper_ledger", {}).get("policy_id")
         )
@@ -340,7 +317,6 @@ class CohortOrchestrator:
             DataAcquisitionService,
         )
         from tradingagents.strategies.state.generation_db import GenerationDB
-        import inspect
 
         base_state_dir = Path(
             base_config.get("autoresearch", {}).get("state_dir", "data/state")
@@ -353,7 +329,6 @@ class CohortOrchestrator:
 
         metric_store = MetricStore(self.generation_db)
         self._metric_store = metric_store
-        state_accepts_db = "db" in inspect.signature(StateManager.__init__).parameters
 
         for cfg in cohort_configs:
             cohort_config = copy.deepcopy(base_config)
@@ -389,15 +364,9 @@ class CohortOrchestrator:
                 short_selling_config=cohort_config["autoresearch"].get("short_selling"),
             )
 
-            state = (
-                StateManager(cfg.state_dir, db=self.generation_db)
-                if state_accepts_db
-                else StateManager(cfg.state_dir)
-            )
             engine = MultiStrategyEngine(
                 config=cohort_config,
                 strategies=strategies,
-                state_manager=state,
                 use_llm=cfg.use_llm,
                 ledger=ledger,
                 data_acquisition=self.data_acquisition,
@@ -412,7 +381,6 @@ class CohortOrchestrator:
                 {
                     "config": cfg,
                     "engine": engine,
-                    "state": state,
                     "size_profile": profile,
                     "ledger": ledger,
                     "executor": executor,
@@ -426,7 +394,7 @@ class CohortOrchestrator:
                 size_profile=cohort["config"].size_profile,
                 policy_id=policy_ids[cohort["config"].name],
                 use_llm=cohort["config"].use_llm,
-                learning_mode=cohort["config"].learning_policy.mode,
+                learning_mode="disabled",
                 execution_policy=cohort["executor"].semantic_policy_document(),
             )
             for cohort in self.cohorts
@@ -444,18 +412,13 @@ class CohortOrchestrator:
         self._price_source = price_source or build_price_source(base_config)
         self._epoch_id: str | None = None
 
-        # Optional enrichment availability check (supports new `enrichment` or legacy `openbb`)
-        first_engine = self.cohorts[0]["engine"] if self.cohorts else None
         enrichment_source = (
-            (first_engine.registry.get("enrichment") or first_engine.registry.get("openbb"))
-            if first_engine
-            else None
+            self.data_acquisition.registry.get("enrichment")
+            or self.data_acquisition.registry.get("openbb")
         )
         if enrichment_source is not None and enrichment_source.is_available():
-            self.openbb_degraded = False
             logger.info("Enrichment source: available — sector enforcement and enrichment active")
         else:
-            self.openbb_degraded = True
             logger.warning(
                 "Enrichment source: UNAVAILABLE — optional enrichment skipped (Tier-2 isolated)"
             )
@@ -640,7 +603,6 @@ class CohortOrchestrator:
             result.setdefault("staging_valid", False)
             result.setdefault("candidate_bar_quarantines", [])
             result.setdefault("governed_failure_map", dict(failure_map))
-            result.setdefault("governed_bar_recoveries", [])
         return results
 
     def run_daily(self, trading_date: str | None = None) -> dict[str, Any]:

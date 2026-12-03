@@ -29,16 +29,6 @@ def _manifest_path() -> Path:
     return _BASE_DIR / "manifest.json"
 
 
-def _cohort_dirs(gen_state_dir: str) -> dict[str, str]:
-    """Build {cohort_name: path} dict for all 16 cohorts of a generation."""
-    dirs: dict[str, str] = {}
-    for h in HORIZONS:
-        for s in SIZES:
-            name = f"horizon_{h}_size_{s}"
-            dirs[name] = str(Path(gen_state_dir) / name)
-    return dirs
-
-
 def _open_metrics_service(gen_state_dir: str):
     """Open authoritative read-only v2 ledgers for one cached dashboard read."""
     from tradingagents.strategies.metrics.service import MetricsService
@@ -99,16 +89,6 @@ def get_active_generations() -> list[dict[str, Any]]:
         return []
     data = json.loads(path.read_text())
     return [g for g in data.get("generations", []) if g.get("status") == "active"]
-
-
-@st.cache_data(ttl=3600)
-def get_all_generations() -> list[dict[str, Any]]:
-    """Return metadata for all generations (active + retired)."""
-    path = _manifest_path()
-    if not path.exists():
-        return []
-    data = json.loads(path.read_text())
-    return data.get("generations", [])
 
 
 # ------------------------------------------------------------------
@@ -217,73 +197,3 @@ def load_regime_history(gen_id: str, gen_state_dir: str) -> list[dict[str, Any]]
         return results
 
     return []
-
-
-# ------------------------------------------------------------------
-# Signal stats (deduplicated across size cohorts)
-# ------------------------------------------------------------------
-
-
-@st.cache_data(ttl=3600)
-def load_signal_stats(gen_id: str, gen_state_dir: str) -> dict[str, Any]:
-    """Project governed decision totals; strategy attribution is unavailable."""
-    report = load_generation_metrics(gen_id, gen_state_dir)
-    books = dict(report.get("headline_books", {}) or {})
-    total_decisions = sum(
-        int(book.get("strategy_decisions", 0)) for book in books.values()
-    )
-    return {
-        "per_strategy": {},
-        "total_signals": total_decisions,
-        "total_traded": None,
-        "knowledge_gaps": [],
-    }
-
-
-# ------------------------------------------------------------------
-# Equity history & capital deployment
-# ------------------------------------------------------------------
-
-
-@st.cache_data(ttl=900)
-def load_equity_history(
-    gen_id: str, gen_state_dir: str
-) -> dict[str, list[dict[str, Any]]]:
-    """Compatibility projection of persisted valid net-equity observations."""
-    report = load_generation_metrics(gen_id, gen_state_dir)
-    return {
-        cohort_id: list(series.get("net_equity_history", []))
-        for cohort_id, series in dict(report.get("cohort_series", {})).items()
-        if series.get("net_equity_history")
-    }
-
-
-@st.cache_data(ttl=3600)
-def load_capital_deployment(gen_id: str, gen_state_dir: str) -> list[dict[str, Any]]:
-    """Compute capital deployment per cohort.
-
-    Returns list of {cohort, horizon, size, total_capital, deployed, pct}.
-    """
-    report = load_generation_metrics(gen_id, gen_state_dir)
-    rows: list[dict[str, Any]] = []
-    for cohort_id, series in dict(report.get("cohort_series", {})).items():
-        history = list(series.get("net_equity_history", []))
-        if not history:
-            continue
-        latest = history[-1]
-        parts = cohort_id.split("_")
-        rows.append(
-            {
-                "cohort": cohort_id,
-                "horizon": parts[1] if len(parts) == 4 else "",
-                "size": parts[3] if len(parts) == 4 else "",
-                "total_capital": history[0]["net_equity"],
-                "deployed": latest["gross_exposure"],
-                "pct": (
-                    latest["gross_exposure"] / history[0]["net_equity"] * 100
-                    if history[0]["net_equity"]
-                    else 0.0
-                ),
-            }
-        )
-    return rows

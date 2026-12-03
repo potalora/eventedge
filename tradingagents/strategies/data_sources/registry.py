@@ -55,34 +55,6 @@ class DataSourceRegistry:
                 logger.warning("Error checking availability of %s", name, exc_info=True)
         return available
 
-    def fetch_all(
-        self, source_names: list[str], **kwargs: Any
-    ) -> dict[str, dict[str, Any]]:
-        """Fetch data from multiple sources in sequence.
-
-        Args:
-            source_names: List of source names to fetch from.
-            **kwargs: Passed as params to each source's fetch() method.
-
-        Returns:
-            Dict mapping source name to its fetch result.
-        """
-        results: dict[str, dict[str, Any]] = {}
-        for name in source_names:
-            source = self._sources.get(name)
-            if source is None:
-                logger.warning("Source '%s' not registered, skipping", name)
-                continue
-            try:
-                if not source.is_available():
-                    logger.warning("Source '%s' not available, skipping", name)
-                    continue
-                results[name] = source.fetch(kwargs)
-            except Exception:
-                logger.error("Error fetching from %s", name, exc_info=True)
-                results[name] = {"error": f"fetch failed for {name}"}
-        return results
-
 
 def build_default_registry(config: dict[str, Any] | None = None) -> DataSourceRegistry:
     """Create a registry pre-loaded with all default data sources.

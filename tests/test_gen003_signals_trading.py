@@ -684,9 +684,11 @@ def test_t1_open_trim_on_moderate_gap_and_slippage_vs_reject_on_excessive_chase(
         assert bridge.last_open_trim["requested_qty"] == 10
         assert bridge.last_open_trim["filled_qty"] == 9
         # Direct ledger queries (no PaperBroker)
-        assert bridge.get_positions()[0]["ticker"] == "AAPL"
-        assert bridge.get_positions()[0]["quantity"] == 9
-        assert bridge.get_account().cash < 5000.0
+        positions = bridge.ledger.open_positions()
+        assert len(positions) == 1
+        assert positions[0]["ticker"] == "AAPL"
+        assert positions[0]["quantity"] == 9
+        assert bridge.ledger.account_state().cash < Decimal("5000")
     finally:
         ledger.close()
 

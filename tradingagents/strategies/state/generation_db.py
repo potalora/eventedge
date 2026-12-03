@@ -9,15 +9,18 @@ separating shared once-per-session tables from cohort-scoped tables indexed by
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import threading
 from typing import Any, Iterator, Mapping
 
 from tradingagents.strategies.orchestration._io import open_sqlite, snapshot_sqlite
+
+logger = logging.getLogger(__name__)
 
 
 GENERATION_DB_FILENAME: str = "generation.sqlite3"
@@ -346,6 +349,7 @@ DDL_STATEMENTS: tuple[str, ...] = (
         high_water_mark TEXT NOT NULL,
         valid INTEGER NOT NULL CHECK(valid IN (0, 1)),
         invalid_reason TEXT NOT NULL DEFAULT '',
+        dividend_receivable TEXT NOT NULL DEFAULT '0',
         UNIQUE(cohort_id, session)
     )""",
     """CREATE TABLE IF NOT EXISTS staging_runs (
@@ -437,6 +441,7 @@ def _canonical_json_and_sha256(payload: Mapping[str, Any]) -> tuple[str, str]:
         separators=(",", ":"),
         ensure_ascii=True,
         allow_nan=False,
+        default=str,
     )
     digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
     return encoded, digest
@@ -681,123 +686,136 @@ class GenerationDB:
             fk_rows = conn.execute("PRAGMA foreign_key_check").fetchall()
             return len(fk_rows) == 0
 
-    def write_policy_audit_record(
+    def save_regime_snapshot(
         self,
+        regime: Mapping[str, Any],
         *,
-        cohort_id: str,
-        record_type: str,
-        record_id: str,
-        session: str,
-        epoch_id: str,
-        payload: Mapping[str, Any],
-        created_at: str | None = None,
-        conn: sqlite3.Connection | None = None,
-    ) -> str:
-        """Write an idempotent digest-verified policy audit envelope.
+        session: date | None = None,
+        epoch_id: str | None = None,
+        horizon: str | None = None,
+        execution_valid: bool | None = None,
+        staging_valid: bool | None = None,
+        candidate_bar_quarantines: tuple[str, ...] = (),
+    ) -> None:
+        """Persist one idempotent post-resolution regime observation."""
+        snapshot = dict(regime)
+        if session is not None or epoch_id is not None or horizon is not None:
+            if (
+                not isinstance(session, date)
+                or isinstance(session, datetime)
+                or not isinstance(epoch_id, str)
+                or not epoch_id.strip()
+                or not isinstance(horizon, str)
+                or not horizon.strip()
+                or not isinstance(execution_valid, bool)
+                or not isinstance(staging_valid, bool)
+            ):
+                raise ValueError("regime snapshot governance metadata is incomplete")
+            quarantines = sorted(set(candidate_bar_quarantines))
+            if any(not ticker or ticker != ticker.upper() for ticker in quarantines):
+                raise ValueError("regime snapshot candidate quarantine is invalid")
+            snapshot.update(
+                {
+                    "session": session.isoformat(),
+                    "epoch_id": epoch_id,
+                    "horizon": horizon,
+                    "screening_status": "valid" if staging_valid else "degraded",
+                    "execution_valid": execution_valid,
+                    "staging_valid": staging_valid,
+                    "candidate_bar_quarantines": quarantines,
+                }
+            )
 
-        Returns ``payload_sha256``. Rewriting the same ``(cohort_id, record_type,
-        record_id)`` with identical ``session``, ``epoch_id``, and digest is a
-        no-op; conflicting content raises ``ValueError``.
-        """
-        payload_json, payload_sha256 = _canonical_json_and_sha256(payload)
-        timestamp = created_at or _utc_now_iso()
+        session_str = str(
+            snapshot.get("session")
+            or datetime.now(timezone.utc).date().isoformat()
+        )
+        resolved_epoch = str(snapshot.get("epoch_id") or "")
+        regime_label = str(
+            snapshot.get("overall_regime")
+            or snapshot.get("regime")
+            or snapshot.get("regime_label")
+            or snapshot.get("label")
+            or "unknown"
+        )
+        raw_vix = snapshot.get(
+            "vix_close", snapshot.get("vix_level", snapshot.get("vix"))
+        )
+        vix_close = None if raw_vix is None else str(raw_vix)
+        captured_at = str(
+            snapshot.get("timestamp") or _utc_now_iso()
+        )
+        comparable_payload = {k: v for k, v in snapshot.items() if k != "timestamp"}
+        payload_json, payload_sha256 = _canonical_json_and_sha256(comparable_payload)
 
-        def _apply(active_conn: sqlite3.Connection) -> str:
-            existing = active_conn.execute(
-                """SELECT session, epoch_id, payload_json, payload_sha256
-                   FROM policy_audit_records
-                   WHERE cohort_id = ? AND record_type = ? AND record_id = ?""",
-                (cohort_id, record_type, record_id),
+        with self.transaction(immediate=True) as conn:
+            existing = conn.execute(
+                """SELECT epoch_id, payload_json, payload_sha256
+                   FROM regime_snapshots WHERE session = ?""",
+                (session_str,),
             ).fetchone()
             if existing is not None:
+                actual_sha = hashlib.sha256(
+                    existing["payload_json"].encode("utf-8")
+                ).hexdigest()
+                if actual_sha != existing["payload_sha256"]:
+                    raise ValueError(
+                        f"regime_snapshots digest mismatch for session {session_str!r}"
+                    )
+                existing_payload = json.loads(existing["payload_json"])
+                if existing_payload == comparable_payload:
+                    return
                 if (
-                    existing["session"] == session
-                    and existing["epoch_id"] == epoch_id
-                    and existing["payload_sha256"] == payload_sha256
-                    and existing["payload_json"] == payload_json
+                    existing_payload.get("staging_valid") is False
+                    and staging_valid is True
                 ):
-                    return payload_sha256
-                raise ValueError(
-                    f"policy_audit_records conflict for ({cohort_id!r}, {record_type!r}, {record_id!r})"
-                )
-            active_conn.execute(
-                """INSERT INTO policy_audit_records (
-                       cohort_id, record_type, record_id, session, epoch_id,
-                       payload_json, payload_sha256, created_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    raise ValueError(
+                        "degraded regime snapshot cannot be promoted to clean evidence"
+                    )
+                raise ValueError("regime snapshot replay has unequal payload")
+            conn.execute(
+                """INSERT INTO regime_snapshots (
+                       session, epoch_id, regime_label, vix_close,
+                       payload_json, payload_sha256, captured_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    cohort_id,
-                    record_type,
-                    record_id,
-                    session,
-                    epoch_id,
+                    session_str,
+                    resolved_epoch,
+                    regime_label,
+                    vix_close,
                     payload_json,
                     payload_sha256,
-                    timestamp,
+                    captured_at,
                 ),
             )
-            return payload_sha256
+        logger.info("Saved regime snapshot for session %s", session_str)
 
-        if conn is not None:
-            return _apply(conn)
-        with self.transaction(immediate=True) as tx_conn:
-            return _apply(tx_conn)
-
-    def read_policy_audit_records(
-        self,
-        *,
-        cohort_id: str,
-        record_type: str | None = None,
-        session: str | None = None,
-        epoch_id: str | None = None,
-        conn: sqlite3.Connection | None = None,
-    ) -> list[dict[str, Any]]:
-        """Read and digest-verify policy audit records for one cohort."""
-        clauses = ["cohort_id = ?"]
-        params: list[Any] = [cohort_id]
-        if record_type is not None:
-            clauses.append("record_type = ?")
-            params.append(record_type)
-        if session is not None:
-            clauses.append("session = ?")
-            params.append(session)
-        if epoch_id is not None:
-            clauses.append("epoch_id = ?")
-            params.append(epoch_id)
-        sql = (
-            "SELECT cohort_id, record_type, record_id, session, epoch_id, "
-            "payload_json, payload_sha256, created_at "
-            f"FROM policy_audit_records WHERE {' AND '.join(clauses)} "
-            "ORDER BY session, record_type, record_id"
-        )
-
-        def _query(active_conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            rows = active_conn.execute(sql, params).fetchall()
-            records: list[dict[str, Any]] = []
-            for row in rows:
-                actual_sha = hashlib.sha256(row["payload_json"].encode("utf-8")).hexdigest()
-                if actual_sha != row["payload_sha256"]:
-                    raise ValueError(
-                        f"policy_audit_records digest mismatch for {row['record_id']!r}"
-                    )
-                records.append(
-                    {
-                        "cohort_id": row["cohort_id"],
-                        "record_type": row["record_type"],
-                        "record_id": row["record_id"],
-                        "session": row["session"],
-                        "epoch_id": row["epoch_id"],
-                        "payload": json.loads(row["payload_json"]),
-                        "payload_sha256": row["payload_sha256"],
-                        "created_at": row["created_at"],
-                    }
+    def load_regime_history(self) -> list[dict[str, Any]]:
+        """Read all regime snapshots ordered by session (strictly read-only)."""
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(
+                """SELECT session, payload_json, payload_sha256, captured_at
+                   FROM regime_snapshots ORDER BY session"""
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            actual_sha = hashlib.sha256(
+                row["payload_json"].encode("utf-8")
+            ).hexdigest()
+            if actual_sha != row["payload_sha256"]:
+                raise ValueError(
+                    f"regime_snapshots digest mismatch for session {row['session']!r}"
                 )
-            return records
+            entry = dict(json.loads(row["payload_json"]))
+            entry.setdefault("session", row["session"])
+            entry.setdefault("timestamp", row["captured_at"])
+            results.append(entry)
+        return results
 
-        if conn is not None:
-            return _query(conn)
-        with self.connect(readonly=True) as ro_conn:
-            return _query(ro_conn)
+    def load_latest_regime(self) -> dict[str, Any] | None:
+        """Load the most recent regime snapshot without any disk writes."""
+        history = self.load_regime_history()
+        return history[-1] if history else None
 
 
 __all__ = [

@@ -244,12 +244,6 @@ def test_governed_refetch_evicts_stale_cached_frame_before_fetching(tmp_path, mo
             "fetch_missing_prices",
             DataAcquisitionService.fetch_missing_prices.__get__(service),
         )
-        # Ensure _fetch_missing_prices delegates to the real missing-only cache logic
-        monkeypatch.setattr(
-            state.first_engine,
-            "_fetch_missing_prices",
-            lambda tickers, start, end: service.fetch_missing_prices(tickers, start, end),
-        )
         return original(state)
 
     monkeypatch.setattr(daily_pipeline, "run_candidate_volatility_validation", validate)

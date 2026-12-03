@@ -138,7 +138,7 @@ def test_short_history_candidates_stay_clean_across_16_books_and_replay(
             row == {"signals": ("NCL",), "reference_bars": ("NCL",)}
             for row in staged.values()
         )
-        assert orchestrator.cohorts[0]["state"].load_latest_regime()["staging_valid"] is True
+        assert orchestrator.generation_db.load_latest_regime()["staging_valid"] is True
 
         excluded = set(short_tickers)
         for cohort in orchestrator.cohorts:
@@ -265,7 +265,7 @@ def test_mixed_short_history_and_genuine_fault_fails_closed(tmp_path, monkeypatc
         summary = summarize_cohort_results(results, STAGE_SESSION.isoformat())
         assert summary.outcome == "degraded"
         assert len(summary.degraded) == 16
-        assert orchestrator.cohorts[0]["state"].load_latest_regime()["staging_valid"] is False
+        assert orchestrator.generation_db.load_latest_regime()["staging_valid"] is False
         assert all(
             "UI" not in row["signals"] and "ZKH" not in row["signals"]
             for row in staged.values()

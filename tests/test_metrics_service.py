@@ -28,11 +28,6 @@ from tradingagents.strategies.metrics.models import (
 )
 from tradingagents.strategies.metrics.service import MetricsService
 from tradingagents.strategies.metrics.store import MetricStore
-from tradingagents.strategies.metrics.promotion import (
-    PromotionEvaluator,
-    PromotionEvidence,
-)
-from tradingagents.strategies.orchestration.cohort_comparison import CohortComparison
 from tradingagents.strategies.state.portfolio_ledger import (
     LedgerConflictError,
     PortfolioLedger,
@@ -355,15 +350,6 @@ def _portfolio(cohort_id: str, epoch_id: str, total_return: float) -> PortfolioM
     )
 
 
-def test_cohort_comparison_delegates_to_metrics_service() -> None:
-    service = Mock(spec=MetricsService)
-    service.generation_report.return_value = {"metric_schema_version": 2}
-    comparison = CohortComparison(metrics_service=service)
-
-    assert comparison.compare(epoch_id="epoch-1") == {"metric_schema_version": 2}
-    service.generation_report.assert_called_once_with(epoch_id="epoch-1")
-
-
 def test_constructor_requires_exact_immutable_unique_database_bindings(
     tmp_path, ledger_factory
 ) -> None:
@@ -539,12 +525,6 @@ def test_generation_report_empty_current_historical_and_panel_rules(
     assert empty.generation_report() == {
         "metric_schema_version": 2,
         "epoch": None,
-        "retained_obligation_diagnostics": {
-            "aggregation_prohibited": True,
-            "aggregate": None,
-            "scope": "original signal epochs; diagnostic obligations only; no portfolio performance",
-            "per_cohort": {empty_ledger.cohort_id: {"as_of_session": None, "epochs": {}}},
-        },
         "headline_books": {},
         "scenario_panel": None,
         "scenario_panel_available": False,
@@ -1491,27 +1471,6 @@ def test_metrics_add_no_api_or_llm_calls(tmp_path, ledger_factory, monkeypatch) 
 
     services["gen_004"].generation_report()
     services["gen_005"].generation_report()
-    PromotionEvaluator().evaluate(
-        PromotionEvidence(
-            clean_common_sessions=30,
-            independent_completed_ideas=30,
-            strategy_claim_event_counts={"earnings_call": 0},
-            missing_marks=0,
-            stale_marks=0,
-            sessions_aligned=True,
-            stable_epoch_hashes=True,
-            crosses_invalid_boundary=False,
-            classified_strategy_count=12,
-            cost_categories_present=True,
-            risk_limit_breach=False,
-            matched_excess_return=0.0,
-            winning_strategies=0,
-            candidate_max_drawdown=0.0,
-            baseline_max_drawdown=0.0,
-            delayed_fill_excess_return=0.0,
-            slippage_20bps_excess_return=0.0,
-        )
-    )
     external_call.assert_not_called()
 
 
@@ -1591,30 +1550,6 @@ def test_metrics_modules_and_consumers_have_no_learning_or_local_formulas() -> N
             elif isinstance(node, ast.Import):
                 imported.extend(alias.name for alias in node.names)
     assert not any("learning" in name.split(".") for name in imported)
-
-    paths = (
-        Path("tradingagents/strategies/orchestration/cohort_comparison.py"),
-    )
-    forbidden_names = {
-        "_hit_rate",
-        "_hit_rate_5d",
-        "_sharpe",
-        "_total_return",
-        "_max_drawdown",
-        "_win_rate",
-        "_avg_pnl",
-        "_avg_return_5d",
-    }
-    for path in paths:
-        tree = ast.parse(path.read_text())
-        assert (
-            not {
-                node.name
-                for node in ast.walk(tree)
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            }
-            & forbidden_names
-        )
     assert "sum(" not in Path("tradingagents/strategies/metrics/service.py").read_text()
     engine_source = Path(
         "tradingagents/strategies/orchestration/multi_strategy_engine.py"

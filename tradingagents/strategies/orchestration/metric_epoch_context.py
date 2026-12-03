@@ -91,8 +91,6 @@ _NESTED_POLICY_KEYS = {
             "max_borrow_cost_pct",
             "max_margin_utilization_pct",
             "short_squeeze_stop_pct",
-            "short_squeeze_window_days",
-            "premium_decay_floor_pct",
         }
     ),
     "short_selling": frozenset({"borrow_cost_reject_above"}),

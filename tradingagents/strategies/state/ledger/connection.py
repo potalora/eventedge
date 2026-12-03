@@ -8,7 +8,6 @@ deterministic resource cleanup with ``contextlib.closing`` semantics.
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 import json
@@ -41,34 +40,6 @@ class MissingMarkError(ValueError):
     """An authoritative valuation was attempted without every required mark."""
 
 
-@dataclass(frozen=True)
-class TradeProjectionRecord:
-    """Typed, read-only lot/fill view for compatibility projections."""
-
-    trade_id: str
-    signal_ids: tuple[str, ...]
-    intent_id: str
-    execution_id: str
-    exit_fill_ids: tuple[str, ...]
-    strategy: str
-    strategies: tuple[str, ...]
-    ticker: str
-    direction: str
-    entry_session: date
-    entry_price: Decimal
-    shares: int
-    original_shares: int
-    closed_shares: int
-    open_shares: int
-    status: str
-    exit_session: date | None
-    exit_price: Decimal | None
-    realized_pnl: Decimal
-    slippage_cost: Decimal
-    commission_cost: Decimal
-    other_fees: Decimal
-
-
 # Auxiliary ledger-engine tables initialized alongside GenerationDB's 31 tables.
 # Every cohort-scoped auxiliary table carries cohort_id so all 16 cohorts share
 # one generation.sqlite3 cleanly without interference.
@@ -86,19 +57,6 @@ _AUXILIARY_DDL: tuple[str, ...] = (
         status TEXT NOT NULL,
         occurred_at TEXT NOT NULL,
         reason TEXT NOT NULL
-    )""",
-    """CREATE TABLE IF NOT EXISTS fill_costs (
-        fill_cost_id TEXT PRIMARY KEY,
-        fill_id TEXT NOT NULL REFERENCES fills(fill_id),
-        cost_type TEXT NOT NULL,
-        amount TEXT NOT NULL
-    )""",
-    """CREATE TABLE IF NOT EXISTS fee_events (
-        fee_event_id TEXT PRIMARY KEY,
-        fill_id TEXT REFERENCES fills(fill_id),
-        session TEXT NOT NULL,
-        fee_type TEXT NOT NULL,
-        amount TEXT NOT NULL
     )""",
     """CREATE TABLE IF NOT EXISTS dividend_payment_observations (
         action_id TEXT PRIMARY KEY REFERENCES corporate_actions(action_id),
@@ -148,27 +106,6 @@ _AUXILIARY_DDL: tuple[str, ...] = (
         reason TEXT NOT NULL,
         quarantined_at TEXT NOT NULL,
         UNIQUE(cohort_id, ticker, reason)
-    )""",
-    """CREATE TABLE IF NOT EXISTS corporate_action_conflicts (
-        conflict_id TEXT PRIMARY KEY,
-        cohort_id TEXT NOT NULL,
-        session TEXT NOT NULL,
-        ticker TEXT NOT NULL,
-        action_id TEXT NOT NULL,
-        content_hash TEXT NOT NULL,
-        attempted_payload TEXT NOT NULL,
-        detected_at TEXT NOT NULL,
-        UNIQUE(cohort_id, action_id, content_hash)
-    )""",
-    """CREATE TABLE IF NOT EXISTS corporate_action_batch_rejections (
-        batch_id TEXT PRIMARY KEY,
-        cohort_id TEXT NOT NULL,
-        session TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        payload_hash TEXT NOT NULL,
-        errors_json TEXT NOT NULL,
-        rejected_at TEXT NOT NULL,
-        UNIQUE(cohort_id, session, payload_hash)
     )""",
 )
 
@@ -529,14 +466,6 @@ class LedgerConnection:
         with self.transaction():
             for statement in _AUXILIARY_DDL:
                 self._connection.execute(statement)
-            snapshot_columns = {
-                row["name"]
-                for row in self._connection.execute("PRAGMA table_info(account_snapshots)")
-            }
-            if "dividend_receivable" not in snapshot_columns:
-                self._connection.execute(
-                    "ALTER TABLE account_snapshots ADD COLUMN dividend_receivable TEXT NOT NULL DEFAULT '0'"
-                )
             opening_id = stable_id("cash", self.cohort_id, "opening")
             self._insert_idempotent(
                 "cash_events",

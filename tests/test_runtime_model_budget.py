@@ -51,7 +51,7 @@ def test_fred_native_transport_does_not_hold_subprocess_after_gather(stalled_ser
 import sys, threading, time
 from tradingagents.strategies.data_sources.fred_source import FREDSource
 from tradingagents.strategies.data_sources.request_policy import provider_budget
-from tradingagents.strategies.orchestration.multi_strategy_engine import _gather_with_timeout
+from tradingagents.strategies.orchestration.data_acquisition import _gather_with_timeout
 source=FREDSource(api_key="offline")
 source._base_url=%r
 print("ready",flush=True)

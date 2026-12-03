@@ -75,9 +75,7 @@ def test_dashboard_pruned_unused_charts_and_noop_loaders() -> None:
     from tradingagents.dashboard.pages import (
         cohort_matrix,
         overview,
-        positions,
         returns,
-        strategies,
     )
 
     for removed_chart in (
@@ -105,7 +103,7 @@ def test_dashboard_pruned_unused_charts_and_noop_loaders() -> None:
     ):
         assert not hasattr(data_loaders, removed_loader)
 
-    for page in (cohort_matrix, overview, positions, returns, strategies):
+    for page in (cohort_matrix, overview, returns):
         assert callable(page.render)
 
 
@@ -114,11 +112,9 @@ def test_dashboard_reads_regime_and_metrics_from_generation_db(tmp_path) -> None
     from tradingagents.dashboard import data_loaders
     from tradingagents.strategies.state.generation_db import GenerationDB
     from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
-    from tradingagents.strategies.state.state import StateManager
 
     db = GenerationDB.for_state_dir(tmp_path)
-    mgr = StateManager(tmp_path, db=db)
-    mgr.save_regime_snapshot(
+    db.save_regime_snapshot(
         {
             "session": "2026-08-31",
             "overall_regime": "normal",

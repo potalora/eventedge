@@ -135,17 +135,6 @@ class EarningsCallStrategy:
     track = "paper_trade"
     data_sources = ["finnhub", "yfinance"]
 
-    def get_param_space(self, horizon: str = "30d") -> dict[str, tuple]:
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            HORIZON_PARAMS,
-        )
-
-        hp = HORIZON_PARAMS.get(horizon, HORIZON_PARAMS["30d"])
-        return {
-            "hold_days": hp["hold_days_range"],
-            "max_positions": (2, 6),
-        }
-
     def get_default_params(self, horizon: str = "30d") -> dict[str, Any]:
         from tradingagents.strategies.orchestration.cohort_orchestrator import (
             HORIZON_PARAMS,
@@ -351,21 +340,3 @@ class EarningsCallStrategy:
         if pnl_pct < -0.05:
             return True, "stop_loss"
         return False, ""
-
-    def build_propose_prompt(self, context: dict) -> str:
-        current = context.get("current_params", self.get_default_params())
-        return f"""You are optimizing an earnings-event strategy using numerical EPS
-surprises and LLM analysis of earnings-news summaries. The active source does
-not supply call Q&A or prior-quarter transcripts; do not assume those inputs.
-
-Investment horizon: 30 days. Post-earnings drift is documented over 2-3 weeks.
-Exiting after 7 days leaves money on the table. Target 15-20 day holds to
-capture the full drift while avoiding noise.
-
-Current parameters: {current}
-
-Parameter ranges:
-- hold_days: 20-45 (post-earnings drift window, target ~20 days)
-- max_positions: 2-6
-
-Suggest 3 parameter combinations. Return JSON array of 3 param dicts."""

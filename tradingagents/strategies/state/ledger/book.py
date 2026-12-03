@@ -34,7 +34,6 @@ from tradingagents.strategies.orchestration.trading_calendar import previous_ses
 from .connection import (
     LedgerConflictError,
     MissingMarkError,
-    TradeProjectionRecord,
     _date,
     _datetime,
     _decimal,
@@ -407,93 +406,6 @@ class LedgerBookMixin:
         self, intent_id: str, occurred_at: datetime, reason: str
     ) -> OrderIntent:
         return self._terminalize_intent(intent_id, "cancelled", occurred_at, reason)
-
-    def overdue_cancellation_inputs(
-        self, session: date, *, intent_ids=None
-    ) -> dict[str, object]:
-        """Bounded overdue identities/associations and transitions, without effects."""
-        parameters: list[object] = [self.cohort_id]
-        if intent_ids is None:
-            predicate = (
-                "status='pending' AND price_rule='next_session_open' "
-                "AND eligible_session < ?"
-            )
-            parameters.append(_encode(session))
-        else:
-            if len(intent_ids) > 10000 or len(set(intent_ids)) != len(intent_ids):
-                raise LedgerConflictError("overdue cancellation inputs exceed bounds")
-            predicate = "intent_id IN (" + ",".join("?" for _ in intent_ids) + ")"
-            parameters.extend(intent_ids)
-        rows = self._connection.execute(
-            "SELECT * FROM order_intents WHERE cohort_id = ? AND "
-            + predicate
-            + " ORDER BY intent_id LIMIT 10001",
-            parameters,
-        ).fetchall()
-        if len(rows) > 10000 or (
-            intent_ids is not None and len(rows) != len(intent_ids)
-        ):
-            raise LedgerConflictError(
-                "overdue cancellation inputs exceed bounds or are missing"
-            )
-        intents, transitions, signals, associations, allocations = [], [], [], [], []
-        for row in rows:
-            intents.append(dict(row))
-            transitions.extend(
-                dict(r)
-                for r in self._connection.execute(
-                    "SELECT * FROM order_status_transitions WHERE intent_id = ? "
-                    "ORDER BY transition_id LIMIT 10001",
-                    (row["intent_id"],),
-                )
-            )
-            associated = self._connection.execute(
-                "SELECT s.* FROM intent_signals a JOIN signals s ON s.signal_id = a.signal_id "
-                "WHERE a.intent_id = ? ORDER BY s.signal_id LIMIT 10001",
-                (row["intent_id"],),
-            ).fetchall()
-            references = self._connection.execute(
-                "SELECT * FROM intent_signals WHERE intent_id = ? "
-                "ORDER BY signal_id LIMIT 10001",
-                (row["intent_id"],),
-            ).fetchall()
-            if not associated or [r["signal_id"] for r in associated] != [
-                r["signal_id"] for r in references
-            ]:
-                raise LedgerConflictError(
-                    "overdue cancellation signal identity missing"
-                )
-            associations.extend(dict(r) for r in references)
-            allocations.extend(
-                dict(r)
-                for r in self._connection.execute(
-                    "SELECT * FROM exit_intent_lots WHERE intent_id = ? "
-                    "ORDER BY lot_id LIMIT 10001",
-                    (row["intent_id"],),
-                )
-            )
-            signals.append(
-                {
-                    "intent_id": row["intent_id"],
-                    "signals": [self._signal_from_row(r).__dict__ for r in associated],
-                }
-            )
-            if (
-                len(transitions) > 10000
-                or len(associations) > 10000
-                or len(allocations) > 10000
-                or sum(len(r["signals"]) for r in signals) > 10000
-            ):
-                raise LedgerConflictError(
-                    "overdue cancellation associations exceed bounds"
-                )
-        return {
-            "intents": intents,
-            "transitions": transitions,
-            "signals": signals,
-            "associations": associations,
-            "exit_allocations": allocations,
-        }
 
     def cancel_overdue_next_open_intents(
         self, session: date, occurred_at: datetime
@@ -914,148 +826,6 @@ class LedgerBookMixin:
             raise LedgerConflictError(f"missing opening cash for {self.cohort_id}")
         return _decimal(row["amount"])
 
-    def read_trade_projections(self) -> list[TradeProjectionRecord]:
-        lot_rows = self._connection.execute(
-            """SELECT l.*, f.fill_id AS entry_fill_id,
-                      f.session AS entry_fill_session,
-                      f.fill_price AS entry_fill_price,
-                      f.slippage AS entry_slippage,
-                      f.commission AS entry_commission,
-                      f.other_fees AS entry_other_fees,
-                      i.intent_id AS opening_intent_id
-               FROM lots l
-               JOIN fills f ON f.fill_id = l.fill_id
-               JOIN order_intents i ON i.intent_id = f.intent_id
-               WHERE l.cohort_id = ?
-               ORDER BY f.session, f.fill_id""",
-            (self.cohort_id,),
-        ).fetchall()
-        if not lot_rows:
-            return []
-
-        signal_rows = self._connection.execute(
-            """SELECT isg.intent_id, isg.signal_id, isg.signal_order,
-                      s.strategy, s.ticker
-               FROM intent_signals isg
-               JOIN signals s ON s.signal_id = isg.signal_id
-               JOIN order_intents i ON i.intent_id = isg.intent_id
-               WHERE i.cohort_id = ?
-               ORDER BY isg.intent_id, isg.signal_order, isg.signal_id""",
-            (self.cohort_id,),
-        ).fetchall()
-        signals_by_intent: dict[str, list[sqlite3.Row]] = {}
-        for row in signal_rows:
-            signals_by_intent.setdefault(row["intent_id"], []).append(row)
-
-        closure_rows = self._connection.execute(
-            """SELECT lc.closure_id, lc.lot_id, lc.quantity, lc.realized_pnl,
-                      f.fill_id, f.session, f.effective_at, f.fill_price,
-                      f.quantity AS fill_quantity, f.slippage, f.commission,
-                      f.other_fees
-               FROM lot_closures lc
-               JOIN lots l ON l.lot_id = lc.lot_id
-               JOIN fills f ON f.fill_id = lc.fill_id
-               WHERE l.cohort_id = ?
-               ORDER BY f.session, f.fill_id, lc.lot_id, lc.closure_id""",
-            (self.cohort_id,),
-        ).fetchall()
-        closures_by_lot: dict[str, list[sqlite3.Row]] = {}
-        closures_by_fill: dict[str, list[sqlite3.Row]] = {}
-        for row in closure_rows:
-            closures_by_lot.setdefault(row["lot_id"], []).append(row)
-            closures_by_fill.setdefault(row["fill_id"], []).append(row)
-
-        allocated_costs: dict[tuple[str, str], tuple[Decimal, Decimal, Decimal]] = {}
-        for fill_id, rows in closures_by_fill.items():
-            allocated = [Decimal("0"), Decimal("0"), Decimal("0")]
-            totals = [
-                _decimal(rows[0]["slippage"]),
-                _decimal(rows[0]["commission"]),
-                _decimal(rows[0]["other_fees"]),
-            ]
-            fill_quantity = int(rows[0]["fill_quantity"])
-            for index, row in enumerate(rows):
-                if index == len(rows) - 1:
-                    amounts = tuple(
-                        total - used for total, used in zip(totals, allocated)
-                    )
-                else:
-                    ratio = Decimal(int(row["quantity"])) / Decimal(fill_quantity)
-                    amounts = tuple(total * ratio for total in totals)
-                    allocated = [
-                        used + amount for used, amount in zip(allocated, amounts)
-                    ]
-                allocated_costs[(fill_id, row["lot_id"])] = amounts
-
-        records: list[TradeProjectionRecord] = []
-        for lot in lot_rows:
-            intent_id = str(lot["opening_intent_id"])
-            signals = signals_by_intent.get(intent_id, [])
-            if not signals:
-                raise LedgerConflictError(f"opening intent {intent_id} has no signals")
-            ticker = str(lot["ticker"])
-            if any(str(signal["ticker"]) != ticker for signal in signals):
-                raise LedgerConflictError(
-                    f"ambiguous ticker provenance for {intent_id}"
-                )
-
-            closures = closures_by_lot.get(lot["lot_id"], [])
-            realized_pnl = sum(
-                (_decimal(row["realized_pnl"]) for row in closures), Decimal("0")
-            )
-            original_shares = int(lot["original_qty"])
-            open_shares = int(lot["open_qty"])
-            status = "open" if open_shares else "closed"
-            exit_price = None
-            exit_session = None
-            if status == "closed":
-                pnl_per_share = realized_pnl / Decimal(original_shares)
-                if str(lot["direction"]) == "short":
-                    exit_price = _decimal(lot["entry_price"]) - pnl_per_share
-                else:
-                    exit_price = _decimal(lot["entry_price"]) + pnl_per_share
-                exit_session = _date(closures[-1]["session"])
-
-            costs = [
-                _decimal(lot["entry_slippage"]),
-                _decimal(lot["entry_commission"]),
-                _decimal(lot["entry_other_fees"]),
-            ]
-            for closure in closures:
-                amounts = allocated_costs[(closure["fill_id"], lot["lot_id"])]
-                costs = [total + amount for total, amount in zip(costs, amounts)]
-
-            strategies = tuple(sorted({str(row["strategy"]) for row in signals}))
-            records.append(
-                TradeProjectionRecord(
-                    trade_id=str(lot["entry_fill_id"]),
-                    signal_ids=tuple(str(row["signal_id"]) for row in signals),
-                    intent_id=intent_id,
-                    execution_id=str(lot["entry_fill_id"]),
-                    exit_fill_ids=tuple(
-                        dict.fromkeys(str(row["fill_id"]) for row in closures)
-                    ),
-                    strategy=strategies[0],
-                    strategies=strategies,
-                    ticker=ticker,
-                    direction=str(lot["direction"]),
-                    entry_session=_date(lot["opened_session"]),
-                    entry_price=_decimal(lot["entry_price"]),
-                    shares=open_shares if status == "open" else original_shares,
-                    original_shares=original_shares,
-                    closed_shares=original_shares - open_shares,
-                    open_shares=open_shares,
-                    status=status,
-                    exit_session=exit_session,
-                    exit_price=exit_price,
-                    realized_pnl=realized_pnl,
-                    slippage_cost=costs[0],
-                    commission_cost=costs[1],
-                    other_fees=costs[2],
-                )
-            )
-        return records
-
     # ------------------------------------------------------------------
     # Borrow & Financing Accruals
     # ------------------------------------------------------------------
@@ -1380,7 +1150,6 @@ class LedgerBookMixin:
                         f"{stored_intent.intent_id}/{fill.session}"
                     )
                 self._insert_fill(fill)
-                self._insert_fill_costs(fill)
                 realized_pnl = Decimal("0")
                 if stored_intent.side in {"buy", "short"}:
                     self._insert_open_lot(stored_intent, fill, ticker)
@@ -1496,22 +1265,6 @@ class LedgerBookMixin:
             "INSERT INTO fills VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             self._fill_values(fill),
         )
-
-    def _insert_fill_costs(self, fill: Fill) -> None:
-        for cost_type, amount in (
-            ("slippage", fill.slippage),
-            ("commission", fill.commission),
-            ("other_fees", fill.other_fees),
-        ):
-            self._connection.execute(
-                "INSERT INTO fill_costs VALUES (?, ?, ?, ?)",
-                (
-                    stable_id("fill_cost", fill.fill_id, cost_type),
-                    fill.fill_id,
-                    cost_type,
-                    _encode(amount),
-                ),
-            )
 
     def _insert_open_lot(self, intent: OrderIntent, fill: Fill, ticker: str) -> None:
         direction = "long" if intent.side == "buy" else "short"

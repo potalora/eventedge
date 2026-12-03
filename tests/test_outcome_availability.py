@@ -134,8 +134,8 @@ def test_candidate_boundary_failure_logs_safe_origin_and_preserves_accounting(
 
     for cohort in orch.cohorts:
         engine = cohort["engine"]
-        monkeypatch.setattr(engine, "_fetch_missing_prices",
-                            lambda tickers, start, end, engine=engine:
+        monkeypatch.setattr(engine.data_acquisition, "fetch_missing_prices",
+                            lambda tickers, start, end, strict=False, engine=engine:
                             offline_price_history(engine, tickers, start, end))
 
     def secret_bearing_failure(*args, **kwargs):

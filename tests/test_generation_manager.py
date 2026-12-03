@@ -72,7 +72,6 @@ class TestGenerationStart:
     def test_start_initializes_state_sqlite_without_worktree(self, git_repo, manager):
         info = manager.start_generation("first gen", config_file=GEMINI4_PROFILE)
 
-        assert info.worktree_path == ""
         assert Path(info.state_dir).is_dir()
         assert (Path(info.state_dir) / GENERATION_DB_FILENAME).is_file()
         assert info.config_file is not None and Path(info.config_file).is_file()
@@ -83,7 +82,6 @@ class TestGenerationStart:
         assert len(manifest["generations"]) == 1
         assert manifest["generations"][0]["gen_id"] == "gen_001"
         assert manifest["generations"][0]["git_commit"] == _head_sha(git_repo)
-        assert manifest["generations"][0]["worktree_path"] == ""
 
     def test_start_increments_gen_id_and_captures_branch(self, git_repo, manager):
         g1 = manager.start_generation("first")
@@ -133,59 +131,15 @@ class TestGenerationStart:
 
 
 class TestGenerationLifecycle:
-    def test_pause_and_resume(self, manager):
-        info = manager.start_generation("lifecycle test")
-
-        paused = manager.pause_generation(info.gen_id)
-        assert paused.status == "paused"
-        assert manager.active_generations() == []
-
-        resumed = manager.resume_generation(info.gen_id)
-        assert resumed.status == "active"
-        assert [g.gen_id for g in manager.active_generations()] == [info.gen_id]
-
-        manager.retire_generation(info.gen_id, reason="done")
-        with pytest.raises(ValueError, match="Cannot pause retired"):
-            manager.pause_generation(info.gen_id)
-
-    def test_retire_preserves_sqlite_and_removes_legacy_worktree(self, git_repo, manager):
+    def test_retire_preserves_sqlite(self, git_repo, manager):
         info = manager.start_generation("to retire")
         db_path = Path(info.state_dir) / GENERATION_DB_FILENAME
         db_bytes = db_path.read_bytes()
 
-        worktree = git_repo / ".worktrees" / info.gen_id
-        worktree.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            ["git", "-C", str(git_repo), "worktree", "add", "--detach", str(worktree)],
-            check=True,
-            capture_output=True,
-        )
-        manifest = json.loads(manager.manifest_path.read_text(encoding="utf-8"))
-        manifest["generations"][0]["worktree_path"] = str(worktree)
-        manager.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-
-        retired = manager.retire_generation(info.gen_id, reason="superseded", delete_worktree=True)
+        retired = manager.retire_generation(info.gen_id, reason="superseded")
         assert retired.status == "retired"
         assert retired.retired_reason == "superseded"
-        assert not worktree.exists()
         assert db_path.read_bytes() == db_bytes
-
-    def test_retire_keeps_worktree_when_requested(self, git_repo, manager):
-        info = manager.start_generation("keep worktree")
-        worktree = git_repo / ".worktrees" / info.gen_id
-        worktree.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            ["git", "-C", str(git_repo), "worktree", "add", "--detach", str(worktree)],
-            check=True,
-            capture_output=True,
-        )
-        manifest = json.loads(manager.manifest_path.read_text(encoding="utf-8"))
-        manifest["generations"][0]["worktree_path"] = str(worktree)
-        manager.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-
-        retired = manager.retire_generation(info.gen_id, delete_worktree=False)
-        assert retired.status == "retired"
-        assert worktree.is_dir()
 
 
 class TestCircuitBreakerAndHistory:

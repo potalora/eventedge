@@ -468,7 +468,6 @@ def partition_daily_replay(state: DailyRunState) -> dict[str, Any] | None:
                 "execution_valid": True,
                 "staging_valid": not non_ipo_issues,
                 "candidate_bar_quarantines": ref_bar_quarantines,
-                "governed_bar_recoveries": [],
                 "governed_failure_map": {},
                 **({"candidate_input_issues": [_issue_reference(i, all_cohort_names) for i in existing_issues]} if existing_issues else {}),
             }
@@ -1328,7 +1327,7 @@ def stage_daily_results(state: DailyRunState) -> dict[str, Any]:
         owner_horizons = {c["config"].horizon for c in getattr(state.owner, "cohorts", ())}
         canonical_horizon = "3m" if "3m" in owner_horizons else (sorted(owner_horizons)[0] if owner_horizons else selected_horizon)
         _, regime, _ = state.horizon_signals[selected_horizon]
-        state.first_engine.state.save_regime_snapshot(
+        state.owner.generation_db.save_regime_snapshot(
             regime, session=state.session, epoch_id=state.epoch_id, horizon=canonical_horizon,
             execution_valid=True, staging_valid=snap_staging_valid,
             candidate_bar_quarantines=tuple(sorted(snap_quarantines)),
@@ -1430,7 +1429,6 @@ def stage_daily_results(state: DailyRunState) -> dict[str, Any]:
                 execution_valid=True,
                 staging_valid=staging_valid,
                 candidate_bar_quarantines=state.candidate_bar_quarantines,
-                governed_bar_recoveries=[],
                 governed_failure_map={},
             )
             state.results[cfg.name] = staged
@@ -1442,7 +1440,6 @@ def stage_daily_results(state: DailyRunState) -> dict[str, Any]:
                 execution_valid=True,
                 staging_valid=False,
                 candidate_bar_quarantines=state.candidate_bar_quarantines,
-                governed_bar_recoveries=[],
                 governed_failure_map={},
             )
     return state.finalize()
@@ -1456,7 +1453,6 @@ class DailyRunSummary:
     degraded: tuple[str, ...]
     execution_valid: bool
     candidate_bar_quarantines: tuple[str, ...]
-    governed_bar_recoveries: tuple[dict[str, object], ...]
     governed_failure_map: dict[str, str]
     candidate_input_issues: tuple[dict[str, object], ...]
     degradation_label: str | None
@@ -1478,7 +1474,7 @@ def summarize_cohort_results(results: dict, trading_date: str | None = None) -> 
         isinstance(r, dict) and r.get("input_coverage_valid", True) is True
         for r in results.values()
     )
-    recoveries, failures = aggregate_governed_reporting(results)
+    _, failures = aggregate_governed_reporting(results)
     n_failed, total, failed = count_failed_cohorts(results)
     n_degraded, _, degraded = count_degraded_cohorts(results)
     quarantines = tuple(sorted({
@@ -1515,6 +1511,6 @@ def summarize_cohort_results(results: dict, trading_date: str | None = None) -> 
     )
     return DailyRunSummary(
         outcome, total, tuple(failed), tuple(degraded), execution_valid,
-        quarantines, tuple(recoveries), failures, candidate_issues,
+        quarantines, failures, candidate_issues,
         label, coverage_valid, source_failures,
     )

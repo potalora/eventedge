@@ -26,56 +26,11 @@ def series(count=40):
             'benchmark_unavailable_reason': None}
 
 
-def test_cost_stress_uses_incremental_costs_and_fixed_execution_scope():
-    from tradingagents.strategies.metrics.research import research_diagnostics
-    report = research_diagnostics(series(3))
-    scenarios = report['cost_sensitivity']['scenarios']
-    assert scenarios[1]['cost_multiplier'] == 2
-    assert scenarios[1]['total_return'] == pytest.approx(scenarios[0]['total_return'] - 20 / 100000)
-    assert report['cost_sensitivity']['scope'] == 'fixed recorded executions; no strategy feedback or re-optimization'
-
-
-def test_realized_largest_contributor_stress_has_explicit_scope():
-    from tradingagents.strategies.metrics.research import research_diagnostics
-    result = research_diagnostics(series(3), realized_contributions={'AAPL': 1000., 'MSFT': -100.})
-    concentration = result['largest_contributor_stress']
-    assert concentration['largest_contributor'] == 'AAPL'
-    assert concentration['realized_pnl_without_largest'] == -100.
-    assert concentration['scope'] == 'realized lot PnL only; excludes open marks, dividends and financing'
-    assert concentration['portfolio_return_without_largest'] is None
-
-
-def test_attribution_uses_lagged_exposure_and_reconciles_portfolio_return():
-    from tradingagents.strategies.metrics.research import research_diagnostics
-    report = research_diagnostics(series(40))
-    attribution = report['market_exposure_attribution']
-    assert attribution['status'] == 'available'
-    assert attribution['market_contribution'] > 0 and attribution['cash_contribution'] > 0
-    assert sum(attribution[key] for key in ('market_contribution', 'cash_contribution', 'residual_contribution')) == pytest.approx(attribution['portfolio_total_return'])
-    assert 'not causal alpha' in attribution['scope']
-
-
-def test_uncertainty_is_block_dependent_deterministic_and_never_pools_books():
-    from tradingagents.strategies.metrics.research import research_diagnostics
-    first = research_diagnostics(series(40))
-    second = research_diagnostics(series(40))
-    uncertainty = first['dependence_aware_uncertainty']
-    assert uncertainty == second['dependence_aware_uncertainty']
-    assert uncertainty['method'] == 'circular_moving_block_bootstrap'
-    assert uncertainty['block_lengths'][0]['block_length'] == 5
-    assert uncertainty['block_lengths'][0]['status'] == 'available'
-    assert uncertainty['block_lengths'][-1]['status'] == 'insufficient_evidence'
-    assert uncertainty['pooled_scenarios'] is False
-    assert first['model_calibration']['status'] == 'insufficient_evidence'
-    assert first['executable_fill_validation']['status'] == 'insufficient_evidence'
-
-
-def test_missing_history_benchmarks_and_per_name_pnl_stay_unavailable():
+def test_missing_history_and_benchmarks_stay_unavailable():
     from tradingagents.strategies.metrics.research import research_diagnostics
     report = research_diagnostics({'net_equity_history': [], 'benchmarks': {}})
-    for key in ('cost_sensitivity', 'largest_contributor_stress', 'market_exposure_attribution'):
-        assert report[key]['status'] == 'insufficient_evidence'
-    assert report['dependence_aware_uncertainty']['block_lengths'][0]['status'] == 'insufficient_evidence'
+    for symbol in ('SPY', 'BIL', 'VTI', 'VT'):
+        assert report['benchmark_excess_uncertainty'][symbol]['status'] == 'insufficient_evidence'
 
 
 def test_paired_etf_uncertainty_cancels_identical_market_path():
@@ -93,7 +48,7 @@ def test_paired_etf_uncertainty_cancels_identical_market_path():
         assert block['annualized_excess_confidence_interval'] == pytest.approx([0, 0], abs=1e-12)
 
 
-def test_paired_etf_uncertainty_matches_compounded_hurdle_and_lagged_exposure():
+def test_paired_etf_uncertainty_matches_compounded_hurdle():
     from tradingagents.strategies.metrics.research import research_diagnostics
     data = series(41)
     result = research_diagnostics(data)['benchmark_excess_uncertainty']
@@ -102,8 +57,6 @@ def test_paired_etf_uncertainty_matches_compounded_hurdle_and_lagged_exposure():
     assert result['SPY']['annualized_excess_return'] == pytest.approx(expected)
     assert result['SPY']['decision'] == 'inconclusive'
     assert result['SPY']['decision_reason'] == 'fewer_than_252_valid_returns'
-    assert result['SPY_BIL_EXPOSURE']['annualized_excess_return'] == pytest.approx(
-        p ** (252 / 40) - (1 + .5 * .001 + .5 * .0001) ** 252)
     assert result['SPY']['pairing'] == 'same_session_same_resample_indices'
 
 
@@ -123,5 +76,3 @@ def test_bad_etf_evidence_is_unavailable_without_erasing_healthy_comparison(faul
     result = report['benchmark_excess_uncertainty']
     assert result['SPY']['status'] == 'available'
     assert result['BIL']['status'] == 'insufficient_evidence'
-    assert result['SPY_BIL_EXPOSURE']['status'] == 'insufficient_evidence'
-    assert report['market_exposure_attribution']['status'] == 'insufficient_evidence'

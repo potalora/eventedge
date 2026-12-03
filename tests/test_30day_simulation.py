@@ -61,7 +61,7 @@ from tradingagents.strategies.trading.portfolio_committee import (
 )
 from tradingagents.strategies.metrics.models import SignalMetricRecord
 from tradingagents.strategies.metrics.outcomes import OutcomeCalculator
-from tradingagents.strategies.state.state import StateManager
+from tradingagents.strategies.state.generation_db import GenerationDB
 from tradingagents.strategies.modules.base import Candidate
 
 
@@ -225,18 +225,16 @@ def _build_engine(
     state_dir: str,
     strategies=None,
     adaptive: bool = False,
-) -> tuple[MultiStrategyEngine, StateManager]:
+) -> tuple[MultiStrategyEngine, GenerationDB]:
     config = _base_config(state_dir)
-    state = StateManager(state_dir)
+    db = GenerationDB.for_state_dir(state_dir)
     strategies = strategies or [FakeStrategy(), FakeStrategy2()]
     engine = MultiStrategyEngine(
         config=config,
         strategies=strategies,
-        state_manager=state,
         use_llm=False,
-        adaptive_confidence=adaptive,
     )
-    return engine, state
+    return engine, db
 
 
 def _make_fake_committee(max_per_day: int = 3):
@@ -1165,14 +1163,7 @@ class TestIdempotencyDoubleRun:
         assert epoch is not None and epoch.status == "invalid"
         assert epoch.end_session == execution_session
         assert events == ["p0_rejection"]
-        rejection_count = (
-            cohort["ledger"]
-            .connection.execute(
-                "SELECT COUNT(*) FROM corporate_action_batch_rejections"
-            )
-            .fetchone()[0]
-        )
-        assert rejection_count == 1
+        assert not cohort["ledger"].session_is_valid(execution_session, "AAPL")
 
     def test_empty_orchestrator_without_pending_gap_returns_empty(self, tmp_path):
         empty, source = _authoritative_orchestrator(
@@ -1460,7 +1451,6 @@ class TestThirtyDayCohortDivergence:
         assert len(source.raw_calls) == 2
         assert all(
             not hasattr(cohort["engine"], "_adaptive_confidence")
-            and cohort["config"].learning_policy.mode == "disabled"
             for cohort in orchestrator.cohorts
         )
 

@@ -18,7 +18,6 @@ from tradingagents.strategies.trading.portfolio_policy import (
     PortfolioPolicyConfig,
     PortfolioRiskContext,
 )
-from tradingagents.strategies.modules.base import OptionSpec
 
 
 _ORIGINAL_POLICY_APPLY = PortfolioPolicy.apply
@@ -135,21 +134,18 @@ def test_duplicate_recommendation_choice_is_permutation_invariant() -> None:
     config = deepcopy(DEFAULT_CONFIG)
     config["autoresearch"].pop("portfolio_policy")
     committee = PortfolioCommittee(config, size_profile=SIZE_PROFILES["100k"])
-    equity = _oversized(
+    neutral = _oversized(
         position_size_pct=0.05,
         regime_alignment="neutral",
-        vehicle="equity",
     )
-    call = _oversized(
+    aligned = _oversized(
         position_size_pct=0.05,
         regime_alignment="aligned",
-        vehicle="option",
-        option_spec=OptionSpec("call_spread", 45, 0.05, 0.02),
     )
 
-    with patch.object(committee, "_llm_synthesize", return_value=[equity, call]):
+    with patch.object(committee, "_llm_synthesize", return_value=[neutral, aligned]):
         forward = committee.synthesize([_signal()])
-    with patch.object(committee, "_llm_synthesize", return_value=[call, equity]):
+    with patch.object(committee, "_llm_synthesize", return_value=[aligned, neutral]):
         reverse = committee.synthesize([_signal()])
 
     assert forward == reverse

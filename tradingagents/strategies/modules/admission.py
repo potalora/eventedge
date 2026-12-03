@@ -53,10 +53,8 @@ def admit_candidates(
     *,
     rank_key: Callable[[Candidate], tuple] | None = None,
     policy: str = "score_desc_ticker_source_identity_v1",
-    filing_corpus: dict | None = None,
 ) -> CandidatePopulation:
     """Snapshot every discovered hypothesis, then admit a deterministic budget."""
-    _ = filing_corpus
     limits = budget.values() if isinstance(budget, dict) else (() if budget is None else (budget,))
     if any(type(limit) is not int or limit < 0 for limit in limits):
         raise ValueError("analysis admission budget must be a nonnegative integer")

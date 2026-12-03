@@ -40,7 +40,7 @@ from tradingagents.strategies.metrics.outcomes import (
     OutcomeCalculator,
     directional_accuracy,
 )
-from tradingagents.strategies.state.state import StateManager
+from tradingagents.strategies.state.generation_db import GenerationDB
 from tradingagents.strategies.modules.base import Candidate
 
 
@@ -134,7 +134,7 @@ def state_dir(tmp_path):
 
 @pytest.fixture
 def state(state_dir):
-    return StateManager(state_dir)
+    return GenerationDB.for_state_dir(state_dir)
 
 
 @pytest.fixture
@@ -216,16 +216,13 @@ class TestLearningLoop:
             "execution": {"mode": "paper"},
         }
         strategies = strategies or [FakeStrategy(), FakeStrategy2()]
-        state = StateManager(state_dir)
+        db = GenerationDB.for_state_dir(state_dir)
         engine = MultiStrategyEngine(
             config=config,
             strategies=strategies,
-            state_manager=state,
             use_llm=False,
-            adaptive_confidence=adaptive,
-            outcome_reader=outcome_reader,
         )
-        return engine, state
+        return engine, db
 
     @staticmethod
     def _outcome(index: int, *, hit: bool) -> OutcomeRecord:
@@ -324,7 +321,6 @@ class TestMultiDaySimulation:
         ]
         assert all(
             not hasattr(cohort["engine"], "_adaptive_confidence")
-            and cohort["config"].learning_policy.mode == "disabled"
             for cohort in orchestrator.cohorts
         )
 
@@ -693,7 +689,7 @@ class TestCandidateBarLifecycle:
             for record in health
             if record.strategy == "candidate_lifecycle"
         } == {"signals"}
-        regime = orchestrator.cohorts[0]["state"].load_latest_regime()
+        regime = orchestrator.generation_db.load_latest_regime()
         assert regime["execution_valid"] is True
         assert regime["staging_valid"] is False
         assert regime["candidate_bar_quarantines"] == ["ALX"]
@@ -1153,7 +1149,7 @@ class TestCandidateBarLifecycle:
             and result["candidate_bar_quarantines"] == ["ALX"]
             for result in replay.values()
         )
-        regime = orchestrator.cohorts[0]["state"].load_latest_regime()
+        regime = orchestrator.generation_db.load_latest_regime()
         assert regime["staging_valid"] is False
         assert regime["candidate_bar_quarantines"] == ["ALX"]
 
@@ -1635,7 +1631,7 @@ class TestCandidateBarLifecycle:
                 "volatility_lookback_sessions": 2,
                 "annualized_volatility_floor": 0.15,
             }
-            orchestrator.cohorts[0]["engine"]._fetch_missing_prices = (
+            orchestrator.cohorts[0]["engine"].data_acquisition.fetch_missing_prices = (
                 lambda *_args, **_kwargs: (_ for _ in ()).throw(
                     RuntimeError("volatility fixture failure")
                 )
@@ -1803,7 +1799,7 @@ class TestCandidateBarLifecycle:
         assert "MSFT" in conflict["invalid_reason"]
         assert len(conflict["invalid_reason"]) <= 512
         assert count_failed_cohorts(replay) == (1, 2, ["horizon_3m"])
-        regime = orchestrator.cohorts[0]["state"].load_latest_regime()
+        regime = orchestrator.generation_db.load_latest_regime()
         assert regime["staging_valid"] is False
         assert regime["candidate_bar_quarantines"] == ["ALX"]
 
@@ -1871,23 +1867,3 @@ class TestCandidateBarLifecycle:
         assert "GOOG" in conflict["invalid_reason"]
         assert "MSFT" not in conflict["invalid_reason"]
         assert count_failed_cohorts(replay) == (1, 2, ["horizon_3m"])
-
-
-class TestCohortComparison:
-    def test_comparison_with_data(self, tmp_path):
-        """CohortComparison delegates exact historical epoch selection."""
-        from unittest.mock import Mock
-
-        from tradingagents.strategies.metrics.service import MetricsService
-        from tradingagents.strategies.orchestration.cohort_comparison import (
-            CohortComparison,
-        )
-
-        service = Mock(spec=MetricsService)
-        service.generation_report.return_value = {
-            "metric_schema_version": 2,
-            "epoch": {"epoch_id": "historical"},
-        }
-        result = CohortComparison(metrics_service=service).compare("historical")
-        assert result["epoch"]["epoch_id"] == "historical"
-        service.generation_report.assert_called_once_with(epoch_id="historical")

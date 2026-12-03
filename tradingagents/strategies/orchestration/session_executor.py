@@ -127,11 +127,7 @@ class SessionInputBundle:
     bars: dict[tuple[str, date], MarketBar]
     actions: tuple[CorporateAction, ...]
     benchmarks: dict[tuple[str, date], AdjustedClose]
-    governed_recoveries: Mapping[str, object] = field(
-        default_factory=dict
-    )
     governed_failure_map: Mapping[str, str] = field(default_factory=dict)
-    governed_recovery_summaries: tuple[Mapping[str, object], ...] = ()
     continuity_actions: tuple[CorporateAction, ...] = ()
     action_coverage: Mapping[date, tuple[str, ...]] = field(default_factory=dict)
     payment_actions: tuple[CorporateAction, ...] = ()
@@ -140,27 +136,9 @@ class SessionInputBundle:
         object.__setattr__(self, "action_coverage", MappingProxyType({day: tuple(sorted(set(tickers))) for day, tickers in self.action_coverage.items()}))
         object.__setattr__(
             self,
-            "governed_recoveries",
-            MappingProxyType(dict(sorted(self.governed_recoveries.items()))),
-        )
-        object.__setattr__(
-            self,
             "governed_failure_map",
             MappingProxyType(dict(sorted(self.governed_failure_map.items()))),
         )
-        summaries = tuple(
-            MappingProxyType(
-                {
-                    **dict(summary),
-                    "affected_cohort_ids": tuple(summary["affected_cohort_ids"]),
-                }
-            )
-            for summary in sorted(
-                self.governed_recovery_summaries,
-                key=lambda item: str(item.get("ticker", "")),
-            )
-        )
-        object.__setattr__(self, "governed_recovery_summaries", summaries)
 
     def for_tickers(self, tickers: tuple[str, ...]) -> SessionInputBundle:
         """Return a cohort-scoped view of one validated shared response."""
@@ -178,21 +156,11 @@ class SessionInputBundle:
             payment_actions=self.payment_actions,
             continuity_actions=tuple(a for a in self.continuity_actions if a.ticker in selected),
             action_coverage={day: tuple(t for t in tickers if t in selected) for day, tickers in self.action_coverage.items()},
-            governed_recoveries={
-                ticker: binding
-                for ticker, binding in self.governed_recoveries.items()
-                if ticker in selected
-            },
             governed_failure_map={
                 ticker: reason
                 for ticker, reason in self.governed_failure_map.items()
                 if ticker in selected
             },
-            governed_recovery_summaries=tuple(
-                summary
-                for summary in self.governed_recovery_summaries
-                if summary.get("ticker") in selected
-            ),
         )
 
 
@@ -226,10 +194,6 @@ class SessionInputAcquisitionError(RuntimeError):
         self.bundle = bundle
         self.action_failures = action_failures
         super().__init__(str(error))
-
-
-class _GovernedRecoveryConflictError(LedgerConflictError):
-    """Recovery evidence is unusable without authorizing ledger mutation."""
 
 
 MARKET_DATA_GAP_ERRORS: tuple[type[Exception], ...] = (
@@ -703,8 +667,6 @@ class SessionExecutor:
             except GovernedMarketDataError as exc:
                 bars = {}
                 failure_map = dict(exc.failure_map)
-            recoveries = {}
-            recovery_summaries = ()
         else:
             bars = (
                 price_source.get_daily_bars(
@@ -713,8 +675,6 @@ class SessionExecutor:
                 if tickers
                 else {}
             )
-            recoveries = {}
-            recovery_summaries = ()
             failure_map = {}
         actions = ()
         continuity_actions = []
@@ -744,8 +704,7 @@ class SessionExecutor:
             RuntimeError,
         ) as error:
             partial = SessionInputBundle(
-                session, tuple(sorted(tickers)), bars, actions, {}, recoveries,
-                failure_map, recovery_summaries,
+                session, tuple(sorted(tickers)), bars, actions, {}, failure_map,
             )
             action_failures = {} if current_actions_accepted else {
                 ticker: type(error).__name__ for ticker in tickers
@@ -824,9 +783,7 @@ class SessionExecutor:
             bars,
             actions,
             benchmarks,
-            recoveries,
             failure_map,
-            recovery_summaries,
             tuple(continuity_actions),
             action_coverage,
             payment_actions,
@@ -846,36 +803,6 @@ class SessionExecutor:
         state_errors = self.ledger.corporate_action_batch_errors(session, actions, processed_at, allow_prior=True)
         if state_errors:
             raise CorporateActionBatchError(actions, state_errors)
-
-    def _verify_governed_recoveries(
-        self,
-        *,
-        session: date,
-        epoch_id: str,
-        bars: Mapping[str, MarketBar],
-        governed_recoveries: Mapping[str, object],
-    ) -> tuple[Mapping[str, object], ...]:
-        """Verify primary SIP provenance fail-closed; legacy 60m recovery is retired."""
-        _ = epoch_id
-        if self.pricing_version == SIP_PRICING_VERSION:
-            from tradingagents.strategies.execution.alpaca_daily_bar import (
-                HISTORICAL_DELAY,
-                SOURCE,
-            )
-
-            if governed_recoveries or any(
-                bar.source != SOURCE
-                or bar.adjusted
-                or bar.fetched_at < session_close(session) + HISTORICAL_DELAY
-                for bar in bars.values()
-            ):
-                raise _GovernedRecoveryConflictError(
-                    "primary SIP price policy provenance conflict"
-                )
-            return ()
-        if governed_recoveries:
-            raise _GovernedRecoveryConflictError("governed bar recovery is retired")
-        return ()
 
     def validated_execution_reference_bars(
         self,
@@ -956,12 +883,6 @@ class SessionExecutor:
             bars, actions, benchmarks = self._validate_bundle(
                 bundle, required, session, processed_at
             )
-            self._verify_governed_recoveries(
-                session=session,
-                epoch_id=epoch_id,
-                bars=bars,
-                governed_recoveries=bundle.governed_recoveries,
-            )
             state_errors = self.ledger.corporate_action_batch_errors(
                 session, actions, processed_at, allow_prior=True
             )
@@ -981,13 +902,6 @@ class SessionExecutor:
                     sorted(set(error.errors))
                 )
             return SessionExecutionResult(session, False, None, reason, (), error=error)
-        except _GovernedRecoveryConflictError as error:
-            reason = f"execution context conflict: {error}"
-            if not in_outer_tx:
-                self.ledger.invalidate_session_and_cancel_due(
-                    session, reason, processed_at
-                )
-            return SessionExecutionResult(session, False, None, reason, (), error=None)
         except GovernedMarketDataError as error:
             reason = "market data validation failed: " + "; ".join(
                 error.failure_map.values()
@@ -1600,6 +1514,19 @@ class SessionExecutor:
             if bundle.benchmarks[(symbol, session)].fetched_at < cutoff:
                 raise BarValidationError(f"pre-close {symbol}/{session}")
         bars = {ticker: bundle.bars[(ticker, session)] for ticker in bundle.tickers}
+        if self.pricing_version == SIP_PRICING_VERSION:
+            from tradingagents.strategies.execution.alpaca_daily_bar import (
+                HISTORICAL_DELAY,
+                SOURCE,
+            )
+
+            if any(
+                bar.source != SOURCE
+                or bar.adjusted
+                or bar.fetched_at < cutoff + HISTORICAL_DELAY
+                for bar in bars.values()
+            ):
+                raise BarValidationError("primary SIP price policy provenance conflict")
         benchmarks = {
             symbol: bundle.benchmarks[(symbol, session)]
             for symbol in self.benchmark_symbols

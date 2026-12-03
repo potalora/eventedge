@@ -164,7 +164,6 @@ def _run_staging_matrix(
         if fetch_error is not None:
             raise fetch_error
 
-    monkeypatch.setattr(first_engine, "_fetch_missing_prices", fetch_missing_prices)
     monkeypatch.setattr(first_engine.data_acquisition, "fetch_missing_prices", fetch_missing_prices)
     signals = [
         {
@@ -349,7 +348,7 @@ def test_missing_required_measured_volatility_fails_closed(
             cohort["ledger"].read_policy_session_context(SESSION) is None
             for cohort in orchestrator.cohorts
         )
-        assert orchestrator.cohorts[0]["state"].load_latest_regime() is None
+        assert orchestrator.generation_db.load_latest_regime() is None
     finally:
         for cohort in orchestrator.cohorts:
             cohort["ledger"].close()
@@ -486,7 +485,7 @@ def test_isolated_short_history_candidate_is_skipped_in_all_books_without_invali
         assert summary.execution_valid is True
         assert all(row == {"signals": ("NCL",), "reference_bars": ("NCL",)}
                    for row in staged.values())
-        assert orchestrator.cohorts[0]["state"].load_latest_regime()["staging_valid"]
+        assert orchestrator.generation_db.load_latest_regime()["staging_valid"]
         for cohort in orchestrator.cohorts:
             ledger = cohort["ledger"]
             binding = ledger.read_policy_session_context(SESSION)
@@ -555,7 +554,7 @@ def test_short_history_with_another_issue_is_not_isolated(tmp_path, monkeypatch,
         assert len(issues) == 2 and issues[0].reason_code == 'insufficient_history'
         assert all(not row['error'] and row['staging_valid'] is other_short
                    and row['degraded'] is not other_short for row in results.values())
-        assert orchestrator.cohorts[0]['state'].load_latest_regime()['staging_valid'] is other_short
+        assert orchestrator.generation_db.load_latest_regime()['staging_valid'] is other_short
     finally:
         for cohort in orchestrator.cohorts:
             cohort['ledger'].close()
@@ -610,7 +609,7 @@ def test_candidate_only_invalid_volatility_is_persisted_filtered_and_not_fabrica
             }
             for observation in staged.values()
         )
-        regime = orchestrator.cohorts[0]["state"].load_latest_regime()
+        regime = orchestrator.generation_db.load_latest_regime()
         assert regime["execution_valid"] is True
         assert regime["staging_valid"] is False
         assert regime["candidate_bar_quarantines"] == []
@@ -850,7 +849,7 @@ def test_governed_provider_error_fails_closed_after_valid_cache_mutation(
                 orchestrator._epoch_id
             )
         )
-        assert orchestrator.cohorts[0]["state"].load_latest_regime() is None
+        assert orchestrator.generation_db.load_latest_regime() is None
         assert secret not in json.dumps(results, sort_keys=True, default=str)
         assert secret not in caplog.text
     finally:

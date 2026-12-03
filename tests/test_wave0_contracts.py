@@ -33,7 +33,6 @@ from tradingagents.strategies.orchestration._io import (
     load_json_strict,
     open_sqlite,
     snapshot_sqlite,
-    verify_git_worktree,
 )
 from tradingagents.strategies.state.generation_db import (
     ALL_TABLES,
@@ -334,49 +333,6 @@ class TestOrchestrationIO:
         with pytest.raises(ValueError, match="distinct"):
             snapshot_sqlite(src, src)
 
-    def test_verify_git_worktree_host_and_container_fallback(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        head = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-        info = verify_git_worktree(REPO_ROOT, expected_commit=head)
-        assert info["verified"] is True
-        assert info["mode"] == "git"
-        assert info["commit"] == head
-
-        # Short SHA prefix matches
-        assert verify_git_worktree(REPO_ROOT, expected_commit=head[:8])["commit"] == head
-
-        with pytest.raises(ValueError, match="commit mismatch"):
-            verify_git_worktree(REPO_ROOT, expected_commit="0" * 40)
-
-        # Container fallback in non-git directory
-        non_git = tmp_path / "container_app"
-        non_git.mkdir()
-        monkeypatch.delenv("EVENTEDGE_GENERATION_COMMIT", raising=False)
-        unverified = verify_git_worktree(non_git)
-        assert unverified["verified"] is False
-        assert unverified["mode"] == "unavailable"
-
-        # Fail-closed when expected_commit is demanded without git or marker
-        with pytest.raises(ValueError, match="unable to verify expected commit"):
-            verify_git_worktree(non_git, expected_commit="a" * 40)
-
-        # Container marker file works cleanly
-        commit_hex = "a" * 40
-        (non_git / ".generation-commit").write_text(commit_hex + "\n", encoding="utf-8")
-        cinfo = verify_git_worktree(non_git, expected_commit=commit_hex)
-        assert cinfo["verified"] is True
-        assert cinfo["mode"] == "container"
-        assert cinfo["commit"] == commit_hex
-
-        with pytest.raises(ValueError, match="container commit mismatch"):
-            verify_git_worktree(non_git, expected_commit="b" * 40)
-
     def test_canonical_cohorts_and_source_taxonomy(self) -> None:
         assert len(CANONICAL_COHORTS) == 16
         assert len(set(CANONICAL_COHORTS)) == 16
@@ -506,73 +462,17 @@ class TestGenerationDB:
         with db.connect(readonly=True) as conn:
             assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone()[0] == 0
 
-    def test_policy_audit_records_idempotency_conflict_and_tamper_detection(
-        self, tmp_path: Path
-    ) -> None:
-        db = GenerationDB.for_state_dir(tmp_path)
-        sha1 = db.write_policy_audit_record(
-            cohort_id="horizon_30d_size_5k",
-            record_type="staging_manifest",
-            record_id="manifest_001",
-            session="2026-11-10",
-            epoch_id="epoch_001",
-            payload={"approved_count": 2, "tickers": ["AAPL", "MSFT"]},
-        )
-        # Idempotent replay succeeds with identical digest
-        sha2 = db.write_policy_audit_record(
-            cohort_id="horizon_30d_size_5k",
-            record_type="staging_manifest",
-            record_id="manifest_001",
-            session="2026-11-10",
-            epoch_id="epoch_001",
-            payload={"tickers": ["AAPL", "MSFT"], "approved_count": 2},
-        )
-        assert sha1 == sha2
-
-        # Conflict on changed payload raises ValueError
-        with pytest.raises(ValueError, match="conflict"):
-            db.write_policy_audit_record(
-                cohort_id="horizon_30d_size_5k",
-                record_type="staging_manifest",
-                record_id="manifest_001",
-                session="2026-11-10",
-                epoch_id="epoch_001",
-                payload={"approved_count": 3, "tickers": ["AAPL", "MSFT"]},
-            )
-
-        rows = db.read_policy_audit_records(
-            cohort_id="horizon_30d_size_5k",
-            record_type="staging_manifest",
-            session="2026-11-10",
-        )
-        assert len(rows) == 1
-        assert rows[0]["payload"] == {"approved_count": 2, "tickers": ["AAPL", "MSFT"]}
-        assert rows[0]["payload_sha256"] == sha1
-
-        # Tamper detection on read
-        with db.transaction() as conn:
-            conn.execute(
-                "UPDATE policy_audit_records SET payload_json = ? WHERE record_id = ?",
-                ('{"approved_count":99}', "manifest_001"),
-            )
-        with pytest.raises(ValueError, match="digest mismatch"):
-            db.read_policy_audit_records(cohort_id="horizon_30d_size_5k")
-
     def test_readonly_and_snapshot_preserve_integrity(self, tmp_path: Path) -> None:
         db = GenerationDB.for_state_dir(tmp_path)
-        sha = db.write_policy_audit_record(
-            cohort_id="horizon_30d_size_5k",
-            record_type="staging_manifest",
-            record_id="manifest_ro_001",
-            session="2026-11-10",
-            epoch_id="epoch_001",
-            payload={"signal_count": 5, "cohorts": list(CANONICAL_COHORTS)},
+        db.save_regime_snapshot(
+            {"session": "2026-11-10", "overall_regime": "normal", "vix_close": 16.5}
         )
 
         ro = GenerationDB.open_readonly(db.path)
-        rows = ro.read_policy_audit_records(cohort_id="horizon_30d_size_5k")
+        with ro.connect(readonly=True) as conn:
+            rows = conn.execute("SELECT session, regime_label FROM regime_snapshots").fetchall()
         assert len(rows) == 1
-        assert rows[0]["payload_sha256"] == sha
+        assert rows[0]["session"] == "2026-11-10"
         with pytest.raises(PermissionError):
             with ro.transaction():
                 pass
@@ -582,4 +482,8 @@ class TestGenerationDB:
         db.snapshot(snap_path)
         snap_db = GenerationDB.open_readonly(snap_path)
         assert snap_db.check_integrity() is True
-        assert snap_db.read_policy_audit_records(cohort_id="horizon_30d_size_5k") == rows
+        with snap_db.connect(readonly=True) as conn:
+            snap_rows = conn.execute("SELECT session, regime_label FROM regime_snapshots").fetchall()
+        assert [(r["session"], r["regime_label"]) for r in snap_rows] == [
+            (r["session"], r["regime_label"]) for r in rows
+        ]

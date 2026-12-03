@@ -12,7 +12,7 @@ class FailingCompanyNews(Provider):
 
 
 def test_supply_chain_news_failure_marks_partial_without_dropping_earnings():
-    result = engine(FailingCompanyNews(earnings_count=1))._fetch_finnhub_data('2026-10-09')
+    result = engine(FailingCompanyNews(earnings_count=1)).data_acquisition.fetch_finnhub_data('2026-10-09')
     assert result['error'] and result['coverage']['status'] == 'partial'
     assert result['transcripts'] and result['disruption_news']
 
@@ -22,6 +22,6 @@ def test_earnings_failure_marks_partial_without_blocking_supply_chain():
         def fetch_recent_earnings(self, *args, **kwargs):
             raise SourceFetchError('Unavailable earnings', reason_code='timeout')
 
-    result = engine(FailedEarnings())._fetch_finnhub_data('2026-10-09')
+    result = engine(FailedEarnings()).data_acquisition.fetch_finnhub_data('2026-10-09')
     assert result['error'] and result['coverage']['status'] == 'partial'
     assert result['disruption_news']

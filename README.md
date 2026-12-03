@@ -20,8 +20,6 @@ EventEdge enables 5 event-driven strategies defined in `ACTIVE_STRATEGIES` (`tra
 - **`weather_ag`**: NOAA daily weather anomalies (22 primary Corn Belt ASOS stations, active April–September and explicitly `off_season_skipped` October–March), USDA NASS crop conditions, and US Drought Monitor severity.
 - **`commodity_macro`**: CFTC Commitments of Traders (COT) positioning extremes and FRED macro regime alignment.
 
-**Retired strategies:** `congressional_trades`, `litigation`, `filing_analysis`, `insider_activity`, `quantum_readiness`, `regulatory_pipeline`, and `state_economics` are retired.
-
 ## Data sources
 
 EventEdge uses 9 direct source integrations plus optional enrichment over a single shared in-process `httpx.Client` (`tradingagents/strategies/http_client.py`, `tradingagents/strategies/orchestration/_io.py`, `tradingagents/strategies/data_sources/registry.py`):
@@ -54,7 +52,7 @@ Model roles, effort levels, and strategy/risk parameters are frozen per generati
 
 ## Storage, execution, and fault isolation
 
-- **Unified SQLite storage:** Each generation stores all authoritative state in a single WAL-mode `generation.sqlite3` (`tradingagents/strategies/state/generation_db.py`), with 40 total tables across shared once-per-session tables (`signals`, `marks`, `corporate_actions`, `outcomes`, `candidate_input_issues`, etc.) and cohort-scoped tables indexed by `cohort_id`. Cross-cohort daily execution commits atomically via native SQLite `BEGIN IMMEDIATE` transactions. Readers snapshot state safely via `sqlite3.Connection.backup()`.
+- **Unified SQLite storage:** Each generation stores all authoritative state in a single WAL-mode `generation.sqlite3` (`tradingagents/strategies/state/generation_db.py`), with 36 total tables across shared once-per-session tables (`signals`, `marks`, `corporate_actions`, `outcomes`, `candidate_input_issues`, etc.) and cohort-scoped tables indexed by `cohort_id`. Cross-cohort daily execution commits atomically via native SQLite `BEGIN IMMEDIATE` transactions. Readers snapshot state safely via `sqlite3.Connection.backup()`.
 - **Tier-1 vs. Tier-2 fault isolation:** Tier-1 accounting/execution (`SessionExecutor`, `alpaca_sip`, `yfinance_actions_benchmarks`) fails closed on missing or inconsistent evidence. Tier-2 research/enrichment failures trigger per-strategy circuit breakers (`evaluate_strategy_circuit_breaker()`), marking only affected strategies `unavailable` without aborting sibling strategies or invalidating portfolio accounting.
 - **T+1 execution and open trimming:** Close-observed signals stage intents for the next exact XNYS session open. Prior exits and open-gap stops settle before new entries. If a T+1 open fill price (including 10 bps adverse slippage) exceeds allowed notional while the overnight gap is within `max_open_chase_pct` (5%), `ExecutionBridge` deterministically trims `fill_qty` down to the allowed notional (rejecting if `fill_qty < 1` or gap > 5%).
 - **Single portable CLI & in-process reporting:** `python -m tradingagents.cli` (or installed `eventedge`) runs daily cohorts in-process under one non-blocking `fcntl.flock` (`data/eventedge.lock`), loads only the 8 allowlisted secret keys from `.env`, emits rotating logs to `data/logs/eventedge.log`, and writes deterministic `docs/reports/{session}-{gen_id}-operational-report.{json,md}` directly from `generation.sqlite3`.
@@ -103,5 +101,3 @@ python scripts/email_dashboard.py
 ```
 
 Portable systemd units (`deploy/systemd/trade.service`, `deploy/systemd/trade.timer`, and `deploy/systemd/install.sh`) schedule weekdays at `18:00 America/New_York` via `@REPO_ROOT@` / `@RUN_USER@` templating.
-
-See [AUTORESEARCH_ARCHITECTURE_MAP.md](AUTORESEARCH_ARCHITECTURE_MAP.md) for the module-level architecture map.

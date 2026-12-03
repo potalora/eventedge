@@ -113,7 +113,6 @@ class TestCohortConfig:
         )
         assert cfg.horizon == "30d"
         assert cfg.size_profile == "5k"
-        assert cfg.learning_policy.mode == "disabled"
         assert cfg.use_llm is True
 
 
@@ -156,15 +155,6 @@ class TestBuildDefaultCohorts:
         for c in cohorts:
             assert c.state_dir == f"data/state/{c.name}"
 
-    def test_all_cohorts_use_disabled_learning_policy(self):
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            build_default_cohorts,
-        )
-
-        cohorts = build_default_cohorts({"autoresearch": {"state_dir": "data/state"}})
-        for c in cohorts:
-            assert c.learning_policy.mode == "disabled"
-
     def test_custom_base_state_dir(self):
         from tradingagents.strategies.orchestration.cohort_orchestrator import (
             build_default_cohorts,
@@ -182,6 +172,7 @@ class TestRiskGateCashReserve:
 
     def _make_gate(self, cash_reserve_pct: float, cash: float, portfolio_value: float):
         from tradingagents.strategies.trading.risk_gate import RiskGate, RiskGateConfig
+        from types import SimpleNamespace
         from unittest.mock import MagicMock
 
         config = RiskGateConfig(
@@ -189,13 +180,13 @@ class TestRiskGateCashReserve:
             cash_reserve_pct=cash_reserve_pct,
             max_position_pct=1.0,
         )
-        broker = MagicMock()
-        broker.get_positions.return_value = []
-        account = MagicMock()
-        account.portfolio_value = portfolio_value
-        account.buying_power = cash
-        broker.get_account.return_value = account
-        return RiskGate(config, broker)
+        ledger = MagicMock()
+        ledger.open_positions.return_value = []
+        ledger.account_state.return_value = SimpleNamespace(
+            net_equity=portfolio_value,
+            buying_power=cash,
+        )
+        return RiskGate(config, ledger=ledger)
 
     def test_cash_reserve_blocks_when_insufficient(self):
         gate = self._make_gate(
@@ -225,9 +216,9 @@ class TestHorizonAwareStrategies:
 
     @pytest.fixture
     def strategies(self):
-        from tradingagents.strategies.modules import get_all_strategies
+        from tradingagents.strategies.modules import get_paper_trade_strategies
 
-        return get_all_strategies()
+        return get_paper_trade_strategies()
 
     def test_get_default_params_accepts_horizon(self, strategies):
         for s in strategies:
@@ -235,14 +226,6 @@ class TestHorizonAwareStrategies:
                 params = s.get_default_params(horizon=h)
                 assert isinstance(params, dict), (
                     f"{s.name} get_default_params(horizon={h}) not dict"
-                )
-
-    def test_get_param_space_accepts_horizon(self, strategies):
-        for s in strategies:
-            for h in ["30d", "3m", "6m", "1y"]:
-                space = s.get_param_space(horizon=h)
-                assert isinstance(space, dict), (
-                    f"{s.name} get_param_space(horizon={h}) not dict"
                 )
 
     def test_hold_days_increases_with_horizon(self, strategies):
@@ -254,16 +237,6 @@ class TestHorizonAwareStrategies:
                 assert params_1y[hold_key] > params_30d[hold_key], (
                     f"{s.name}: {hold_key} should increase: 30d={params_30d[hold_key]} vs 1y={params_1y[hold_key]}"
                 )
-
-    def test_param_space_range_widens_with_horizon(self, strategies):
-        for s in strategies:
-            space_30d = s.get_param_space(horizon="30d")
-            space_1y = s.get_param_space(horizon="1y")
-            if "hold_days" in space_30d and "hold_days" in space_1y:
-                lo_30, hi_30 = space_30d["hold_days"]
-                lo_1y, hi_1y = space_1y["hold_days"]
-                assert lo_1y > lo_30, f"{s.name}: 1y hold_days min should be > 30d"
-                assert hi_1y > hi_30, f"{s.name}: 1y hold_days max should be > 30d"
 
     def test_default_params_without_horizon_defaults_to_30d(self, strategies):
         for s in strategies:
@@ -406,42 +379,6 @@ class TestOrchestratorHorizonScreening:
             assert count == 4, f"Horizon {h} has {count} cohorts, expected 4"
 
 
-class TestCohortComparisonMatrix:
-    """Test the report-only v2 heatmap adapter."""
-
-    @pytest.fixture
-    def comparison(self):
-        from unittest.mock import Mock
-
-        from tradingagents.strategies.metrics.service import MetricsService
-        from tradingagents.strategies.orchestration.cohort_comparison import (
-            CohortComparison,
-        )
-
-        books = {}
-        for h in ["30d", "3m"]:
-            for s in ["5k", "10k"]:
-                name = f"horizon_{h}_size_{s}"
-                books[name] = {"total_return": 0.01}
-        service = Mock(spec=MetricsService)
-        service.generation_report.return_value = {
-            "metric_schema_version": 2,
-            "headline_books": {},
-            "stress_tests": books,
-        }
-        return CohortComparison(metrics_service=service)
-
-    def test_compare_returns_all_cohorts(self, comparison):
-        result = comparison.compare()
-        assert len(result["stress_tests"]) == 4
-
-    def test_heatmap_returns_matrix(self, comparison):
-        result = comparison.heatmap(metric="total_return")
-        assert result["30d"]["5k"] == 0.01
-        assert result["3m"]["10k"] == 0.01
-        assert result["1y"]["100k"] is None
-
-
 class TestIntegration:
     """End-to-end integration test for the 16-cohort matrix."""
 
@@ -455,9 +392,9 @@ class TestIntegration:
         assert len({cohort.name for cohort in cohorts}) == 16
 
     def test_all_strategies_produce_consistent_params_across_horizons(self):
-        from tradingagents.strategies.modules import get_all_strategies
+        from tradingagents.strategies.modules import get_paper_trade_strategies
 
-        for s in get_all_strategies():
+        for s in get_paper_trade_strategies():
             keys_30d = set(s.get_default_params(horizon="30d").keys())
             for h in ["3m", "6m", "1y"]:
                 keys_h = set(s.get_default_params(horizon=h).keys())

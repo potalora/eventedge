@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from tradingagents.strategies.data_sources import evidence
-from tradingagents.strategies.orchestration.multi_strategy_engine import MultiStrategyEngine
+from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
 
 
 def test_explicit_vintage_allows_old_observation_window_without_backdating(monkeypatch):
@@ -17,18 +17,17 @@ def test_explicit_vintage_allows_old_observation_window_without_backdating(monke
         evidence.require_current_vintage('2026-10-11', '2026-10-10')
 
 
-@pytest.mark.parametrize('method,source_method', [('_fetch_noaa_data', 'fetch_ag_weather_summary'),
-                                               ('_fetch_cftc_data', 'fetch')])
+@pytest.mark.parametrize('method,source_method', [('fetch_noaa_data', 'fetch_ag_weather_summary'),
+                                               ('fetch_cftc_data', 'fetch')])
 def test_engine_forwards_distinct_reference_and_vintage(method, source_method):
     calls = []
     def fetch(*args, **kwargs):
         calls.append((args, kwargs))
         return {'ok': True}
-    engine = object.__new__(MultiStrategyEngine)
-    engine.registry = SimpleNamespace(get=lambda _: SimpleNamespace(**{source_method: fetch}))
-    result = getattr(engine, method)('2026-10-09', vintage_as_of='2026-10-10')
+    service = DataAcquisitionService({}, registry=SimpleNamespace(get=lambda _: SimpleNamespace(**{source_method: fetch})))
+    result = getattr(service, method)('2026-10-09', vintage_as_of='2026-10-10')
     assert result == {'ok': True}
-    if method == '_fetch_noaa_data':
+    if method == 'fetch_noaa_data':
         assert calls == [(('2026-10-09',), {'lookback_days': 30, 'vintage_as_of': '2026-10-10'})]
     else:
         assert calls[0][0][0]['as_of'] == '2026-10-09'

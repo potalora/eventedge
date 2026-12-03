@@ -31,10 +31,10 @@ def acquisition(rows, **changes):
 
 
 def fetch(rows, policy=POLICY):
-    engine=MultiStrategyEngine.__new__(MultiStrategyEngine)
-    engine.ar_config={} if policy is None else {'award_attribution_policy':policy}
-    engine.registry=SimpleNamespace(get=lambda _:SimpleNamespace(get_recent_large_contracts=lambda **_:rows))
-    return engine._fetch_usaspending_data('2026-10-09')
+    from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
+    ar_config = {} if policy is None else {'award_attribution_policy': policy}
+    registry = SimpleNamespace(get=lambda _: SimpleNamespace(get_recent_large_contracts=lambda **_: rows))
+    return DataAcquisitionService({'autoresearch': ar_config}, registry=registry).fetch_usaspending_data('2026-10-09')
 
 
 def test_complete_acquisition_with_unknown_issuer_is_audited_subset_not_api_error():
@@ -149,11 +149,10 @@ def test_policy_validation_failure_retains_every_acquired_award():
 
 
 def test_provider_failure_cannot_be_accepted_by_subset_policy():
-    engine=MultiStrategyEngine.__new__(MultiStrategyEngine)
-    engine.ar_config={'award_attribution_policy':POLICY}
+    from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
     def failed(**kwargs):raise SourceFetchError('fixed provider failure',reason_code='http_error',http_status=503)
-    engine.registry=SimpleNamespace(get=lambda _:SimpleNamespace(get_recent_large_contracts=failed))
-    payload=engine._fetch_usaspending_data('2026-10-09')
+    registry=SimpleNamespace(get=lambda _:SimpleNamespace(get_recent_large_contracts=failed))
+    payload=DataAcquisitionService({'autoresearch':{'award_attribution_policy':POLICY}},registry=registry).fetch_usaspending_data('2026-10-09')
     assert 'http_error' in payload['error']
     assert 'attribution_scope' not in payload
 

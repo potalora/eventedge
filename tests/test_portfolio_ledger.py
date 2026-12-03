@@ -34,7 +34,6 @@ REQUIRED_TABLES = {
     "intent_signals",
     "order_status_transitions",
     "fills",
-    "fill_costs",
     "lots",
     "lot_closures",
     "corporate_actions",
@@ -44,7 +43,6 @@ REQUIRED_TABLES = {
     "financing_accruals",
     "dividend_events",
     "dividend_receivables",
-    "fee_events",
     "marks",
     "account_snapshots",
     "benchmark_observations",
@@ -565,7 +563,6 @@ def test_fill_replay_after_restart_is_a_true_noop_and_divergence_conflicts(tmp_p
             ).fetchone()[0]
             for table in (
                 "fills",
-                "fill_costs",
                 "lots",
                 "cash_events",
                 "order_status_transitions",
@@ -762,9 +759,7 @@ def test_t_plus_1_open_trimming_allowed_for_next_open_entries_only(tmp_path):
         ledger.close()
 
 
-def test_state_manager_regime_in_generation_db_and_zero_write_on_read(tmp_path):
-    from tradingagents.strategies.state.state import StateManager
-
+def test_generation_db_regime_and_zero_write_on_read(tmp_path):
     db = GenerationDB.for_state_dir(tmp_path)
     ledger = PortfolioLedger(db, "horizon_30d_size_5k", Decimal("5000.00"))
     session = date(2026, 8, 3)
@@ -774,8 +769,7 @@ def test_state_manager_regime_in_generation_db_and_zero_write_on_read(tmp_path):
     finally:
         ledger.close()
 
-    sm = StateManager(tmp_path, db=db, cohort_id="horizon_30d_size_5k")
-    sm.save_regime_snapshot(
+    db.save_regime_snapshot(
         {"regime": "calm", "vix_close": 14.5},
         session=session,
         epoch_id="epoch-1",
@@ -784,7 +778,7 @@ def test_state_manager_regime_in_generation_db_and_zero_write_on_read(tmp_path):
         staging_valid=True,
     )
     # Idempotent replay succeeds
-    sm.save_regime_snapshot(
+    db.save_regime_snapshot(
         {"regime": "calm", "vix_close": 14.5},
         session=session,
         epoch_id="epoch-1",
@@ -792,15 +786,12 @@ def test_state_manager_regime_in_generation_db_and_zero_write_on_read(tmp_path):
         execution_valid=True,
         staging_valid=True,
     )
-    latest = sm.load_latest_regime()
+    latest = db.load_latest_regime()
     assert latest is not None
     assert latest["regime"] == "calm"
     assert latest["session"] == "2026-08-03"
     assert not (tmp_path / "regime_snapshots.json").exists()
 
-    # Strictly read-only loads produce zero JSON/JSONL files on disk
-    assert sm.load_paper_trades() == []
-    assert not (tmp_path / "paper_trades.json").exists()
     reopened = PortfolioLedger.open_existing(db.path, cohort_id="horizon_30d_size_5k")
     try:
         snaps = reopened.read_snapshots()

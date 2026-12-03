@@ -41,17 +41,19 @@ class Provider:
 
 
 def engine(source, **settings):
+    from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
     result = object.__new__(MultiStrategyEngine)
     result.registry = SimpleNamespace(get=lambda name: source if name == 'finnhub' else None)
     result.config = {'autoresearch': {'finnhub_acquisition': settings}}
     result.ar_config = result.config['autoresearch']
+    result.data_acquisition = DataAcquisitionService(result.config, registry=result.registry)
     return result
 
 
 def test_earnings_budget_is_order_independent():
     first_source, reverse_source = Provider(), Provider(reverse=True)
-    first = engine(first_source)._fetch_finnhub_data('2026-10-09')
-    reverse = engine(reverse_source)._fetch_finnhub_data('2026-10-09')
+    first = engine(first_source).data_acquisition.fetch_finnhub_data('2026-10-09')
+    reverse = engine(reverse_source).data_acquisition.fetch_finnhub_data('2026-10-09')
     assert first_source.earnings_calls == reverse_source.earnings_calls
     assert len(first_source.earnings_calls) == 10
     assert first['coverage']['contract'] == 'finnhub-acquisition-v2'
@@ -66,14 +68,14 @@ def test_supply_chain_universe_is_queried_once_without_pqc():
     first_source, reverse_source = Provider(), Provider(reverse=True)
     from tradingagents.strategies.modules.supply_chain import get_supply_chain_universe
     expected_sc = list(get_supply_chain_universe({}))
-    first = engine(first_source)._fetch_finnhub_data('2026-10-09')
+    first = engine(first_source).data_acquisition.fetch_finnhub_data('2026-10-09')
     assert first_source.company_calls == expected_sc
     assert 'pqc_news' not in first
     assert first['coverage']['supply_chain_query_universe'] == expected_sc
 
 
 def test_article_evidence_bound_caps_transcript_articles():
-    result = engine(Provider(earnings_count=1))._fetch_finnhub_data('2026-10-09')
+    result = engine(Provider(earnings_count=1)).data_acquisition.fetch_finnhub_data('2026-10-09')
     assert result['coverage']['earnings_emitted'] == 1
     text = result['transcripts'][0]['transcript_text']
     assert 'Quantum guidance 0' not in text and 'Quantum guidance 1' not in text
@@ -84,7 +86,7 @@ def test_article_evidence_bound_caps_transcript_articles():
 def test_zero_acquisition_budgets_retain_numeric_eps_without_news_requests():
     from tradingagents.strategies.modules.supply_chain import get_supply_chain_universe
     source = Provider()
-    result = engine(source, earnings_news_budget=0)._fetch_finnhub_data('2026-10-09')
+    result = engine(source, earnings_news_budget=0).data_acquisition.fetch_finnhub_data('2026-10-09')
     assert source.earnings_calls == []
     assert len(source.company_calls) == len(get_supply_chain_universe({}))
     assert result['coverage']['earnings_discovered'] == 13
@@ -99,14 +101,14 @@ def test_zero_acquisition_budgets_retain_numeric_eps_without_news_requests():
 def test_invalid_budget_configuration_fails_before_provider_io(key, value):
     source = Provider()
     with pytest.raises(ValueError, match='nonnegative integer'):
-        engine(source, **{key: value})._fetch_finnhub_data('2026-10-09')
+        engine(source, **{key: value}).data_acquisition.fetch_finnhub_data('2026-10-09')
     assert source.earnings_calls == [] and source.company_calls == []
 
 
 def test_acquisition_coverage_reaches_native_strategy_health():
     from tradingagents.strategies.modules.earnings_call import EarningsCallStrategy
     instance = engine(Provider())
-    payload = instance._fetch_finnhub_data('2026-10-09')
+    payload = instance.data_acquisition.fetch_finnhub_data('2026-10-09')
     instance.paper_trade_strategies = [EarningsCallStrategy()]
     instance._on_event = lambda *args, **kwargs: None
     instance._build_regime_model = lambda data: {}

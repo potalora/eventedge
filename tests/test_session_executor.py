@@ -33,7 +33,6 @@ from tradingagents.strategies.orchestration.multi_strategy_engine import (
     MultiStrategyEngine,
 )
 from tradingagents.strategies.orchestration.cohort_orchestrator import SIZE_PROFILES
-from tradingagents.strategies.state.state import StateManager
 from tradingagents.strategies.trading.portfolio_committee import TradeRecommendation
 from tradingagents.strategies.trading.portfolio_policy import PortfolioPolicyDecision
 from tradingagents.strategies.orchestration.trading_calendar import (
@@ -921,13 +920,6 @@ def test_invalid_complete_action_batch_is_rejected_atomically_and_quarantined(
             ).fetchone()[0]
             == 0
         )
-        rejection = ledger.connection.execute(
-            "SELECT * FROM corporate_action_batch_rejections"
-        ).fetchall()
-        assert len(rejection) == 1
-        assert "valid-dividend" in rejection[0]["payload_json"]
-        assert invalid_action.action_id in rejection[0]["payload_json"]
-        assert expected_error in rejection[0]["errors_json"]
         assert not ledger.session_is_valid(TUESDAY, "AAPL")
 
         next_source = FakePriceSource(
@@ -1085,12 +1077,6 @@ def test_mixed_valid_dividend_and_state_invalid_split_rejects_atomically(tmp_pat
                 "SELECT COUNT(*) FROM corporate_actions"
             ).fetchone()[0]
             == 0
-        )
-        assert (
-            ledger.connection.execute(
-                "SELECT COUNT(*) FROM corporate_action_batch_rejections"
-            ).fetchone()[0]
-            == 1
         )
         assert ledger.intent(due.intent_id).status == "cancelled"
         assert "invalid corporate action batch" in ledger.session_invalid_reason(
@@ -1782,9 +1768,8 @@ def _production_finnhub_payload(tmp_path):
         },
         strategies=[_NeverExitStrategy()],
         registry=registry,
-        state_manager=StateManager(str(tmp_path / "fetch-state")),
     )
-    return fetch_engine._fetch_finnhub_data(FRIDAY.isoformat()), normalized_news
+    return fetch_engine.data_acquisition.fetch_finnhub_data(FRIDAY.isoformat()), normalized_news
 
 
 def _stage_real_strategy_candidate(tmp_path, strategy_name, data):
@@ -1821,7 +1806,6 @@ def _stage_real_strategy_candidate(tmp_path, strategy_name, data):
         engine = MultiStrategyEngine(
             config=config,
             strategies=[strategy],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         shared_signal = {
@@ -1914,9 +1898,8 @@ def test_production_usaspending_availability_stages_real_candidate(tmp_path):
         config={"autoresearch": {"state_dir": str(tmp_path / "usa-fetch")}},
         strategies=[_NeverExitStrategy()],
         registry=registry,
-        state_manager=StateManager(str(tmp_path / "usa-fetch")),
     )
-    payload = fetch_engine._fetch_usaspending_data(FRIDAY.isoformat())
+    payload = fetch_engine.data_acquisition.fetch_usaspending_data(FRIDAY.isoformat())
     _stage_real_strategy_candidate(tmp_path, "govt_contracts", {"usaspending": payload})
 
 
@@ -1934,7 +1917,6 @@ def test_exit_specs_cover_each_lot_once_and_replay_without_duplicates(tmp_path):
         engine = MultiStrategyEngine(
             config=config,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         args = (
@@ -1998,7 +1980,6 @@ def test_screen_and_stage_persists_all_events_partitions_late_and_replays(tmp_pa
         engine = MultiStrategyEngine(
             config=config,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         reference = _bar("AAPL", FRIDAY, open_="99", close="100")
@@ -2126,7 +2107,6 @@ def _policy_enabled_staging_fixture(tmp_path):
     engine = MultiStrategyEngine(
         config=config,
         strategies=[_NeverExitStrategy()],
-        state_manager=StateManager(state_dir),
         ledger=ledger,
     )
     candidate = {
@@ -2392,7 +2372,6 @@ def test_profile_bound_policy_stages_with_provenance_and_revalidates_at_fill(
         engine = MultiStrategyEngine(
             config=config,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         candidate = {
@@ -2493,7 +2472,6 @@ def test_profile_bound_policy_stages_with_provenance_and_revalidates_at_fill(
         replay_engine = MultiStrategyEngine(
             config=deepcopy(config),
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         assert replay_engine.data_acquisition.price_cache == {}
@@ -2515,7 +2493,6 @@ def test_profile_bound_policy_stages_with_provenance_and_revalidates_at_fill(
         changed_engine = MultiStrategyEngine(
             config=policy_changed,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         with pytest.raises(LedgerConflictError, match="binding mismatch"):
@@ -2534,7 +2511,6 @@ def test_profile_bound_policy_stages_with_provenance_and_revalidates_at_fill(
         replay_engine = MultiStrategyEngine(
             config=policy_removed,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         with pytest.raises(
@@ -2627,7 +2603,6 @@ def test_short_stages_without_borrow_but_fill_requires_bound_availability(
         engine = MultiStrategyEngine(
             config=config,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         staged = engine.screen_and_stage(
@@ -2715,7 +2690,6 @@ def test_screen_and_stage_reuses_first_observation_context_across_retry_and_repe
         engine = MultiStrategyEngine(
             config=config,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         first = {
@@ -2870,7 +2844,6 @@ def test_active_strategy_ignores_caller_event_key_and_requires_source_timing(tmp
         engine = MultiStrategyEngine(
             config=config,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         metadata = {
@@ -2941,7 +2914,6 @@ def test_supplied_invalid_or_naive_candidate_timestamp_fails_closed(tmp_path, me
         engine = MultiStrategyEngine(
             config=config,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         signal = {
@@ -2995,7 +2967,6 @@ def test_date_only_event_uses_end_of_date_and_is_same_session_cutoff_late(tmp_pa
         engine = MultiStrategyEngine(
             config=config,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         with patch(

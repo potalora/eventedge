@@ -524,7 +524,7 @@ def test_resting_stop_survives_eligible_day_and_fills_on_later_raw_bar(tmp_path)
         assert triggered.status == "filled"
         assert triggered.fill is not None
         assert triggered.fill.reference_price == Decimal("90")
-        assert bridge.get_positions() == []
+        assert bridge.ledger.open_positions() == []
     finally:
         ledger.close()
 

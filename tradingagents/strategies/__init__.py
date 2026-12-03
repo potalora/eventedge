@@ -4,7 +4,6 @@ from tradingagents.strategies.orchestration.cohort_orchestrator import (
     CohortConfig,
     build_default_cohorts,
 )
-from tradingagents.strategies.orchestration.cohort_comparison import CohortComparison
 from tradingagents.strategies.learning.signal_journal import SignalJournal
 
 __all__ = [
@@ -12,6 +11,5 @@ __all__ = [
     "CohortOrchestrator",
     "CohortConfig",
     "build_default_cohorts",
-    "CohortComparison",
     "SignalJournal",
 ]

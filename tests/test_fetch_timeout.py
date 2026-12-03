@@ -22,11 +22,14 @@ from unittest.mock import patch
 
 import pandas as pd
 
-from tradingagents.strategies.orchestration.multi_strategy_engine import (
+from tradingagents.strategies.orchestration.data_acquisition import (
     _fetch_timeout_s,
     _gather_with_timeout,
-    _positions_to_price,
 )
+
+
+def _err(name: str, exc: Exception) -> dict:
+    return {"error": f"{type(exc).__name__}: {exc}"}
 
 
 def test_gather_returns_all_results_normally():
@@ -34,7 +37,7 @@ def test_gather_returns_all_results_normally():
         "a": (lambda: {"v": 1}, ()),
         "b": (lambda x: {"v": x}, (2,)),
     }
-    out = _gather_with_timeout(fetches, timeout_s=5.0)
+    out = _gather_with_timeout(fetches, timeout_s=5.0, error_factory=_err)
     assert out == {"a": {"v": 1}, "b": {"v": 2}}
 
 
@@ -43,7 +46,7 @@ def test_gather_records_explicit_error_for_failing_fetch():
         raise RuntimeError("upstream 500")
 
     fetches = {"ok": (lambda: {"v": 1}, ()), "bad": (boom, ())}
-    out = _gather_with_timeout(fetches, timeout_s=5.0)
+    out = _gather_with_timeout(fetches, timeout_s=5.0, error_factory=_err)
     assert out["ok"] == {"v": 1}
     assert out["bad"] == {"error": "RuntimeError: upstream 500"}
 
@@ -61,18 +64,18 @@ def test_gather_abandons_hung_fetch_without_blocking():
         "stuck": (hangs, ()),
     }
     start = time.monotonic()
-    out = _gather_with_timeout(fetches, timeout_s=0.3)
+    out = _gather_with_timeout(fetches, timeout_s=0.3, error_factory=_err)
     elapsed = time.monotonic() - start
     release.set()  # let the leaked worker thread exit cleanly
 
     # Returned promptly after the deadline rather than waiting 30s on the thread.
     assert elapsed < 5.0
     assert out["fast"] == {"v": "quick"}
-    assert out["stuck"] == {"error": "timeout after 0.3s"}
+    assert "exceeded fetch timeout" in out["stuck"]["error"]
 
 
 def test_gather_empty_input():
-    assert _gather_with_timeout({}, timeout_s=1.0) == {}
+    assert _gather_with_timeout({}, timeout_s=1.0, error_factory=_err) == {}
 
 
 def test_fetch_timeout_env_override():
@@ -85,37 +88,9 @@ def test_fetch_timeout_default_and_bad_value():
 
     with patch.dict(os.environ, {}, clear=False):
         os.environ.pop("AUTORESEARCH_FETCH_TIMEOUT_S", None)
-        assert _fetch_timeout_s() == 300.0
+        assert _fetch_timeout_s() == 900.0
     with patch.dict("os.environ", {"AUTORESEARCH_FETCH_TIMEOUT_S": "not-a-number"}):
-        assert _fetch_timeout_s() == 300.0
-
-
-def test_positions_to_price_includes_held_short_not_signaled():
-    """A held short that is no longer signaled must still be priced (MTM)."""
-    signals = [{"ticker": "AAPL"}, {"ticker": "MSFT"}]
-    open_trades = [
-        {"ticker": "ADMA", "direction": "short"},  # held, not in signals
-        {"ticker": "AAPL", "direction": "long"},  # held and signaled
-    ]
-    out = _positions_to_price(signals, open_trades, price_cache={})
-    assert "ADMA" in out  # the bug: this was previously dropped -> frozen at entry
-    assert set(out) == {"AAPL", "MSFT", "ADMA"}
-
-
-def test_positions_to_price_excludes_already_cached():
-    signals = [{"ticker": "AAPL"}]
-    open_trades = [{"ticker": "ADMA", "direction": "short"}]
-    out = _positions_to_price(
-        signals, open_trades, price_cache={"AAPL": object(), "ADMA": object()}
-    )
-    assert out == []
-
-
-def test_positions_to_price_handles_missing_ticker_keys():
-    signals = [{"ticker": "AAPL"}, {"ticker": None}, {}]
-    open_trades = [{"ticker": ""}, {"direction": "long"}]
-    out = _positions_to_price(signals, open_trades, price_cache=None)
-    assert out == ["AAPL"]
+        assert _fetch_timeout_s() == 900.0
 
 
 def test_yfinance_fetch_prices_passes_timeout():

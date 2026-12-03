@@ -106,8 +106,6 @@ def _execution_policy(**changes: object) -> dict[str, object]:
             "max_borrow_cost_pct": "0.05",
             "max_margin_utilization_pct": "0.50",
             "short_squeeze_stop_pct": "0.10",
-            "short_squeeze_window_days": 5,
-            "premium_decay_floor_pct": "0.20",
         },
         "cost_model": {
             "slippage_bps": "5",

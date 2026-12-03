@@ -16,7 +16,6 @@ from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from tradingagents.strategies.modules.base import OptionSpec
 from tradingagents.strategies.trading.portfolio_policy import (
     PortfolioPolicy,
     PortfolioPolicyConfig,
@@ -36,8 +35,6 @@ class TradeRecommendation:
     rationale: str = ""
     contributing_strategies: list[str] = field(default_factory=list)
     regime_alignment: str = "neutral"       # "aligned"/"neutral"/"misaligned"
-    vehicle: str = "equity"                 # "equity" or "option"
-    option_spec: OptionSpec | None = None   # Populated when vehicle == "option"
     event_key: str = ""
     source_event_keys: tuple[str, ...] = ()
     strategy_tags: tuple[str, ...] = ()
@@ -443,18 +440,6 @@ class PortfolioCommittee:
         def recommendation_key(
             recommendation: TradeRecommendation,
         ) -> tuple[object, ...]:
-            option_spec = recommendation.option_spec
-            option_key: tuple[object, ...] = (
-                (0, "", 0, 0.0, 0.0)
-                if option_spec is None
-                else (
-                    1,
-                    option_spec.strategy,
-                    option_spec.expiry_target_days,
-                    option_spec.strike_offset_pct,
-                    option_spec.max_premium_pct,
-                )
-            )
             return (
                 -float(recommendation.confidence),
                 -float(recommendation.position_size_pct),
@@ -463,8 +448,6 @@ class PortfolioCommittee:
                 recommendation.rationale,
                 tuple(recommendation.contributing_strategies),
                 recommendation.regime_alignment,
-                recommendation.vehicle,
-                option_key,
                 recommendation.event_key,
                 recommendation.source_event_keys,
                 recommendation.strategy_tags,

@@ -17,7 +17,6 @@ HealthStatus = Literal[
 ]
 
 METRIC_SCHEMA_VERSION = 2
-LEGACY_SCHEMA_LABEL = "1_legacy_calendar_signed"
 OUTCOME_WINDOWS = (5, 10, 20, 30)
 
 

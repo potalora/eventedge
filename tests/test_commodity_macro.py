@@ -315,19 +315,6 @@ class TestCommodityMacroStrategy:
             "screen() should produce candidates with default params"
         )
 
-    def test_futures_to_etf_map(self):
-        """All map entries resolve, no dangling keys."""
-        from tradingagents.strategies.modules.commodity_macro import (
-            FUTURES_TO_ETF_MAP,
-            ETF_TO_FUTURES_UNDERLYING,
-            COMMODITY_ETFS,
-        )
-
-        for futures, etf in FUTURES_TO_ETF_MAP.items():
-            assert etf in COMMODITY_ETFS
-        for etf in ETF_TO_FUTURES_UNDERLYING:
-            assert etf in COMMODITY_ETFS
-
     def test_check_exit_hold_period(self):
         """Standard hold period exit."""
         from tradingagents.strategies.modules.commodity_macro import (

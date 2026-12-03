@@ -487,8 +487,8 @@ def test_expired_shared_deadline_starts_no_request():
 
 
 def test_aggregate_finnhub_fetch_uses_one_deadline_and_preserves_results():
-    from tradingagents.strategies.orchestration.multi_strategy_engine import (
-        MultiStrategyEngine,
+    from tradingagents.strategies.orchestration.data_acquisition import (
+        DataAcquisitionService,
     )
 
     clock = _FakeClock()
@@ -528,14 +528,13 @@ def test_aggregate_finnhub_fetch_uses_one_deadline_and_preserves_results():
         reliability_config=_reliability_config(workflow_budget_s=2.0),
         sleep_fn=clock.sleep,
         monotonic_fn=clock.monotonic,
-        jitter_fn=lambda _maximum: 0.0,
         http_session=session,
     )
-    engine = object.__new__(MultiStrategyEngine)
-    engine.registry = MagicMock()
-    engine.registry.get.return_value = src
+    registry = MagicMock()
+    registry.get.return_value = src
+    service = DataAcquisitionService(registry=registry, config={})
 
-    result = engine._fetch_finnhub_data("2026-07-30")
+    result = service.fetch_finnhub_data("2026-07-30")
 
     assert [item["symbol"] for item in result["transcripts"]] == ["AAPL"]
     assert [call["url"].rsplit("/", 1)[-1] for call in session.calls] == [

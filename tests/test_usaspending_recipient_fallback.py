@@ -65,14 +65,16 @@ def transport(monkeypatch):
 
 
 def acquire(*, max_attempts=1):
+    from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
     source = USASpendingSource()
-    engine = MultiStrategyEngine.__new__(MultiStrategyEngine)
-    engine.registry = SimpleNamespace(get=lambda _: source)
-    engine.ar_config = {'award_attribution_policy': POLICY}
+    service = DataAcquisitionService(
+        {'autoresearch': {'award_attribution_policy': POLICY}},
+        registry=SimpleNamespace(get=lambda _: source),
+    )
     diagnostics = []
     with provider_budget('usaspending', time.monotonic() + 60, limits=(),
                          max_attempts=max_attempts, sleep=lambda _: None, diagnostics=diagnostics):
-        payload = engine._fetch_usaspending_data('2026-10-23')
+        payload = service.fetch_usaspending_data('2026-10-23')
     payload['_request_diagnostics'] = diagnostics
     return payload
 

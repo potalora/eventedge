@@ -10,8 +10,6 @@ import logging
 from copy import copy, deepcopy
 from typing import Any
 
-import httpx
-
 logger = logging.getLogger(__name__)
 
 
@@ -98,7 +96,6 @@ class LLMAnalyzer:
         self.last_call_transport_failure: dict[str, Any] | None = None
         self.last_research_request: dict[str, Any] | None = None
         self.last_call_response: dict[str, Any] = {"received": False, "text": None}
-        self._provider_clients: dict[str, Any] = {}
         self._temperature = ar.get("llm_temperature", 0.0)
         self._client = None
 
@@ -125,7 +122,6 @@ class LLMAnalyzer:
         result.last_research_request = None
         result.last_call_response = {"received": False, "text": None}
         result._client = fork_client(self._client)
-        result._provider_clients = {name: fork_client(client) for name, client in self._provider_clients.items()}
         return result
 
     def get_prompt(self, strategy_name: str) -> str:
@@ -264,31 +260,13 @@ class LLMAnalyzer:
         regime_context: dict | None = None,
         text_source: str = "earnings_news",
     ) -> dict[str, Any]:
-        """Detect tone shifts, deception, and guidance revisions."""
-        if text_source == "transcript":
-            system = """You are analyzing a real earnings call transcript for trading signals.
-Focus on: tone shifts between prepared remarks and Q&A, hedging language,
-deceptive or evasive responses, Q&A dynamics (dodged questions, vague answers),
-and guidance revisions compared to prior quarters.
-Return ONLY compact JSON. No explanation outside JSON.
-Keys: direction ("long"/"short"/"neutral"), conviction (0.0-1.0),
-tone_assessment (1 sentence), guidance_changes (list of strings, max 2 items), red_flags (list of strings, max 2 items), rationale (1 sentence).
-Keep ALL string values under 100 characters."""
-            source_label = "EARNINGS CALL TRANSCRIPT"
-        else:
-            system = """You are analyzing earnings news coverage and market reaction.
-Assess sentiment and identify surprises from news articles about the earnings event.
-You do NOT have the actual transcript — be honest about working from news coverage.
-Return ONLY compact JSON. No explanation outside JSON.
-Keys: direction ("long"/"short"/"neutral"), conviction (0.0-1.0),
-tone_assessment (1 sentence), guidance_changes (list of strings, max 2 items), red_flags (list of strings, max 2 items), rationale (1 sentence).
-Keep ALL string values under 100 characters."""
-            source_label = "EARNINGS NEWS COVERAGE"
-
+        """Detect tone shifts, deception, and guidance revisions from earnings news."""
+        _ = text_source
+        system = self.get_prompt("earnings_call")
         excerpt = transcript_text[:4000]
         user = (
             f"Ticker: {ticker}\n\n"
-            f"{source_label} (excerpt):\n"
+            f"EARNINGS NEWS COVERAGE (excerpt):\n"
             f"{excerpt}\n\n"
             f"Analyze for trading signals and return JSON."
             + self._regime_suffix(regime_context)

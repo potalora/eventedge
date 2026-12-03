@@ -109,13 +109,12 @@ def test_long_buy_sell_closes_lot_with_explicit_costs_and_realized_pnl(tmp_path)
         assert ledger.apply_fill(
             buy, fill("buy-fill", "buy", "buy", "100.10", slippage="1.00")
         ).cash == Decimal("3999.00")
-        assert [
-            tuple(row)
-            for row in ledger.connection.execute(
-                "SELECT cost_type, amount FROM fill_costs WHERE fill_id = ? ORDER BY cost_type",
+        assert tuple(
+            ledger.connection.execute(
+                "SELECT slippage, commission, other_fees FROM fills WHERE fill_id = ?",
                 ("buy-fill",),
-            )
-        ] == [("commission", "0"), ("other_fees", "0"), ("slippage", "1.00")]
+            ).fetchone()
+        ) == ("1.00", "0", "0")
 
         sell = intent("sell", "sell")
         stage(ledger, sell, signal("signal-sell"))

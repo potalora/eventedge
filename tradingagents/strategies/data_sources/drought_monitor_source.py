@@ -7,8 +7,8 @@ API docs: https://droughtmonitor.unl.edu/DmData/DataDownload/WebServiceInfo.aspx
 """
 from __future__ import annotations
 
+import copy
 import logging
-import time
 from datetime import datetime, timedelta, time as day_time
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -53,7 +53,7 @@ class DroughtMonitorSource:
     requires_api_key: bool = False
 
     def __init__(self) -> None:
-        self._cache: dict[str, Any] = {}
+        self._cache: dict[tuple[tuple[str, ...], str, str, str | None], dict[str, dict[str, Any]]] = {}
 
     def fetch(self, params: dict[str, Any]) -> dict[str, Any]:
         method = params.get("method", "drought_severity")
@@ -103,6 +103,11 @@ class DroughtMonitorSource:
         require_current_vintage(end, vintage_as_of, today=current_session_date())
         if start is None:
             start = _published_observation_start(end)
+
+        cache_key = (tuple(states), start, end, vintage_as_of)
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return copy.deepcopy(cached)
 
         # Convert dates to API format (M/d/yyyy)
         start_fmt = datetime.strptime(start, "%Y-%m-%d").strftime("%-m/%-d/%Y")
@@ -160,6 +165,7 @@ class DroughtMonitorSource:
         if invalid:
             raise SourceFetchError("Drought Monitor records invalid", reason_code="invalid_response",
                                    partial_data={"states": result})
+        self._cache[cache_key] = copy.deepcopy(result)
         return result
 
     def fetch_composite_score(

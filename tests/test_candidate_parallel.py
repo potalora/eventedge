@@ -157,20 +157,17 @@ def test_analyzer_fork_isolates_diagnostics_and_config():
     parent.last_call_failure = "parent_failure"
     client = GeminiClient(api_key="offline-private", base_url="https://offline.invalid/v1beta")
     parent._client = client
-    parent._provider_clients["gemini"] = client
     try:
         fork = parent.fork_for_parallel()
-        assert fork._client is client and fork._provider_clients["gemini"] is client
+        assert fork._client is client
         assert fork._model_name == "gemini-4-hydrogen" and fork._thesis_model == "gemini-4-neon"
         assert fork._effort == "high" and fork._thesis_effort == "xhigh"
         assert fork._temperature == .25
         assert fork.get_prompt("supply_chain") == parent.get_prompt("supply_chain")
         assert fork.last_call_provenance == {} and fork.last_call_failure == ""
         fork.config["autoresearch"]["llm_effort"] = "low"
-        fork._provider_clients.clear()
         fork.last_call_provenance["response_id"] = "worker"
         assert parent.config["autoresearch"]["llm_effort"] == "high"
-        assert parent._provider_clients["gemini"] is client
         assert parent.last_call_provenance == {"response_id": "parent"}
     finally:
         client.close()
@@ -238,8 +235,8 @@ def test_lazy_client_remains_worker_local_without_eager_unused_provider_init():
     parent = LLMAnalyzer({"autoresearch": {"autoresearch_model": "gemini-4-hydrogen", "thesis_model": "gemini-4-neon"}})
     fork = parent.fork_for_parallel()
     assert fork._client is None and parent._client is None
-    fork._provider_clients["gemini"] = object()
-    assert parent._provider_clients == {}
+    fork._client = object()
+    assert parent._client is None
 
 
 @pytest.mark.parametrize("failure", ["analysis_unavailable", "model_unavailable"])

@@ -69,31 +69,6 @@ class CorporateActionsMixin:
         _require_timezone_aware(rejected_at, "rejected_at")
         if not errors:
             raise ValueError("corporate action batch rejection requires errors")
-        payload = [
-            {
-                "action_id": action.action_id,
-                "ticker": action.ticker,
-                "session": _encode(action.session),
-                "action_type": action.action_type,
-                "ratio": _encode(action.ratio),
-                "cash_per_share": _encode(action.cash_per_share),
-                "source": action.source,
-                "fetched_at": _encode(action.fetched_at),
-                "verified": action.verified,
-            }
-            for action in sorted(
-                actions, key=lambda item: (item.action_id, item.ticker)
-            )
-        ]
-        payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-        payload_hash = stable_id("corporate_action_batch_payload", payload)
-        errors_json = json.dumps(sorted(set(errors)), separators=(",", ":"))
-        batch_id = stable_id(
-            "corporate_action_batch_rejection",
-            self.cohort_id,
-            session,
-            payload_hash,
-        )
         reason = "invalid corporate action batch: " + "; ".join(sorted(set(errors)))
         governed = set(governed_tickers)
         held = {str(position["ticker"]) for position in self.open_positions()}
@@ -105,19 +80,6 @@ class CorporateActionsMixin:
             }
         )
         with self.transaction():
-            self._connection.execute(
-                """INSERT OR IGNORE INTO corporate_action_batch_rejections
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    batch_id,
-                    self.cohort_id,
-                    _encode(session),
-                    payload_json,
-                    payload_hash,
-                    errors_json,
-                    _encode(rejected_at),
-                ),
-            )
             if not preserve_committed_session:
                 if not self.session_invalid_reason(session):
                     self.invalidate_session_and_cancel_due(
@@ -370,20 +332,6 @@ class CorporateActionsMixin:
                 session, batch, processed, allow_prior=allow_prior
             )
             if errors:
-                for action in batch:
-                    existing = self._connection.execute(
-                        "SELECT * FROM corporate_actions WHERE action_id = ?",
-                        (action.action_id,),
-                    ).fetchone()
-                    if existing is not None and not self._same_corporate_action(
-                        existing,
-                        action,
-                        ignore_observation_time=allow_prior
-                        and action.session < session,
-                    ):
-                        self._record_corporate_action_conflict(
-                            session, action, processed
-                        )
                 reason = self.reject_corporate_action_batch(
                     session,
                     batch,
@@ -425,9 +373,6 @@ class CorporateActionsMixin:
                         ignore_observation_time=allow_prior
                         and action.session < session,
                     ):
-                        self._record_corporate_action_conflict(
-                            session, action, processed
-                        )
                         events.append(
                             self._quarantine_action(
                                 session,
@@ -1075,41 +1020,5 @@ class CorporateActionsMixin:
                 ticker,
                 reason,
                 _encode(quarantined_at),
-            ),
-        )
-
-    def _record_corporate_action_conflict(
-        self, session: date, action: CorporateAction, detected_at: datetime
-    ) -> None:
-        values = self._corporate_action_values(action)
-        payload = json.dumps(
-            {
-                "action_id": action.action_id,
-                "ticker": action.ticker,
-                "session": _encode(action.session),
-                "action_type": action.action_type,
-                "ratio": _encode(action.ratio),
-                "cash_per_share": _encode(action.cash_per_share),
-                "source": action.source,
-                "fetched_at": _encode(action.fetched_at),
-                "verified": action.verified,
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        content_hash = stable_id("action_content", values)
-        self._connection.execute(
-            "INSERT OR IGNORE INTO corporate_action_conflicts VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                stable_id(
-                    "action_conflict", self.cohort_id, action.action_id, content_hash
-                ),
-                self.cohort_id,
-                _encode(session),
-                action.ticker,
-                action.action_id,
-                content_hash,
-                payload,
-                _encode(detected_at),
             ),
         )

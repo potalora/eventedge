@@ -1,42 +1,13 @@
 """Re-entry cooldown: block names stopped out within the cooldown window."""
+from decimal import Decimal
 from unittest.mock import MagicMock
 
-from tradingagents.strategies.trading.execution_bridge import AccountInfo
+from tradingagents.strategies.execution import AccountState
 from tradingagents.strategies.trading.risk_gate import (
     RiskGate,
     RiskGateConfig,
-    compute_cooling_tickers,
 )
 
-
-def _stop(ticker, exit_date, reason="stop_loss"):
-    return {"ticker": ticker, "exit_date": exit_date, "exit_reason": reason, "status": "closed"}
-
-
-class TestComputeCoolingTickers:
-    def test_recent_stop_is_cooling(self):
-        closed = [_stop("CRWD", "2026-06-09")]
-        assert compute_cooling_tickers(closed, "2026-06-11", 7) == {"CRWD"}
-
-    def test_same_day_stop_is_cooling(self):
-        closed = [_stop("T", "2026-06-09")]
-        assert compute_cooling_tickers(closed, "2026-06-09", 7) == {"T"}
-
-    def test_stop_outside_window_not_cooling(self):
-        closed = [_stop("BA", "2026-06-01")]
-        assert compute_cooling_tickers(closed, "2026-06-09", 7) == set()  # 8 days >= 7
-
-    def test_take_profit_does_not_cool(self):
-        closed = [_stop("IBM", "2026-06-09", reason="take_profit")]
-        assert compute_cooling_tickers(closed, "2026-06-10", 7) == set()
-
-    def test_zero_cooldown_disables(self):
-        closed = [_stop("CRWD", "2026-06-09")]
-        assert compute_cooling_tickers(closed, "2026-06-09", 0) == set()
-
-    def test_malformed_dates_ignored(self):
-        closed = [_stop("X", ""), _stop("Y", None), {"ticker": "Z", "exit_reason": "stop_loss"}]
-        assert compute_cooling_tickers(closed, "2026-06-09", 7) == set()
 
 class TestRiskGateConfigCooldown:
     def test_default_cooldown_is_zero(self):
@@ -51,12 +22,22 @@ class TestRiskGateConfigCooldown:
     def test_from_dict_defaults_to_zero(self):
         assert RiskGateConfig.from_dict({"autoresearch": {}}).reentry_cooldown_days == 0
 
+
 def _gate(cooldown_days=7):
-    broker = MagicMock()
-    broker.get_account.return_value = AccountInfo(50_000, 50_000, 50_000)
-    broker.get_positions.return_value = []
+    ledger = MagicMock()
+    ledger.account_state.return_value = AccountState(
+        "cohort",
+        Decimal("50000"),
+        Decimal("0"),
+        Decimal("0"),
+        Decimal("0"),
+        Decimal("50000"),
+        Decimal("50000"),
+        Decimal("50000"),
+    )
+    ledger.open_positions.return_value = []
     cfg = RiskGateConfig(total_capital=50_000, reentry_cooldown_days=cooldown_days)
-    return RiskGate(cfg, broker)
+    return RiskGate(cfg, ledger=ledger)
 
 
 class TestRiskGateCooldownGate:

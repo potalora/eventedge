@@ -9,9 +9,11 @@ from tradingagents.strategies.modules.base import Candidate
 from tradingagents.strategies.orchestration.cohort_orchestrator import (
     CohortOrchestrator,
 )
+from tradingagents.strategies.orchestration.data_acquisition import (
+    _gather_with_timeout,
+)
 from tradingagents.strategies.orchestration.multi_strategy_engine import (
     MultiStrategyEngine,
-    _gather_with_timeout,
 )
 
 
@@ -260,7 +262,11 @@ def test_fetch_exception_is_retained_and_classified_as_data_failure(tmp_path) ->
     def failing_fetch() -> dict:
         raise RuntimeError("upstream unavailable")
 
-    data = _gather_with_timeout({"finnhub": (failing_fetch, ())}, timeout_s=1)
+    data = _gather_with_timeout(
+        {"finnhub": (failing_fetch, ())},
+        timeout_s=1,
+        error_factory=lambda _name, exc: {"error": f"{type(exc).__name__}: {exc}"},
+    )
     engine = MultiStrategyEngine(
         config={"autoresearch": {"state_dir": str(tmp_path)}},
         strategies=[_ScreenStrategy("provider_failure", [])],
@@ -286,7 +292,11 @@ def test_timed_out_fetch_is_retained_and_classified_as_data_failure(tmp_path) ->
         return {}
 
     try:
-        data = _gather_with_timeout({"finnhub": (slow_fetch, ())}, timeout_s=0.001)
+        data = _gather_with_timeout(
+            {"finnhub": (slow_fetch, ())},
+            timeout_s=0.001,
+            error_factory=lambda _name, exc: {"error": f"{type(exc).__name__}: {exc}"},
+        )
     finally:
         release.set()
     engine = MultiStrategyEngine(
@@ -302,7 +312,7 @@ def test_timed_out_fetch_is_retained_and_classified_as_data_failure(tmp_path) ->
         policy_id="policy-1",
     )
 
-    assert data["finnhub"]["error"] == "timeout after 0.001s"
+    assert "exceeded fetch timeout" in data["finnhub"]["error"]
     assert health[0].status == "data_failure"
 
 

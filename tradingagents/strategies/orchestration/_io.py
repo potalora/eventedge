@@ -13,10 +13,8 @@ import json
 import math
 import os
 from pathlib import Path
-import re
 import sqlite3
 import stat
-import subprocess
 import tempfile
 from typing import Any, Iterator
 from urllib.parse import quote
@@ -30,8 +28,6 @@ CANONICAL_COHORTS: tuple[str, ...] = tuple(
     for size in COHORT_SIZES
 )
 
-_COMMIT_HEX_RE = re.compile(r"^[0-9a-f]{7,40}$")
-_FULL_COMMIT_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
 _DEFAULT_MAX_JSON_BYTES = 16 * 1024 * 1024
 
 
@@ -404,121 +400,6 @@ def snapshot_sqlite(
     return dst_path
 
 
-def _commit_matches(actual: str, expected: str) -> bool:
-    actual_norm = actual.strip().lower()
-    expected_norm = expected.strip().lower()
-    if not _COMMIT_HEX_RE.fullmatch(expected_norm):
-        return False
-    if not _COMMIT_HEX_RE.fullmatch(actual_norm):
-        return False
-    if len(expected_norm) == len(actual_norm):
-        return actual_norm == expected_norm
-    if len(expected_norm) < len(actual_norm):
-        return actual_norm.startswith(expected_norm)
-    return expected_norm.startswith(actual_norm)
-
-
-def _read_container_commit(worktree: Path) -> str | None:
-    env_commit = os.environ.get("EVENTEDGE_GENERATION_COMMIT", "").strip().lower()
-    if env_commit and _COMMIT_HEX_RE.fullmatch(env_commit):
-        return env_commit
-    marker = worktree / ".generation-commit"
-    if marker.is_file() and not marker.is_symlink():
-        candidate = marker.read_text(encoding="utf-8").strip().lower()
-        if _COMMIT_HEX_RE.fullmatch(candidate):
-            return candidate
-    return None
-
-
-def verify_git_worktree(
-    worktree_path: str | Path,
-    expected_commit: str | None = None,
-    *,
-    require_clean: bool = False,
-) -> dict[str, Any]:
-    """Verify a repository/worktree commit on host or inside a container.
-
-    On a host checkout or git worktree, runs ``git rev-parse HEAD`` and checks
-    cleanliness. Inside a container without accessible ``.git`` metadata, falls
-    back to ``EVENTEDGE_GENERATION_COMMIT`` or ``<worktree>/.generation-commit``.
-    Fails closed (raises ValueError) if ``expected_commit`` is provided and
-    cannot be matched.
-    """
-    target = Path(worktree_path)
-    if not target.is_dir():
-        raise ValueError(f"worktree path does not exist or is not a directory: {target}")
-    if expected_commit is not None and (
-        type(expected_commit) is not str
-        or not _COMMIT_HEX_RE.fullmatch(expected_commit.strip().lower())
-    ):
-        raise ValueError(f"invalid expected_commit: {expected_commit!r}")
-
-    git_error: str | None = None
-    try:
-        head_proc = subprocess.run(
-            ["git", "-C", str(target), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if head_proc.returncode == 0:
-            commit = head_proc.stdout.strip().lower()
-            if not _FULL_COMMIT_HEX_RE.fullmatch(commit):
-                raise ValueError(f"unexpected git HEAD output: {commit!r}")
-            status_proc = subprocess.run(
-                ["git", "-C", str(target), "status", "--porcelain"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            clean = status_proc.returncode == 0 and not status_proc.stdout.strip()
-            if expected_commit is not None and not _commit_matches(commit, expected_commit):
-                raise ValueError(
-                    f"worktree commit mismatch: expected {expected_commit}, got {commit}"
-                )
-            if require_clean and not clean:
-                raise ValueError(f"worktree is dirty: {target}")
-            return {
-                "verified": True,
-                "mode": "git",
-                "worktree_path": str(target.resolve()),
-                "commit": commit,
-                "clean": clean,
-            }
-        git_error = (head_proc.stderr or head_proc.stdout).strip()
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
-        git_error = str(exc)
-
-    container_commit = _read_container_commit(target)
-    if container_commit is not None:
-        if expected_commit is not None and not _commit_matches(container_commit, expected_commit):
-            raise ValueError(
-                f"container commit mismatch: expected {expected_commit}, got {container_commit}"
-            )
-        return {
-            "verified": True,
-            "mode": "container",
-            "worktree_path": str(target.resolve()),
-            "commit": container_commit,
-            "clean": None,
-        }
-
-    if expected_commit is not None:
-        raise ValueError(
-            f"unable to verify expected commit {expected_commit} for {target}: "
-            f"{git_error or 'no git metadata or container commit marker'}"
-        )
-    return {
-        "verified": False,
-        "mode": "unavailable",
-        "worktree_path": str(target.resolve()),
-        "commit": None,
-        "clean": None,
-    }
-
-
 __all__ = [
     "COHORT_HORIZONS",
     "COHORT_SIZES",
@@ -530,5 +411,4 @@ __all__ = [
     "load_json_strict",
     "open_sqlite",
     "snapshot_sqlite",
-    "verify_git_worktree",
 ]

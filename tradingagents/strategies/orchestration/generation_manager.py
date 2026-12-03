@@ -13,11 +13,9 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 import json
 import logging
-import os
 from pathlib import Path
 import re
 import subprocess
-import tempfile
 from typing import Any
 
 from tradingagents.strategies.config import (
@@ -25,8 +23,8 @@ from tradingagents.strategies.config import (
     read_generation_config_bytes,
 )
 from tradingagents.strategies.orchestration._io import (
-    _fsync_directory,
     atomic_write_json,
+    atomic_write_text,
 )
 from tradingagents.strategies.state.generation_db import (
     GENERATION_DB_FILENAME,
@@ -48,7 +46,6 @@ class GenerationInfo:
     gen_id: str
     git_commit: str
     git_branch: str
-    worktree_path: str
     state_dir: str
     created_at: str
     status: str
@@ -56,8 +53,6 @@ class GenerationInfo:
     run_history: list[dict[str, Any]] = field(default_factory=list)
     config_file: str | None = None
     config_sha256: str | None = None
-    source_retirement: dict[str, Any] | None = None
-    code_revision: dict[str, Any] | None = None
     retired_reason: str | None = None
 
     @classmethod
@@ -213,7 +208,7 @@ class GenerationManager:
         if profile is not None:
             raw_bytes, _, file_sha = profile
             frozen_config = state_dir / FROZEN_CONFIG_NAME
-            self._write_bytes_atomic(frozen_config, raw_bytes)
+            atomic_write_text(frozen_config, raw_bytes.decode("utf-8"))
         else:
             file_sha = None
 
@@ -224,7 +219,6 @@ class GenerationManager:
             gen_id=gen_id,
             git_commit=commit,
             git_branch=branch,
-            worktree_path="",
             state_dir=str(state_dir),
             created_at=datetime.now(timezone.utc).isoformat(),
             status="active",
@@ -239,59 +233,19 @@ class GenerationManager:
         logger.info("Started generation %s at %s", gen_id, commit[:12])
         return info
 
-    def pause_generation(self, gen_id: str) -> GenerationInfo:
-        manifest = self._load_manifest()
-        row = self._require_gen(manifest, gen_id)
-        if row["status"] == "retired":
-            raise ValueError(f"Cannot pause retired generation {gen_id}")
-        row["status"] = "paused"
-        self._save_manifest(manifest)
-        logger.info("Paused generation %s", gen_id)
-        return GenerationInfo.from_manifest_row(row)
-
-    def resume_generation(self, gen_id: str) -> GenerationInfo:
-        manifest = self._load_manifest()
-        row = self._require_gen(manifest, gen_id)
-        if row["status"] != "paused":
-            raise ValueError(f"Can only resume paused generations, {gen_id} is {row['status']}")
-        row["status"] = "active"
-        self._save_manifest(manifest)
-        logger.info("Resumed generation %s", gen_id)
-        return GenerationInfo.from_manifest_row(row)
-
     def retire_generation(
         self,
         gen_id: str,
         *,
         reason: str | None = None,
-        delete_worktree: bool = True,
     ) -> GenerationInfo:
-        """Mark a generation retired, preserving ``generation.sqlite3`` and pruning any legacy worktree."""
+        """Mark a generation retired, preserving ``generation.sqlite3``."""
         manifest = self._load_manifest()
         row = self._require_gen(manifest, gen_id)
         row["status"] = "retired"
         if reason is not None and reason.strip():
             row["retired_reason"] = reason.strip()
         self._save_manifest(manifest)
-
-        worktree_raw = str(row.get("worktree_path") or "").strip()
-        if delete_worktree and worktree_raw:
-            worktree_path = Path(worktree_raw)
-            if not worktree_path.is_absolute():
-                worktree_path = self._repo_root / worktree_path
-            if worktree_path.exists() and not worktree_path.is_symlink():
-                try:
-                    subprocess.run(
-                        ["git", "worktree", "remove", str(worktree_path), "--force"],
-                        cwd=self._repo_root,
-                        capture_output=True,
-                        text=True,
-                        check=True,
-                    )
-                    logger.info("Removed legacy worktree for %s", gen_id)
-                except (OSError, subprocess.CalledProcessError) as exc:
-                    stderr = getattr(exc, "stderr", "") or str(exc)
-                    logger.warning("Failed to remove worktree for %s: %s", gen_id, stderr.strip())
 
         logger.info("Retired generation %s", gen_id)
         return GenerationInfo.from_manifest_row(row)
@@ -336,7 +290,7 @@ class GenerationManager:
     @staticmethod
     def _serialize_info(info: GenerationInfo) -> dict[str, Any]:
         record = asdict(info)
-        for optional in ("config_file", "config_sha256", "source_retirement", "code_revision", "retired_reason"):
+        for optional in ("config_file", "config_sha256", "retired_reason"):
             if record.get(optional) is None:
                 record.pop(optional, None)
         return record
@@ -379,7 +333,7 @@ class GenerationManager:
     def _validate_manifest(data: Any) -> None:
         if not isinstance(data, dict) or not isinstance(data.get("generations"), list):
             raise GenerationManifestError("generation manifest requires a generations list")
-        required_str = ("gen_id", "git_commit", "git_branch", "worktree_path", "state_dir", "created_at", "status", "description")
+        required_str = ("gen_id", "git_commit", "git_branch", "state_dir", "created_at", "status", "description")
         seen: set[str] = set()
         for row in data["generations"]:
             if not isinstance(row, dict):
@@ -406,18 +360,3 @@ class GenerationManager:
     def _save_manifest(self, data: Mapping[str, Any]) -> None:
         self._manifest_path.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_json(self._manifest_path, data)
-
-    @staticmethod
-    def _write_bytes_atomic(path: Path, body: bytes) -> None:
-        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(body)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, path)
-            _fsync_directory(path.parent)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise

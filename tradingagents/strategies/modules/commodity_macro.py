@@ -20,26 +20,7 @@ logger = logging.getLogger(__name__)
 
 # --- Instrument Constants ---
 
-FUTURES_TO_ETF_MAP = {
-    "GC=F": "GLD",
-    "SI=F": "SLV",
-    "CL=F": "USO",
-    "NG=F": "UNG",
-    "HG=F": "COPX",
-}
-
-ETF_TO_FUTURES_UNDERLYING = {
-    "GLD": "GC",
-    "SLV": "SI",
-    "USO": "CL",
-    "UNG": "NG",
-    "COPX": "HG",
-    "PDBC": None,
-    "XLE": "CL",
-}
-
 SHORT_ONLY_ETFS = {"USO", "UNG"}
-SAFE_HAVEN_ETFS = {"GLD", "SLV"}
 COMMODITY_ETFS = {"GLD", "SLV", "PDBC", "COPX", "XLE", "USO", "UNG"}
 
 _COMMODITY_TO_ETF = {
@@ -55,27 +36,6 @@ _LONG_SUBSTITUTIONS = {
     "UNG": None,
 }
 
-_CATALYST_KEYWORDS = [
-    "gold",
-    "silver",
-    "copper",
-    "crude",
-    "oil",
-    "natural gas",
-    "lng",
-    "mining",
-    "metals",
-    "energy",
-    "opec",
-    "pipeline",
-    "refinery",
-    "tariff",
-    "sanctions",
-    "embargo",
-    "supply chain",
-    "commodity",
-]
-
 
 class CommodityMacroStrategy:
     """Trade non-ag commodity ETFs based on COT positioning extremes."""
@@ -83,19 +43,6 @@ class CommodityMacroStrategy:
     name = "commodity_macro"
     track = "paper_trade"
     data_sources = ["yfinance", "cftc", "fred", "finnhub"]
-
-    def get_param_space(self, horizon: str = "30d") -> dict[str, tuple]:
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            HORIZON_PARAMS,
-        )
-
-        hp = HORIZON_PARAMS.get(horizon, HORIZON_PARAMS["30d"])
-        return {
-            "cot_extreme_pct": (75, 95),
-            "hold_days": hp["hold_days_range"],
-            "macro_veto_enabled": (True, False),
-            "catalyst_boost": (0.0, 0.3),
-        }
 
     def get_default_params(self, horizon: str = "30d") -> dict[str, Any]:
         from tradingagents.strategies.orchestration.cohort_orchestrator import (
@@ -228,36 +175,6 @@ class CommodityMacroStrategy:
                             return True, "cot_normalized"
 
         return False, ""
-
-    def build_propose_prompt(self, context: dict) -> str:
-        current = context.get("current_params", self.get_default_params())
-        results = context.get("recent_results", [])
-        results_text = ""
-        if results:
-            for r in results[-5:]:
-                results_text += (
-                    f"  params={r.get('params', {})}, "
-                    f"sharpe={r.get('sharpe', 0):.2f}, "
-                    f"return={r.get('total_return', 0):.2%}, "
-                    f"trades={r.get('num_trades', 0)}\n"
-                )
-        return f"""You are optimizing a Commodity Macro strategy that trades
-non-agricultural commodity ETFs (GLD, SLV, USO, UNG, COPX, XLE, PDBC)
-based on CFTC Commitments of Traders positioning extremes with macro
-confirmation.
-
-Current parameters: {current}
-
-Parameter ranges:
-- cot_extreme_pct: 75-95 (percentile threshold for extreme positioning)
-- hold_days: horizon-dependent (holding period)
-- macro_veto_enabled: True/False (whether macro confirmation is required)
-- catalyst_boost: 0.0-0.3 (score boost when catalyst present)
-
-Recent results:
-{results_text or "  No results yet."}
-
-Suggest 3 new parameter combinations. Return JSON array of 3 param dicts."""
 
     @staticmethod
     def _real_rate_points(fred_data):

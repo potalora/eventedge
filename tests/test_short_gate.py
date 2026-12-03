@@ -38,7 +38,6 @@ def _profile(short_eligible: bool = True) -> PortfolioSizeProfile:
         min_position_value=2_500, max_positions=15,
         sector_concentration_cap=0.30, cash_reserve_pct=0.15,
         short_eligible=short_eligible,
-        options_eligible=["covered_call"],
         max_short_exposure_pct=0.20,
         max_correlated_shorts=3,
     )

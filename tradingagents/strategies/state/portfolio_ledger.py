@@ -7,14 +7,12 @@ resting-stop, policy-audit, and 10-phase digest invariants.
 
 from __future__ import annotations
 
-import os
 import sqlite3
 from decimal import Decimal
 from pathlib import Path
 from typing import Mapping
 
 from tradingagents.strategies.execution.cost_model import PaperCostModel
-from tradingagents.strategies.execution.ids import stable_id
 from tradingagents.strategies.state.generation_db import (
     DEFAULT_BUSY_TIMEOUT_MS,
     GenerationDB,
@@ -25,7 +23,6 @@ from tradingagents.strategies.state.ledger.connection import (
     LedgerConflictError,
     LedgerConnection,
     MissingMarkError,
-    TradeProjectionRecord,
     _canonical_json,
     _canonical_json_value,
     _date,
@@ -108,23 +105,11 @@ class PortfolioLedger(
         ledger._borrow_cost_reject_above = Decimal("0.05")
         return ledger
 
-    def recovery_binding_id(self) -> str:
-        """Return a path-sensitive opaque identity for critical-gap recovery."""
-        stat = self.path.stat()
-        return stable_id(
-            "ledger_recovery_binding",
-            self.cohort_id,
-            os.path.abspath(self.path),
-            stat.st_dev,
-            stat.st_ino,
-        )
-
 
 __all__ = [
     "SCHEMA_VERSION",
     "LedgerConflictError",
     "MissingMarkError",
-    "TradeProjectionRecord",
     "PortfolioLedger",
     "_canonical_json",
     "_canonical_json_value",

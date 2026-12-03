@@ -59,7 +59,6 @@ def _result(
         "staging_valid": staging_valid,
         "candidate_bar_quarantines": quarantines or [],
         "candidate_input_issues": issues or [],
-        "governed_bar_recoveries": recoveries or [],
         "governed_failure_map": failures or {},
     }
 
@@ -79,7 +78,6 @@ def _result(
                 "degraded": (),
                 "execution_valid": True,
                 "candidate_bar_quarantines": (),
-                "governed_bar_recoveries": (),
                 "governed_failure_map": {},
                 "candidate_input_issues": (),
                 "input_coverage_valid": True,
@@ -106,7 +104,6 @@ def _result(
                 "degraded": ("cohort-a", "cohort-b"),
                 "execution_valid": True,
                 "candidate_bar_quarantines": ("UI",),
-                "governed_bar_recoveries": (),
                 "governed_failure_map": {},
                 "candidate_input_issues": (
                     _candidate_issue(affected_cohorts=["cohort-a", "cohort-b"]),
@@ -139,7 +136,6 @@ def _result(
                 "degraded": ("cohort-a",),
                 "execution_valid": True,
                 "candidate_bar_quarantines": (),
-                "governed_bar_recoveries": (),
                 "governed_failure_map": {},
                 "candidate_input_issues": (
                     _candidate_issue(
@@ -176,7 +172,6 @@ def _result(
                 "degraded": ("cohort-a",),
                 "execution_valid": False,
                 "candidate_bar_quarantines": ("UI",),
-                "governed_bar_recoveries": (),
                 "governed_failure_map": {},
                 "candidate_input_issues": (
                     _candidate_issue(affected_cohorts=["cohort-a"]),
@@ -202,7 +197,6 @@ def _result(
                 "degraded": (),
                 "execution_valid": False,
                 "candidate_bar_quarantines": (),
-                "governed_bar_recoveries": (),
                 "governed_failure_map": {
                     "SPY": "invalid_benchmark SPY/2026-08-10"
                 },

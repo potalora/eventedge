@@ -94,7 +94,6 @@ class CandidateBarResolution:
     attempts: tuple[CandidateBarAttempt, ...]
     recovered_tickers: frozenset[str]
     quarantined_tickers: frozenset[str]
-    eligibility_evidence: Mapping[str, dict] | None = None
     # Positive provider-bound classification; diagnostic strings are not proof.
     local_failures: Mapping[str, str] | None = None
 
@@ -629,11 +628,6 @@ class YahooActionsBenchmarksSource:
         return fetched_at.astimezone(timezone.utc)
 
 
-# Backwards-compatible alias while callers drop YFinancePriceSource references;
-# carries ONLY corporate actions, dividend payment terms, and adjusted benchmarks.
-YFinancePriceSource = YahooActionsBenchmarksSource
-
-
 class SIPPriceError(BarValidationError):
     """Typed, credential-free primary price failure with no alternative source."""
 
@@ -907,7 +901,6 @@ class AlpacaSIPPriceSource:
             tuple(attempts),
             frozenset(),
             frozenset(failures),
-            None,
             local_failures,
         )
 

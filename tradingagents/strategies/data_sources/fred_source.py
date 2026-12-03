@@ -205,37 +205,6 @@ class FREDSource:
         data.attrs.update(observation_records=records, **self._capture_metadata())
         return data
 
-    def fetch_observation_history(self, series_id: str, start: str, end: str, *, as_of: str) -> dict:
-        """Plain initial/revised observations through a bound historical vintage.
-
-        `realtime_start` is the provider's original known-since date, not the
-        economic observation month or a fabricated release time. `available_at`
-        remains this acquisition's clock: fresh history cannot backdate a trade.
-        Callers can retain this envelope directly in the immutable source bundle.
-        This endpoint does not cache current
-        vintages, since a date-granularity vintage can update within the day.
-        """
-        if (not all(self._calendar_date(value) for value in (start, end, as_of))
-                or start > end or end > as_of):
-            raise SourceFetchError("FRED date range invalid", reason_code="invalid_response")
-        try:
-            records = self._get_observation_records(series_id,
-                observation_start=start, observation_end=end,
-                realtime_start="1776-07-04", realtime_end=as_of, output_type=1)
-            if any(not start <= row["observation_date"] <= end
-                   or row["realtime_start"] > as_of or row["realtime_end"] > as_of for row in records):
-                raise SourceFetchError("FRED history bounds invalid", reason_code="invalid_response")
-            return {"series_id": series_id, "source_url": self._base_url,
-                    "observation_start": start, "observation_end": end,
-                    "vintage_date": as_of, "realtime_start": "1776-07-04", "realtime_end": as_of,
-                    "observations": records, **self._capture_metadata(),
-                    "coverage": {"complete": True, "observation_count": len(records)}}
-        except Exception as exc:
-            classified = source_fetch_error("FRED history fetch failed", exc)
-            raise SourceFetchError("FRED history fetch failed", reason_code=classified.reason_code,
-                http_status=classified.http_status, failed_operations={series_id: classified.reason_code},
-                failed_http_statuses={series_id: classified.http_status}, attempts=classified.attempts) from None
-
     def fetch_series(
         self, series_id: str, start: str, end: str, *, as_of: str | None = None
     ) -> pd.Series:

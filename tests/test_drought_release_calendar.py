@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from tradingagents.strategies.data_sources import drought_monitor_source as source_module
-from tradingagents.strategies.orchestration.multi_strategy_engine import MultiStrategyEngine
+from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
 
 pytestmark = pytest.mark.scheduled_acceptance
 
@@ -46,9 +46,8 @@ def test_last_published_tuesday_is_current_on_wednesday(weekly_source, method):
     elif method == 'composite':
         assert weekly_source.fetch_composite_score(date='2026-10-14') == 0.0
     else:
-        owner = object.__new__(MultiStrategyEngine)
-        owner.registry = SimpleNamespace(get=lambda _: weekly_source)
-        result = owner._fetch_drought_data('2026-10-14', vintage_as_of='2026-10-14')
+        owner = DataAcquisitionService({}, registry=SimpleNamespace(get=lambda _: weekly_source))
+        result = owner.fetch_drought_data('2026-10-14', vintage_as_of='2026-10-14')
         assert 'error' not in result, result
         assert result['composite_score'] == 0.0
         assert set(result['states']) == set(source_module.DEFAULT_AG_STATES)
@@ -63,9 +62,8 @@ def test_engine_preserves_typed_drought_failure_for_incident_reporting(reason, s
     def unavailable(*args, **kwargs):
         raise SourceFetchError('Drought Monitor acquisition incomplete', reason_code=reason,
                                http_status=status, partial_data=partial, attempts=3)
-    owner = object.__new__(MultiStrategyEngine)
-    owner.registry = SimpleNamespace(get=lambda _: SimpleNamespace(fetch_drought_severity=unavailable))
-    result = owner._fetch_drought_data('2026-10-14')
+    owner = DataAcquisitionService({}, registry=SimpleNamespace(get=lambda _: SimpleNamespace(fetch_drought_severity=unavailable)))
+    result = owner.fetch_drought_data('2026-10-14')
     assert result['_coverage'] == {
         'status': 'partial' if partial else 'unavailable',
         'reason_code': reason, 'http_status': status, 'attempts': 3,

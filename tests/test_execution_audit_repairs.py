@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pandas as pd
 import pytest
 from tradingagents.strategies.execution import SignalRecord, OrderIntent, Fill, MarketBar, CorporateAction
-from tradingagents.strategies.execution.price_source import AdjustedClose, YFinancePriceSource, CorporateActionValidationError
+from tradingagents.strategies.execution.price_source import AdjustedClose, YahooActionsBenchmarksSource, CorporateActionValidationError
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor, SessionInputBundle
 from tradingagents.strategies.orchestration.trading_calendar import session_close, session_open, previous_session
 from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
@@ -79,7 +79,7 @@ def test_cost_reserve(tmp_path):
 @pytest.mark.parametrize('value',[None,float('nan')])
 def test_missing_action_evidence_is_not_zero(value):
     frame=pd.DataFrame({'Stock Splits':[value],'Dividends':[value]},index=pd.to_datetime([MON]))
-    y=YFinancePriceSource(now=lambda:at(MON))
+    y=YahooActionsBenchmarksSource(now=lambda:at(MON))
     with patch.object(y,'_raw_frame',return_value=(frame,at(MON))), pytest.raises(CorporateActionValidationError): y.get_corporate_actions(['AAPL'],MON)
 
 def test_split_before_dividend_independent_of_ids(ledger):
@@ -134,7 +134,7 @@ def test_marked_short_collateral_blocks_extra_exposure(tmp_path):
 @pytest.mark.parametrize('field',['Stock Splits','Dividends'])
 def test_missing_action_column_rejects_coverage(field):
     frame=pd.DataFrame({field:[0.]},index=pd.to_datetime([MON]))
-    y=YFinancePriceSource(now=lambda:at(MON))
+    y=YahooActionsBenchmarksSource(now=lambda:at(MON))
     with patch.object(y,'_raw_frame',return_value=(frame,at(MON))), pytest.raises(CorporateActionValidationError):
         y.get_corporate_actions(['AAPL'],MON)
 

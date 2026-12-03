@@ -170,6 +170,31 @@ class TestFetchDispatch:
         assert isinstance(result["composite_score"], float)
 
 
+def test_severity_and_composite_score_share_normalized_cache_one_http_call(source):
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = MOCK_DROUGHT_RESPONSE
+
+    with patch("requests.get", return_value=mock_resp) as mock_get:
+        first = source.fetch_drought_severity(
+            states=["IA", "IL"],
+            start="2025-06-03",
+            end="2025-06-10",
+        )
+        # Mutating returned payload must not corrupt cached data
+        first["IA"]["D4"] = 99.9
+        score = source.fetch_composite_score(["IA", "IL"], "2025-06-10")
+        second = source.fetch_drought_severity(
+            states=["IA", "IL"],
+            start="2025-06-03",
+            end="2025-06-10",
+        )
+
+    assert mock_get.call_count == 1
+    assert 0.4 < score < 0.6
+    assert second["IA"]["D4"] == 2.7
+
+
 @pytest.fixture(autouse=True)
 def offline_request_policy(monkeypatch):
     monkeypatch.setattr('tradingagents.strategies.data_sources.request_policy.PROVIDER_LIMITS', {})

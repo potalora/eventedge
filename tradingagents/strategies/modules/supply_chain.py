@@ -94,17 +94,6 @@ class SupplyChainStrategy:
     track = "paper_trade"
     data_sources = ["finnhub", "yfinance"]
 
-    def get_param_space(self, horizon: str = "30d") -> dict[str, tuple]:
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            HORIZON_PARAMS,
-        )
-
-        hp = HORIZON_PARAMS.get(horizon, HORIZON_PARAMS["30d"])
-        return {
-            "hold_days": hp["hold_days_range"],
-            "max_positions": (2, 6),
-        }
-
     def get_default_params(self, horizon: str = "30d") -> dict[str, Any]:
         from tradingagents.strategies.orchestration.cohort_orchestrator import (
             HORIZON_PARAMS,
@@ -225,19 +214,3 @@ class SupplyChainStrategy:
             if pnl_pct <= -stop_loss_pct:
                 return True, "stop_loss"
         return False, ""
-
-    def build_propose_prompt(self, context: dict) -> str:
-        current = context.get("current_params", self.get_default_params())
-        return f"""You are optimizing a Supply Chain Disruption strategy that detects
-disruption events for the source company with explicitly labeled peer context.
-
-Investment horizon: 30 days. Supply disruptions take weeks to price across
-the chain. The initial reaction captures only part of the move.
-
-Current parameters: {current}
-
-Parameter ranges:
-- hold_days: 20-45 (target ~22-25 days for disruption propagation)
-- max_positions: 2-6
-
-Suggest 3 parameter combinations. Return JSON array of 3 param dicts."""

@@ -6,7 +6,6 @@ from .connection import (
     LedgerConflictError,
     LedgerConnection,
     MissingMarkError,
-    TradeProjectionRecord,
 )
 from .corporate_actions import CorporateActionsMixin
 from .policy_audit import PolicyAuditMixin
@@ -17,7 +16,6 @@ __all__ = [
     "LedgerConflictError",
     "LedgerConnection",
     "MissingMarkError",
-    "TradeProjectionRecord",
     "LedgerBookMixin",
     "CorporateActionsMixin",
     "PolicyAuditMixin",

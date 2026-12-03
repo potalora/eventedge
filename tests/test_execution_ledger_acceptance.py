@@ -26,7 +26,6 @@ from tradingagents.strategies.orchestration.trading_calendar import (
     session_open,
 )
 from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
-from tradingagents.strategies.state.state import StateManager
 from tradingagents.strategies.trading.execution_bridge import ExecutionBridge
 from tradingagents.strategies.trading.portfolio_committee import (
     PortfolioCommittee,
@@ -988,71 +987,6 @@ def test_execution_ledger_acceptance(case: str, tmp_path, monkeypatch) -> None:
             assert marked.cash == cash_before
             assert marked.dividend_receivable == Decimal("2.5000")
             assert marked.net_equity == cash_before + Decimal("200") - Decimal("100") + Decimal("2.5000")
-        elif case == "compatibility_json_matches_ledger":
-            long_order = _intent(
-                ledger,
-                _signal("AAPL", date(2026, 7, 29), suffix="projection-long"),
-                "buy",
-                2,
-                date(2026, 7, 30),
-            )
-            long_fill = _apply_fill(ledger, long_order)
-            long_exit = _intent(
-                ledger,
-                _signal("AAPL", FRIDAY, suffix="projection-close"),
-                "sell",
-                2,
-                MONDAY,
-                owned_lot=stable_id("lot", long_fill.fill_id),
-            )
-            _apply_fill(ledger, long_exit, "110")
-            short_order = _intent(
-                ledger,
-                _signal(
-                    "TSLA", FRIDAY, direction="short", suffix="projection-short"
-                ),
-                "short",
-                1,
-                MONDAY,
-            )
-            _apply_fill(
-                ledger, short_order, "200", borrow_rate=Decimal("0.01")
-            )
-            snapshot = ledger.mark(
-                MONDAY,
-                {"TSLA": _bar("TSLA", MONDAY, open_="195", close="195")},
-                "epoch-acceptance",
-                _at_close(MONDAY),
-            )
-            assert snapshot.valid
-            project_all(ledger, tmp_path)
-            trade_path = tmp_path / "paper_trades.json"
-            snapshot_path = tmp_path / "equity_snapshots.jsonl"
-            first_trade_bytes = trade_path.read_bytes()
-            first_snapshot_bytes = snapshot_path.read_bytes()
-            projected_trades = json.loads(first_trade_bytes)
-            projected_snapshots = [
-                json.loads(line)
-                for line in first_snapshot_bytes.decode().splitlines()
-            ]
-            authoritative_trades = ledger.read_trade_projections()
-            authoritative_snapshots = ledger.read_snapshots()
-            assert [row["trade_id"] for row in projected_trades] == [
-                row.trade_id for row in authoritative_trades
-            ]
-            assert [row["realized_pnl"] for row in projected_trades] == [
-                float(row.realized_pnl) for row in authoritative_trades
-            ]
-            assert projected_snapshots[-1]["snapshot_id"] == (
-                authoritative_snapshots[-1].snapshot_id
-            )
-            assert projected_snapshots[-1]["portfolio_value"] == float(
-                authoritative_snapshots[-1].net_equity
-            )
-            assert StateManager(str(tmp_path)).load_paper_trades() == projected_trades
-            project_all(ledger, tmp_path)
-            assert trade_path.read_bytes() == first_trade_bytes
-            assert snapshot_path.read_bytes() == first_snapshot_bytes
         else:
             raise AssertionError(f"unknown acceptance case: {case}")
     finally:

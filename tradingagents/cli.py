@@ -313,7 +313,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 generation_id=gen.gen_id,
                 generation_commit=gen.git_commit or (head_commit or "unknown"),
             )
-            cohort_results = orchestrator.run_daily(trading_date)
+            try:
+                cohort_results = orchestrator.run_daily(trading_date)
+            finally:
+                orchestrator.close()
             elapsed_s = round(time.monotonic() - started, 2)
 
             summary = summarize_cohort_results(cohort_results, trading_date)

@@ -21,9 +21,9 @@ class TestStrategyModules:
 
     @pytest.fixture
     def strategies(self):
-        from tradingagents.strategies.modules import get_all_strategies
+        from tradingagents.strategies.modules import get_paper_trade_strategies
 
-        return get_all_strategies()
+        return get_paper_trade_strategies()
 
     def test_all_strategies_have_required_attributes(self, strategies):
         for s in strategies:
@@ -33,21 +33,10 @@ class TestStrategyModules:
             assert s.track in ("backtest", "paper_trade"), f"{s.name} invalid track"
             assert isinstance(s.data_sources, list), f"{s.name} data_sources not list"
 
-    def test_all_strategies_return_param_space(self, strategies):
-        for s in strategies:
-            space = s.get_param_space()
-            assert isinstance(space, dict), f"{s.name} param_space not dict"
-            for key, bounds in space.items():
-                assert isinstance(bounds, tuple), f"{s.name}.{key} bounds not tuple"
-                assert len(bounds) == 2, f"{s.name}.{key} bounds len != 2"
-
     def test_all_strategies_return_default_params(self, strategies):
         for s in strategies:
             defaults = s.get_default_params()
             assert isinstance(defaults, dict), f"{s.name} defaults not dict"
-            space = s.get_param_space()
-            for key in space:
-                assert key in defaults, f"{s.name} default missing key {key}"
 
     def test_screen_returns_candidates(self, strategies):
         """Screen with empty data should return empty list, not crash."""
@@ -68,16 +57,6 @@ class TestStrategyModules:
             assert isinstance(should_exit, bool), f"{s.name} check_exit[0] not bool"
             assert isinstance(reason, str), f"{s.name} check_exit[1] not str"
 
-    def test_build_propose_prompt(self, strategies):
-        for s in strategies:
-            if getattr(s, "retirement_reason", None):
-                with pytest.raises(RuntimeError, match=s.retirement_reason):
-                    s.build_propose_prompt({"current_params": s.get_default_params()})
-                continue
-            prompt = s.build_propose_prompt({"current_params": s.get_default_params()})
-            assert isinstance(prompt, str), f"{s.name} prompt not str"
-            assert len(prompt) > 50, f"{s.name} prompt too short"
-
     def test_all_strategies_30_day_horizon(self, strategies):
         """All strategies should have hold_days/rebalance_days defaults in 20-30 range."""
         for strategy in strategies:
@@ -88,36 +67,24 @@ class TestStrategyModules:
                 f"{strategy.name}: {hold_key}={hold} outside 20-30 day range"
             )
 
-    def test_all_strategies_param_space_floor(self, strategies):
-        """All strategies should have hold_days/rebalance_days floor >= 20 and ceiling <= 45."""
-        for strategy in strategies:
-            space = strategy.get_param_space()
-            hold_key = "hold_days" if "hold_days" in space else "rebalance_days"
-            if hold_key in space:
-                low, high = space[hold_key]
-                assert low >= 20, f"{strategy.name}: {hold_key} floor {low} < 20"
-                assert high <= 45, f"{strategy.name}: {hold_key} ceiling {high} > 45"
-
 
 # ---------------------------------------------------------------------------
-# State manager tests
+# GenerationDB regime snapshot tests
 # ---------------------------------------------------------------------------
 
 
-class TestStateManager:
+class TestGenerationDBRegime:
     @pytest.fixture
-    def state(self, tmp_path):
-        from tradingagents.strategies.state.state import StateManager
+    def db(self, tmp_path):
+        from tradingagents.strategies.state.generation_db import GenerationDB
 
-        return StateManager(str(tmp_path / "state"))
+        return GenerationDB.for_state_dir(tmp_path / "state")
 
-    def test_regime_snapshots_and_reset(self, state):
-        assert state.load_latest_regime() is None
-        state.save_regime_snapshot({"overall_regime": "normal"})
-        assert state.load_latest_regime()["overall_regime"] == "normal"
-        assert state.load_paper_trades() == []
-        state.reset()
-        assert state.load_regime_history() == []
+    def test_regime_snapshots(self, db):
+        assert db.load_latest_regime() is None
+        db.save_regime_snapshot({"overall_regime": "normal"})
+        assert db.load_latest_regime()["overall_regime"] == "normal"
+        assert len(db.load_regime_history()) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -153,7 +120,6 @@ class TestDataSourceRegistry:
 
         source = registry.get("finnhub")
         assert source is not None
-        assert source._rate_delay_s == 0.25
         assert source._workflow_budget_s == 12.0
 
     def test_register_and_get(self):
@@ -186,10 +152,8 @@ class TestMultiStrategyEngine:
         from tradingagents.strategies.orchestration.multi_strategy_engine import (
             MultiStrategyEngine,
         )
-        from tradingagents.strategies.state.state import StateManager
-        from tradingagents.strategies.modules import get_all_strategies
+        from tradingagents.strategies.modules import get_paper_trade_strategies
 
-        state = StateManager(str(tmp_path / "state"))
         config = {
             "autoresearch": {
                 "state_dir": str(tmp_path / "state"),
@@ -199,8 +163,7 @@ class TestMultiStrategyEngine:
 
         return MultiStrategyEngine(
             config=config,
-            strategies=get_all_strategies(),
-            state_manager=state,
+            strategies=get_paper_trade_strategies(),
         )
 
     def test_engine_has_paper_trade_strategies(self, engine):
@@ -235,15 +198,15 @@ class TestMultiStrategyEngine:
             }
         ]
         source.fetch_supply_chains.return_value = {}
-        engine.registry = MagicMock()
-        engine.registry.get.return_value = source
+        engine.data_acquisition.registry = MagicMock()
+        engine.data_acquisition.registry.get.return_value = source
 
         from tradingagents.strategies.modules.supply_chain import (
             get_supply_chain_universe,
         )
 
         expected_universe = list(get_supply_chain_universe(engine.ar_config))
-        result = engine._fetch_finnhub_data("2026-07-30")
+        result = engine.data_acquisition.fetch_finnhub_data("2026-07-30")
 
         source.fetch_supply_chains.assert_called_once_with(
             expected_universe,
@@ -622,9 +585,6 @@ class TestCohortOrchestrator:
         cohorts = build_default_cohorts({"autoresearch": {"state_dir": "data/state"}})
         assert len(cohorts) == 16
         assert cohorts[0].name == "horizon_30d_size_5k"
-        # All cohorts use the sole fail-closed production learning policy.
-        for c in cohorts:
-            assert c.learning_policy.mode == "disabled"
 
     def test_separate_state_dirs(self):
         """Each cohort gets its own state directory."""
@@ -668,48 +628,7 @@ class TestCohortOrchestrator:
         assert len(orch.cohorts) == 2
         assert orch.cohorts[0]["config"].name == "a"
         assert orch.cohorts[1]["config"].name == "b"
-
-
-# ---------------------------------------------------------------------------
-# Cohort comparison tests
-# ---------------------------------------------------------------------------
-
-
-class TestCohortComparison:
-    """Test the v2 service adapter."""
-
-    def test_compare_delegates_current_report(self):
-        from unittest.mock import Mock
-
-        from tradingagents.strategies.metrics.service import MetricsService
-        from tradingagents.strategies.orchestration.cohort_comparison import (
-            CohortComparison,
-        )
-
-        service = Mock(spec=MetricsService)
-        service.generation_report.return_value = {"metric_schema_version": 2}
-        assert CohortComparison(metrics_service=service).compare() == {
-            "metric_schema_version": 2
-        }
-        service.generation_report.assert_called_once_with()
-
-    def test_heatmap_projects_report_scalar(self):
-        from unittest.mock import Mock
-
-        from tradingagents.strategies.metrics.service import MetricsService
-        from tradingagents.strategies.orchestration.cohort_comparison import (
-            CohortComparison,
-        )
-
-        service = Mock(spec=MetricsService)
-        service.generation_report.return_value = {
-            "headline_books": {"horizon_30d_size_100k": {"total_return": 0.1}},
-            "stress_tests": {"horizon_30d_size_5k": {"total_return": -0.1}},
-        }
-        heatmap = CohortComparison(metrics_service=service).heatmap("total_return")
-        assert heatmap["30d"]["100k"] == 0.1
-        assert heatmap["30d"]["5k"] == -0.1
-        assert heatmap["1y"]["50k"] is None
+        orch.close()
 
 
 

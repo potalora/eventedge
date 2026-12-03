@@ -35,11 +35,9 @@ installation or activation is part of the current predeployment work.
 
 ## Schedule and limits
 
-The existing timer retains the ordinary 18:00 New York daily window and adds a
-wake every five minutes and two minutes after boot. The controller chooses work
-from exact XNYS sessions. It does not create an overdue historical sample from
-current sources. The ordinary `daily_trading.sh` still performs its screen probe,
-hard governed gate, daily command, and exit report.
+The existing timer retains the ordinary 18:00 New York daily window.
+The CLI (`python -m tradingagents.cli run`) chooses work from exact XNYS
+sessions. It does not create an overdue historical sample from current sources.
 
 The controller records the exact active generation roster before launching a
 normal sample. It holds the canonical exclusive runtime lock across the entire
@@ -117,10 +115,10 @@ failure. A controller error has `status=operator_required` and a fixed
 accounting, staging, sources, or reports. Existing Hermes monitoring consumes the
 projection and its existing notification route. The controller sends no messages.
 
-Read the latest projection without launching work:
+Read the latest status without launching work:
 
 ```bash
-.venv/bin/python scripts/recover_runtime.py --repo-root "$PWD" --status
+.venv/bin/python -m tradingagents.cli status --repo-root "$PWD" --json
 ```
 
 The ordinary operational report validates recovery receipts independently against

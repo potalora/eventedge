@@ -4,17 +4,15 @@ import pandas as pd
 import pytest
 
 from tradingagents.strategies.orchestration.multi_strategy_engine import MultiStrategyEngine
-from tradingagents.strategies.state.state import StateManager
-from tradingagents.strategies.modules import get_all_strategies
+from tradingagents.strategies.modules import get_paper_trade_strategies
 
 
 def _engine(tmp_path, stressed=None):
-    state = StateManager(str(tmp_path / "state"))
     ar = {"state_dir": str(tmp_path / "state"), "total_capital": 5000}
     if stressed is not None:
         ar["risk_discipline"] = {"regime_vix_stressed": stressed}
     return MultiStrategyEngine(
-        config={"autoresearch": ar}, strategies=get_all_strategies(), state_manager=state,
+        config={"autoresearch": ar}, strategies=get_paper_trade_strategies(),
     )
 
 

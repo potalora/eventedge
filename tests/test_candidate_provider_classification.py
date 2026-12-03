@@ -27,11 +27,12 @@ def _run_case(tmp_path, monkeypatch, *, failure=None, healthy=True, source_error
             state.shared_data["yfinance"]["error"] = "provider outage"
         # The shared offline fixture owns the legacy engine mock. Bind its
         # synthetic responses explicitly to the new strict acquisition seam.
+        original_fetch = state.first_engine.data_acquisition.fetch_missing_prices
         def strict_fetch(tickers, start, end, *, strict=False):
             assert strict
             if failure is not None:
                 raise failure
-            return state.first_engine._fetch_missing_prices(tickers, start, end)
+            return original_fetch(tickers, start, end)
         monkeypatch.setattr(state.first_engine.data_acquisition, "fetch_missing_prices", strict_fetch)
         return original(state)
     monkeypatch.setattr(daily_pipeline, "run_candidate_volatility_validation", validate)

@@ -124,6 +124,7 @@ def _valid_snapshot(row: AccountSnapshot) -> None:
         (row.cash, "cash"),
         (row.long_market_value, "long market value"),
         (row.short_liability, "short liability"),
+        (row.dividend_receivable, "dividend receivable"),
         (row.gross_exposure, "gross exposure"),
         (row.net_exposure, "net exposure"),
     ):
@@ -136,7 +137,10 @@ def _valid_snapshot(row: AccountSnapshot) -> None:
     ):
         if value < 0:
             raise ValueError(f"{name} must be nonnegative")
-    if row.net_equity != row.cash + row.long_market_value - row.short_liability:
+    if (
+        row.net_equity
+        != row.cash + row.long_market_value - row.short_liability + row.dividend_receivable
+    ):
         raise ValueError("net equity does not reconcile")
     if row.gross_exposure != row.long_market_value + row.short_liability:
         raise ValueError("gross exposure does not reconcile")

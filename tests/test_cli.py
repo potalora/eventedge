@@ -177,7 +177,6 @@ def test_start_requires_gemini_key_and_loads_gemini4_profile(tmp_path: Path, cap
     gen = mgr.get_generation("gen_001")
     assert gen is not None
     assert gen.git_commit == commit
-    assert gen.worktree_path == ""
     assert gen.config_sha256 == hashlib.sha256(GEMINI4_PROFILE.read_bytes()).hexdigest()
     assert (Path(gen.state_dir) / GENERATION_DB_FILENAME).is_file()
 
@@ -262,6 +261,7 @@ def test_run_executes_in_process_writes_report_and_emits_zero_stdout(
     state_dir = Path(gen.state_dir)
 
     calls: list[str] = []
+    closed: list[bool] = []
 
     class FakeOrchestrator:
         def __init__(self, cohort_configs, config, *, generation_id, generation_commit):
@@ -275,6 +275,9 @@ def test_run_executes_in_process_writes_report_and_emits_zero_stdout(
             _seed_complete_session(state_dir, gen_id="gen_001", session=trading_date)
             return _clean_cohort_results() if outcome == "clean" else _degraded_cohort_results(trading_date)
 
+        def close(self) -> None:
+            closed.append(True)
+
     monkeypatch.setattr(cli, "CohortOrchestrator", FakeOrchestrator)
 
     rc = cli.main(["run", "--repo-root", str(repo), "--date", session])
@@ -282,6 +285,7 @@ def test_run_executes_in_process_writes_report_and_emits_zero_stdout(
     assert rc == 0, captured.err
     assert captured.out == ""
     assert calls == [session]
+    assert closed == [True]
 
     report_json = repo / "docs" / "reports" / f"{session}-gen_001-operational-report.json"
     report_md = repo / "docs" / "reports" / f"{session}-gen_001-operational-report.md"
@@ -406,6 +410,9 @@ def test_run_commit_drift_fails_closed_unless_allowed(tmp_path: Path, monkeypatc
             _seed_complete_session(state_dir, gen_id="gen_001", session=trading_date)
             return _clean_cohort_results()
 
+        def close(self) -> None:
+            pass
+
     monkeypatch.setattr(cli, "CohortOrchestrator", FakeOrchestrator)
     rc_allow = cli.main(["run", "--repo-root", str(repo), "--date", "2026-10-14", "--allow-commit-drift"])
     cap_allow = capsys.readouterr()
@@ -515,7 +522,6 @@ def test_report_rerenders_readonly_and_retire_preserves_db_and_removes_legacy_wo
     db_before = (state_dir / GENERATION_DB_FILENAME).read_bytes()
     assert cli.main(["retire", "gen_001", "--repo-root", str(repo), "--reason", "superseded"]) == 0
     assert "Retired gen_001" in capsys.readouterr().out
-    assert not worktree.exists()
     assert (state_dir / GENERATION_DB_FILENAME).read_bytes() == db_before
     retired = GenerationManager(repo).get_generation("gen_001")
     assert retired is not None
@@ -651,4 +657,31 @@ def test_relative_config_file_resolves_against_repo_root_from_other_cwd(
 
     assert isinstance(seen_cfgs[0], GenerationConfig)
     assert "earnings_call" in seen_cfgs[0].enabled_strategies
+
+
+def test_run_closes_orchestrator_in_finally_even_on_exception(
+    tmp_path: Path, monkeypatch
+) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-secret")
+    assert cli.main(["start", "close test", "--config-file", str(GEMINI4_PROFILE), "--repo-root", str(repo)]) == 0
+
+    closed: list[bool] = []
+
+    class FakeOrchestrator:
+        def __init__(self, *_args, **_kwargs) -> None:
+            pass
+
+        def run_daily(self, _trading_date: str):
+            raise RuntimeError("injected run_daily failure")
+
+        def close(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(cli, "CohortOrchestrator", FakeOrchestrator)
+
+    rc = cli.main(["run", "--repo-root", str(repo), "--date", "2026-10-14"])
+    assert rc == 1
+    assert closed == [True]
 

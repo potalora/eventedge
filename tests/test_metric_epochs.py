@@ -278,7 +278,6 @@ def test_immutable_epoch_outcome_and_health_writes_are_idempotent(tmp_path) -> N
 
     assert store.load_epoch(epoch.epoch_id) == epoch
     assert store.load_outcome(outcome.outcome_id) == outcome
-    assert store.load_strategy_health(health.health_id) == health
     assert store.read_outcomes("epoch-1") == (outcome,)
     assert store.read_strategy_health("epoch-1") == (health,)
 

@@ -24,13 +24,11 @@ from tradingagents.strategies.data_sources.registry import (
     DataSourceRegistry,
     build_default_registry,
 )
-from tradingagents.strategies.state.state import StateManager
 from tradingagents.strategies.modules import get_paper_trade_strategies
 from tradingagents.strategies.modules.base import Candidate
 from tradingagents.strategies.metrics.identity import signal_id as metric_signal_id
 from tradingagents.strategies.metrics.health import classify_strategy_run
-from tradingagents.strategies.metrics.models import OutcomeRecord, StrategyHealthRecord
-from tradingagents.strategies.metrics.outcomes import directional_accuracy
+from tradingagents.strategies.metrics.models import StrategyHealthRecord
 from tradingagents.strategies.state.portfolio_ledger import (
     LedgerConflictError,
     PortfolioLedger,
@@ -39,9 +37,6 @@ from tradingagents.strategies.state.portfolio_ledger import (
 from tradingagents.strategies.runtime_deadline import bounded_model_phase
 
 logger = logging.getLogger(__name__)
-
-_FINNHUB_FETCH_SAFETY_MARGIN_S = 30.0
-_DIAGNOSTIC_HOLDING_SESSIONS = 5
 
 
 # Shared fetch uses OpenBB/enrichment only for optional enrichment/expansion, not
@@ -91,41 +86,6 @@ def _provider_errors(
         if error not in (None, ""):
             errors[str(source)] = str(error)
     return errors
-
-
-def _fetch_timeout_s() -> float:
-    """Caller wait ceiling for the parallel API-key-source fetch fan-out
-    (finnhub, fred, usaspending, noaa, usda, drought_monitor, cftc).
-
-    A thread already running when this expires cannot be cancelled safely.
-    Cooperative source deadlines therefore prevent follow-on calls in normal
-    timeout failure modes. NOTE: the yfinance price fetch runs synchronously
-    outside this fan-out and is bounded separately by ``yf.download(timeout=30)``;
-    OpenBB enrichment is not bounded here. Overridable via
-    AUTORESEARCH_FETCH_TIMEOUT_S.
-    """
-    try:
-        return float(os.environ.get("AUTORESEARCH_FETCH_TIMEOUT_S", "300"))
-    except (TypeError, ValueError):
-        return 300.0
-
-
-def _positions_to_price(
-    deduped_signals: list[dict],
-    open_trades: list[dict],
-    price_cache: dict | None,
-) -> list[str]:
-    """Tickers needing a current price for the daily snapshot.
-
-    Every current signal PLUS every open position. Including open positions is
-    what marks held longs and shorts to market even after they stop being
-    signaled — without it, a position that drops out of the signal set freezes
-    at its entry price in the equity snapshot (the 2026-06 ADMA short whose
-    ``short_liability`` never moved). Already-cached tickers are excluded.
-    """
-    wanted = {s.get("ticker") for s in deduped_signals if s.get("ticker")}
-    wanted |= {t.get("ticker") for t in open_trades if t.get("ticker")}
-    return sorted(wanted - set(price_cache or {}))
 
 
 _MUTABLE_EVIDENCE_KEYS = {
@@ -209,57 +169,6 @@ def _metadata_timestamp(
     return parsed.astimezone(timezone.utc)
 
 
-def _gather_with_timeout(
-    api_fetches: dict[str, tuple],
-    timeout_s: float,
-    max_workers: int = 4,
-) -> dict[str, Any]:
-    """Run each ``name -> (fn, args)`` fetch in a thread pool, returning
-    ``{name: result}``.
-
-    Each source is classified from one completed/pending wait partition;
-    failures and timeouts retain an explicit error payload rather than being
-    mistaken for healthy empty results. A pending source remains timed out even
-    if it finishes while the result is assembled. Python
-    cannot safely stop a running thread, so this is not request cancellation.
-    On timeout the pool is shut down with ``wait=False`` so its teardown does
-    not re-block the caller; sources need cooperative scheduling deadlines to
-    avoid issuing follow-on requests after the caller has moved on.
-    """
-    from concurrent.futures import ThreadPoolExecutor, wait
-
-    results: dict[str, Any] = {name: {} for name in api_fetches}
-    if not api_fetches:
-        return results
-
-    pool = ThreadPoolExecutor(max_workers=max_workers)
-    try:
-        futures = {
-            pool.submit(fn, *args): name for name, (fn, args) in api_fetches.items()
-        }
-        done, pending = wait(futures, timeout=timeout_s)
-        for future, name in futures.items():
-            if future not in done:
-                results[name] = {"error": f"timeout after {timeout_s:g}s"}
-                continue
-            try:
-                results[name] = future.result()
-            except Exception as error:
-                logger.error("Failed to fetch %s", name, exc_info=True)
-                results[name] = {"error": f"{type(error).__name__}: {error}"}
-        if pending:
-            stuck = sorted(futures[future] for future in pending)
-            logger.error(
-                "Data fetch exceeded %.0fs; abandoning slow sources: %s",
-                timeout_s,
-                stuck,
-            )
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
-
-    return results
-
-
 def model_sample_incomplete(signals, health=()):
     """Coverage survives removal of unresolved/blocked candidates from signals."""
     return any((s.get("metadata") or {}).get("analysis_failure_reason") == "model_deadline_exhausted" for s in signals) or any(
@@ -275,10 +184,6 @@ def hold_incomplete_model_sample(signals, health, *, incomplete=False):
         signal["journal_only"] = True
         signal.setdefault("metadata", {}).update(analysis_status="failed",
             analysis_failure_reason="model_deadline_exhausted", non_actionable_reason="model_sample_incomplete")
-    for record in health:
-        for event in record.evidence.get('state_economic_events', []):
-            event.update(journal_only=True, analysis_status='failed',
-                analysis_failure_reason='model_deadline_exhausted', non_actionable_reason='model_sample_incomplete')
     health = [replace(record, status="data_failure", evidence={**record.evidence,
         "provider_errors": {**record.evidence.get("provider_errors", {}), "analysis": "model_deadline_exhausted"},
         "model_coverage": {"complete": False, "reason": "model_deadline_exhausted"},
@@ -300,7 +205,6 @@ class MultiStrategyEngine:
         config: dict | None = None,
         strategies: list | None = None,
         registry: DataSourceRegistry | None = None,
-        state_manager: StateManager | None = None,
         on_event: Callable | None = None,
         use_llm: bool = False,
         ledger: PortfolioLedger | None = None,
@@ -322,15 +226,10 @@ class MultiStrategyEngine:
         # Shared single-instance Tier-2 DataAcquisitionService
         if data_acquisition is not None:
             self.data_acquisition = data_acquisition
-            self._registry = registry or data_acquisition.registry
+            self.registry = registry or data_acquisition.registry
         else:
-            self._registry = registry or build_default_registry(self.ar_config)
-            self.data_acquisition = DataAcquisitionService(self.config, registry=self._registry)
-
-        # State
-        self.state = state_manager or StateManager(
-            self.ar_config.get("state_dir", "data/state")
-        )
+            self.registry = registry or build_default_registry(self.ar_config)
+            self.data_acquisition = DataAcquisitionService(self.config, registry=self.registry)
 
         # Event callback
         self._on_event = on_event or (lambda kind, **kw: None)
@@ -351,101 +250,12 @@ class MultiStrategyEngine:
             self.ar_config.get("state_dir", "data/state"), ledger=self.ledger
         )
 
-        # Optional enrichment availability flag — checked once at startup
-        self._openbb_source = self.registry.get("enrichment") or self.registry.get("openbb")
-        self._openbb_available = (
-            self._openbb_source.is_available() if self._openbb_source else False
-        )
-
     def _emit(self, kind: str, **data: Any) -> None:
         self._on_event(kind, **data)
 
     # ------------------------------------------------------------------
     # Main entry point
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def _resolve_signals(all_signals: list[dict]) -> list[dict]:
-        """Aggregate signals per (strategy, ticker) while preserving disagreement.
-
-        Preserves ``long_count``, ``short_count``, ``net_conviction``,
-        ``disagreement``, and top ``bull_evidence`` / ``bear_evidence`` instead
-        of collapsing to winner-take-all ``max(score)``.
-        """
-        grouped: dict[tuple[str, str], list[dict]] = {}
-        for signal in all_signals:
-            ticker = str(signal.get("ticker", "")).strip()
-            if not ticker:
-                continue
-            key = (str(signal["strategy"]), ticker)
-            grouped.setdefault(key, []).append(signal)
-
-        def _evidence_snippet(sig: dict) -> str:
-            meta = sig.get("metadata") if isinstance(sig.get("metadata"), Mapping) else {}
-            llm = meta.get("llm_analysis") if isinstance(meta.get("llm_analysis"), Mapping) else {}
-            for candidate in (
-                llm.get("thesis"),
-                llm.get("rationale"),
-                llm.get("summary"),
-                meta.get("thesis"),
-                meta.get("catalyst"),
-                meta.get("headline"),
-                meta.get("summary"),
-            ):
-                if isinstance(candidate, str) and candidate.strip():
-                    return candidate.strip()[:240]
-            return f"{sig.get('strategy')}:{sig.get('direction')}@{float(sig.get('score', 0.0)):.2f}"
-
-        resolved: list[dict] = []
-        for (_strategy, _ticker), items in grouped.items():
-            longs = [s for s in items if s.get("direction") == "long"]
-            shorts = [s for s in items if s.get("direction") == "short"]
-            neutrals = [s for s in items if s.get("direction") not in {"long", "short"}]
-            long_count = len(longs)
-            short_count = len(shorts)
-
-            long_sum = sum(float(s.get("score", 0.0) or 0.0) for s in longs)
-            short_sum = sum(float(s.get("score", 0.0) or 0.0) for s in shorts)
-            directional_count = long_count + short_count
-            net_conviction = (
-                round((long_sum - short_sum) / directional_count, 6)
-                if directional_count > 0
-                else 0.0
-            )
-
-            if directional_count == 0:
-                direction = "neutral"
-                pool = neutrals
-            elif net_conviction >= 0:
-                direction = "long"
-                pool = longs or items
-            else:
-                direction = "short"
-                pool = shorts or items
-
-            lead = max(pool, key=lambda s: float(s.get("score", 0.0) or 0.0))
-            bull_evidence = [
-                _evidence_snippet(s)
-                for s in sorted(longs, key=lambda s: float(s.get("score", 0.0) or 0.0), reverse=True)[:3]
-            ]
-            bear_evidence = [
-                _evidence_snippet(s)
-                for s in sorted(shorts, key=lambda s: float(s.get("score", 0.0) or 0.0), reverse=True)[:3]
-            ]
-            merged = dict(lead)
-            merged["direction"] = direction
-            merged["score"] = round(abs(net_conviction), 6) if directional_count > 0 else float(lead.get("score", 0.0) or 0.0)
-            merged["long_count"] = long_count
-            merged["short_count"] = short_count
-            merged["net_conviction"] = net_conviction
-            merged["disagreement"] = long_count > 0 and short_count > 0
-            merged["bull_evidence"] = bull_evidence
-            merged["bear_evidence"] = bear_evidence
-            merged.setdefault("raw_signal_score", lead.get("raw_signal_score", lead.get("score")))
-            if "llm_conviction" in lead:
-                merged["llm_conviction"] = lead["llm_conviction"]
-            resolved.append(merged)
-        return resolved
 
     @bounded_model_phase
     def screen_and_enrich(
@@ -1355,15 +1165,12 @@ class MultiStrategyEngine:
                 "policy_decisions": [asdict(row) for row in committee.last_policy_decisions]}
             self.ledger.record_committee_decision(session, epoch_id, policy_id, frozen_decision)
         else:
-            from tradingagents.strategies.modules.base import OptionSpec
             from tradingagents.strategies.trading.portfolio_committee import TradeRecommendation
             from tradingagents.strategies.trading.portfolio_policy import PortfolioPolicyDecision
-            recommendations = []
-            for row in frozen_decision["recommendations"]:
-                values = dict(row)
-                if values.get("option_spec"):
-                    values["option_spec"] = OptionSpec(**values["option_spec"])
-                recommendations.append(TradeRecommendation(**values))
+            recommendations = [
+                TradeRecommendation(**{k: v for k, v in row.items() if k not in {"vehicle", "option_spec"}})
+                for row in frozen_decision["recommendations"]
+            ]
             committee.last_policy_decisions = tuple(PortfolioPolicyDecision(**row) for row in frozen_decision["policy_decisions"])
         decision_status = frozen_decision["status"]
         if policy_config is not None:
@@ -1770,36 +1577,6 @@ class MultiStrategyEngine:
     # Data acquisition delegation (owned by shared DataAcquisitionService)
     # ------------------------------------------------------------------
 
-    @property
-    def registry(self) -> DataSourceRegistry:
-        return self.__dict__["_registry"]
-
-    @registry.setter
-    def registry(self, value: DataSourceRegistry) -> None:
-        self.__dict__["_registry"] = value
-        da = self.__dict__.get("_data_acquisition")
-        if da is not None:
-            da.registry = value
-
-    @property
-    def data_acquisition(self) -> Any:
-        da = self.__dict__.get("_data_acquisition")
-        if da is None:
-            from .data_acquisition import DataAcquisitionService
-
-            cfg = self.__dict__.get("config") or {"autoresearch": self.__dict__.get("ar_config", {})}
-            reg = self.__dict__.get("_registry") or self.__dict__.get("registry")
-            da = DataAcquisitionService(cfg, registry=reg)
-            self.__dict__["_data_acquisition"] = da
-        return da
-
-    @data_acquisition.setter
-    def data_acquisition(self, value: Any) -> None:
-        self.__dict__["_data_acquisition"] = value
-
-    def _fetch_missing_prices(self, tickers: list[str], start_date: str, end_date: str) -> None:
-        self.data_acquisition.fetch_missing_prices(tickers, start_date, end_date)
-
     def _fetch_all_data(
         self,
         start_date: str,
@@ -1809,8 +1586,8 @@ class MultiStrategyEngine:
         acquisition_purpose: str = "decision",
     ) -> dict[str, Any]:
         needed = {"yfinance", "fred"}
-        ar_cfg = self.__dict__.get("ar_config", {})
-        for strategy in self.__dict__.get("paper_trade_strategies", ()):
+        ar_cfg = self.ar_config
+        for strategy in self.paper_trade_strategies:
             if not ar_cfg.get("disabled_strategies", {}).get(getattr(strategy, "name", "")):
                 needed.update(getattr(strategy, "data_sources", ()))
         overrides = {}
@@ -1826,7 +1603,7 @@ class MultiStrategyEngine:
         ):
             if method_name in self.__dict__:
                 overrides[src_name] = self.__dict__[method_name]
-        data = self.data_acquisition.fetch_all_data(
+        return self.data_acquisition.fetch_all_data(
             start_date,
             end_date,
             needed_sources=needed,
@@ -1834,31 +1611,6 @@ class MultiStrategyEngine:
             acquisition_purpose=acquisition_purpose,
             fetcher_overrides=overrides,
         )
-        return data
-
-    def _fetch_finnhub_data(self, trading_date: str, max_workflow_budget_s: float | None = None) -> dict[str, Any]:
-        return self.data_acquisition.fetch_finnhub_data(trading_date, max_workflow_budget_s=max_workflow_budget_s)
-
-    def _fetch_fred_data(self, start_date: str, end_date: str) -> dict[str, Any]:
-        return self.data_acquisition.fetch_fred_data(start_date, end_date)
-
-    def _fetch_usaspending_data(self, trading_date: str) -> dict[str, Any]:
-        return self.data_acquisition.fetch_usaspending_data(trading_date)
-
-    def _fetch_noaa_data(self, trading_date: str, vintage_as_of: str | None = None) -> dict[str, Any]:
-        return self.data_acquisition.fetch_noaa_data(trading_date, vintage_as_of=vintage_as_of)
-
-    def _fetch_usda_data(self, trading_date: str, vintage_as_of: str | None = None) -> dict[str, Any]:
-        return self.data_acquisition.fetch_usda_data(trading_date, vintage_as_of=vintage_as_of)
-
-    def _fetch_drought_data(self, trading_date: str, vintage_as_of: str | None = None) -> dict[str, Any]:
-        return self.data_acquisition.fetch_drought_data(trading_date, vintage_as_of=vintage_as_of)
-
-    def _fetch_cftc_data(self, trading_date: str | None = None, vintage_as_of: str | None = None) -> dict[str, Any]:
-        return self.data_acquisition.fetch_cftc_data(trading_date, vintage_as_of=vintage_as_of)
-
-    def _fetch_yfinance_data(self, start_date: str, end_date: str) -> dict[str, Any]:
-        return self.data_acquisition.fetch_yfinance_data(start_date, end_date)
 
     # ------------------------------------------------------------------
     # LLM enrichment
@@ -1869,7 +1621,6 @@ class MultiStrategyEngine:
         candidates: list[Candidate],
         strategy_name: str,
         regime_context: dict | None = None,
-        *, filing_data: dict | None = None, universe=None,
     ) -> list[Candidate]:
         """Run LLM analysis on candidates that have needs_llm_analysis=True."""
         from tradingagents.strategies.runtime_deadline import (
@@ -1880,15 +1631,18 @@ class MultiStrategyEngine:
         if current_model_deadline() is None:
             import time
             with model_budget(time.monotonic() + allowance):
-                return self._enrich_with_llm(candidates, strategy_name, regime_context,
-                                             filing_data=filing_data, universe=universe)
+                return self._enrich_with_llm(candidates, strategy_name, regime_context)
         enriched = list(candidates)
         required = [c for c in enriched if c.metadata.get("needs_llm_analysis")]
         try:
-            outcomes = analyze_candidates(required, analyzer=self._analyzer,
-                analyze_one=lambda c, worker: self._analyze_candidate(c, strategy_name, regime_context, worker,
-                    filing_data=filing_data, universe=universe),
-                max_workers=self.ar_config.get("candidate_analysis_workers", 1))
+            outcomes = analyze_candidates(
+                required,
+                analyzer=self._analyzer,
+                analyze_one=lambda c, worker: self._analyze_candidate(
+                    c, strategy_name, regime_context, worker
+                ),
+                max_workers=self.ar_config.get("candidate_analysis_workers", 1),
+            )
         except ValueError:
             # A configuration/client refusal retains every discovered input and
             # fails required coverage. Never silently change the transport.
@@ -1899,7 +1653,7 @@ class MultiStrategyEngine:
                 continue
             c = outcome.candidate
             c.metadata.update(analysis_status="failed", analysis_failure_reason=outcome.failure)
-            optional = c.metadata.get("analysis_type") in {"insider_activity", "commodity_macro", "ag_weather"} and c.metadata.get("deterministic_evidence_complete") is True
+            optional = c.metadata.get("analysis_type") in {"commodity_macro", "ag_weather"} and c.metadata.get("deterministic_evidence_complete") is True
             if not optional or outcome.failure == "model_deadline_exhausted":
                 c.journal_only = True
                 c.metadata.setdefault("non_actionable_reason", "required_analysis_failed")
@@ -1913,10 +1667,8 @@ class MultiStrategyEngine:
                                   non_actionable_reason="model_sample_incomplete")
         return enriched
 
-    def _analyze_candidate(self, c: Candidate, strategy_name: str, regime_context: dict | None, analyzer, *,
-                           filing_data: dict | None = None, universe=None) -> None:
+    def _analyze_candidate(self, c: Candidate, strategy_name: str, regime_context: dict | None, analyzer) -> None:
         """Validate one assessment using this worker's independent analyzer state."""
-        _ = (filing_data, universe)
         from tradingagents.strategies.runtime_deadline import ModelDeadlineExceeded, model_timeout
         analyzer.last_research_request = None
         analyzer.last_call_response = {"received": False, "text": None}
@@ -1928,8 +1680,6 @@ class MultiStrategyEngine:
 
         try:
             model_timeout()
-            if c.metadata.get("full_filing_evidence_policy") is not None:
-                raise ValueError("unsupported_required_analysis:full_filing")
             required_text_fields = {
                 "earnings_call": ("analysis_text", "transcript_text"),
                 "supply_chain": ("headline", "summary"),
@@ -1995,33 +1745,14 @@ class MultiStrategyEngine:
             if not math.isfinite(score) or not 0 <= score <= 1:
                 raise ValueError("invalid_score")
             llm_result[score_key] = score
-            for key in ("defendant_ticker", "primary_ticker"):
-                if key in llm_result and (not isinstance(llm_result[key], str) or len(llm_result[key]) > 16):
-                    raise ValueError(f"invalid_{key}")
-            for key in ("affected_tickers", "secondary_tickers"):
-                if key in llm_result and (not isinstance(llm_result[key], list) or len(llm_result[key]) > 50 or any(not isinstance(t, str) or not t.strip() or len(t) > 16 for t in llm_result[key])):
-                    raise ValueError(f"invalid_{key}")
             if not optional and not any(isinstance(llm_result.get(key), str) and llm_result[key].strip() for key in ("rationale", "reasoning", "evidence_claim")):
                 raise ValueError("missing_analysis_explanation")
-            for key in ("rationale", "reasoning", "evidence_claim"):
+            for key in ("rationale", "reasoning", "evidence_claim", "tone_assessment", "primary_impact", "duration_estimate"):
                 if key in llm_result and not isinstance(llm_result[key], str):
                     raise ValueError(f"invalid_{key}")
-            for key in ("tone_assessment", "primary_impact", "duration_estimate", "impact_assessment", "case_type", "pqc_readiness", "crypto_dependency"):
-                if key in llm_result and not isinstance(llm_result[key], str):
-                    raise ValueError(f"invalid_{key}")
-            for key in ("changes", "red_flags", "comp_changes", "guidance_changes", "notable_insiders", "affected_sectors"):
+            for key in ("red_flags", "guidance_changes"):
                 if key in llm_result and (not isinstance(llm_result[key], list) or len(llm_result[key]) > 50 or any(not isinstance(item, str) for item in llm_result[key])):
                     raise ValueError(f"invalid_{key}")
-            if "severity" in llm_result and llm_result["severity"] not in {"low", "medium", "high", "critical"}:
-                raise ValueError("invalid_severity")
-            if "regime_signal" in llm_result and llm_result["regime_signal"] not in {"bull", "bear", "neutral", "accelerating", "stalling"}:
-                raise ValueError("invalid_regime_signal")
-            if "regime_confidence" in llm_result:
-                value = llm_result["regime_confidence"]
-                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:
-                    raise ValueError("invalid_regime_confidence")
-            if "cluster_size" in llm_result and (type(llm_result["cluster_size"]) is not int or llm_result["cluster_size"] < 0):
-                raise ValueError("invalid_cluster_size")
             if "secondary_impacts" in llm_result:
                 impacts = llm_result["secondary_impacts"]
                 if not isinstance(impacts, list) or len(impacts) > 50 or any(not isinstance(item, dict) or not isinstance(item.get("ticker"), str) or not isinstance(item.get("relationship"), str) or not isinstance(item.get("estimated_impact", item.get("impact")), str) for item in impacts):
