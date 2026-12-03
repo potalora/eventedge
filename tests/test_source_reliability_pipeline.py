@@ -34,8 +34,11 @@ from tradingagents.default_config import DEFAULT_CONFIG
 from tradingagents.strategies.orchestration.cohort_orchestrator import (
     CohortOrchestrator, build_default_cohorts,
 )
-from tradingagents.strategies.orchestration.run_outcome import (
-    DAILY_RESULT_PREFIX, DAILY_RESULT_WIRE_VERSION,
+from tradingagents.strategies.orchestration.daily_pipeline import summarize_cohort_results
+from tradingagents.strategies.orchestration.generation_manager import GenerationManager
+from tradingagents.strategies.orchestration.operational_report import (
+    build_operational_report,
+    write_operational_report,
 )
 
 SESSION = date(2026, 10, 2)
@@ -404,73 +407,62 @@ def pipeline(monkeypatch, tmp_path):
     from tradingagents.strategies.execution import price_source
     monkeypatch.setattr(price_source, "datetime", FixedDatetime)
     monkeypatch.setenv("EVENTEDGE_SOURCE_CACHE_DIR", str(tmp_path / "source_cache"))
-    monkeypatch.delenv("EVENTEDGE_RUNTIME_LOCK_FD", raising=False)
-    monkeypatch.delenv("EVENTEDGE_RUNTIME_LOCK_MODE", raising=False)
     config = deepcopy(DEFAULT_CONFIG)
-    config["autoresearch"]["llm_billing_mode"] = "api"
     config["autoresearch"]["state_dir"] = str(tmp_path / "data/generations" / GENERATION)
     config["autoresearch"]["finnhub_reliability"]["rate_delay_s"] = 0
-    for key in ("finnhub_api_key", "fred_api_key", "regulations_api_key", "courtlistener_token", "usda_nass_api_key", "fmp_api_key"):
+    for key in ("finnhub_api_key", "fred_api_key", "usda_nass_api_key"):
         config["autoresearch"][key] = "offline-dummy"
-    monkeypatch.delenv("NOAA_CDO_TOKEN", raising=False)
-    config["autoresearch"]["noaa_cdo_token"] = ""
     orchestrator = CohortOrchestrator(build_default_cohorts(config), config,
                                      generation_id=GENERATION, generation_commit=COMMIT)
-    from tradingagents.strategies.orchestration import generation_manager, runtime_lock
-    from scripts import run_cohorts
-    monkeypatch.setattr(runtime_lock, "canonical_runtime_lock_path", lambda _: tmp_path / "runtime.lock")
-    monkeypatch.setattr(generation_manager, "canonical_runtime_lock_path", lambda _: tmp_path / "runtime.lock")
     manifest_path = Path(config["autoresearch"]["state_dir"]).parent / "manifest.json"
     manifest_path.write_text(json.dumps({"generations": [{"gen_id": GENERATION, "git_commit": COMMIT,
-        "state_dir": config["autoresearch"]["state_dir"], "worktree_path": str(tmp_path),
+        "state_dir": config["autoresearch"]["state_dir"], "worktree_path": "",
         "status": "active", "git_branch": "fixture", "description": "offline provider contract",
         "created_at": "2026-10-05T20:00:00+00:00", "run_history": []}]}))
 
-    def worker_process(cmd, *, env, **kwargs):
-        # Keep transport/socket fixtures active while running the genuine worker
-        # and inherited runtime lock. This replaces process isolation only.
-        assert cmd[1] == "scripts/run_cohorts.py"
-        assert kwargs["pass_fds"] == (int(env["EVENTEDGE_RUNTIME_LOCK_FD"]),)
-        assert env["EVENTEDGE_GENERATION_ID"] == GENERATION
-        assert env["EVENTEDGE_GENERATION_COMMIT"] == COMMIT
-        requested = cmd[cmd.index("--date") + 1]
-        stdout, stderr = StringIO(), StringIO()
-        code = 0
-        with monkeypatch.context() as child_env:
-            for key in ("EVENTEDGE_RUNTIME_LOCK_FD", "EVENTEDGE_RUNTIME_LOCK_MODE"):
-                child_env.setenv(key, env[key])
-            with redirect_stdout(stdout), redirect_stderr(stderr):
-                try:
-                    run_cohorts._run_daily(SimpleNamespace(no_llm=False), config, requested, GENERATION, COMMIT)
-                except SystemExit as error:
-                    code = error.code
-                except InterruptedWorker as error:
-                    raise subprocess.TimeoutExpired(cmd, 1, output=stdout.getvalue(), stderr=stderr.getvalue()) from error
-        return subprocess.CompletedProcess(cmd, code, stdout.getvalue(), stderr.getvalue())
-
-    monkeypatch.setattr(generation_manager, "_run_preflight_worker", worker_process)
-    fixture.manager = generation_manager.GenerationManager(str(tmp_path))
+    fixture.manager = GenerationManager(str(tmp_path))
+    fixture._completed_wires = {}
     yield fixture, orchestrator, config, tmp_path
     for cohort in orchestrator.cohorts:
         cohort["ledger"].close()
 
 
+def _run_session_in_process(pipeline, session=SESSION):
+    from tradingagents import cli
+
+    fixture, orchestrator, config, repo = pipeline
+    state_dir = Path(config["autoresearch"]["state_dir"])
+    sess = str(session)
+    if cli._session_already_complete(state_dir, sess) and sess in fixture._completed_wires:
+        wire = fixture._completed_wires[sess]
+    else:
+        raw_wire = orchestrator.run_daily(sess)
+        wire = json.loads(json.dumps(raw_wire, default=str))
+        if cli._session_already_complete(state_dir, sess):
+            fixture._completed_wires[sess] = wire
+    summary = summarize_cohort_results(wire, sess)
+    result = {
+        "date": sess,
+        "action": "daily",
+        "outcome": summary.outcome,
+        "success": summary.outcome == "clean",
+        "execution_valid": summary.execution_valid,
+        "input_coverage_valid": summary.input_coverage_valid,
+        "source_health_failures": list(summary.source_health_failures),
+        "candidate_bar_quarantines": list(summary.candidate_bar_quarantines),
+        "candidate_input_issues": list(summary.candidate_input_issues),
+    }
+    report = build_operational_report(repo, GENERATION, sess, state_dir=state_dir)
+    write_operational_report(report, repo / "docs" / "reports")
+    return result, wire, report
+
+
 def run_campaign(pipeline, session=SESSION):
     fixture, orchestrator, config, repo = pipeline
-    from tradingagents.strategies.orchestration.generation_manager import _extract_cohort_results
     fixture.now += timedelta(seconds=1)
-    result = fixture.manager.run_daily(str(session))[GENERATION]
-    artifact = json.loads(Path(result["evidence_path"]).read_text())
-    wire = _extract_cohort_results(artifact["stdout"])
-    assert wire is not None and len(wire) == 16
-    assert artifact["process_return_code"] == (1 if result["outcome"] == "failed" else 0)
-    assert artifact["result"]["outcome"] == result["outcome"]
-    assert artifact["generation_id"] == GENERATION and artifact["generation_commit"] == COMMIT
-    assert artifact["requested_session"] == str(session)
-    assert artifact["process_status"] == "completed"
-    assert artifact["stdout"].splitlines()[-1].startswith(DAILY_RESULT_PREFIX)
-    assert json.loads(artifact["stdout"].splitlines()[-1].removeprefix(DAILY_RESULT_PREFIX))["wire_version"] == DAILY_RESULT_WIRE_VERSION
-    return result, wire, artifact
+    result, wire, report = _run_session_in_process(pipeline, session=session)
+    assert len(wire) == 16
+    return result, wire, report
 
 
 def test_current_full_pipeline_has_20_healthy_records_and_16_valid_books(pipeline):
@@ -515,8 +507,8 @@ def test_late_weather_survives_a_moving_window_before_native_candidate_pricing(p
     fixture.session = date(2026, 10, 5)
     fixture.now = datetime(2026, 10, 5, 22, tzinfo=timezone.utc)
     fixture.interrupt_committee_at = fixture.model_calls["committee"] + 2
-    interrupted = fixture.manager.run_daily(str(fixture.session))[GENERATION]
-    assert interrupted["outcome"] == "failed"
+    with pytest.raises(InterruptedWorker):
+        orchestrator.run_daily(str(fixture.session))
     fixture.interrupt_committee_at = None
     second_result, second_wire, _ = run_campaign(pipeline, fixture.session)
     assert second_result["outcome"] == "clean"
@@ -612,7 +604,8 @@ def prepare_interrupted_staging(pipeline, *, committee_ordinal=5):
     fixture.now = datetime(2026, 10, 5, 22, tzinfo=timezone.utc)
     if committee_ordinal <= 1:
         fixture.interrupt_committee_at = fixture.model_calls["committee"] + committee_ordinal
-        interrupted = fixture.manager.run_daily(str(fixture.session))[GENERATION]
+        with pytest.raises(InterruptedWorker):
+            orchestrator.run_daily(str(fixture.session))
     else:
         from unittest.mock import patch
         from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
@@ -625,11 +618,8 @@ def prepare_interrupted_staging(pipeline, *, committee_ordinal=5):
                 raise InterruptedWorker("worker stopped after earlier cohort staging")
             return original_complete(self, *args, **kwargs)
         with patch.object(PortfolioLedger, "complete_staging", interrupt_staging):
-            interrupted = fixture.manager.run_daily(str(fixture.session))[GENERATION]
-    assert interrupted["outcome"] == "failed" and interrupted["success"] is False
-    artifact = json.loads(Path(interrupted["evidence_path"]).read_text())
-    assert artifact["process_status"] == "timeout"
-    assert artifact["process_return_code"] is None
+            with pytest.raises(InterruptedWorker):
+                orchestrator.run_daily(str(fixture.session))
     assert orchestrator.cohorts[0]["ledger"]._connection.execute("SELECT COUNT(*) FROM staging_runs WHERE session=?", (str(fixture.session),)).fetchone()[0] == committee_ordinal - 1
     before = {cohort["config"].name: tuple(cohort["ledger"].read_fills()) for cohort in orchestrator.cohorts}
     assert all(len(rows) == 1 for rows in before.values())

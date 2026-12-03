@@ -30,9 +30,6 @@ from tradingagents.strategies.llm_utils import (
     model_provider,
     response_memo_scope,
 )
-from tradingagents.strategies.orchestration.run_evidence import (
-    sanitize_evidence_text,
-)
 from tradingagents.strategies.runtime_deadline import (
     ModelDeadlineExceeded,
     ModelTransportError,
@@ -481,15 +478,6 @@ def test_gemini_transport_worker_end_to_end_roundtrip_and_secret_isolation(monke
         assert provenance["returned_model"] == "gemini-4-neon-002"
         assert provenance["billing_mode"] == "api"
         assert secret not in json.dumps(provenance)
-
-        # Verify run_evidence redacts GEMINI_API_KEY and x-goog-api-key header patterns
-        monkeypatch.setenv("GEMINI_API_KEY", secret)
-        assert secret not in sanitize_evidence_text(f"leaked x-goog-api-key: {secret}")
-        assert secret not in sanitize_evidence_text(f"GEMINI_API_KEY={secret}")
-        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-        assert "AIzaSyInlineHeaderKey123" not in sanitize_evidence_text(
-            "x-goog-api-key: AIzaSyInlineHeaderKey123"
-        )
     finally:
         server.shutdown()
         server.server_close()
@@ -660,195 +648,79 @@ def test_missing_gemini_credentials_matrix():
     assert missing_gemini_credentials({"autoresearch": {"thesis_model": "gemini-4-neon"}}, {}) is True
 
 
-def test_run_generations_start_fails_closed_without_gemini_key_and_succeeds_with_key(tmp_path, monkeypatch):
-    from scripts import run_generations
+def test_cli_start_fails_closed_without_gemini_key_and_succeeds_with_key(tmp_path, monkeypatch):
+    from tradingagents import cli
     from tradingagents.strategies.orchestration import generation_manager as gm
 
     started = []
 
     class FakeManager:
+        def __init__(self, repo_root):
+            self.repo_root = Path(repo_root)
+
         def list_generations(self):
             return []
 
-        def start_generation(self, description, *, config_file=None):
-            started.append((description, config_file))
+        def start_generation(self, description, *, config_file=None, force_circuit_breaker=False):
+            started.append((description, str(config_file)))
             return SimpleNamespace(
                 gen_id="gen_007",
                 git_commit="a" * 40,
                 git_branch="main",
-                worktree_path=str(tmp_path / "wt"),
+                worktree_path="",
                 state_dir=str(tmp_path / "state"),
+                config_sha256="b" * 64,
                 description=description,
             )
 
-    monkeypatch.setattr(gm, "GenerationManager", lambda repo: FakeManager())
-    monkeypatch.setattr("dotenv.load_dotenv", lambda: None)
+    monkeypatch.setattr(cli, "GenerationManager", FakeManager)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
 
-    # Without --config-file (defaults to Gemini 4)
-    monkeypatch.setattr("sys.argv", ["run_generations.py", "start", "default gemini4"])
-    with pytest.raises(SystemExit) as caught:
-        run_generations._main()
-    assert caught.value.code == 2
-    assert started == []
-
-    # With --config-file gemini4-clean.json
-    monkeypatch.setattr(
-        "sys.argv",
-        ["run_generations.py", "start", "gemini4 cutover", "--config-file", str(GEMINI4_PROFILE)],
-    )
-    with pytest.raises(SystemExit) as caught:
-        run_generations._main()
-    assert caught.value.code == 2
+    assert cli.main(["start", "gemini4 cutover", "--config-file", str(GEMINI4_PROFILE), "--repo-root", str(tmp_path)]) == 1
     assert started == []
 
     # With GOOGLE_API_KEY fallback -> succeeds
     monkeypatch.setenv("GOOGLE_API_KEY", "AIzaSyFallbackKey12345")
-    run_generations._main()
-    assert len(started) == 1
-    assert started[0] == ("gemini4 cutover", str(GEMINI4_PROFILE))
+    assert cli.main(["start", "gemini4 cutover", "--config-file", str(GEMINI4_PROFILE), "--repo-root", str(tmp_path)]) == 0
+    assert started == [("gemini4 cutover", str(GEMINI4_PROFILE))]
 
 
-def test_run_generations_start_two_gen_circuit_breaker_and_force_override(tmp_path, monkeypatch, capsys):
-    from scripts import run_generations
-    from tradingagents.strategies.orchestration import generation_manager as gm
+def test_cli_start_two_gen_circuit_breaker_and_force_override(tmp_path, monkeypatch, capsys):
+    import subprocess
+    from tradingagents import cli
 
-    started = []
-    history_state = [
-        SimpleNamespace(
-            gen_id="gen_004",
-            run_history=[
-                {"date": "2026-11-20", "outcome": "clean", "success": True},
-                {"date": "2026-11-21", "outcome": "clean", "success": True},
-            ],
-        ),
-        SimpleNamespace(
-            gen_id="gen_005",
-            run_history=[{"date": "2026-11-25", "outcome": "degraded", "success": True}],
-        ),
-        SimpleNamespace(
-            gen_id="gen_006",
-            run_history=[{"date": "2026-11-27", "outcome": "failed", "success": False}],
-        ),
-    ]
+    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "t@example.invalid"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "T"], check=True, capture_output=True)
+    (tmp_path / "f.txt").write_text("x\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "f.txt"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-m", "init"], check=True, capture_output=True)
 
-    class FakeManager:
-        def list_generations(self):
-            return list(history_state)
-
-        def start_generation(self, description, *, config_file=None):
-            started.append((description, config_file))
-            return SimpleNamespace(
-                gen_id="gen_007",
-                git_commit="a" * 40,
-                git_branch="main",
-                worktree_path=str(tmp_path / "wt"),
-                state_dir=str(tmp_path / "state"),
-                description=description,
-            )
-
-    monkeypatch.setattr(gm, "GenerationManager", lambda repo: FakeManager())
-    monkeypatch.setattr("dotenv.load_dotenv", lambda: None)
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyValidCircuitKey1234")
+    assert cli.main(["start", "first", "--config-file", str(GEMINI4_PROFILE), "--repo-root", str(tmp_path)]) == 0
+    assert cli.main(["start", "second", "--config-file", str(GEMINI4_PROFILE), "--repo-root", str(tmp_path)]) == 0
+    capsys.readouterr()
 
-    # Last 2 gens (gen_005: 1 completed, gen_006: 0 completed) -> trips without --force-circuit-breaker
-    monkeypatch.setattr(
-        "sys.argv",
-        ["run_generations.py", "start", "cutover blocked", "--config-file", str(GEMINI4_PROFILE)],
-    )
-    with pytest.raises(SystemExit) as caught:
-        run_generations._main()
-    assert caught.value.code == 2
-    assert started == []
+    # Last 2 gens have 0 completed sessions -> trips without --force-circuit-breaker
+    assert cli.main(["start", "cutover blocked", "--config-file", str(GEMINI4_PROFILE), "--repo-root", str(tmp_path)]) == 1
     stderr = capsys.readouterr().err
-    assert "gen_005" in stderr and "gen_006" in stderr
+    assert "gen_001" in stderr and "gen_002" in stderr
     assert "--force-circuit-breaker" in stderr
 
     # Explicit --force-circuit-breaker overrides and starts cleanly
-    monkeypatch.setattr(
-        "sys.argv",
-        [
-            "run_generations.py",
-            "start",
-            "forced cutover",
-            "--config-file",
-            str(GEMINI4_PROFILE),
-            "--force-circuit-breaker",
-        ],
+    assert (
+        cli.main(
+            [
+                "start",
+                "forced cutover",
+                "--config-file",
+                str(GEMINI4_PROFILE),
+                "--repo-root",
+                str(tmp_path),
+                "--force-circuit-breaker",
+            ]
+        )
+        == 0
     )
-    run_generations._main()
-    assert len(started) == 1
-    assert started[0] == ("forced cutover", str(GEMINI4_PROFILE))
-
-    # Once gen_006 completes >= 2 distinct sessions, circuit breaker does NOT trip
-    history_state[-1] = SimpleNamespace(
-        gen_id="gen_006",
-        run_history=[
-            {"date": "2026-11-27", "outcome": "clean", "success": True},
-            {"date": "2026-11-30", "outcome": "clean", "success": True},
-        ],
-    )
-    monkeypatch.setattr(
-        "sys.argv",
-        ["run_generations.py", "start", "normal cutover", "--config-file", str(GEMINI4_PROFILE)],
-    )
-    run_generations._main()
-    assert len(started) == 2
-    assert started[1] == ("normal cutover", str(GEMINI4_PROFILE))
-
-
-def test_recover_runtime_tick_fails_closed_on_idle_tick_when_gemini_key_missing(tmp_path, monkeypatch):
-    from scripts import recover_runtime as controller
-
-    repo = tmp_path.resolve()
-    manifest = repo / "data" / "generations" / "manifest.json"
-    manifest.parent.mkdir(parents=True)
-    frozen = repo / "data" / "generations" / "gen_007" / "generation-config.json"
-    frozen.parent.mkdir(parents=True)
-    body = GEMINI4_PROFILE.read_bytes()
-    frozen.write_bytes(body)
-    digest = hashlib.sha256(body).hexdigest()
-    row = {
-        "gen_id": "gen_007",
-        "git_commit": "a" * 40,
-        "config_sha256": digest,
-        "state_dir": str(frozen.parent),
-        "worktree_path": str(repo / "worktree"),
-        "config_file": str(frozen),
-        "status": "active",
-    }
-    manifest.write_text(json.dumps({"generations": [row]}), encoding="utf-8")
-
-    monkeypatch.setattr(controller, "canonical_runtime_lock_path", lambda r: r / "runtime.lock")
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
-
-    idle_time = datetime(2026, 8, 10, 18, 0, tzinfo=timezone.utc)
-    result = controller.tick(repo, idle_time, clock=lambda: idle_time)
-    assert result["status"] == "operator_required"
-    assert result["controller_reason_code"] == "auth_required"
-    status_path = repo / "data" / "runtime_recovery" / "status.json"
-    assert status_path.is_file()
-    assert json.loads(status_path.read_text(encoding="utf-8"))["controller_reason_code"] == "auth_required"
-
-    # main() exits 1 on operator_required
-    monkeypatch.setattr("sys.argv", ["recover_runtime.py", "--repo-root", str(repo)])
-    with pytest.raises(SystemExit) as caught:
-        controller.main()
-    assert caught.value.code == 1
-
-    # Once GEMINI_API_KEY is present, healthy idle tick performs 0 git/sqlite/fsync
-    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyHealthyKey123456")
-    status_path.unlink()
-
-    def forbid(*_a, **_kw):
-        raise AssertionError("healthy idle tick must not fork git, open sqlite, or write files")
-
-    monkeypatch.setattr(controller, "identity_for", forbid)
-    monkeypatch.setattr(controller, "_discover_sessions", forbid)
-    monkeypatch.setattr(controller, "atomic_json", forbid)
-    healthy = controller.tick(repo, idle_time, clock=lambda: idle_time)
-    assert healthy["status"] == "healthy"
-    assert healthy["controller_reason_code"] is None
-    assert not status_path.exists()
+    assert "Started gen_003" in capsys.readouterr().out

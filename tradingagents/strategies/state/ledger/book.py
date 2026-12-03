@@ -856,7 +856,11 @@ class LedgerBookMixin:
             raise LedgerConflictError("missing policy staging audit manifest on replay")
         manifest = matching[0]
         if "input_signal_ids" in manifest:
-            return list(self.signals_by_ids(manifest["input_signal_ids"]))
+            expected_ids = manifest["input_signal_ids"]
+            records = list(self.signals_by_ids(expected_ids))
+            if len(records) != len(expected_ids):
+                raise LedgerConflictError("missing signal for policy staging audit manifest")
+            return records
         return self.read_signals(session, session, epoch_id=epoch_id, policy_id=policy_id)
 
     def signals_by_ids(self, signal_ids: tuple[str, ...]) -> tuple[SignalRecord, ...]:

@@ -1,21 +1,42 @@
 #!/usr/bin/env bash
-# Install/refresh the EventEdge systemd units on the VPS. Idempotent.
-# Usage: sudo ./install.sh   (run from this directory on the VPS)
+# Install/upgrade portable EventEdge systemd units. Idempotent.
+# Usage: sudo REPO_ROOT=/opt/eventedge RUN_USER=eventedge ./install.sh
 set -euo pipefail
 
 UNIT_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="/home/hermes/trading_agents"
+REPO_ROOT="${REPO_ROOT:-/opt/eventedge}"
+RUN_USER="${RUN_USER:-${SUDO_USER:-$(id -un)}}"
+SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
 
-mkdir -p "$REPO_ROOT/.triggers"
-chown hermes:hermes "$REPO_ROOT/.triggers"
+escape_sed() {
+    printf '%s' "$1" | sed -e 's/[\/&|]/\\&/g'
+}
 
-for unit in trade.service trade.timer trade-rerun.service trade-rerun.path trade-preflight.service trade-preflight.timer; do
-    cp "$UNIT_DIR/$unit" /etc/systemd/system/
+ESC_REPO_ROOT="$(escape_sed "$REPO_ROOT")"
+ESC_RUN_USER="$(escape_sed "$RUN_USER")"
+
+# Disable and remove retired EventEdge systemd units on upgrade.
+RETIRED_UNITS=(
+    trade-preflight.timer
+    trade-preflight.service
+    trade-rerun.path
+    trade-rerun.service
+)
+for unit in "${RETIRED_UNITS[@]}"; do
+    systemctl disable --now "$unit" 2>/dev/null || true
+    rm -f "$SYSTEMD_DIR/$unit"
+done
+
+# Render and install active portable units.
+for unit in trade.service trade.timer; do
+    sed \
+        -e "s|@REPO_ROOT@|${ESC_REPO_ROOT}|g" \
+        -e "s|@RUN_USER@|${ESC_RUN_USER}|g" \
+        "$UNIT_DIR/$unit" > "$SYSTEMD_DIR/$unit"
 done
 
 systemctl daemon-reload
-systemctl enable --now trade.timer trade-rerun.path trade-preflight.timer
+systemctl enable --now trade.timer
 
-echo "--- installed:"
-systemctl list-timers trade.timer trade-preflight.timer --no-pager
-systemctl status trade-rerun.path --no-pager | head -5
+echo "--- installed (REPO_ROOT=$REPO_ROOT RUN_USER=$RUN_USER):"
+systemctl list-timers trade.timer --no-pager

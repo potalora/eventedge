@@ -17,11 +17,6 @@ from tradingagents.strategies.data_sources.usda_source import (
     WHEAT_CLASS_STATES,
 )
 from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
-from tradingagents.strategies.orchestration.operational_report import (
-    _configuration_fingerprint,
-    _sources,
-)
-from tradingagents.strategies.orchestration.source_incidents import assess_source_incidents
 
 
 def successful_source(payload) -> bool:
@@ -54,70 +49,8 @@ def _service_with_usda(source: USDASource) -> DataAcquisitionService:
     return DataAcquisitionService(config={}, registry=registry)
 
 
-def _write_accepted_envelope(
-    tmp_path: Path,
-    payload: dict,
-    *,
-    session: str = "2026-11-27",
-    generation: str = "gen_006",
-    commit: str = "a" * 40,
-    configuration: str = "b" * 64,
-) -> Path:
-    state = tmp_path / "state"
-    source_dir = state / "source_inputs"
-    source_dir.mkdir(parents=True, exist_ok=True)
-    slot = _configuration_fingerprint({"generation": generation, "session": session})
-    encoded_payload = _encode(payload)
-    envelope = {
-        "version": 1,
-        "identity": {
-            "generation": generation,
-            "session": session,
-            "commit": commit,
-            "configuration": configuration,
-        },
-        "acquired_at": f"{session}T23:03:43+00:00",
-        "digest": hashlib.sha256(encoded_payload.encode()).hexdigest(),
-        "payload": payload,
-    }
-    (source_dir / f"{slot}.json").write_text(_encode(envelope))
-    return state
-
-
-def _report_for_sources(
-    tmp_path: Path,
-    usda_payload: dict,
-    *,
-    session: str = "2026-11-27",
-    generation: str = "gen_006",
-    commit: str = "a" * 40,
-) -> tuple[dict, list]:
-    base_payload = {
-        "cftc": {"copper": {}},
-        "drought_monitor": {"composite_score": 0.5, "states": {"IA": {"D0": 10}}},
-        "finnhub": {"transcripts": []},
-        "fred": {"VIXCLS": {}},
-        "noaa": {"off_season_skipped": True, "_coverage": {"status": "ok", "reason": "outside_growing_season"}},
-        "usaspending": {"data": {"contracts": []}},
-        "yfinance": {"prices": {}},
-        "usda": usda_payload,
-    }
-    state = _write_accepted_envelope(tmp_path, base_payload, session=session, generation=generation, commit=commit)
-    diagnostics: list = []
-    sources_proj = _sources(state, generation, session, commit, lambda *args: diagnostics.append(args))
-    report = {
-        "generation_id": generation,
-        "generation_commit": commit,
-        "session": session,
-        "evidence_complete": True,
-        "source_health_failures": [],
-        "sources": sources_proj,
-    }
-    return report, diagnostics
-
-
-def test_usda_timeout_propagates_coverage_without_spurious_provider_error(tmp_path, monkeypatch):
-    """Nov 27 offline repro: USDA timeout must propagate _coverage(timeout) and emit one reliability pattern."""
+def test_usda_timeout_propagates_coverage_without_spurious_provider_error(monkeypatch):
+    """Nov 27 offline repro: USDA timeout must propagate _coverage(timeout)."""
     monkeypatch.setattr(
         "tradingagents.strategies.data_sources.usda_source.current_session_date",
         lambda: "2026-11-27",
@@ -151,30 +84,9 @@ def test_usda_timeout_propagates_coverage_without_spurious_provider_error(tmp_pa
         "attempts": 3,
     }
 
-    report, diag = _report_for_sources(tmp_path, usda)
-    assert diag == []
-    unresolved = report["sources"]["unresolved"]
-    assert unresolved == [
-        {
-            "attempts": 3,
-            "http_status": None,
-            "operation": "crop_condition",
-            "provider": "usda",
-            "reason_code": "timeout",
-            "recovered": False,
-            "source": "usda",
-        }
-    ]
 
-    incidents = assess_source_incidents(report)
-    assert len(incidents["open_incidents"]) == 1
-    assert incidents["open_incidents"][0]["provider"] == "usda"
-    assert incidents["open_incidents"][0]["status"] == "degraded"
-    assert incidents["open_incidents"][0]["reason_code"] == "timeout"
-
-
-def test_usda_semantic_invalid_response_after_http_200_stays_repair_required(tmp_path, monkeypatch):
-    """Contract failure after HTTP 200 must propagate invalid_response -> repair_required, never provider_error."""
+def test_usda_semantic_invalid_response_after_http_200_stays_invalid_response(monkeypatch):
+    """Contract failure after HTTP 200 must propagate invalid_response, never provider_error."""
     monkeypatch.setattr(
         "tradingagents.strategies.data_sources.usda_source.current_session_date",
         lambda: "2026-11-27",
@@ -191,17 +103,8 @@ def test_usda_semantic_invalid_response_after_http_200_stays_repair_required(tmp
     assert usda["_coverage"]["reason_code"] == "invalid_response"
     assert usda["_coverage"]["status"] == "unavailable"
 
-    report, diag = _report_for_sources(tmp_path, usda)
-    assert diag == []
-    assert report["sources"]["unresolved"] == [
-        {"http_status": None, "provider": "usda", "reason_code": "invalid_response"}
-    ]
-    incidents = assess_source_incidents(report)
-    assert incidents["open_incidents"][0]["status"] == "repair_required"
-    assert incidents["open_incidents"][0]["reason_code"] == "invalid_response"
 
-
-def test_usda_mixed_failures_surface_terminal_reason_over_transient(tmp_path, monkeypatch):
+def test_usda_mixed_failures_surface_terminal_reason_over_transient(monkeypatch):
     """During active season, a terminal contract error on one crop must not be masked by a timeout on another."""
     monkeypatch.setattr(
         "tradingagents.strategies.data_sources.usda_source.current_session_date",
@@ -227,72 +130,6 @@ def test_usda_mixed_failures_surface_terminal_reason_over_transient(tmp_path, mo
     assert usda["_coverage"]["reason_code"] == "invalid_response"
     assert usda["_coverage"]["status"] == "unavailable"
     assert usda["_coverage"]["attempts"] == 3
-
-    # Verify _sources() keeps distinct _coverage(invalid_response) alongside _request_diagnostics(timeout)
-    usda_with_diag = {
-        **usda,
-        "_request_diagnostics": [
-            {
-                "provider": "usda",
-                "operation": "crop_condition",
-                "reason_code": "timeout",
-                "http_status": None,
-                "attempts": 3,
-                "recovered": False,
-            }
-        ],
-    }
-    report, diag = _report_for_sources(tmp_path, usda_with_diag, session="2026-07-15")
-    assert diag == []
-    assert any(
-        row.get("operation") == "crop_condition" and row["reason_code"] == "timeout"
-        for row in report["sources"]["unresolved"]
-    )
-    assert {"http_status": None, "provider": "usda", "reason_code": "invalid_response"} in report["sources"]["unresolved"]
-    incidents = assess_source_incidents(report)
-    assert incidents["open_incidents"][0]["status"] == "repair_required"
-    assert incidents["open_incidents"][0]["reason_code"] == "invalid_response"
-
-
-def test_sources_dedup_preserves_legacy_missing_coverage_and_distinct_transport_provider(tmp_path):
-    """_sources() only suppresses the summary row when typed _coverage matches same-provider diagnostic."""
-    # Legacy payload without _coverage keeps fallback provider_error summary row alongside diagnostic
-    legacy_usda = {
-        "error": "WHEAT: Provider acquisition failed [timeout]",
-        "_request_diagnostics": [
-            {
-                "provider": "usda",
-                "operation": "crop_condition",
-                "reason_code": "timeout",
-                "http_status": None,
-                "attempts": 3,
-                "recovered": False,
-            }
-        ],
-    }
-    legacy_report, diag = _report_for_sources(tmp_path / "legacy", legacy_usda)
-    assert diag == []
-    assert {"http_status": None, "provider": "usda", "reason_code": "provider_error"} in legacy_report["sources"]["unresolved"]
-
-    # Distinct transport provider (provider != source) preserves both rows even with matching typed _coverage
-    cross_provider_usda = {
-        "error": "WHEAT: Provider acquisition failed [timeout]",
-        "_coverage": {"status": "unavailable", "reason_code": "timeout", "http_status": None, "attempts": 3},
-        "_request_diagnostics": [
-            {
-                "provider": "alpaca",
-                "operation": "crop_condition",
-                "reason_code": "timeout",
-                "http_status": None,
-                "attempts": 3,
-                "recovered": False,
-            }
-        ],
-    }
-    cross_report, diag2 = _report_for_sources(tmp_path / "cross", cross_provider_usda)
-    assert diag2 == []
-    assert {"http_status": None, "provider": "usda", "reason_code": "timeout"} in cross_report["sources"]["unresolved"]
-    assert any(row.get("provider") == "alpaca" and row.get("source") == "usda" for row in cross_report["sources"]["unresolved"])
 
 
 def test_usda_nov27_skips_inactive_corn_and_soybeans_while_enforcing_active_winter_wheat(monkeypatch):
@@ -339,8 +176,8 @@ def test_usda_nov27_skips_inactive_corn_and_soybeans_while_enforcing_active_wint
     assert "CORN" not in usda["error"] and "SOYBEANS" not in usda["error"]
 
 
-def test_usda_active_winter_wheat_success_stays_clean_and_recovers_incident(tmp_path, monkeypatch):
-    """When active winter wheat succeeds, off-season CORN/SOYBEANS skip cleanly and an open incident recovers."""
+def test_usda_active_winter_wheat_success_stays_clean(monkeypatch):
+    """When active winter wheat succeeds, off-season CORN/SOYBEANS skip cleanly."""
     monkeypatch.setattr(
         "tradingagents.strategies.data_sources.usda_source.current_session_date",
         lambda: "2025-11-28",
@@ -380,33 +217,9 @@ def test_usda_active_winter_wheat_success_stays_clean_and_recovers_incident(tmp_
     assert usda["crop_progress"]["CORN"] == []
     assert usda["crop_progress"]["SOYBEANS"] == []
 
-    report, diag = _report_for_sources(tmp_path, usda, session="2025-11-28")
-    assert diag == []
-    assert report["sources"]["observations"]["usda"] == "success"
-    assert report["sources"]["unresolved"] == []
 
-    prior = {
-        "generation_id": "gen_006",
-        "generation_commit": "a" * 40,
-        "session": "2025-11-26",
-        "evidence_complete": True,
-        "source_health_failures": [],
-        "sources": {
-            "configuration": "b" * 64,
-            "acquired_at": "2025-11-26T23:03:43+00:00",
-            "observations": {"usda": "unavailable"},
-            "unresolved": [{"provider": "usda", "reason_code": "timeout", "http_status": None}],
-        },
-    }
-    prior["source_incidents"] = assess_source_incidents(prior)
-    recovered_inc = assess_source_incidents(report, prior)
-    assert recovered_inc["history_status"] == "available"
-    assert recovered_inc["open_incidents"] == []
-    assert [a["kind"] for a in recovered_inc["alerts"]] == ["recovered"]
-
-
-def test_usda_all_off_season_skips_network_without_falsely_recovering_open_incident(tmp_path, monkeypatch):
-    """On Dec 1 (no active crops), USDA skips QuickStats cleanly, stays usable, and never fakes incident recovery."""
+def test_usda_all_off_season_skips_network_cleanly(monkeypatch):
+    """On Dec 1 (no active crops), USDA skips QuickStats cleanly and stays usable."""
     monkeypatch.setattr(
         "tradingagents.strategies.data_sources.usda_source.current_session_date",
         lambda: "2025-12-01",
@@ -445,37 +258,6 @@ def test_usda_all_off_season_skips_network_without_falsely_recovering_open_incid
         WeatherAgStrategy().get_default_params("30d"),
     )
     assert candidates and all(c.journal_only is False for c in candidates)
-
-    # Report projection has fresh same-session acquired_at and observation='ok', so a prior open USDA incident
-    # becomes observation='unknown' (proving 'ok' itself—not staleness—prevents false recovery).
-    report, diag = _report_for_sources(tmp_path, usda, session="2025-12-01")
-    assert diag == []
-    assert report["sources"]["observations"]["usda"] == "ok"
-    assert report["sources"]["unresolved"] == []
-
-    from tradingagents.strategies.orchestration.source_incidents import _fresh
-
-    assert _fresh(report) is True
-
-    prior = {
-        "generation_id": "gen_006",
-        "generation_commit": "a" * 40,
-        "session": "2025-11-28",
-        "evidence_complete": True,
-        "source_health_failures": [],
-        "sources": {
-            "configuration": "b" * 64,
-            "acquired_at": "2025-11-28T23:03:43+00:00",
-            "observations": {"usda": "unavailable"},
-            "unresolved": [{"provider": "usda", "reason_code": "timeout", "http_status": None}],
-        },
-    }
-    prior["source_incidents"] = assess_source_incidents(prior)
-    current_inc = assess_source_incidents(report, prior)
-    assert current_inc["history_status"] == "available"
-    assert not any(a["kind"] == "recovered" for a in current_inc["alerts"])
-    assert current_inc["open_incidents"][0]["provider"] == "usda"
-    assert current_inc["open_incidents"][0]["observation"] == "unknown"
 
 
 def test_usda_all_off_season_still_enforces_current_vintage_and_api_key(monkeypatch):

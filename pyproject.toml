@@ -22,6 +22,9 @@ dependencies = [
     "yfinance>=0.2.63",
 ]
 
+[project.scripts]
+eventedge = "tradingagents.cli:main"
+
 [tool.pytest.ini_options]
 markers = [
     "live: marks tests that hit real APIs (deselect with '-m \"not live\"')",

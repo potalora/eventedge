@@ -1261,8 +1261,6 @@ class MultiStrategyEngine:
         committee = PortfolioCommittee(self.config, size_profile=size_profile)
         frozen_decision = self.ledger.committee_decision(session, epoch_id, policy_id)
         if frozen_decision is None:
-            from .runtime_recovery import require_acquisition_allowed
-            require_acquisition_allowed('committee_decision')
             if (
                 horizon_recommendations is not None
                 and policy_config is not None

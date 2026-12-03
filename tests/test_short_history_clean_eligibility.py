@@ -9,35 +9,26 @@ import sqlite3
 
 import pytest
 
-from scripts import recover_runtime as controller
-from test_candidate_issue_reporting_volume import COHORTS as VOLUME_COHORTS, SESSION as VOLUME_SESSION, reference
 from test_operational_report import (
     COHORTS as REPORT_COHORTS,
     COMMIT,
     EPOCH,
     GENERATION,
     SESSION as REPORT_SESSION,
-    _attempt,
     _insert,
-    _report,
-    _update_envelope,
     native_evidence,  # noqa: F401
 )
 from test_shared_policy_volatility_evidence import SESSION as STAGE_SESSION, _history, _run_staging_matrix
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.metrics.models import CandidateInputIssue
-from tradingagents.strategies.orchestration import runtime_recovery as recovery
 from tradingagents.strategies.orchestration import daily_pipeline
 from tradingagents.strategies.orchestration.daily_pipeline import (
     _issue_reference,
     _short_history_only,
     summarize_cohort_results,
 )
-from tradingagents.strategies.orchestration.generation_manager import (
-    _normalize_daily_candidate_issues,
-    _valid_daily_cohort_results,
-)
 from tradingagents.strategies.orchestration.operational_report import (
+    build_operational_report,
     render_operational_report,
 )
 from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME
@@ -63,44 +54,36 @@ def _block_network_sockets(monkeypatch):
         ("invalid_data", False),
         ("reference_bar", False),
         ("mixed_short_and_provider", False),
-        ("clean_marked_degraded", False),
     ],
 )
-def test_clean_summary_preserves_only_short_history(case, expect_clean):
-    first = reference(0, VOLUME_COHORTS)
-    first["reason_code"] = "insufficient_history"
+def test_short_history_only_distinguishes_clean_from_degraded(case, expect_clean):
+    first = {
+        "issue_id": "candidate_input_issue_" + "0" * 32,
+        "epoch_id": EPOCH,
+        "session": REPORT_SESSION,
+        "dependency_kind": "volatility_history",
+        "reason_code": "insufficient_history",
+        "ticker": "T000",
+        "affected_cohorts": list(REPORT_COHORTS),
+    }
     issues = [first]
-    extra_fields: dict[str, object] = {}
     if case == "two_short_history":
-        second = reference(1, VOLUME_COHORTS)
-        second["reason_code"] = "insufficient_history"
-        issues.append(second)
+        issues.append({**first, "issue_id": "candidate_input_issue_" + "1" * 32, "ticker": "T001"})
     elif case in {"missing_data", "provider_error", "stale_data", "invalid_data"}:
         first["reason_code"] = case
     elif case == "reference_bar":
         first["dependency_kind"] = "reference_bar"
         first["reason_code"] = "missing_data"
     elif case == "mixed_short_and_provider":
-        second = reference(1, VOLUME_COHORTS)
-        second["reason_code"] = "provider_error"
-        issues.append(second)
-    elif case == "clean_marked_degraded":
-        extra_fields["degraded"] = True
-
-    result = {
-        "outcome": "clean",
-        "success": True,
-        "execution_valid": True,
-        "input_coverage_valid": True,
-        "candidate_input_issues": issues,
-        "elapsed_s": 1,
-        **extra_fields,
-    }
-    normalized = _normalize_daily_candidate_issues(deepcopy(result), VOLUME_SESSION)
-    if expect_clean:
-        assert normalized == result
-    else:
-        assert normalized["outcome"] == "failed"
+        issues.append(
+            {
+                **first,
+                "issue_id": "candidate_input_issue_" + "1" * 32,
+                "ticker": "T001",
+                "reason_code": "provider_error",
+            }
+        )
+    assert _short_history_only(issues) is expect_clean
 
 
 @pytest.mark.parametrize("short_tickers", [("UI",), ("UI", "ZKH")])
@@ -150,8 +133,6 @@ def test_short_history_candidates_stay_clean_across_16_books_and_replay(
         assert summary.execution_valid is True
         assert summary.input_coverage_valid is True
         assert [row["ticker"] for row in summary.candidate_input_issues] == sorted(short_tickers)
-
-        assert _valid_daily_cohort_results(results, STAGE_SESSION.isoformat())
 
         assert all(
             row == {"signals": ("NCL",), "reference_bars": ("NCL",)}
@@ -207,7 +188,7 @@ def test_short_history_candidates_stay_clean_across_16_books_and_replay(
             and row["candidate_input_issues"] == expected_refs
             for row in replay.values()
         )
-        assert _valid_daily_cohort_results(replay, STAGE_SESSION.isoformat())
+        assert summarize_cohort_results(replay, STAGE_SESSION.isoformat()).outcome == "clean"
     finally:
         for cohort in orchestrator.cohorts:
             cohort["ledger"].close()
@@ -315,8 +296,8 @@ def _make_short_history_issue(
     "mode",
     ["single_short", "two_short", "mixed_short_and_missing"],
 )
-def test_operational_report_and_controller_handle_short_history_cleanly(native_evidence, mode):
-    repo, state, wire = native_evidence
+def test_operational_report_handles_short_history_cleanly(native_evidence, mode):
+    repo, state = native_evidence
     if mode == "single_short":
         issues = [_make_short_history_issue("UI", "d")]
     elif mode == "two_short":
@@ -327,7 +308,7 @@ def test_operational_report_and_controller_handle_short_history_cleanly(native_e
             _make_short_history_issue("ZKH", "e", reason_code="missing_data"),
         ]
 
-    refs = [_issue_reference(issue, REPORT_COHORTS) for issue in issues]
+    refs = [_issue_reference(issue, list(REPORT_COHORTS)) for issue in issues]
 
     db_path = state / GENERATION_DB_FILENAME
     with sqlite3.connect(db_path) as connection:
@@ -340,54 +321,43 @@ def test_operational_report_and_controller_handle_short_history_cleanly(native_e
                 session=REPORT_SESSION,
                 dependency_kind=issue.dependency_kind,
                 ticker=issue.ticker,
-                payload_json=json.dumps({"reason_code": issue.reason_code, "detail": ""}),
+                payload_json=json.dumps(
+                    {"reason_code": issue.reason_code, "detail": "", "affected_cohorts": list(REPORT_COHORTS)}
+                ),
                 created_at=issue.created_at,
             )
         connection.commit()
 
-    vol_path = next((state / "source_inputs/staging_volatility").glob("*.json"))
-    _update_envelope(
-        vol_path,
-        lambda envelope: envelope["payload"].__setitem__(
-            "quarantined_tickers", sorted(issue.ticker for issue in issues)
-        ),
-    )
-
-    for row in wire.values():
-        if mode in {"single_short", "two_short"}:
-            row.update(degraded=False, staging_valid=True, candidate_input_issues=refs)
-        else:
-            row.update(degraded=True, staging_valid=False, candidate_input_issues=refs)
-
-    attempt_outcome = "clean" if mode in {"single_short", "two_short"} else "degraded"
-    _attempt(repo, wire, outcome=attempt_outcome)
-    report = _report(repo)
+    report = build_operational_report(repo, GENERATION, REPORT_SESSION)
     markdown = render_operational_report(report)
 
     if mode in {"single_short", "two_short"}:
-        assert report["evidence_complete"] is True, report["diagnostics"]
         assert report["accounting_valid"] is True
         assert report["staging_valid"] is True
         assert report["outcome"] == "clean"
         assert report["performance_claims_withheld"] is False
-        assert report["candidate_input_issues"] == refs
+        assert [(row["issue_id"], row["ticker"], row["reason_code"]) for row in report["candidate_input_issues"]] == [
+            (ref["issue_id"], ref["ticker"], ref["reason_code"]) for ref in refs
+        ]
         assert "Outcome: **clean**" in markdown
         for issue in issues:
             assert issue.ticker in markdown
             assert "insufficient_history" in markdown
-        assert controller._terminal_report(report) == recovery._result("recovered", "complete")
     else:
-        assert report["evidence_complete"] is True, report["diagnostics"]
         assert report["outcome"] == "degraded"
         assert report["staging_valid"] is False
-        assert controller._terminal_report(report) == recovery._result(
-            "wait_next_session", "accepted_outcome"
-        )
 
 
-def test_errored_cohort_with_short_history_skips_still_aggregates_and_validates():
-    ref = reference(0, VOLUME_COHORTS)
-    ref["reason_code"] = "insufficient_history"
+def test_errored_cohort_with_short_history_skips_still_aggregates():
+    ref = {
+        "issue_id": "candidate_input_issue_" + "0" * 32,
+        "epoch_id": EPOCH,
+        "session": REPORT_SESSION,
+        "dependency_kind": "volatility_history",
+        "reason_code": "insufficient_history",
+        "ticker": "UI",
+        "affected_cohorts": sorted(REPORT_COHORTS),
+    }
     results = {
         name: {
             "error": True,
@@ -400,27 +370,12 @@ def test_errored_cohort_with_short_history_skips_still_aggregates_and_validates(
             "candidate_bar_quarantines": [],
             "candidate_input_issues": [deepcopy(ref)],
         }
-        for name in VOLUME_COHORTS
+        for name in REPORT_COHORTS
     }
-    summary = summarize_cohort_results(results, VOLUME_SESSION)
+    summary = summarize_cohort_results(results, REPORT_SESSION)
     assert summary.outcome == "failed"
     assert len(summary.failed) == 16
     assert summary.degraded == ()
     assert list(summary.candidate_input_issues) == [ref]
-    assert _valid_daily_cohort_results(results, VOLUME_SESSION)
-    normalized = _normalize_daily_candidate_issues(
-        {
-            "outcome": "failed",
-            "success": False,
-            "execution_valid": True,
-            "input_coverage_valid": True,
-            "candidate_input_issues": [deepcopy(ref)],
-            "elapsed_s": 1.0,
-            "error": "16/16 cohorts failed",
-        },
-        VOLUME_SESSION,
-    )
-    assert normalized["outcome"] == "failed"
-    assert normalized["candidate_input_issues"] == [ref]
 
 

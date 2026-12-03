@@ -1,21 +1,16 @@
 """A shared issue is counted once even when all scenario books report it."""
 
 from copy import deepcopy
-from types import SimpleNamespace
 
 import pytest
 
-from scripts import run_cohorts
 from tradingagents.strategies.orchestration.cohort_orchestrator import (
     build_default_cohorts,
 )
 from tradingagents.strategies.orchestration.daily_pipeline import (
     aggregate_candidate_input_issues,
     canonical_candidate_input_issue_summaries,
-)
-from tradingagents.strategies.orchestration.generation_manager import (
-    _extract_cohort_results,
-    _valid_daily_cohort_results,
+    summarize_cohort_results,
 )
 
 SESSION = "2026-09-23"
@@ -57,8 +52,8 @@ def carriers(references):
     [(16, [4, 4, 4, 12], 280), (20, [4], 324)],
     ids=["sep23-20-distinct", "sep24-21-distinct"],
 )
-def test_incident_volume_round_trips_through_worker_and_manager(
-    monkeypatch, capsys, shared_count, partial_sizes, expanded_count
+def test_incident_volume_round_trips_through_summary(
+    shared_count, partial_sizes, expanded_count
 ):
     references = [reference(i, COHORTS) for i in range(shared_count)] + [
         reference(shared_count + i, COHORTS[:size])
@@ -69,20 +64,11 @@ def test_incident_volume_round_trips_through_worker_and_manager(
         sum(len(r["candidate_input_issues"]) for r in results.values())
         == expanded_count
     )
-    monkeypatch.setattr(
-        run_cohorts, "_run_locked", lambda exclusive, operation: operation()
-    )
-    monkeypatch.setattr(
-        run_cohorts,
-        "_build_orchestrator",
-        lambda *args: SimpleNamespace(run_daily=lambda session: results),
-    )
-    run_cohorts._run_daily(SimpleNamespace(), {}, SESSION, "gen_015", "a" * 40)
-    captured = capsys.readouterr()
-    assert "DEGRADED: 16/16" in captured.err
-    parsed = _extract_cohort_results(captured.out)
-    assert _valid_daily_cohort_results(parsed, SESSION)
-    assert aggregate_candidate_input_issues(parsed, SESSION) == references
+    summary = summarize_cohort_results(results, SESSION)
+    assert summary.outcome == "degraded"
+    assert summary.execution_valid is True
+    assert list(summary.candidate_input_issues) == references
+    assert aggregate_candidate_input_issues(results, SESSION) == references
     assert canonical_candidate_input_issue_summaries(references, SESSION) == references
 
 
@@ -98,22 +84,3 @@ def test_each_portfolio_reference_list_remains_bounded():
     results[COHORTS[0]]["candidate_input_issues"] = [ref] * 257
     with pytest.raises(ValueError, match="reference collection is invalid"):
         aggregate_candidate_input_issues(results, SESSION)
-
-
-def test_only_isolated_short_history_can_carry_valid_staging():
-    short_ref = reference(0, COHORTS)
-    short_ref["reason_code"] = "insufficient_history"
-    short_results = carriers([short_ref])
-    for row in short_results.values():
-        row["degraded"] = False
-        row["staging_valid"] = True
-    assert aggregate_candidate_input_issues(short_results, SESSION) == [short_ref]
-    assert _valid_daily_cohort_results(short_results, SESSION)
-
-    coexisting_ref = reference(1, COHORTS)
-    mixed_results = carriers([short_ref, coexisting_ref])
-    assert aggregate_candidate_input_issues(mixed_results, SESSION) == [short_ref, coexisting_ref]
-    assert _valid_daily_cohort_results(mixed_results, SESSION)
-    for row in mixed_results.values():
-        row["staging_valid"] = True
-    assert not _valid_daily_cohort_results(mixed_results, SESSION)

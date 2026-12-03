@@ -577,29 +577,6 @@ def test_invalidated_session_replay_does_not_open_replacement_epoch(tmp_path) ->
         ledger.close()
 
 
-def test_run_cohorts_requires_generation_metadata_before_state_write(tmp_path) -> None:
-    env = os.environ.copy()
-    env.pop("EVENTEDGE_GENERATION_ID", None)
-    env.pop("EVENTEDGE_GENERATION_COMMIT", None)
-    state = tmp_path / "state"
-    env["AUTORESEARCH_STATE_DIR"] = str(state)
-    result = subprocess.run(
-        [sys.executable, str(RUN_COHORTS), "--date", "2026-08-03", "--no-llm"],
-        cwd=REPO_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    combined = result.stdout + result.stderr
-    assert result.returncode == 2
-    assert (
-        "EVENTEDGE_GENERATION_ID and EVENTEDGE_GENERATION_COMMIT are required"
-        in combined
-    )
-    assert not state.exists()
-
-
 def test_metric_store_is_shared_for_executor_epoch_manager(tmp_path) -> None:
     path = tmp_path / "metrics_v2.sqlite3"
     store = MetricStore(path)

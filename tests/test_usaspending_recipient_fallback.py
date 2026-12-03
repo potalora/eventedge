@@ -100,10 +100,6 @@ def test_real_404_recovers_recipient_only_through_frozen_scope_and_strategy(tran
     assert failures[0]['recovered'] is False
     assert len(transport.seen) == 4
     assert all(item.raw.closed for item in transport.returned[1:])
-    from tradingagents.strategies.orchestration.operational_report import _award_recipient_transport_recoveries
-    recovered, mismatch = _award_recipient_transport_recoveries(payload, session='2026-10-23')
-    assert not mismatch and len(recovered) == 1
-    assert next(iter(recovered.values()))['award_key'] == row['award_key']
 
 
 def test_complete_recorded_35_award_population_survives_the_real_detail_404(transport):
@@ -203,7 +199,6 @@ def test_oversized_404_body_is_rejected_without_fallback(transport):
 
 
 def test_transient_detail_retry_ending_in_404_can_recover_with_its_actual_attempt_count(transport, monkeypatch):
-    from tradingagents.strategies.orchestration.operational_report import _award_recipient_transport_recoveries
     original_get = requests.get
     attempted = []
 
@@ -219,5 +214,3 @@ def test_transient_detail_retry_ending_in_404_can_recover_with_its_actual_attemp
     failures = [item for item in payload['_request_diagnostics'] if item['reason_code']]
     assert len(failures) == 1 and failures[0]['http_status'] == 404 and failures[0]['attempts'] == 2
     assert failures[0]['recovered'] is False
-    recovered, mismatch = _award_recipient_transport_recoveries(payload, session='2026-10-23')
-    assert len(recovered) == 1 and not mismatch

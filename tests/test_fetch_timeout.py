@@ -90,34 +90,6 @@ def test_fetch_timeout_default_and_bad_value():
         assert _fetch_timeout_s() == 300.0
 
 
-def test_generation_timeout_message_matches_constant(tmp_path):
-    """The TimeoutExpired branch must report the real cap, not a stale literal."""
-    from tradingagents.strategies.orchestration import generation_manager as gm
-
-    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
-    mgr = gm.GenerationManager(repo_root=str(tmp_path))
-    gen_data = {
-        "gen_id": "gen_test",
-        "git_commit": "synthetic-commit-gen-test",
-        "worktree_path": str(tmp_path),
-        "state_dir": str(tmp_path / "state"),
-    }
-
-    def _raise_timeout(*args, **kwargs):
-        raise subprocess.TimeoutExpired(
-            cmd="run_cohorts", timeout=gm._GENERATION_TIMEOUT_S
-        )
-
-    with patch.object(gm, "_run_preflight_worker", side_effect=_raise_timeout):
-        result = mgr._run_cohorts_subprocess(gen_data, [])
-
-    assert result["outcome"] == "failed"
-    assert result["success"] is False
-    assert result["error"] == f"Timed out after {gm._GENERATION_TIMEOUT_S}s"
-    assert result["error"] != "Timed out after 600s"  # the old hardcoded literal
-    assert gm._GENERATION_TIMEOUT_S == 3600
-
-
 def test_positions_to_price_includes_held_short_not_signaled():
     """A held short that is no longer signaled must still be priced (MTM)."""
     signals = [{"ticker": "AAPL"}, {"ticker": "MSFT"}]

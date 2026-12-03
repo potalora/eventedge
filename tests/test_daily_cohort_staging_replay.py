@@ -58,14 +58,19 @@ def test_daily_completed_policy_replay_excludes_foreign_signals(tmp_path, monkey
 @pytest.mark.parametrize('policy', [False, True])
 def test_daily_completed_replay_keeps_legacy_global_projection(tmp_path, monkeypatch, policy):
     from test_cohort_signal_membership import _rewrite_manifest
+    from tradingagents.strategies.state.portfolio_ledger import LedgerConflictError
 
     ledger, state, _ = _completed_state(tmp_path, monkeypatch, policy=policy)
     try:
         if policy:
             _rewrite_manifest(ledger, lambda payload: payload.pop('input_signal_ids'))
         ledger.record_signal(replace(_signal('foreign-only'), epoch_id='epoch', policy_id='shared-policy'))
-        assert partition_daily_replay(state) is None
-        assert 'foreign-only' in {row['signal_id'] for row in state.results['cohort']['signals']}
+        if policy:
+            with pytest.raises(LedgerConflictError):
+                partition_daily_replay(state)
+        else:
+            assert partition_daily_replay(state) is None
+            assert 'foreign-only' in {row['signal_id'] for row in state.results['cohort']['signals']}
     finally:
         ledger.close()
 

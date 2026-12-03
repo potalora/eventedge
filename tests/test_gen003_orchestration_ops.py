@@ -274,86 +274,18 @@ def test_gemini4_clean_applies_verified_listed_targets_policy():
     assert applied["autoresearch"]["award_attribution_policy"] == "verified_listed_targets_v1"
 
 
-def test_recover_runtime_idle_tick_performs_zero_git_sqlite_and_fsync(tmp_path, monkeypatch):
-    from scripts import recover_runtime as controller
-    from tradingagents.strategies.orchestration import runtime_recovery
-
-    repo = tmp_path
-    manifest = repo / "data" / "generations" / "manifest.json"
-    manifest.parent.mkdir(parents=True)
-    row = {
-        "gen_id": "gen_003",
-        "git_commit": "a" * 40,
-        "config_sha256": "b" * 64,
-        "state_dir": str(repo / "state"),
-        "worktree_path": str(repo / "worktree"),
-        "config_file": str(repo / "profile.json"),
-        "status": "active",
-    }
-    manifest.write_text(json.dumps({"generations": [row]}))
-
-    def forbid(*_args, **_kwargs):
-        raise AssertionError("idle tick must not fork git, open sqlite, or write files")
-
-    monkeypatch.setattr(controller, "identity_for", forbid)
-    monkeypatch.setattr(controller, "_discover_sessions", forbid)
-    monkeypatch.setattr(controller, "atomic_json", forbid)
-    monkeypatch.setattr(runtime_recovery, "atomic_json", forbid)
-    monkeypatch.setattr(controller, "canonical_runtime_lock_path", lambda r: r / "runtime.lock")
-
-    # 14:00 ET (18:00 UTC) on a weekday — BEFORE 18:00 ET trading window, 0 pending incidents!
-    idle_time = datetime(2026, 8, 10, 18, 0, tzinfo=timezone.utc)
-    result = controller.tick(repo, idle_time, clock=lambda: idle_time)
-    assert result["status"] == "healthy"
-    assert result["controller_reason_code"] is None
-    assert not (repo / "data" / "runtime_recovery" / "journal.json").exists()
-    assert not (repo / "data" / "runtime_recovery" / "status.json").exists()
-
-
 def test_dead_cli_stubs_removed():
-    from scripts import run_cohorts, run_generations
+    from tradingagents import cli
 
-    cohorts_parser = run_cohorts._build_parser()
-    cohorts_flags = set(cohorts_parser._option_string_actions)
-    assert "--learning" not in cohorts_flags
-    assert "--reset" not in cohorts_flags
-    assert "--result-file" in cohorts_flags
-
-    src = (REPO_ROOT / "scripts" / "run_generations.py").read_text(encoding="utf-8")
-    assert "promotion-status" not in src
-    assert "run-learning" not in src
-
-
-def test_run_cohorts_result_file_ipc_decoupled_from_stdout(tmp_path):
-    from scripts import run_cohorts
-    from tradingagents.strategies.orchestration._io import load_json_strict
-
-    result_file = tmp_path / "ipc" / "worker_result.json"
-    payload = {"wire_version": 1, "cohort_results": {"horizon_30d_size_5k": {"error": False}}}
-    run_cohorts._write_result_file(str(result_file), payload)
-    assert result_file.is_file()
-    assert load_json_strict(result_file) == payload
-
-
-def test_recover_runtime_terminal_report_never_wedges_on_tier2_unavailability():
-    from scripts import recover_runtime as controller
-
-    # Clean Tier-1 accounting + valid staging + Tier-2 strategy source failure
-    report = {
-        "outcome": "degraded",
-        "accounting_valid": True,
-        "staging_complete": True,
-        "staging_valid": True,
-        "evidence_complete": True,
-        "sources": {"unresolved": [{"provider": "noaa", "reason_code": "http_error", "http_status": 503}]},
-        "source_health_failures": [{"strategy": "weather_ag", "status": "unavailable"}],
-        "candidate_input_issues": [],
-    }
-    res = controller._terminal_report(report)
-    assert res is not None
-    assert res["disposition"] == "wait_next_session"
-    assert res["reason_code"] == "accepted_outcome"
-    assert res["disposition"] != "requires_user"
+    parser = cli._build_parser()
+    for subcommand in ("run", "start", "retire", "status", "report", "check-sources"):
+        with pytest.raises(SystemExit):
+            parser.parse_args([subcommand, "--learning"])
+        with pytest.raises(SystemExit):
+            parser.parse_args([subcommand, "--reset"])
+    assert not (REPO_ROOT / "scripts" / "run_generations.py").exists()
+    assert not (REPO_ROOT / "scripts" / "run_cohorts.py").exists()
+    assert not (REPO_ROOT / "scripts" / "recover_runtime.py").exists()
 
 
 def test_one_committee_call_per_horizon_across_size_tiers(monkeypatch):

@@ -32,6 +32,8 @@ def test_retained_five_session_path_enters_holds_stops_and_replays_sixteen_books
     fixture, owner, config, _ = pipeline
     # Explicit scenario control, not a change/recommendation to production risk.
     config["autoresearch"]["risk_gate"]["global_stop_loss_pct"] = .05
+    for cohort in owner.cohorts:
+        cohort["engine"].config["autoresearch"]["risk_gate"]["global_stop_loss_pct"] = .05
     original_http, original_yahoo, original_model = fixture.http, fixture.yahoo, fixture.model
     historical_requests = []
 

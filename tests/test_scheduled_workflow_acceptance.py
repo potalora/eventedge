@@ -1,4 +1,4 @@
-"""Release gate: actual scheduled shell, frozen gemini4-clean profile and 16 books."""
+"""Release gate: single portable CLI, frozen gemini4-clean profile, and 16 books."""
 import json
 from pathlib import Path
 import subprocess
@@ -21,10 +21,15 @@ _ACTIVE_STRATEGIES = [
 def assert_complete(harness, session):
     report = harness.report(session)
     assert report['accounting_valid'] and report['staging_complete'], report
-    daily_attempts = [a for a in harness.attempts() if a.get('action') == 'daily' and a.get('requested_session') == session]
-    assert daily_attempts and daily_attempts[-1]['result']['outcome'] == 'clean', daily_attempts
-    assert daily_attempts[-1]['result']['input_coverage_valid'] is True
-    assert daily_attempts[-1]['result']['source_health_failures'] == []
+    assert report['outcome'] == 'clean', report
+    assert report['input_coverage_valid'] is True
+    assert report['source_health_failures'] == []
+
+    history = [entry for entry in harness.run_history() if entry.get('date') == session]
+    assert history and history[-1]['outcome'] == 'clean', history
+    assert history[-1]['input_coverage_valid'] is True
+    assert history[-1].get('source_health_failures', []) == []
+
     snapshots = harness.book_rows('account_snapshots')
     staging = harness.book_rows('staging_runs')
     assert len(snapshots) == len(staging) == 16
@@ -43,8 +48,8 @@ def assert_complete(harness, session):
     assert effective['enabled_strategies'] == _ACTIVE_STRATEGIES
     assert effective['thesis_model'] == 'gemini-4-neon'
     assert effective['portfolio_committee_model'] == 'gemini-4-neon'
-    workers = [row for row in trace if row['kind'] == 'bootstrap' and any('run_cohorts.py' in arg for arg in row['argv'])]
-    assert len({row['pid'] for row in workers}) >= 1
+    cli_runs = [row for row in trace if row['kind'] == 'bootstrap' and ('run' in row['argv'] or any('cli.py' in arg for arg in row['argv']))]
+    assert len({row['pid'] for row in cli_runs}) >= 1
     assert not any(row['kind'] == 'bootstrap' and any('transport_worker.py' in arg for arg in row['argv']) for row in trace)
     assert harness.audit['original_sha256'] == ORIGINAL_SHA
     assert harness.audit['fixture_sha256'] == ORIGINAL_SHA
@@ -62,27 +67,34 @@ def test_retained_compliance_environment_reaches_real_frozen_worker_config(tmp_p
     assert not [row for row in harness.trace() if row['kind'] in {'http', 'sdk', 'model', 'forbidden_network', 'unexpected_httpx'}]
 
 
-def test_manager_dotenv_stops_at_disposable_repository_boundary(tmp_path):
+def test_cli_dotenv_stops_at_disposable_repository_boundary_and_blocks_non_secret_env(tmp_path):
     harness = create_harness(tmp_path)
-    # This file is entirely test-owned. The manager must retain normal dotenv
-    # loading while its empty repository file prevents ancestor discovery.
+    # An ancestor .env must never be discovered, and non-secret keys in repo .env must never leak.
     (harness.repo.parent / '.env').write_text('EVENTEDGE_ACCEPTANCE_ANCESTOR_CANARY=harmless-test-sentinel\n')
-    result = harness.run('2026-10-14T22:00:00+00:00', entrypoint='daily')
+    (harness.repo / '.env').write_text('BLOCKED_TICKERS=NVDA\nFMP_API_KEY=dead-fmp-key\n')
+    result = harness.run('2026-10-14T22:00:00+00:00', entrypoint='run', date='2026-10-14')
     assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == ''
     workers = [
         row
         for row in harness.trace()
-        if row['kind'] == 'bootstrap' and any('run_cohorts.py' in arg for arg in row['argv'])
+        if row['kind'] == 'bootstrap' and ('run' in row['argv'] or any('cli.py' in arg for arg in row['argv']))
     ]
     assert workers
     assert all(row['ancestor_dotenv_present'] is False for row in workers)
     assert not [row for row in harness.trace() if row['kind'] in {'forbidden_network', 'unexpected_httpx'}]
+    # NVDA must still have been staged despite BLOCKED_TICKERS=NVDA in .env.
+    signals = harness.book_rows('signals')
+    assert len(signals) == 16 and all(any(row['ticker'] == 'NVDA' for row in rows) for rows in signals.values())
 
 
-def test_real_evening_controller_shell_workers_and_all_sixteen_books(tmp_path):
+def test_real_cli_multi_session_one_two_three_and_all_sixteen_books(tmp_path):
     harness = create_harness(tmp_path)
-    result = harness.run('2026-10-14T22:00:00+00:00')
-    assert result.returncode == 0, result.stdout + result.stderr
+
+    # Session 1 (2026-10-14): stage T+1 entry intents across all 16 books, zero fills yet.
+    s1 = harness.run('2026-10-14T22:00:00+00:00', entrypoint='run', date='2026-10-14')
+    assert s1.returncode == 0, s1.stdout + s1.stderr
+    assert s1.stdout == ''
     assert_complete(harness, '2026-10-14')
     staged = harness.book_rows('order_intents')
     assert len(staged) == 16 and all(
@@ -101,8 +113,11 @@ def test_real_evening_controller_shell_workers_and_all_sixteen_books(tmp_path):
         for rows in contexts.values()
     )
     assert all(not rows for rows in harness.book_rows('fills').values())
-    next_day = harness.run('2026-10-15T22:00:00+00:00')
-    assert next_day.returncode == 0, next_day.stdout + next_day.stderr
+
+    # Session 2 (2026-10-15): fill Session 1's NVDA entry intents at T+1 open across all 16 books.
+    s2 = harness.run('2026-10-15T22:00:00+00:00', entrypoint='run', date='2026-10-15')
+    assert s2.returncode == 0, s2.stdout + s2.stderr
+    assert s2.stdout == ''
     assert_complete(harness, '2026-10-15')
     fills = harness.book_rows('fills')
     assert len(fills) == 16 and all(
@@ -113,27 +128,45 @@ def test_real_evening_controller_shell_workers_and_all_sixteen_books(tmp_path):
         assert {row['intent_id'] for row in rows if row['session'] == '2026-10-15'} == {
             row['intent_id'] for row in staged[name] if row['side'] == 'buy'
         }
+
+    # Session 3 (2026-10-16): carry open positions across a third session with clean accounting & staging.
+    s3 = harness.run('2026-10-16T22:00:00+00:00', entrypoint='run', date='2026-10-16')
+    assert s3.returncode == 0, s3.stdout + s3.stderr
+    assert s3.stdout == ''
+    assert_complete(harness, '2026-10-16')
+    assert len(harness.run_history()) == 3
+
+    status = harness.run('2026-10-16T22:05:00+00:00', entrypoint='status')
+    assert status.returncode == 0, status.stderr
+    status_payload = json.loads(status.stdout)['generations'][0]
+    assert status_payload['total_sessions'] == 3
+    assert status_payload['consecutive_valid_sessions'] == 3
+    assert status_payload['latest_session'] == '2026-10-16'
+
+    # Idempotent replay of an already-complete session emits ZERO stdout, ZERO extra history, ZERO IO.
     before_books = {
         table: harness.book_rows(table)
         for table in ('fills', 'cash_events', 'account_snapshots', 'staging_runs', 'order_intents', 'committee_decisions')
     }
     before_io = [row for row in harness.trace() if row['kind'] in {'http', 'sdk', 'model'}]
-    repeat = harness.run('2026-10-15T22:05:00+00:00')
+    repeat = harness.run('2026-10-16T22:05:00+00:00', entrypoint='run', date='2026-10-16')
     assert repeat.returncode == 0, repeat.stdout + repeat.stderr
+    assert repeat.stdout == ''
+    assert len(harness.run_history()) == 3
     assert {table: harness.book_rows(table) for table in before_books} == before_books
     assert [row for row in harness.trace() if row['kind'] in {'http', 'sdk', 'model'}] == before_io
 
 
-def test_same_day_preflight_then_complete_evening(tmp_path):
+def test_same_day_check_sources_then_complete_evening_run(tmp_path):
     harness = create_harness(tmp_path)
-    screen = harness.run('2026-10-14T15:45:00+00:00', entrypoint='preflight')
+    screen = harness.run('2026-10-14T15:45:00+00:00', entrypoint='check-sources', date='2026-10-14')
     assert screen.returncode == 0, screen.stdout + screen.stderr
-    logs = sorted((harness.repo / 'data/logs').glob('preflight_*.log'))
-    assert logs and 'PREFLIGHT OK' in logs[-1].read_text()
+    assert json.loads(screen.stdout)['ok'] is True
     assert not (harness.state / 'generation.sqlite3').exists()
     assert not any(row['kind'] == 'model' for row in harness.trace())
-    evening = harness.run('2026-10-14T22:00:00+00:00')
+    evening = harness.run('2026-10-14T22:00:00+00:00', entrypoint='run', date='2026-10-14')
     assert evening.returncode == 0, evening.stdout + evening.stderr
+    assert evening.stdout == ''
     assert_complete(harness, '2026-10-14')
 
 
@@ -191,14 +224,13 @@ def test_gemini4_clean_profile_audit_and_effective_config_roundtrip(tmp_path):
     assert not [row for row in harness.trace() if row['kind'] in {'http', 'sdk', 'model', 'forbidden_network', 'unexpected_httpx'}]
 
 
-def test_controller_fails_closed_without_gemini_credentials_on_idle_tick(tmp_path):
+def test_cli_run_fails_closed_without_gemini_credentials(tmp_path):
     harness = create_harness(tmp_path)
     harness.env.pop('GEMINI_API_KEY', None)
     harness.env.pop('GOOGLE_API_KEY', None)
-    result = harness.run('2026-10-14T15:00:00+00:00', entrypoint='controller')
+    result = harness.run('2026-10-14T22:00:00+00:00', entrypoint='run', date='2026-10-14')
     assert result.returncode == 1, result.stdout + result.stderr
-    projection = json.loads(result.stdout)
-    assert projection['status'] == 'operator_required'
-    assert projection['controller_reason_code'] == 'auth_required'
-    status_file = harness.repo / 'data/runtime_recovery/status.json'
-    assert json.loads(status_file.read_text())['controller_reason_code'] == 'auth_required'
+    assert result.stdout == ''
+    assert 'GEMINI_API_KEY' in result.stderr
+    assert not (harness.state / 'generation.sqlite3').exists()
+    assert not [row for row in harness.trace() if row['kind'] in {'http', 'sdk', 'model'}]

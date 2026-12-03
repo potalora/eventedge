@@ -15,7 +15,16 @@ from tradingagents.dashboard.data_loaders import (
     load_generation_metrics,
     load_regime_history,
 )
-from tradingagents.strategies.orchestration.run_outcome import RunOutcome, run_outcome
+
+
+def _completed_history_outcome(entry: Mapping[str, object]) -> bool:
+    """Return True when a manifest run_history entry represents a completed session."""
+    outcome = entry.get("outcome")
+    if isinstance(outcome, str):
+        return outcome in {"clean", "degraded"}
+    if "outcome" not in entry and entry.get("success") is True:
+        return entry.get("degraded") is not True and entry.get("execution_valid") is not False
+    return False
 
 
 def render() -> None:
@@ -93,11 +102,7 @@ def _render_gen_card(gen: dict) -> None:
         date = r.get("date")
         if not isinstance(date, str) or not date:
             continue
-        try:
-            outcome = run_outcome(r, allow_legacy=True)
-        except ValueError:
-            continue
-        if outcome in {RunOutcome.CLEAN, RunOutcome.DEGRADED}:
+        if _completed_history_outcome(r):
             run_dates.add(date)
 
     metrics = load_generation_metrics(gen_id, state_dir)

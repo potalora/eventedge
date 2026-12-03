@@ -146,9 +146,11 @@ def test_isolated_reference_miss_is_recorded_excluded_and_staging_valid(tmp_path
                    and row["degraded"] and row["candidate_bar_quarantines"] == ["UI"]
                    and row["candidate_input_issues"] == [_issue_reference(issues[0], sorted(results))] for row in results.values())
         assert all(row == {"signals": ("NCL",), "reference_bars": ("NCL",)} for row in staged.values())
-        from tradingagents.strategies.orchestration.generation_manager import _valid_daily_cohort_results
+        from tradingagents.strategies.orchestration.daily_pipeline import summarize_cohort_results
 
-        assert _valid_daily_cohort_results(results, SESSION.isoformat())
+        summary = summarize_cohort_results(results, SESSION.isoformat())
+        assert summary.outcome == "degraded"
+        assert summary.execution_valid is True
         if peer_scope == "governed":
             assert calls == [("UI",)]  # No extra request for the healthy governed peer.
         for cohort in orchestrator.cohorts:

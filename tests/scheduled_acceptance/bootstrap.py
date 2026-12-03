@@ -391,11 +391,3 @@ def _install():
         now=current['now'],
         ancestor_dotenv_present='EVENTEDGE_ACCEPTANCE_ANCESTOR_CANARY' in os.environ,
     )
-    if current.get('preflight_timeout') is not None:
-        from tradingagents.strategies.orchestration import generation_manager
-
-        generation_manager._GENERATION_TIMEOUT_S = current['preflight_timeout']
-    if current.get('daily_timeout') is not None:
-        from tradingagents.strategies.orchestration import runtime_recovery
-
-        runtime_recovery.DAILY_TIMEOUT_SECONDS = current['daily_timeout']

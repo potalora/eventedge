@@ -19,7 +19,6 @@ from tradingagents.strategies.execution.price_source import (
     GovernedMarketDataError,
 )
 from tradingagents.strategies.llm_utils import response_memo_scope
-from tradingagents.strategies.orchestration.run_outcome import RunOutcome
 from tradingagents.strategies.orchestration.source_coverage import (
     aggregate_source_health_failures,
     apply_source_coverage,
@@ -517,8 +516,6 @@ def run_governed_execution(state: DailyRunState) -> dict[str, Any] | None:
 
     owner, session = state.owner, state.session
     if state.fresh:
-        from .runtime_recovery import require_acquisition_allowed
-        require_acquisition_allowed("execution_inputs")
         benchmarks: set[str] = set()
         for cohort in state.fresh:
             name, executor = cohort["config"].name, cohort["executor"]
@@ -808,8 +805,6 @@ def run_horizon_screening(state: DailyRunState) -> dict[str, Any] | None:
     state.first_engine = owner.cohorts[0]["engine"]
     lookback_start = (datetime.strptime(state.trading_date, "%Y-%m-%d") - timedelta(days=90)).strftime("%Y-%m-%d")
 
-    from .runtime_recovery import require_acquisition_allowed
-    require_acquisition_allowed("shared_sources")
     state.shared_data = state.first_engine._fetch_all_data(lookback_start, state.trading_date)
     if not isinstance(state.shared_data, dict):
         return state.fail_candidates("shared_source_bundle_invalid")
@@ -827,7 +822,6 @@ def run_horizon_screening(state: DailyRunState) -> dict[str, Any] | None:
         outer_deadline if outer_deadline is not None else float("inf"),
     )
     horizons = tuple(sorted({c["config"].horizon for c in state.valid}))
-    require_acquisition_allowed("screening")
     with response_memo_scope():
         for horizon in horizons:
             with model_budget(state.model_deadline):
@@ -1013,8 +1007,6 @@ def run_candidate_reference_validation(state: DailyRunState) -> dict[str, Any] |
             state.horizon_signals = filter_horizon_signals(state.horizon_signals, state.quarantined_tickers)
         state.candidate_bar_quarantines = sorted(state.quarantined_tickers)
         return None
-    from .runtime_recovery import require_acquisition_allowed
-    require_acquisition_allowed("candidate_bars")
     max_age = timedelta(
         hours=float(
             state.owner._base_config.get("autoresearch", {})
@@ -1202,8 +1194,6 @@ def run_candidate_volatility_validation(state: DailyRunState) -> dict[str, Any] 
                 str(r["ticker"]).strip().upper() for r in cohort["ledger"].policy_pending_entry_projection()
             )
         candidate_tickers -= governed_tickers
-        from .runtime_recovery import require_acquisition_allowed
-        require_acquisition_allowed("staging_volatility")
 
         governed_refetch = _invalid_volatility_tickers(
             price_cache, governed_tickers, lookback=lookback, floor=floor, expected_sessions=expected_sessions
@@ -1352,8 +1342,6 @@ def stage_daily_results(state: DailyRunState) -> dict[str, Any]:
         outer_deadline if outer_deadline is not None else float("inf"),
     )
 
-    from .runtime_recovery import require_acquisition_allowed
-    require_acquisition_allowed("decision_enrichment")
     try:
         with provider_budget("openbb", state.model_deadline):
             enrichment = state.owner._fetch_openbb_enrichment(all_signals)
@@ -1521,9 +1509,9 @@ def summarize_cohort_results(results: dict, trading_date: str | None = None) -> 
         if any(r.get("outcome_coverage_valid") is False for r in results.values() if isinstance(r, dict)):
             label = (label + "; " if label else "") + "outcome evidence incomplete"
     outcome = (
-        RunOutcome.FAILED.value if n_failed
-        else RunOutcome.DEGRADED.value if n_degraded
-        else RunOutcome.CLEAN.value
+        "failed" if n_failed
+        else "degraded" if n_degraded
+        else "clean"
     )
     return DailyRunSummary(
         outcome, total, tuple(failed), tuple(degraded), execution_valid,

@@ -33,10 +33,6 @@ from tradingagents.strategies.metrics.promotion import (
     PromotionEvidence,
 )
 from tradingagents.strategies.orchestration.cohort_comparison import CohortComparison
-from tradingagents.strategies.orchestration.generation_comparison import (
-    ComparisonPair,
-    GenerationComparison,
-)
 from tradingagents.strategies.state.portfolio_ledger import (
     LedgerConflictError,
     PortfolioLedger,
@@ -1462,19 +1458,6 @@ def test_clean_gen004_gen005_mocked_smoke(tmp_path, ledger_factory) -> None:
             *reports["gen_005"]["stress_tests"].values(),
         )
     )
-    comparison = GenerationComparison(services).compare(
-        (
-            ComparisonPair(
-                "gen_005",
-                "horizon_30d_size_100k",
-                "gen_005-epoch",
-                "gen_004",
-                "horizon_30d_size_100k",
-                "gen_004-epoch",
-            ),
-        )
-    )["comparisons"][0]
-    assert comparison["common_sessions"] == sessions[1:]
 
 
 def test_metrics_add_no_api_or_llm_calls(tmp_path, ledger_factory, monkeypatch) -> None:
@@ -1507,18 +1490,7 @@ def test_metrics_add_no_api_or_llm_calls(tmp_path, ledger_factory, monkeypatch) 
         ledgers[generation_id] = ledger
 
     services["gen_004"].generation_report()
-    GenerationComparison(services).compare(
-        (
-            ComparisonPair(
-                "gen_004",
-                ledgers["gen_004"].cohort_id,
-                "gen_004-epoch",
-                "gen_005",
-                ledgers["gen_005"].cohort_id,
-                "gen_005-epoch",
-            ),
-        )
-    )
+    services["gen_005"].generation_report()
     PromotionEvaluator().evaluate(
         PromotionEvidence(
             clean_common_sessions=30,
@@ -1622,7 +1594,6 @@ def test_metrics_modules_and_consumers_have_no_learning_or_local_formulas() -> N
 
     paths = (
         Path("tradingagents/strategies/orchestration/cohort_comparison.py"),
-        Path("tradingagents/strategies/orchestration/generation_comparison.py"),
     )
     forbidden_names = {
         "_hit_rate",
@@ -1671,66 +1642,3 @@ def test_dashboard_adapter_exposes_only_v2_metric_books() -> None:
                 "stress_tests": {"same": {}},
             }
         )
-
-
-def test_generation_cli_pair_parser_and_read_only_ledgers_close(
-    tmp_path, monkeypatch
-) -> None:
-    from scripts.run_generations import (
-        _parse_comparison_pair,
-        _run_explicit_comparison,
-    )
-    from tradingagents.strategies.metrics.store import MetricStore
-    from tradingagents.strategies.orchestration.generation_comparison import (
-        GenerationComparison,
-    )
-
-    pair = _parse_comparison_pair("gen-a:cohort-a:epoch-a,gen-b:cohort-b:epoch-b")
-    with pytest.raises(Exception, match="GEN:COHORT:EPOCH"):
-        _parse_comparison_pair("gen-a:cohort-a,gen-b:cohort-b:epoch-b")
-
-    from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME
-
-    generations = []
-    for generation_id, cohort_id, epoch_id in (
-        ("gen-a", "cohort-a", "epoch-a"),
-        ("gen-b", "cohort-b", "epoch-b"),
-    ):
-        root = tmp_path / generation_id
-        db_path = root / GENERATION_DB_FILENAME
-        ledger = PortfolioLedger(db_path, cohort_id, Decimal("100"))
-        ledger.close()
-        store = MetricStore(db_path)
-        store.save_epoch(replace(_epoch(epoch_id), generation_id=generation_id))
-        generations.append(SimpleNamespace(gen_id=generation_id, state_dir=str(root)))
-
-    opened = []
-    original_open = PortfolioLedger.open_existing
-
-    def capture(path, **kwargs):
-        ledger = original_open(path, **kwargs)
-        opened.append(ledger)
-        return ledger
-
-    monkeypatch.setattr(PortfolioLedger, "open_existing", staticmethod(capture))
-    observed_read_only: list[bool] = []
-
-    def compare_services(self, pairs):
-        observed_read_only.extend(
-            service.store.read_only for service in self._services.values()
-        )
-        return {"metric_schema_version": 2, "comparisons": []}
-
-    monkeypatch.setattr(
-        GenerationComparison,
-        "compare",
-        compare_services,
-    )
-    manager = SimpleNamespace(list_generations=lambda: generations)
-
-    assert _run_explicit_comparison(manager, (pair,))["metric_schema_version"] == 2
-    assert observed_read_only == [True, True]
-    assert len(opened) == 2
-    for ledger in opened:
-        with pytest.raises(sqlite3.ProgrammingError):
-            ledger.connection.execute("SELECT 1")

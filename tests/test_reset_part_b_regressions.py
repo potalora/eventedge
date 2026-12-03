@@ -18,11 +18,6 @@ from tradingagents.strategies.orchestration.data_acquisition import (
     DataAcquisitionService,
     _tier2_failure_rank,
 )
-from tradingagents.strategies.orchestration.operational_report import (
-    _CONTRACT_VERSION,
-    _configuration_fingerprint,
-    _sources,
-)
 
 
 @pytest.fixture(autouse=True)
@@ -222,57 +217,6 @@ def test_all_active_tier2_fetchers_emit_uniform_coverage_on_error(monkeypatch):
     assert "coverage" in payloads["finnhub"]
     assert "vintage" in payloads["fred"]
     assert "crop_progress" in payloads["usda"]
-
-
-def test_operational_report_sources_surfaces_unavailable_coverage_without_error_key(tmp_path):
-    """_sources() must record unavailable _coverage in unresolved even when top-level 'error' is absent."""
-    session = "2026-11-27"
-    generation = "gen_006"
-    commit = "a" * 40
-    payload = {
-        "cftc": {"copper": {}},
-        "drought_monitor": {"composite_score": 0.5, "states": {"IA": {"D0": 10}}},
-        "finnhub": {"transcripts": []},
-        "fred": {"VIXCLS": {}},
-        "noaa": {"off_season_skipped": True, "_coverage": {"status": "ok"}},
-        "usaspending": {"data": {"contracts": []}},
-        "yfinance": {"prices": {}},
-        "usda": {
-            "crop_progress": {},
-            "_coverage": {
-                "status": "unavailable",
-                "reason_code": "timeout",
-                "http_status": None,
-                "attempts": 3,
-            },
-        },
-    }
-    state = tmp_path / "state"
-    source_dir = state / "source_inputs"
-    source_dir.mkdir(parents=True, exist_ok=True)
-    slot = _configuration_fingerprint({"generation": generation, "session": session})
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    envelope = {
-        "version": _CONTRACT_VERSION,
-        "identity": {
-            "generation": generation,
-            "session": session,
-            "commit": commit,
-            "configuration": "b" * 64,
-        },
-        "acquired_at": f"{session}T23:03:43+00:00",
-        "digest": hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
-        "payload": payload,
-    }
-    (source_dir / f"{slot}.json").write_text(
-        json.dumps(envelope, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    )
-
-    diagnostics: list = []
-    projected = _sources(state, generation, session, commit, lambda *args: diagnostics.append(args))
-    assert diagnostics == []
-    assert projected["observations"]["usda"] == "unavailable"
-    assert {"provider": "usda", "reason_code": "timeout", "http_status": None} in projected["unresolved"]
 
 
 def test_governed_refetch_evicts_stale_cached_frame_before_fetching(tmp_path, monkeypatch):

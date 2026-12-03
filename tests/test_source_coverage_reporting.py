@@ -3,7 +3,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts.run_cohorts import _cohort_run_exit_status
 from tradingagents.strategies.metrics.health import classify_strategy_run
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunState, summarize_cohort_results
 
@@ -59,10 +58,7 @@ def test_durable_source_failure_degrades_only_affected_cohort_on_completed_resum
     assert summary.outcome == 'degraded'
     assert summary.input_coverage_valid is False
     assert summary.degradation_label == 'source coverage incomplete'
-    code, message = _cohort_run_exit_status(result, trading_date=SESSION.isoformat())
-    assert code == 0
-    assert 'source coverage incomplete' in message
-    assert 'edgar' in message
+    assert summary.source_health_failures == (reference,)
 
 
 def test_successful_empty_is_complete_coverage():
@@ -100,43 +96,53 @@ def test_contradictory_source_health_carrier_is_rejected():
         summarize_cohort_results(result, SESSION.isoformat())
 
 
-def test_generation_worker_preserves_coverage_failure(tmp_path):
-    from test_cohort_failure_reporting import _clean_daily_results, _worker_stdout, _run_with_proc, _FakeProc
-    from tradingagents.strategies.orchestration.generation_manager import _daily_history_entry
+def test_summarize_preserves_coverage_failure():
+    from tradingagents.strategies.orchestration.cohort_orchestrator import build_default_cohorts
+
     state, small = state_with_health(failed=True)
     reference = state.finalize(small)['book-30d']['source_health_failures'][0]
-    results = _clean_daily_results()
-    for result in results.values():
-        result['input_coverage_valid'] = True
-        result['source_health_failures'] = []
-    name = sorted(results)[0]
+    cohorts = [c.name for c in build_default_cohorts({})]
+    results = {
+        name: {
+            'error': False,
+            'degraded': False,
+            'execution_valid': True,
+            'staging_valid': True,
+            'input_coverage_valid': True,
+            'source_health_failures': [],
+        }
+        for name in cohorts
+    }
+    name = cohorts[0]
     reference['affected_cohorts'] = [name]
     reference['session'] = '2026-08-10'
     reference['epoch_id'] = 'gen_001-2026-08-10-' + 'b' * 16
     results[name].update(degraded=True, input_coverage_valid=False, source_health_failures=[reference])
-    result = _run_with_proc(tmp_path, _FakeProc(0, _worker_stdout(results)))
-    assert result['outcome'] == 'degraded'
-    assert result['execution_valid'] is True
-    assert result['input_coverage_valid'] is False
-    assert result['source_health_failures'] == [reference]
-    history = _daily_history_entry(result, '2026-08-10')
-    assert history['source_health_failures'] == [reference]
-    assert history['input_coverage_valid'] is False
+    summary = summarize_cohort_results(results, '2026-08-10')
+    assert summary.outcome == 'degraded'
+    assert summary.execution_valid is True
+    assert summary.input_coverage_valid is False
+    assert summary.source_health_failures == (reference,)
 
 
-def test_generation_rejects_missing_or_contradictory_coverage():
-    from test_cohort_failure_reporting import _clean_daily_results
-    from tradingagents.strategies.orchestration.generation_manager import _valid_daily_cohort_results
-    results = _clean_daily_results()
-    for result in results.values():
-        result['input_coverage_valid'] = True
-        result['source_health_failures'] = []
-    assert _valid_daily_cohort_results(results, '2026-08-10')
-    first = results[sorted(results)[0]]
-    del first['input_coverage_valid']
-    assert not _valid_daily_cohort_results(results, '2026-08-10')
-    first['input_coverage_valid'] = False
-    assert not _valid_daily_cohort_results(results, '2026-08-10')
+def test_summarize_rejects_contradictory_coverage():
+    from tradingagents.strategies.orchestration.cohort_orchestrator import build_default_cohorts
+
+    cohorts = [c.name for c in build_default_cohorts({})]
+    results = {
+        name: {
+            'error': False,
+            'degraded': False,
+            'execution_valid': True,
+            'staging_valid': True,
+            'input_coverage_valid': True,
+            'source_health_failures': [],
+        }
+        for name in cohorts
+    }
+    results[cohorts[0]]['input_coverage_valid'] = False
+    with pytest.raises(ValueError, match='source coverage'):
+        summarize_cohort_results(results, '2026-08-10')
 
 
 def test_policy_disabled_strategy_is_explicitly_excluded_not_empty_or_failed():

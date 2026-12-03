@@ -479,8 +479,11 @@ def test_isolated_short_history_candidate_is_skipped_in_all_books_without_invali
         assert all(not row["error"] and row["execution_valid"] and row["staging_valid"]
                    and not row["degraded"] and row["candidate_input_issues"] == [expected_ref]
                    for row in results.values())
-        from tradingagents.strategies.orchestration.generation_manager import _valid_daily_cohort_results
-        assert _valid_daily_cohort_results(results, SESSION.isoformat())
+        from tradingagents.strategies.orchestration.daily_pipeline import summarize_cohort_results
+
+        summary = summarize_cohort_results(results, SESSION.isoformat())
+        assert summary.outcome == "clean"
+        assert summary.execution_valid is True
         assert all(row == {"signals": ("NCL",), "reference_bars": ("NCL",)}
                    for row in staged.values())
         assert orchestrator.cohorts[0]["state"].load_latest_regime()["staging_valid"]
