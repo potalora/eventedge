@@ -238,7 +238,7 @@ def _run_staging_matrix(
     for cohort in orchestrator.cohorts:
         ledger = cohort["ledger"]
         name = cohort["config"].name
-        monkeypatch.setattr(ledger, "phase_completed", lambda *_args: True)
+        monkeypatch.setattr(ledger, "session_completed", lambda *_args: True)
         monkeypatch.setattr(
             ledger,
             "read_snapshots",
@@ -247,33 +247,12 @@ def _run_staging_matrix(
             ],
         )
         monkeypatch.setattr(
-            cohort["executor"], "validate_bound_context", lambda *_args: {}
-        )
-        monkeypatch.setattr(
-            cohort["executor"],
-            "persisted_input_bundle",
-            lambda _session: SessionInputBundle(
-                session=SESSION,
-                tickers=(),
-                bars={},
-                actions=(),
-                benchmarks={},
-            ),
-        )
-        monkeypatch.setattr(
             cohort["executor"],
             "validated_execution_reference_bars",
-            lambda *_args: {
+            lambda *_args, **_kwargs: {
                 ticker: reference_bar(ticker)
                 for ticker in governed_reference_tickers
             },
-        )
-        monkeypatch.setattr(
-            ledger,
-            "verify_session_phase_chain",
-            lambda session, _phases, _ledger=ledger: (
-                _ledger.execution_governed_state_digest(session)
-            ),
         )
         monkeypatch.setattr(
             ledger,

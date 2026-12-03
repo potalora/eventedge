@@ -92,6 +92,7 @@ def _run_explicit_comparison(manager, pairs: tuple) -> dict[str, object]:
     from tradingagents.strategies.orchestration.generation_comparison import (
         GenerationComparison,
     )
+    from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME
     from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
 
     generations = {item.gen_id: item for item in manager.list_generations()}
@@ -112,15 +113,12 @@ def _run_explicit_comparison(manager, pairs: tuple) -> dict[str, object]:
     try:
         for generation_id, cohort_ids in sorted(requested.items()):
             root = Path(generations[generation_id].state_dir)
-            metrics_path = root / "metrics_v2.sqlite3"
-            if not metrics_path.is_file():
-                raise FileNotFoundError(f"missing v2 metric store: {metrics_path}")
+            db_path = root / GENERATION_DB_FILENAME
+            if not db_path.is_file():
+                raise FileNotFoundError(f"missing generation database: {db_path}")
             bindings = {}
             for cohort_id in sorted(cohort_ids):
-                ledger_path = root / cohort_id / "portfolio.db"
-                if not ledger_path.is_file():
-                    raise FileNotFoundError(f"missing cohort ledger: {ledger_path}")
-                ledger = PortfolioLedger.open_existing(ledger_path)
+                ledger = PortfolioLedger.open_existing(db_path, cohort_id=cohort_id)
                 opened.append(ledger)
                 if ledger.cohort_id != cohort_id:
                     raise ValueError(

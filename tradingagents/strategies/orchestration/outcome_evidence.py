@@ -56,26 +56,15 @@ def capture_outcome_inputs(state):
         shared_inputs.update({ticker: state.bundle for ticker in state.bundle.tickers})
     needed = {ticker: requirements for ticker, requirements in plan.items()
               if store.load_outcome_input(ticker, session) is None}
-    # Partial execution may predate this diagnostic table. Reuse its immutable
-    # validated acquisition; never call providers during a stored-only resume.
-    for cohort in state.owner.cohorts:
-        if not set(needed) - set(shared_inputs):
-            break
-        context = cohort["ledger"].session_execution_context(session)
-        if context is not None:
-            try:
-                bound = cohort["executor"].persisted_input_bundle(session)
-            except (KeyError, ValueError):
-                # The portfolio recovery boundary owns this corrupt context.
-                # Do not let diagnostic acquisition prevent its invalidation.
-                for ticker in set(context["required_tickers"]) & set(needed):
-                    state.outcome_price_failures[ticker] = "invalid persisted accounting input"
-                continue
-            for ticker in bound.tickers:
-                shared_inputs.setdefault(ticker, bound)
     stored_only = state.bundle is None and not state.fresh
+    persisted_marks = (
+        state.owner.cohorts[0]["ledger"].read_marks(session)
+        if state.owner.cohorts and needed
+        else {}
+    )
     price_scope = sorted(ticker for ticker, requirements in needed.items()
                          if requirements["price"] and ticker not in shared_inputs
+                         and ticker not in persisted_marks
                          and ticker not in state.outcome_price_failures and not stored_only)
     diagnostic_bars, price_failure = {}, ""
     if price_scope:
@@ -83,6 +72,8 @@ def capture_outcome_inputs(state):
             diagnostic_bars = state.owner._price_source.get_daily_bars(price_scope, session, session, adjusted=False)
         except Exception as error:
             price_failure = f"unavailable_price:{type(error).__name__}"
+    for ticker, bar in persisted_marks.items():
+        diagnostic_bars.setdefault((ticker, session), bar)
     for ticker, requirements in sorted(needed.items()):
         record = dict(requirements, ticker=ticker, session=session.isoformat(), bar=None,
                       actions_data=[], price_error="", action_error="")
@@ -91,7 +82,7 @@ def capture_outcome_inputs(state):
             try:
                 if ticker in state.outcome_price_failures:
                     raise ValueError("unresolved governed price")
-                if shared is None and (price_failure or stored_only):
+                if shared is None and (ticker, session) not in diagnostic_bars and (price_failure or stored_only):
                     raise ValueError(price_failure or "missing stored diagnostic price")
                 bars = shared.bars if shared is not None else diagnostic_bars
                 now = datetime.now(timezone.utc)
@@ -107,14 +98,48 @@ def capture_outcome_inputs(state):
                 record["price_error"] = f"unavailable_price:{type(error).__name__}"
         if requirements["actions"]:
             try:
-                if ticker in state.outcome_action_failures or (shared is None and stored_only):
+                if ticker in state.outcome_action_failures:
                     raise ValueError("missing accepted diagnostic actions")
-                actions = tuple(a for a in shared.actions if a.ticker == ticker) if shared is not None else tuple(
-                    state.owner._price_source.get_corporate_actions([ticker], session)
-                )
-                validation_at = getattr(shared, "validated_at", datetime.now(timezone.utc))
-                SessionExecutor._validate_actions(actions, (ticker,), session, validation_at, timedelta(hours=24))
-                record["actions_data"] = [asdict(action) for action in actions]
+                if shared is not None:
+                    actions = tuple(a for a in shared.actions if a.ticker == ticker)
+                    validation_at = getattr(shared, "validated_at", datetime.now(timezone.utc))
+                    SessionExecutor._validate_actions(actions, (ticker,), session, validation_at, timedelta(hours=24))
+                    record["actions_data"] = [asdict(action) for action in actions]
+                elif stored_only:
+                    if ticker not in persisted_marks:
+                        raise ValueError("missing accepted diagnostic actions")
+                    rows = state.owner.cohorts[0]["ledger"].connection.execute(
+                        """SELECT action_id, ticker, session, action_type, ratio,
+                                  cash_per_share, payment_date, source, fetched_at, verified
+                           FROM corporate_actions
+                           WHERE ticker = ? AND session = ?
+                           ORDER BY action_id""",
+                        (ticker, session.isoformat()),
+                    ).fetchall()
+                    record["actions_data"] = [
+                        asdict(
+                            CorporateAction(
+                                action_id=str(row["action_id"]),
+                                ticker=str(row["ticker"]),
+                                session=date.fromisoformat(str(row["session"])),
+                                action_type=str(row["action_type"]),
+                                ratio=Decimal(str(row["ratio"])) if row["ratio"] is not None else None,
+                                cash_per_share=Decimal(str(row["cash_per_share"])) if row["cash_per_share"] is not None else None,
+                                source=str(row["source"]),
+                                fetched_at=datetime.fromisoformat(str(row["fetched_at"])),
+                                verified=bool(row["verified"]),
+                                payment_date=date.fromisoformat(str(row["payment_date"])) if row["payment_date"] is not None else None,
+                            )
+                        )
+                        for row in rows
+                    ]
+                else:
+                    actions = tuple(
+                        state.owner._price_source.get_corporate_actions([ticker], session)
+                    )
+                    validation_at = datetime.now(timezone.utc)
+                    SessionExecutor._validate_actions(actions, (ticker,), session, validation_at, timedelta(hours=24))
+                    record["actions_data"] = [asdict(action) for action in actions]
             except Exception as error:
                 record["action_error"] = f"unavailable_actions:{type(error).__name__}"
         store.save_outcome_input(ticker, session, record)

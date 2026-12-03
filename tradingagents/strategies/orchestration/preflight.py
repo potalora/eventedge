@@ -40,8 +40,10 @@ from __future__ import annotations
 
 import logging
 import shutil
+import sqlite3
 import tempfile
 from collections.abc import Mapping
+from tradingagents.strategies.execution.price_source import BarValidationError
 from copy import copy, deepcopy
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -469,13 +471,18 @@ def _governed_snapshot_report(
         # the probe started. Validate it against the completion boundary so a
         # genuinely fresh response is not falsely classified as future data.
         validated_at = max(now, datetime.now(timezone.utc))
-        recoveries, failure_map = _validate_governed_resolution(
-            resolution,
-            snapshot=snapshot,
-            session=session,
-            processed_at=validated_at,
-            pricing_version=SIP_PRICING_VERSION if primary_sip else None,
-        )
+        try:
+            recoveries, failure_map = _validate_governed_resolution(
+                resolution,
+                snapshot=snapshot,
+                session=session,
+                processed_at=validated_at,
+                pricing_version=SIP_PRICING_VERSION if primary_sip else None,
+            )
+        except (ValueError, BarValidationError) as exc:
+            raise GovernedMarketDataError(
+                _canonical_failure_map(snapshot.governed_tickers, session)
+            ) from exc
     except GovernedMarketDataError as error:
         recoveries = []
         try:
@@ -501,9 +508,25 @@ def _governed_snapshot_report(
             }
     except PreflightStateError:
         raise
-    except Exception:
-        failure_map = _canonical_failure_map(snapshot.governed_tickers, session)
-        recoveries = []
+    except Exception as error:
+        from tradingagents.strategies.state.portfolio_ledger import LedgerConflictError
+
+        logger.exception(
+            "Governed preflight snapshot failed unexpectedly for %s", session
+        )
+        if isinstance(error, (sqlite3.Error, LedgerConflictError)):
+            raise
+        base["governed_bar_recoveries"] = []
+        base["governed_failure_map"] = {}
+        base["failures"].append(
+            {
+                "horizon": None,
+                "strategy": "governed_market_data",
+                "ticker": None,
+                "error": f"preflight_runtime_error: {type(error).__name__}: {error}",
+            }
+        )
+        return base
     base["governed_bar_recoveries"] = recoveries
     base["governed_failure_map"] = failure_map
     if failure_map:
@@ -725,11 +748,6 @@ def _run_screen_preflight(
         for source in sorted(source_errors):
             if source in OPTIONAL_ENRICHMENT_SOURCES:
                 report["source_warnings"].append({"source": source, "error": "optional capability unavailable"})
-                continue
-            if source in OPTIONAL_ENRICHMENT_SOURCES:
-                report["source_warnings"].append(
-                    {"source": source, "error": "optional enrichment unavailable"}
-                )
                 continue
             report["screen_source_failures"].append(
                 _screen_source_failure(source, shared_data.get(source))

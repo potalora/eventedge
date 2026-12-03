@@ -1656,14 +1656,16 @@ def test_compare_opens_only_existing_state_under_shared_lock(tmp_path, monkeypat
         with runtime_lock(lock_path, exclusive=exclusive) as lock:
             yield lock
 
+    from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME
     monkeypatch.setattr(run_cohorts, '_runtime_lock_context', lock_context)
     if state_kind in {'ready', 'busy'}:
-        ledger = PortfolioLedger(state / cohort.name / 'portfolio.db', cohort.name, Decimal('100000.0'))
+        db_path = state / GENERATION_DB_FILENAME
+        ledger = PortfolioLedger(db_path, cohort.name, Decimal('100000.0'))
         ledger.close()
-        MetricStore(state / 'metrics_v2.sqlite3')
+        MetricStore(db_path)
     elif state_kind == 'old_schema':
         state.mkdir()
-        with sqlite3.connect(state / 'metrics_v2.sqlite3') as connection:
+        with sqlite3.connect(state / GENERATION_DB_FILENAME) as connection:
             connection.execute('CREATE TABLE legacy(value TEXT)')
     before = {p.relative_to(state): p.read_bytes() for p in state.rglob('*') if p.is_file()}
     args = SimpleNamespace(no_llm=True)
@@ -1675,7 +1677,7 @@ def test_compare_opens_only_existing_state_under_shared_lock(tmp_path, monkeypat
         run_cohorts._run_compare(args, config, 'gen_001', 'a' * 40)
         assert json.loads(capsys.readouterr().out)['epoch'] is None
     else:
-        with pytest.raises((FileNotFoundError, sqlite3.DatabaseError)):
+        with pytest.raises((FileNotFoundError, sqlite3.DatabaseError, ValueError)):
             run_cohorts._run_compare(args, config, 'gen_001', 'a' * 40)
     assert lock_modes == [False]
     after = {p.relative_to(state): p.read_bytes() for p in state.rglob('*') if p.is_file()}

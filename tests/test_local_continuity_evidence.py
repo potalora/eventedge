@@ -76,7 +76,7 @@ def evidence(native_evidence, request):
         (state/'source_inputs'/(slot+'.json')).write_text(SourceInputStore.encode(source))
     source['acquired_at']=datetime(2026,10,6,20,1,tzinfo=timezone.utc)
     (state/'source_inputs'/(slot+'.json')).write_text(SourceInputStore.encode(source))
-    policies = {h: policy + ':health:' + h for h in ('30d', '3m', '6m', '1y')}
+    policies = {h: policy + ':' + h for h in ('30d', '3m', '6m', '1y')}
     db_path = state / GENERATION_DB_FILENAME
     with sqlite3.connect(db_path) as db:
         epoch = json.loads(db.execute('SELECT payload_json FROM metric_epochs').fetchone()[0])
@@ -97,6 +97,7 @@ def evidence(native_evidence, request):
             record['session'] = date.fromisoformat(SESSION)
             records.append(record)
         _insert(db,'benchmark_observations',observation_id=SESSION+'SPY',epoch_id=EPOCH,session=SESSION,symbol='SPY',valid=1)
+        _insert(db,'benchmark_observations',observation_id=SESSION+'BIL',epoch_id=EPOCH,session=SESSION,symbol='BIL',valid=1)
     db.close()
     screening_store = SourceInputStore(repo/'cache', accepted_dir=state/'source_inputs/screening')
     binding = {'policy':'dependency_isolation_v1', 'source_identity':source['identity'],
@@ -116,10 +117,6 @@ def evidence(native_evidence, request):
             wire[name].update(committee_decision_status={'mode':'model','status':'no_candidates',
                 'degraded':False,'reason':'','eligible_count':0,'input_count':0,'selected_count':0},
                 research_screening_receipt=screening['receipt'])
-            db.execute('UPDATE session_execution_contexts SET economic_inputs_json=?,input_digest=?,market_digest=? WHERE cohort_id=?',
-                (json.dumps(economic),stable_id('session_economic_inputs',economic),stable_id('session_market_inputs',economic['market']),name))
-            for phase in PHASES:
-                _insert(db,'session_phases',session_phase_id=name+phase,cohort_id=name,session=SESSION,phase=phase,completed_at=SESSION)
             db.execute('UPDATE staging_runs SET policy_id=? WHERE cohort_id=?',(policy,name))
             _insert(db,'committee_decisions',cohort_id=name,session=SESSION,epoch_id=EPOCH,policy_id=policy,
                 payload_json=json.dumps({'status':wire[name]['committee_decision_status'],'recommendations':[],'policy_decisions':[]}))
@@ -180,7 +177,7 @@ def test_independent_receipts_must_be_bound_and_anchored(evidence,kind):
 
 def test_one_missing_accounting_phase_cannot_be_laundered_by_operational_report(evidence):
     with sqlite3.connect(evidence[1] / GENERATION_DB_FILENAME) as db:
-        db.execute('DELETE FROM session_phases WHERE cohort_id=? AND phase=?',(COHORTS[0], PHASES[0]))
+        db.execute('DELETE FROM account_snapshots WHERE cohort_id=?', (COHORTS[0],))
     result=collect(evidence)
     assert not result['qualifies'] and 'accounting' in result['reasons']
 

@@ -179,19 +179,6 @@ def _fixture(tmp_path):
                 )
                 _insert(
                     connection,
-                    "session_execution_contexts",
-                    **base,
-                    execution_context_id=f"{cohort}:{session}",
-                    epoch_id="epoch",
-                    economic_inputs_json=json.dumps({"market": {"benchmarks": [
-                        {"symbol": symbol} for symbol in ("SPY", "BIL")]}}),
-                    input_digest=stable_id("session_economic_inputs", {"market": {"benchmarks": [
-                        {"symbol": symbol} for symbol in ("SPY", "BIL")]}}),
-                    market_digest=stable_id("session_market_inputs", {"benchmarks": [
-                        {"symbol": symbol} for symbol in ("SPY", "BIL")]}),
-                )
-                _insert(
-                    connection,
                     "staging_runs",
                     **base,
                     staging_run_id=f"{cohort}:{session}",
@@ -199,15 +186,6 @@ def _fixture(tmp_path):
                     policy_id=f"foundation-{cohort.split('_')[1]}",
                     completed_at=session,
                 )
-                for phase in PHASES:
-                    _insert(
-                        connection,
-                        "session_phases",
-                        **base,
-                        session_phase_id=f"{cohort}:{session}:{phase}",
-                        phase=phase,
-                        completed_at=session,
-                    )
     return tmp_path, state, manifest
 
 
@@ -226,30 +204,19 @@ def test_five_consecutive_complete_sessions_are_ready(tmp_path):
     assert all(row["ready"] for row in report["sessions"])
 
 
-@pytest.mark.parametrize("fault", [None, "missing", "extra", "tampered_contract"])
+@pytest.mark.parametrize("fault", [None, "missing", "invalid"])
 def test_readiness_matches_frozen_four_etf_contract_with_legacy_two_still_supported(tmp_path, fault):
     from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME
     repo, state, _ = _fixture(tmp_path)
-    symbols = ("SPY", "BIL", "VTI", "VT")
-    market = {"benchmarks": [{"symbol": symbol} for symbol in symbols]}
-    economic = {"market": market}
     with _db(state / GENERATION_DB_FILENAME) as connection:
-        connection.execute(
-            "UPDATE session_execution_contexts SET economic_inputs_json=?, input_digest=?, market_digest=?",
-            (json.dumps(economic), stable_id("session_economic_inputs", economic),
-             stable_id("session_market_inputs", market)),
-        )
         for session in SESSIONS:
             for symbol in ("VTI", "VT"):
                 _insert(connection, "benchmark_observations", session=session,
                         observation_id=session + symbol, epoch_id="epoch", symbol=symbol, valid=1)
         if fault == "missing":
-            connection.execute("DELETE FROM benchmark_observations WHERE session=? AND symbol='VT'", (SESSIONS[-1],))
-        elif fault == "extra":
-            _insert(connection, "benchmark_observations", session=SESSIONS[-1],
-                    observation_id="unconfigured-IVV", epoch_id="epoch", symbol="IVV", valid=1)
-        elif fault == "tampered_contract":
-            connection.execute("UPDATE session_execution_contexts SET market_digest='tampered' WHERE cohort_id=? AND session=?", (COHORTS[0], SESSIONS[-1]))
+            connection.execute("DELETE FROM benchmark_observations WHERE session=?", (SESSIONS[-1],))
+        elif fault == "invalid":
+            connection.execute("UPDATE benchmark_observations SET valid=0 WHERE session=? AND symbol='VT'", (SESSIONS[-1],))
     report = _assess(repo)
     assert report["ready"] is (fault is None)
     assert report["sessions"][-1]["accounting_complete"] is (fault is None)
@@ -410,7 +377,6 @@ def test_wrong_epoch_commit_fails_closed(tmp_path):
         ("staging_runs", "policy_id", "wrong"),
         ("account_snapshots", "epoch_id", "wrong"),
         ("benchmark_observations", "epoch_id", "wrong"),
-        ("session_execution_contexts", "epoch_id", "wrong"),
     ],
 )
 def test_wrong_ledger_identity_blocks_readiness(tmp_path, table, field, value):

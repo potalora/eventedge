@@ -498,10 +498,10 @@ def test_current_full_pipeline_has_20_healthy_records_and_16_valid_books(pipelin
                                         else [url.split("/")[-2]])}
     assert requested_symbols >= {"SPY", "BIL", "NVDA"}
     for cohort in orchestrator.cohorts:
-        context = cohort["ledger"]._connection.execute("SELECT economic_inputs_json FROM session_execution_contexts WHERE session=?", (str(SESSION),)).fetchone()
-        frozen = json.loads(context[0])["market"]
-        assert {bar["source"] for bar in frozen["raw_bars"]} == {"alpaca-sip-1d-raw"}
-        assert {bar["source"] for bar in frozen["benchmarks"]} == {"yfinance-adjusted"}
+        marks = cohort["ledger"].read_marks(SESSION)
+        assert marks and {bar.source for bar in marks.values()} == {"alpaca-sip-1d-raw"}
+        bms = cohort["ledger"].read_benchmark_observations(SESSION, SESSION)
+        assert bms and {bm.return_basis for bm in bms} == {"paired_total_return_index_v2"}
 
 
 def test_late_weather_survives_a_moving_window_before_native_candidate_pricing(pipeline):

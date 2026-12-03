@@ -31,36 +31,6 @@ def prospective(pipeline, monkeypatch):
     return fixture, owner, config, repo
 
 
-def test_partial_p0_resumes_real_committed_phases_without_market_or_model(pipeline, monkeypatch):
-    fixture, owner, config, repo = prospective(pipeline, monkeypatch)
-    executor = owner.cohorts[-1]['executor']
-    original = executor._phase
-    def interrupt(session, phase, *args, **kwargs):
-        if phase == 'snapshot_account':
-            raise InterruptedWorker('process stopped before final P0 transaction')
-        return original(session, phase, *args, **kwargs)
-    monkeypatch.setattr(executor, '_phase', interrupt)
-    with pytest.raises(InterruptedWorker):
-        owner.run_daily(SESSION.isoformat())
-    monkeypatch.setattr(executor, '_phase', original)
-    before_calls, before_models = fixture.calls.copy(), fixture.model_calls.copy()
-    fixture.block_all = True
-    result = recovery.recover_owner(owner, SESSION, now=fixture.now)
-    assert result['disposition'] == 'wait_next_session'
-    assert result['reason_code'] == 'checkpoint_missing'
-    from tradingagents.strategies.orchestration.session_executor import PHASES
-    assert all(all(c['ledger'].phase_completed(SESSION, phase) for phase in PHASES) for c in owner.cohorts)
-    before_counts = [tuple(c['ledger'].connection.execute('SELECT COUNT(*) FROM '+table).fetchone()[0]
-        for table in ('fills', 'cash_events', 'account_snapshots')) for c in owner.cohorts]
-    repeated = recovery.recover_owner(owner, SESSION, now=fixture.now)
-    assert repeated == result
-    after_counts = [tuple(c['ledger'].connection.execute('SELECT COUNT(*) FROM '+table).fetchone()[0]
-        for table in ('fills', 'cash_events', 'account_snapshots')) for c in owner.cohorts]
-    assert before_counts == after_counts
-    assert fixture.calls == before_calls and fixture.model_calls == before_models
-    assert not fixture.blocked_calls
-
-
 def test_frozen_committee_resumes_staging_without_provider_model_or_shadow(pipeline, monkeypatch):
     fixture, owner, config, repo = prospective(pipeline, monkeypatch)
     ledger = owner.cohorts[-1]['ledger']
@@ -194,101 +164,6 @@ def test_timeout_reaps_real_descendant_process_group(tmp_path):
     # it must never remain a live worker holding a runtime lock.
     probe = subprocess.run(['ps','-p',str(pid),'-o','stat='],capture_output=True,text=True)
     assert probe.returncode != 0 or probe.stdout.strip().startswith('Z')
-
-
-def test_abrupt_process_exit_then_new_process_reopens_all_16_books(pipeline, monkeypatch, tmp_path):
-    fixture, owner, config, repo = prospective(pipeline, monkeypatch)
-    executor = owner.cohorts[-1]['executor']
-    original = executor._phase
-    def stop_before_inventory(session, phase, *args, **kwargs):
-        if phase == 'apply_corporate_actions':
-            raise InterruptedWorker('prepare persisted partial boundary for actual crash')
-        return original(session, phase, *args, **kwargs)
-    monkeypatch.setattr(executor, '_phase', stop_before_inventory)
-    with pytest.raises(InterruptedWorker):
-        owner.run_daily(SESSION.isoformat())
-    monkeypatch.setattr(executor, '_phase', original)
-    profile = tmp_path/'child-config.json'
-    profile.write_text(json.dumps(config))
-    harness = tmp_path/'runtime-child.py'
-    harness.write_text('''import json, os, socket, sys
-from datetime import date, datetime, timezone
-sys.modules['openbb'] = None
-def forbidden(*args, **kwargs):
-    raise AssertionError('recovery attempted live IO/model work')
-socket.socket.connect = forbidden
-socket.create_connection = forbidden
-from tradingagents.strategies.orchestration.cohort_orchestrator import CohortOrchestrator, build_default_cohorts
-from tradingagents.strategies.orchestration.runtime_recovery import recover_owner
-config = json.load(open(sys.argv[1]))
-owner = CohortOrchestrator(build_default_cohorts(config), config,
-    generation_id='gen_099', generation_commit='a'*40)
-owner._screen_for_horizon = forbidden
-owner._fetch_openbb_enrichment = forbidden
-for cohort in owner.cohorts:
-    cohort['engine']._fetch_all_data = forbidden
-    cohort['engine']._fetch_missing_prices = forbidden
-last = owner.cohorts[-1]['executor']
-if sys.argv[2] == 'crash':
-    original = last._phase
-    def crash_after_commit(session, phase, *args, **kwargs):
-        value = original(session, phase, *args, **kwargs)
-        if phase == 'apply_corporate_actions':
-            os._exit(73)
-        return value
-    last._phase = crash_after_commit
-result = recover_owner(owner, date(2026,10,2), now=datetime(2026,10,3,18,tzinfo=timezone.utc))
-print(json.dumps(result))
-''')
-    # Fixture identity is taken from its actual epoch, not assumed by child.
-    epoch = owner._metric_store.current_epoch()
-    harness.write_text(harness.read_text().replace("generation_id='gen_099', generation_commit='a'*40",
-        'generation_id='+repr(epoch.generation_id)+', generation_commit='+repr(epoch.generation_commit)))
-    import os
-    repo_root = str(Path(__file__).resolve().parents[1])
-    existing_pp = os.environ.get("PYTHONPATH", "")
-    env = dict(os.environ, PYTHONPATH=f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root)
-    def child(mode):
-        process = subprocess.Popen([sys.executable, str(harness), str(profile), mode],
-            env=env, cwd=tmp_path, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        stdout, stderr = process.communicate(timeout=30)
-        return process.returncode, stdout, stderr
-    code, stdout, stderr = child('crash')
-    assert code == 73, (stdout, stderr)
-    from tradingagents.strategies.orchestration.session_executor import PHASES
-    assert owner.cohorts[-1]['ledger'].phase_completed(SESSION, 'apply_corporate_actions')
-    assert not owner.cohorts[-1]['ledger'].phase_completed(SESSION, 'snapshot_account')
-    code, stdout, stderr = child('resume')
-    assert code == 0, stderr
-    result = json.loads(stdout.splitlines()[-1])
-    assert result['disposition'] == 'wait_next_session'
-    assert result['reason_code'] == 'checkpoint_missing'
-    assert all(all(c['ledger'].phase_completed(SESSION, p) for p in PHASES) for c in owner.cohorts)
-    counts = [tuple(c['ledger'].connection.execute('SELECT COUNT(*) FROM '+table).fetchone()[0]
-        for table in ('fills','cash_events','account_snapshots')) for c in owner.cohorts]
-    code, stdout, stderr = child('resume')
-    assert code == 0, stderr
-    assert counts == [tuple(c['ledger'].connection.execute('SELECT COUNT(*) FROM '+table).fetchone()[0]
-        for table in ('fills','cash_events','account_snapshots')) for c in owner.cohorts]
-
-
-def test_mixed_bound_and_unbound_books_require_user_without_new_effects(pipeline, monkeypatch):
-    fixture, owner, config, repo = prospective(pipeline, monkeypatch)
-    first = owner.cohorts[0]['executor']
-    original = first._phase
-    def stop(session, phase, *args, **kwargs):
-        if phase == 'snapshot_account':
-            raise InterruptedWorker('one book bound while remaining books have no context')
-        return original(session, phase, *args, **kwargs)
-    monkeypatch.setattr(first, '_phase', stop)
-    with pytest.raises(InterruptedWorker):
-        owner.run_daily(SESSION.isoformat())
-    monkeypatch.setattr(first, '_phase', original)
-    calls, models = fixture.calls.copy(), fixture.model_calls.copy()
-    result = recovery.recover_owner(owner, SESSION, now=fixture.now)
-    assert result['disposition']=='requires_user' and result['reason_code']=='checkpoint_invalid'
-    assert not first.ledger.phase_completed(SESSION, 'snapshot_account')
-    assert fixture.calls == calls and fixture.model_calls == models
 
 
 def test_older_recovery_precedes_new_daily_and_failed_accounting_blocks(scheduler):

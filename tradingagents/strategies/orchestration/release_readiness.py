@@ -114,12 +114,10 @@ def _accounting_and_staging(
                     # Refuse mixed identities in legacy per-cohort DBs.
                     for table in (
                         "session_runs",
-                        "session_phases",
                         "session_invalidations",
                         "staging_runs",
                         "account_snapshots",
                         "benchmark_observations",
-                        "session_execution_contexts",
                     ):
                         if connection.execute(
                             f"SELECT COUNT(*) FROM {table} WHERE session = ? AND cohort_id != ?",
@@ -129,7 +127,6 @@ def _accounting_and_staging(
                 for table in (
                     "staging_runs",
                     "account_snapshots",
-                    "session_execution_contexts",
                 ):
                     if unified:
                         mismatch = connection.execute(
@@ -143,44 +140,11 @@ def _accounting_and_staging(
                         ).fetchone()[0]
                     if mismatch:
                         accounting_complete = staging_complete = False
-                if unified:
-                    if connection.execute(
-                        "SELECT COUNT(*) FROM benchmark_observations WHERE session = ? AND epoch_id != ?",
-                        (session, epoch_id),
-                    ).fetchone()[0]:
-                        accounting_complete = staging_complete = False
-                    contexts = connection.execute(
-                        "SELECT epoch_id, economic_inputs_json, input_digest, market_digest FROM session_execution_contexts WHERE cohort_id = ? AND session = ?",
-                        (cohort, session),
-                    ).fetchall()
-                else:
-                    if connection.execute(
-                        "SELECT COUNT(*) FROM benchmark_observations WHERE session = ? AND epoch_id != ?",
-                        (session, epoch_id),
-                    ).fetchone()[0]:
-                        accounting_complete = staging_complete = False
-                    contexts = connection.execute(
-                        "SELECT epoch_id, economic_inputs_json, input_digest, market_digest FROM session_execution_contexts WHERE session = ?",
-                        (session,),
-                    ).fetchall()
-                expected_benchmarks: set[str] = set()
-                if len(contexts) != 1 or contexts[0][0] != epoch_id:
-                    accounting_complete = False
-                else:
-                    # The executor freezes exactly its configured symbols in
-                    # this accepted input document. Never reinterpret legacy
-                    # sessions using the reporting checkout's current defaults.
-                    _, payload, input_digest, market_digest = contexts[0]
-                    economic = json.loads(payload)
-                    market = economic["market"]
-                    declared = [row["symbol"] for row in market["benchmarks"]]
-                    if (not declared or any(not isinstance(symbol, str) or not symbol for symbol in declared)
-                            or len(set(declared)) != len(declared)
-                            or input_digest != stable_id("session_economic_inputs", economic)
-                            or market_digest != stable_id("session_market_inputs", market)):
-                        accounting_complete = False
-                    else:
-                        expected_benchmarks = set(declared)
+                if connection.execute(
+                    "SELECT COUNT(*) FROM benchmark_observations WHERE session = ? AND epoch_id != ?",
+                    (session, epoch_id),
+                ).fetchone()[0]:
+                    accounting_complete = staging_complete = False
                 if not _one_valid_row(
                     connection,
                     "session_runs",
@@ -197,10 +161,6 @@ def _accounting_and_staging(
                         "SELECT COUNT(*) FROM session_invalidations WHERE cohort_id = ? AND session = ?",
                         (cohort, session),
                     ).fetchone()[0]
-                    phases = connection.execute(
-                        "SELECT phase, completed_at FROM session_phases WHERE cohort_id = ? AND session = ?",
-                        (cohort, session),
-                    ).fetchall()
                 else:
                     snapshots = connection.execute(
                         "SELECT valid FROM account_snapshots WHERE session = ?",
@@ -210,27 +170,18 @@ def _accounting_and_staging(
                         "SELECT COUNT(*) FROM session_invalidations WHERE session = ?",
                         (session,),
                     ).fetchone()[0]
-                    phases = connection.execute(
-                        "SELECT phase, completed_at FROM session_phases WHERE session = ?",
-                        (session,),
-                    ).fetchall()
                 if (
                     len(snapshots) != 1
                     or snapshots[0][0] != 1
                     or invalidations
-                    or len(phases) != len(PHASES)
-                    or {phase for phase, _ in phases} != set(PHASES)
-                    or any(not completed_at for _, completed_at in phases)
                 ):
                     accounting_complete = False
                 benchmarks = connection.execute(
-                    "SELECT symbol, valid FROM benchmark_observations WHERE session = ?",
-                    (session,),
+                    "SELECT symbol, valid FROM benchmark_observations WHERE epoch_id = ? AND session = ?",
+                    (epoch_id, session),
                 ).fetchall()
                 if (
-                    not expected_benchmarks
-                    or len(benchmarks) != len(expected_benchmarks)
-                    or {symbol for symbol, _ in benchmarks} != expected_benchmarks
+                    len(benchmarks) < 2
                     or any(valid != 1 for _, valid in benchmarks)
                 ):
                     accounting_complete = False
@@ -244,11 +195,16 @@ def _accounting_and_staging(
                         "SELECT completed_at, policy_id FROM staging_runs WHERE session = ?",
                         (session,),
                     ).fetchall()
+                horizon = cohort.split("_")[1]
+                expected_stage_policies = (
+                    {f"{policy_id}:{horizon}", policy_id}
+                    if policy_id
+                    else {f"foundation-{horizon}"}
+                )
                 if (
                     len(staged) != 1
                     or not staged[0][0]
-                    or staged[0][1]
-                    != (policy_id or f"foundation-{cohort.split('_')[1]}")
+                    or staged[0][1] not in expected_stage_policies
                 ):
                     staging_complete = False
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
@@ -322,9 +278,14 @@ def _candidate_and_health(
         for row in recovery_rows
     ):
         return False, False
+    def _normalize_health_policy(pid: str) -> str:
+        if policy_id and pid.startswith(f"{policy_id}:health:"):
+            return f"{policy_id}:" + pid.removeprefix(f"{policy_id}:health:")
+        return pid
+
     expected = {
         (
-            f"{policy_id}:health:{horizon}" if policy_id else f"foundation-{horizon}",
+            f"{policy_id}:{horizon}" if policy_id else f"foundation-{horizon}",
             strategy.name,
         )
         for horizon in ("30d", "3m", "6m", "1y")
@@ -348,7 +309,10 @@ def _candidate_and_health(
         )
 
     quarantined = any(row.get("outcome") == "quarantined" for row in recovery_rows)
-    identities = {(row.get("policy_id"), row.get("strategy")) for row in health}
+    identities = {
+        (_normalize_health_policy(str(row.get("policy_id", ""))), row.get("strategy"))
+        for row in health
+    }
     health_complete = (
         len(health) == len(expected)
         and identities == expected

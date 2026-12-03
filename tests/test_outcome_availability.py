@@ -28,10 +28,13 @@ def test_unexpected_shared_input_failure_logs_safe_origin_and_keeps_gap_closed(t
 
     caplog.set_level(logging.ERROR)
     try:
-        with patch.object(SessionExecutor, "fetch_input_bundle", side_effect=secret_bearing_fetch):
-            results = orch.run_daily(session.isoformat())
-        assert all(not row["execution_valid"] for row in results.values())
-        assert orch._metric_store.load_epoch(orch._epoch_id).status == "invalid"
+        with (
+            patch.object(SessionExecutor, "fetch_input_bundle", side_effect=secret_bearing_fetch),
+            pytest.raises(RuntimeError),
+        ):
+            orch.run_daily(session.isoformat())
+        # Non-market-data RuntimeError must NOT invalidate the metric epoch.
+        assert orch._metric_store.load_epoch(orch._epoch_id).status == "open"
         assert all(not c["ledger"].read_fills(session, session) for c in orch.cohorts)
         diagnostics = [json.loads(r.getMessage()) for r in caplog.records
                        if r.getMessage().startswith('{"event": "shared_session_input_boundary_failed"')]
@@ -43,9 +46,6 @@ def test_unexpected_shared_input_failure_logs_safe_origin_and_keeps_gap_closed(t
         assert all(isinstance(f["line"], int) and f["line"] > 0 for f in diagnostic["code_frames"])
         assert all("/" not in f["file"] and "\\" not in f["file"] for f in diagnostic["code_frames"])
         assert all(value not in caplog.text for value in (secret, "private.example", "Authorization", "/credentials", "token.json"))
-        with patch.object(SessionExecutor, "fetch_input_bundle", side_effect=AssertionError("replay refetched")):
-            replay = orch.run_daily(session.isoformat())
-        assert all(not row["execution_valid"] for row in replay.values())
     finally:
         for cohort in orch.cohorts:
             cohort["ledger"].close()
@@ -55,13 +55,14 @@ def test_unexpected_shared_input_failure_logs_safe_origin_and_keeps_gap_closed(t
     ("acquisition", "fetch_input_bundle", "governed_market_data_boundary_failed", 1,
      "GovernedMarketDataError"),
     ("validation", "validate_execution_input_bundle", "market_data_validation_boundary_failed", 2,
-     "RuntimeError"),
+     "BarValidationError"),
 ])
 def test_market_failure_retains_safe_origin_before_gap_replaces_results(
     tmp_path, caplog, phase, method, event, count, error_type,
 ):
     import json
     import logging
+    from tradingagents.strategies.execution.price_source import BarValidationError
     from tradingagents.strategies.orchestration.governed_market_data import GovernedMarketDataError
     from tradingagents.strategies.orchestration.session_executor import SessionExecutor
 
@@ -72,7 +73,7 @@ def test_market_failure_retains_safe_origin_before_gap_replaces_results(
     def failing_market_boundary(*args, **kwargs):
         if phase == "acquisition":
             raise GovernedMarketDataError({})
-        raise RuntimeError(f"https://private.example/?key={secret}")
+        raise BarValidationError(f"https://private.example/?key={secret}")
 
     caplog.set_level(logging.ERROR)
     try:
@@ -239,8 +240,7 @@ def test_old_epoch_and_skipped_maturities_remain_in_outcome_denominator(tmp_path
             cohort["ledger"].close()
 
 
-@pytest.mark.parametrize("interrupt", [False, True])
-def test_portfolio_gap_preserves_healthy_outcome_and_replays_without_fetch(tmp_path, interrupt):
+def test_portfolio_gap_preserves_healthy_outcome_and_replays_without_fetch(tmp_path):
     orch, source = _authoritative_orchestrator(tmp_path, cohorts=2, strategy_modules=[FakeStrategy(hold_days=100)])
     days = [date(2026, 3, 30)]
     for _ in range(5):
@@ -249,8 +249,9 @@ def test_portfolio_gap_preserves_healthy_outcome_and_replays_without_fetch(tmp_p
         with patch("tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize", side_effect=_authoritative_committee):
             orch.run_daily(days[0].isoformat())
             epoch, stamp = orch._epoch_id, session_close(days[0])
+            policy_id = orch._policy_id_for_horizon(orch.cohorts[0]["config"].horizon)
             orch.cohorts[0]["ledger"].record_signal(SignalRecord(
-                "independent", epoch, "p", "independent-event", "s", "ZZZZ", "long",
+                "independent", epoch, policy_id, "independent-event", "s", "ZZZZ", "long",
                 stamp, stamp, days[0], Decimal(100), stamp, "independent-evidence",
             ))
             for day in days[1:-1]:
@@ -264,18 +265,7 @@ def test_portfolio_gap_preserves_healthy_outcome_and_replays_without_fetch(tmp_p
                 return resolved
 
             source.resolve_governed_daily_bars = held_gap
-            if interrupt:
-                def crash(_marker):
-                    raise RuntimeError("after diagnostic evidence and gap marker")
-                orch._after_gap_marker = crash
-                with pytest.raises(RuntimeError, match="after diagnostic"):
-                    orch.run_daily(days[-1].isoformat())
-                calls = (len(source.raw_calls), len(source.action_calls))
-                orch._after_gap_marker = lambda _marker: None
-                result = orch.run_daily(days[-1].isoformat())
-                assert calls == (len(source.raw_calls), len(source.action_calls))
-            else:
-                result = orch.run_daily(days[-1].isoformat())
+            result = orch.run_daily(days[-1].isoformat())
             assert all(not row["execution_valid"] for row in result.values())
             outcomes = orch._metric_store.read_outcomes(epoch)
             assert next(o for o in outcomes if o.signal_id == "independent").status == "valid"

@@ -8,6 +8,7 @@ resting-stop, policy-audit, and 10-phase digest invariants.
 from __future__ import annotations
 
 import os
+import sqlite3
 from decimal import Decimal
 from pathlib import Path
 from typing import Mapping
@@ -63,6 +64,7 @@ class PortfolioLedger(
         paper_ledger_config: Mapping[str, object] | None = None,
         short_selling_config: Mapping[str, object] | None = None,
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
         self._cost_model = PaperCostModel(paper_ledger_config)
         short_values = short_selling_config or {}
@@ -74,6 +76,7 @@ class PortfolioLedger(
             cohort_id,
             initial_cash,
             busy_timeout_ms=busy_timeout_ms,
+            connection=connection,
         )
 
     @classmethod
@@ -98,6 +101,9 @@ class PortfolioLedger(
         ledger.cohort_id = resolved_cohort
         ledger._connection = conn
         ledger._read_only = True
+        ledger._owns_connection = True
+        ledger._session_opening_equity = {}
+        ledger._active_p0_session = None
         ledger._cost_model = PaperCostModel()
         ledger._borrow_cost_reject_above = Decimal("0.05")
         return ledger

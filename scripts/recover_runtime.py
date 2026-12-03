@@ -75,9 +75,9 @@ def _discover_sessions(row, now):
     db_paths = [unified] if unified.is_file() else sorted(state.glob('horizon_*/portfolio.db'))[:16]
     for path in db_paths:
         with open_sqlite(path, readonly=True) as connection:
-            values = connection.execute('SELECT DISTINCT c.session FROM session_execution_contexts c '
-                'LEFT JOIN staging_runs s ON s.session=c.session AND s.cohort_id=c.cohort_id '
-                'WHERE c.session>=? AND s.session IS NULL LIMIT 10', (oldest,)).fetchall()
+            values = connection.execute('SELECT DISTINCT r.session FROM session_runs r '
+                'LEFT JOIN staging_runs s ON s.session=r.session AND s.cohort_id=r.cohort_id '
+                'WHERE r.valid=1 AND r.session>=? AND s.session IS NULL LIMIT 10', (oldest,)).fetchall()
             sessions.update(row_val[0] for row_val in values)
     return sorted(sessions)
 
@@ -403,11 +403,18 @@ def tick(repo, now, *, launcher=launch, reporter=_report_only, discover=_discove
                 missing_gemini_credentials,
                 read_generation_config,
             )
+            dotenv_path = repo / '.env'
+            cred_environ = dict(os.environ)
+            if dotenv_path.is_file():
+                from dotenv import dotenv_values
+                for key, val in dotenv_values(dotenv_path).items():
+                    if val is not None and not cred_environ.get(key):
+                        cred_environ[key] = val
             for row in rows:
                 config_file = row.get('config_file')
                 if isinstance(config_file, str) and config_file and Path(config_file).is_file():
                     _, overlay, _ = read_generation_config(config_file, row.get('config_sha256'))
-                    if missing_gemini_credentials(overlay):
+                    if missing_gemini_credentials(overlay, environ=cred_environ):
                         projection = status_projection(journal, clock(), active_ids=by_id)
                         projection['status'] = 'operator_required'
                         projection['controller_reason_code'] = 'auth_required'
@@ -423,6 +430,22 @@ def tick(repo, now, *, launcher=launch, reporter=_report_only, discover=_discove
             def heartbeat():
                 fresh = clock()
                 atomic_json(status_path, status_projection(journal, fresh, active_ids=by_id))
+            # Transition any pre-existing prior-session never-started zombie retrying record for active gens.
+            for record in journal['incidents'].values():
+                if (
+                    record.get('identity', {}).get('generation_id') in by_id
+                    and record.get('disposition') == 'retrying'
+                    and not record.get('daily_started')
+                    and record.get('identity', {}).get('session', '') < today.isoformat()
+                ):
+                    row_for_rec = by_id[record['identity']['generation_id']]
+                    record['daily_started'] = True
+                    report = reporter(repo, row_for_rec, record['identity']['session'])
+                    finish_attempt(
+                        record,
+                        (_terminal_report(report) if report else None) or _result('wait_next_session', 'missed_session'),
+                        now,
+                    )
             daily_records = []
             for row in rows:
                 persisted_sessions = set(discover(row, now))

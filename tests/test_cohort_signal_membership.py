@@ -58,7 +58,7 @@ def test_completed_policy_replay_ignores_later_horizon_inputs(tmp_path, monkeypa
         original = engine.screen_and_stage(**call)
         original_intents = first.pending_intents(fixtures.MONDAY)
         assert original_intents
-        original_digest = first.verify_session_phase_chain(FRIDAY, PHASES)
+        assert first.session_completed(FRIDAY)
         original_manifest = first.read_policy_staging_audit_manifests()
         original_committee = first.committee_decision(FRIDAY, 'epoch', 'shared-policy')
         with monkeypatch.context() as patch:
@@ -87,7 +87,7 @@ def test_completed_policy_replay_ignores_later_horizon_inputs(tmp_path, monkeypa
         assert replay['replayed'] is True
         assert replay['signals'] == original['signals']
         assert first.pending_intents(fixtures.MONDAY) == original_intents
-        assert first.verify_session_phase_chain(FRIDAY, PHASES) == original_digest
+        assert first.session_completed(FRIDAY)
         assert first.read_policy_staging_audit_manifests() == original_manifest
         assert first.committee_decision(FRIDAY, 'epoch', 'shared-policy') == original_committee
     finally:
@@ -176,8 +176,7 @@ def test_explicit_empty_membership_requires_a_wire_array(tmp_path, malformed):
                 input_signal_ids=(), ingress_signal_ids=(), candidate_decision_ids=(),
                 committee_not_selected_ids=(), recorded_at=CAPTURED_AT,
             )
-        ledger.complete_staging(FRIDAY, 'epoch-1', 'param-policy-1', CAPTURED_AT,
-            manifest, ledger.execution_governed_state_digest(FRIDAY))
+        ledger.complete_staging(FRIDAY, 'epoch-1', 'param-policy-1', CAPTURED_AT, manifest)
         _rewrite_manifest(ledger, lambda payload: payload.update(input_signal_ids=malformed))
         with pytest.raises(LedgerConflictError, match='tampered'):
             ledger.read_policy_staging_audit_manifests()
@@ -317,8 +316,7 @@ def _record_manifest(ledger, inputs, ingress, *, complete=False, legacy=False):
             committee_not_selected_ids=ingress, recorded_at=CAPTURED_AT,
         )
     if complete:
-        ledger.complete_staging(FRIDAY, 'epoch-1', 'param-policy-1', CAPTURED_AT,
-            record, ledger.execution_governed_state_digest(FRIDAY))
+        ledger.complete_staging(FRIDAY, 'epoch-1', 'param-policy-1', CAPTURED_AT, record)
         return ledger.read_policy_staging_audit_manifests()[0]
     return record()
 

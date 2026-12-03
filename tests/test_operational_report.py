@@ -95,7 +95,6 @@ def native_evidence(tmp_path):
         _insert(connection,'metric_epochs',epoch_id=EPOCH,generation_id=GENERATION,schema_version=2,status='active',start_session=SESSION,payload_json=json.dumps(epoch))
         for name in COHORTS:
             _insert(connection,'session_runs',session_run_id=name,cohort_id=name,session=SESSION,valid=1,invalid_reason='',started_at=SESSION,completed_at=SESSION)
-            _insert(connection,'session_execution_contexts',execution_context_id=name,cohort_id=name,session=SESSION,epoch_id=EPOCH)
             _insert(connection,'account_snapshots',snapshot_id=name,cohort_id=name,epoch_id=EPOCH,session=SESSION,valid=1,invalid_reason='',net_equity='5000')
             horizon = name.split('_')[1]
             _insert(connection,'staging_runs',staging_run_id=name,cohort_id=name,session=SESSION,epoch_id=EPOCH,policy_id='foundation-'+horizon,completed_at=SESSION)
@@ -491,7 +490,7 @@ def test_native_later_resting_stop_fill_counts_once_without_conflict(native_evid
     repo,state,wire=native_evidence
     name=COHORTS[0]; path=state / GENERATION_DB_FILENAME
     with sqlite3.connect(path) as connection:
-        for table in ('session_runs','session_execution_contexts','account_snapshots','staging_runs','policy_audit_records','accounting_state'):
+        for table in ('session_runs','account_snapshots','staging_runs','policy_audit_records','accounting_state'):
             connection.execute(f'DELETE FROM {table} WHERE cohort_id=?', (name,))
     ledger=PortfolioLedger(path,name,Decimal('5000'))
     decision=datetime(2026,10,2,20,tzinfo=timezone.utc)
@@ -509,7 +508,6 @@ def test_native_later_resting_stop_fill_counts_once_without_conflict(native_evid
     ledger.close()
     with sqlite3.connect(path) as connection:
         _insert(connection,'session_runs',session_run_id=name,cohort_id=name,session=SESSION,valid=1,invalid_reason='',started_at=SESSION,completed_at=SESSION)
-        _insert(connection,'session_execution_contexts',execution_context_id=name,cohort_id=name,session=SESSION,epoch_id=EPOCH)
         _insert(connection,'account_snapshots',snapshot_id=name,cohort_id=name,epoch_id=EPOCH,session=SESSION,valid=1,invalid_reason='',net_equity='4900')
         _insert(connection,'staging_runs',staging_run_id=name,cohort_id=name,session=SESSION,epoch_id=EPOCH,policy_id='foundation-30d',completed_at=SESSION)
         _policy_context(connection,name,{})

@@ -15,8 +15,6 @@ EpochStatus = Literal["open", "closed", "invalid"]
 HealthStatus = Literal[
     "signals", "legitimate_no_event", "data_failure", "strategy_defect", "disabled_by_policy"
 ]
-CriticalGapStatus = Literal["pending", "completed"]
-CriticalGapDetailStatus = Literal["minimal", "ready", "legacy_unbound"]
 CandidateBarRecoveryOutcome = Literal["accepted", "recovered", "quarantined"]
 
 METRIC_SCHEMA_VERSION = 2
@@ -41,24 +39,6 @@ class MetricEpoch:
     end_session: date | None
     status: EpochStatus
     boundary_reason: str
-
-
-@dataclass(frozen=True)
-class CriticalGapMarker:
-    """Bounded shared recovery intent for a cross-database critical gap."""
-
-    marker_id: str
-    epoch_id: str
-    gap_session: date
-    reason: str
-    cohort_invalid_reasons: dict[str, dict[str, str]]
-    status: CriticalGapStatus
-    affected_cohorts: dict[str, str] = field(default_factory=dict)
-    detail_status: CriticalGapDetailStatus = "legacy_unbound"
-    corporate_action_rejections: dict[str, dict[str, object]] = field(
-        default_factory=dict
-    )
-    governed_failure_map: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

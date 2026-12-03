@@ -375,9 +375,7 @@ def test_execution_ledger_acceptance(case: str, tmp_path, monkeypatch) -> None:
             assert "adjusted" in result.invalid_reason
             assert ledger.account_state() == before
             assert ledger.read_fills() == []
-            assert ledger.connection.execute(
-                "SELECT COUNT(*) FROM session_phases"
-            ).fetchone()[0] == 0
+            assert not ledger.session_completed(MONDAY)
             assert ledger.intent(order.intent_id).status == "cancelled"
             assert source.raw_requests == [(("AAPL",), MONDAY, MONDAY, False)]
         elif case == "long_and_short_pnl_reconcile":
@@ -763,7 +761,7 @@ def test_execution_ledger_acceptance(case: str, tmp_path, monkeypatch) -> None:
             ).fetchone()[0] == 0
             assert ledger.account_state().cash == Decimal("5000")
             assert ledger.intent(due.intent_id).status == "pending"
-            assert not ledger.phase_completed(MONDAY, "execute_entries")
+            assert not ledger.session_completed(MONDAY)
         elif case == "rerun_does_not_duplicate_economic_effects":
             due = _intent(
                 ledger,
@@ -792,7 +790,7 @@ def test_execution_ledger_acceptance(case: str, tmp_path, monkeypatch) -> None:
                     "marks",
                     "account_snapshots",
                     "benchmark_observations",
-                    "session_phases",
+                    "session_runs",
                 )
             }
             before_state = ledger.account_state()
@@ -822,7 +820,7 @@ def test_execution_ledger_acceptance(case: str, tmp_path, monkeypatch) -> None:
                 "marks": 1,
                 "account_snapshots": 1,
                 "benchmark_observations": 2,
-                "session_phases": len(PHASES),
+                "session_runs": 1,
             }
             assert ledger.account_state() == before_state
             assert ledger.intent(due.intent_id).status == "filled"

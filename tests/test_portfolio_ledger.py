@@ -29,7 +29,6 @@ REQUIRED_TABLES = {
     "schema_metadata",
     "metric_epochs",
     "session_runs",
-    "session_phases",
     "signals",
     "order_intents",
     "intent_signals",
@@ -764,7 +763,6 @@ def test_t_plus_1_open_trimming_allowed_for_next_open_entries_only(tmp_path):
 
 
 def test_state_manager_regime_in_generation_db_and_zero_write_on_read(tmp_path):
-    from tradingagents.strategies.state.equity_snapshot import SNAPSHOT_FILENAME, load_snapshots
     from tradingagents.strategies.state.state import StateManager
 
     db = GenerationDB.for_state_dir(tmp_path)
@@ -803,7 +801,10 @@ def test_state_manager_regime_in_generation_db_and_zero_write_on_read(tmp_path):
     # Strictly read-only loads produce zero JSON/JSONL files on disk
     assert sm.load_paper_trades() == []
     assert not (tmp_path / "paper_trades.json").exists()
-    snaps = load_snapshots(tmp_path, cohort_id="horizon_30d_size_5k", db=db)
-    assert len(snaps) == 1
-    assert snaps[0]["portfolio_value"] == 5000.0
-    assert not (tmp_path / SNAPSHOT_FILENAME).exists()
+    reopened = PortfolioLedger.open_existing(db.path, cohort_id="horizon_30d_size_5k")
+    try:
+        snaps = reopened.read_snapshots()
+        assert len(snaps) == 1
+        assert snaps[0].net_equity == Decimal("5000.00")
+    finally:
+        reopened.close()

@@ -116,7 +116,7 @@ class EpochManager:
         return epoch
 
     def invalidate_current(
-        self, session: date, reason: str
+        self, session: date, reason: str, *, conn: object | None = None
     ) -> MetricEpoch:
         self._validate_session(session)
         current = self.store.current_epoch()
@@ -130,4 +130,4 @@ class EpochManager:
             return current
         if current.status != "open":
             raise RuntimeError("no open metric epoch")
-        return self.store.invalidate_epoch(current.epoch_id, session, reason)
+        return self.store.invalidate_epoch(current.epoch_id, session, reason, conn=conn)

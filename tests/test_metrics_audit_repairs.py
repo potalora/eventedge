@@ -106,9 +106,6 @@ def test_native_benchmark_pairs_chain_distribution_without_rewriting_history(tmp
     assert {r.return_basis for r in records}=={'paired_total_return_index_v2'}
     assert {r.close for r in records}=={D(100)}
     assert matched_benchmark_returns(l.read_snapshots(),records)[0].value==pytest.approx(0)
-    old=l.persisted_input_bundle if hasattr(l,'persisted_input_bundle') else ex.persisted_input_bundle
-    assert old(date(2026,8,3)).benchmarks['SPY',date(2026,8,3)].close==D(100)
-    assert old(date(2026,8,4)).benchmarks['SPY',date(2026,8,4)].previous_close==D(99)
     l.close()
 
 @pytest.mark.parametrize('count,reason',[(30,'insufficient_return_count'),(31,'zero_variance')])

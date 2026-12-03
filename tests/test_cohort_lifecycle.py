@@ -708,7 +708,6 @@ class TestCandidateBarLifecycle:
         )
         epoch = orchestrator._metric_store.load_epoch(orchestrator._epoch_id)
         assert epoch.status == "open"
-        assert orchestrator._metric_store.pending_critical_gap() is None
         health = orchestrator._metric_store.read_strategy_health(
             orchestrator._epoch_id, session=next_session(first_session)
         )
@@ -822,11 +821,6 @@ class TestCandidateBarLifecycle:
         )
         epoch = orchestrator._metric_store.load_epoch(orchestrator._epoch_id)
         assert epoch.status == "invalid"
-        with sqlite3.connect(orchestrator._metric_store.path) as connection:
-            marker_count = connection.execute(
-                "SELECT COUNT(*) FROM critical_gap_markers"
-            ).fetchone()[0]
-        assert marker_count == 1
         assert epoch.boundary_reason == "critical_market_data_gap"
 
     def test_governed_overlap_reuses_p0_bar_without_candidate_fetch(self, tmp_path):
@@ -914,7 +908,6 @@ class TestCandidateBarLifecycle:
             for item in result.values()
         )
         assert orchestrator._metric_store.load_epoch(orchestrator._epoch_id).status == "open"
-        assert orchestrator._metric_store.pending_critical_gap() is None
 
     @pytest.mark.parametrize(
         "contradiction_kind", ("bar_and_quarantined", "successful_quarantine")
@@ -983,7 +976,6 @@ class TestCandidateBarLifecycle:
             orchestrator._epoch_id, session
         ) == ()
         assert orchestrator._metric_store.load_epoch(orchestrator._epoch_id).status == "open"
-        assert orchestrator._metric_store.pending_critical_gap() is None
 
     @pytest.mark.parametrize("mismatch_kind", ("ohlc", "ticker"))
     def test_candidate_bar_must_equal_its_final_successful_attempt(
@@ -1297,7 +1289,6 @@ class TestCandidateBarLifecycle:
             == issues_before_replay
         )
         assert orchestrator._metric_store.load_epoch(orchestrator._epoch_id).status == "open"
-        assert orchestrator._metric_store.pending_critical_gap() is None
 
     @pytest.mark.parametrize(
         ("source_outcome", "ticker", "expected_outcome", "tamper_kind"),
@@ -1397,7 +1388,6 @@ class TestCandidateBarLifecycle:
         assert failed["staging_valid"] is False
         assert "candidate reference-bar validation failed" in failed["invalid_reason"]
         assert orchestrator._metric_store.load_epoch(orchestrator._epoch_id).status == "open"
-        assert orchestrator._metric_store.pending_critical_gap() is None
 
     def test_resolver_exception_text_is_not_exposed_or_persisted(
         self, tmp_path, caplog
@@ -1457,7 +1447,6 @@ class TestCandidateBarLifecycle:
             )
         assert sentinel not in durable_candidate_payloads
         assert orchestrator._metric_store.load_epoch(orchestrator._epoch_id).status == "open"
-        assert orchestrator._metric_store.pending_critical_gap() is None
 
     def test_tampered_candidate_issue_fails_closed_without_provider_io(
         self, tmp_path
@@ -1516,7 +1505,6 @@ class TestCandidateBarLifecycle:
         assert failed["candidate_input_issues"] == [issue_reference]
         assert "candidate reference-bar validation failed" in failed["invalid_reason"]
         assert orchestrator._metric_store.load_epoch(orchestrator._epoch_id).status == "open"
-        assert orchestrator._metric_store.pending_critical_gap() is None
 
     def test_issue_replay_with_binding_missing_recovery_ticker_returns_failure(
         self, tmp_path
@@ -1588,7 +1576,6 @@ class TestCandidateBarLifecycle:
             ticker="ALX",
         ).canonical_payload() == issue_payload
         assert orchestrator._metric_store.load_epoch(orchestrator._epoch_id).status == "open"
-        assert orchestrator._metric_store.pending_critical_gap() is None
 
     def test_partial_candidate_issue_write_backfills_from_recovery_without_io(
         self, tmp_path, monkeypatch
@@ -1972,8 +1959,7 @@ class TestCandidateBarLifecycle:
         assert first["horizon_3m"]["error"] is True
         assert len(source.candidate_calls) == candidate_calls_before_replay
         epoch = orchestrator._metric_store.load_epoch(orchestrator._epoch_id)
-        assert epoch.status == "invalid"
-        assert epoch.boundary_reason == "critical_market_data_gap"
+        assert epoch.status == "open"
         assert "conflicting governed execution bar" in str(replay)
 
     def test_post_quarantine_volatility_failure_preserves_both_statuses(self, tmp_path):
@@ -2082,7 +2068,6 @@ class TestCandidateBarLifecycle:
         )
         epoch = orchestrator._metric_store.load_epoch(orchestrator._epoch_id)
         assert epoch.status == "open"
-        assert orchestrator._metric_store.pending_critical_gap() is None
 
     def test_partial_replay_rejects_changed_candidate_identity_without_io_or_staging(
         self, tmp_path

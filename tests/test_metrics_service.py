@@ -244,7 +244,6 @@ def _complete_policy_staging(ledger: PortfolioLedger) -> None:
                 policy_id,
                 NOW,
                 operation,
-                ledger.execution_governed_state_digest(session),
             )
         except (LedgerConflictError, ValueError, TypeError):
             ledger.complete_staging(
@@ -253,7 +252,6 @@ def _complete_policy_staging(ledger: PortfolioLedger) -> None:
                 policy_id,
                 NOW,
                 lambda: None,
-                ledger.execution_governed_state_digest(session),
             )
 
 
@@ -293,7 +291,6 @@ def _complete_empty_policy_staging(
         "policy-1",
         NOW,
         operation,
-        ledger.execution_governed_state_digest(session),
     )
 
 
@@ -1075,7 +1072,6 @@ def test_policy_audit_marks_completed_staging_without_manifest_unavailable(
         "policy-1",
         NOW,
         lambda: None,
-        ledger.execution_governed_state_digest(SESSIONS[0]),
     )
     service = MetricsService(tmp_path, {ledger.cohort_id: ledger})
     service.store.save_epoch(_epoch())
@@ -1801,25 +1797,26 @@ def test_generation_cli_pair_parser_and_read_only_ledgers_close(
     with pytest.raises(Exception, match="GEN:COHORT:EPOCH"):
         _parse_comparison_pair("gen-a:cohort-a,gen-b:cohort-b:epoch-b")
 
+    from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME
+
     generations = []
     for generation_id, cohort_id, epoch_id in (
         ("gen-a", "cohort-a", "epoch-a"),
         ("gen-b", "cohort-b", "epoch-b"),
     ):
         root = tmp_path / generation_id
-        ledger = PortfolioLedger(
-            root / cohort_id / "portfolio.db", cohort_id, Decimal("100")
-        )
+        db_path = root / GENERATION_DB_FILENAME
+        ledger = PortfolioLedger(db_path, cohort_id, Decimal("100"))
         ledger.close()
-        store = MetricStore(root / "metrics_v2.sqlite3")
+        store = MetricStore(db_path)
         store.save_epoch(replace(_epoch(epoch_id), generation_id=generation_id))
         generations.append(SimpleNamespace(gen_id=generation_id, state_dir=str(root)))
 
     opened = []
     original_open = PortfolioLedger.open_existing
 
-    def capture(path):
-        ledger = original_open(path)
+    def capture(path, **kwargs):
+        ledger = original_open(path, **kwargs)
         opened.append(ledger)
         return ledger
 

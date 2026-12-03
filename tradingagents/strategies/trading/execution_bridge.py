@@ -184,7 +184,9 @@ class ExecutionBridge:
             raise ValueError("only equity recommendations can become stock intents")
         if not signal_records:
             raise ValueError("at least one persisted signal is required")
-        if marked_account != self.ledger.account_state():
+        if marked_account != self.ledger.account_state(
+            max_mark_session=signal_records[0].reference_session
+        ):
             raise ValueError("marked_account does not match authoritative ledger")
         if marked_account.cohort_id != self.ledger.cohort_id:
             raise ValueError("marked_account cohort does not match ledger")
@@ -312,8 +314,16 @@ class ExecutionBridge:
             raise ValueError(f"intent is already terminal: {stored.status}")
         if stored != intent:
             raise ValueError("supplied intent does not match persisted intent")
-        admission_prices = risk_context.get("opening_prices") if self.ledger.session_execution_context(opening_bar.session) is not None else None
-        if marked_account != self.ledger.account_state(admission_prices):
+        admission_prices = (
+            risk_context.get("opening_prices")
+            if self.ledger.in_session_execution(opening_bar.session)
+            else None
+        )
+        if marked_account != self.ledger.account_state(
+            admission_prices,
+            max_mark_session=opening_bar.session,
+            include_max_mark_session=False,
+        ):
             raise ValueError("marked_account does not match authoritative ledger")
 
         signals = self.ledger.signals_for_intent(intent.intent_id)

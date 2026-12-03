@@ -1076,13 +1076,30 @@ class PolicyAuditMixin:
                 session, epoch_id, policy_id, inputs
             )
         else:
-            # Preserve legacy semantics when no ownership proof exists.
-            signal_rows = self._connection.execute(
-                """SELECT signal_id FROM signals
-                   WHERE reference_session = ? AND epoch_id = ? AND policy_id = ?
-                   ORDER BY signal_id""",
-                (_encode(session), epoch_id, policy_id),
-            ).fetchall()
+            owned_ids = self.cohort_signal_ids(
+                epoch_id=epoch_id, policy_id=policy_id, end_session=session
+            )
+            signal_rows = [
+                row
+                for row in self._connection.execute(
+                    """SELECT signal_id FROM signals
+                       WHERE reference_session = ? AND epoch_id = ? AND policy_id = ?
+                       ORDER BY signal_id""",
+                    (_encode(session), epoch_id, policy_id),
+                ).fetchall()
+                if str(row["signal_id"]) in owned_ids
+                or self._connection.execute(
+                    """SELECT 1 FROM policy_audit_records
+                       WHERE cohort_id != ? AND record_type = ? AND record_id = ?
+                       LIMIT 1""",
+                    (
+                        self.cohort_id,
+                        RECORD_SIGNAL_PROVENANCE,
+                        str(row["signal_id"]),
+                    ),
+                ).fetchone()
+                is None
+            ]
             actual_ingress = []
             for srow in signal_rows:
                 companion = self.read_signal_policy_provenance(str(srow["signal_id"]))
@@ -1229,12 +1246,21 @@ class PolicyAuditMixin:
                 session_date, str(row["epoch_id"]), policy_id, inputs
             )
         else:
-            signal_rows = self._connection.execute(
-                """SELECT signal_id FROM signals
-                   WHERE reference_session = ? AND epoch_id = ? AND policy_id = ?
-                   ORDER BY signal_id""",
-                (row["session"], row["epoch_id"], policy_id),
-            ).fetchall()
+            owned_ids = self.cohort_signal_ids(
+                epoch_id=str(row["epoch_id"]),
+                policy_id=policy_id,
+                end_session=session_date,
+            )
+            signal_rows = [
+                item
+                for item in self._connection.execute(
+                    """SELECT signal_id FROM signals
+                       WHERE reference_session = ? AND epoch_id = ? AND policy_id = ?
+                       ORDER BY signal_id""",
+                    (row["session"], row["epoch_id"], policy_id),
+                ).fetchall()
+                if str(item["signal_id"]) in owned_ids
+            ]
             actual_ingress = tuple(
                 sorted(
                     str(item["signal_id"])
@@ -1400,8 +1426,15 @@ class PolicyAuditMixin:
         """Return marked open lots using only persisted raw ledger evidence."""
         session = _require_exact_date(session, "session")
         limit = _policy_projection_limit(limit)
+        mark_cmp = (
+            "<"
+            if prices is None
+            and self.in_session_execution(session)
+            and not self.session_completed(session)
+            else "<="
+        )
         rows = self._connection.execute(
-            """SELECT l.*, f.intent_id,
+            f"""SELECT l.*, f.intent_id,
                       f.reference_price AS opening_reference_price,
                       m.close AS mark_close, m.session AS mark_session,
                       m.source AS mark_source
@@ -1412,7 +1445,7 @@ class PolicyAuditMixin:
                    WHERE candidate.ticker = l.ticker
                      AND candidate.adjusted = 0
                      AND candidate.session >= l.opened_session
-                     AND candidate.session <= ?
+                     AND candidate.session {mark_cmp} ?
                    ORDER BY candidate.session DESC, candidate.mark_id DESC
                    LIMIT 1
                )

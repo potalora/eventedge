@@ -593,7 +593,6 @@ def test_staging_audit_manifest_is_atomic_idempotent_and_revalidates_on_reopen(
             "param-policy-1",
             CAPTURED_AT,
             record_manifest,
-            ledger.execution_governed_state_digest(FRIDAY),
         )
         stored = ledger.read_policy_staging_audit_manifests(epoch_id="epoch-1")
         assert len(stored) == 1
@@ -727,7 +726,6 @@ def test_staging_manifest_read_rejects_coherent_invalid_rewrite_on_reopen(
             "param-policy-1",
             CAPTURED_AT,
             record_empty_manifest,
-            ledger.execution_governed_state_digest(FRIDAY),
         )
         if tamper == "empty_policy_id":
             row = ledger.connection.execute(

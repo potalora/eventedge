@@ -14,6 +14,7 @@ from tradingagents.strategies.metrics.identity import _stable_id
 from tradingagents.strategies.metrics.models import StrategyHealthRecord
 from tradingagents.strategies.metrics.store import MetricStore
 from tradingagents.strategies.orchestration.source_inputs import SourceInputError, SourceInputStore
+from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME
 from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
 
 SESSION = date(2026, 10, 9)
@@ -30,7 +31,7 @@ def owner(tmp_path):
             'research_resilience_policy': 'dependency_isolation_v1'}},
         _metric_epoch_context=SimpleNamespace(generation_id='gen_test', generation_commit='b' * 40),
         _epoch_id='epoch-test', _active_strategy_names={'filing_analysis', 'weather_ag'},
-        _metric_store=MetricStore(tmp_path / 'metrics.db'),
+        _metric_store=MetricStore(tmp_path / GENERATION_DB_FILENAME),
         _policy_id_for_horizon=lambda h: 'foundation-' + h,
         _screen_for_horizon=forbidden, _fetch_all_data=forbidden, cohorts=[])
     for horizon in HORIZONS:
@@ -130,8 +131,7 @@ def test_interruption_after_freeze_and_partial_health_or_cohort_commit_restores_
     # All health precedes the first book commit; other books are uncommitted.
     cohort = owner.cohorts[0]
     cohort['ledger'].record_committee_decision(SESSION, owner._epoch_id, 'paper-30d', {'new_entries': [], 'hold': True})
-    cohort['ledger'].complete_staging(SESSION, owner._epoch_id, 'paper-30d', datetime.now(timezone.utc),
-        lambda: None, cohort['ledger'].execution_governed_state_digest(SESSION))
+    cohort['ledger'].complete_staging(SESSION, owner._epoch_id, 'paper-30d', datetime.now(timezone.utc), lambda: None)
     assert module.load_screening(owner, SESSION, SOURCE, HORIZONS) == saved
     assert module.freeze_screening(owner, SESSION, SOURCE, saved[0], saved[1]) == saved
     assert accepted_file(owner).read_bytes() == before
@@ -142,8 +142,7 @@ def test_missing_checkpoint_after_durable_research_effect_is_integrity_failure(o
     module = api(); cohort = owner.cohorts[0]
     if durable == 'health':owner._metric_store.save_strategy_health(screening(owner)['30d'][2][0])
     elif durable == 'committee':cohort['ledger'].record_committee_decision(SESSION, owner._epoch_id, 'paper-30d', {'hold': True})
-    else:cohort['ledger'].complete_staging(SESSION, owner._epoch_id, 'paper-30d', datetime.now(timezone.utc),
-        lambda: None, cohort['ledger'].execution_governed_state_digest(SESSION))
+    else:cohort['ledger'].complete_staging(SESSION, owner._epoch_id, 'paper-30d', datetime.now(timezone.utc), lambda: None)
     with pytest.raises(SourceInputError, match='missing'):
         module.load_screening(owner, SESSION, SOURCE, HORIZONS)
     with pytest.raises(SourceInputError, match='missing'):

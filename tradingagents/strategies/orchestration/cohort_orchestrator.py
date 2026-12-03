@@ -26,7 +26,6 @@ from tradingagents.strategies.orchestration.learning_policy import LearningPolic
 
 if TYPE_CHECKING:
     from tradingagents.strategies.metrics.models import (
-        CriticalGapMarker,
         StrategyHealthRecord,
     )
 
@@ -330,20 +329,20 @@ class CohortOrchestrator:
                     raise ValueError(f"cohort {label} must be non-empty text")
             if not isinstance(cfg.use_llm, bool):
                 raise ValueError("cohort use_llm must be boolean")
-            policy_id = (
-                configured_policy_id
-                if configured_policy_id is not None
-                else f"foundation-{cfg.horizon}"
-            )
-            if not isinstance(policy_id, str) or not policy_id.strip():
-                raise ValueError("policy_id must be non-empty text")
-            policy_ids[cfg.name] = policy_id.strip()
+            if configured_policy_id is not None:
+                if not isinstance(configured_policy_id, str) or not configured_policy_id.strip():
+                    raise ValueError("policy_id must be non-empty text")
+                base_policy_id = configured_policy_id.strip()
+                policy_id = (
+                    base_policy_id
+                    if base_policy_id.endswith(f":{cfg.horizon}")
+                    else f"{base_policy_id}:{cfg.horizon}"
+                )
+            else:
+                policy_id = f"foundation-{cfg.horizon}"
+            policy_ids[cfg.name] = policy_id
         from tradingagents.strategies.orchestration.data_acquisition import (
             DataAcquisitionService,
-        )
-        from tradingagents.strategies.orchestration._io import (
-            COHORT_HORIZONS,
-            COHORT_SIZES,
         )
         from tradingagents.strategies.state.generation_db import GenerationDB
         import inspect
@@ -351,17 +350,13 @@ class CohortOrchestrator:
         base_state_dir = Path(
             base_config.get("autoresearch", {}).get("state_dir", "data/state")
         )
-        ledger_params = list(inspect.signature(PortfolioLedger.__init__).parameters.values())[1:]
-        use_unified_db = bool(ledger_params and "db" in ledger_params[0].name)
-        self.generation_db: GenerationDB | None = (
-            GenerationDB.for_state_dir(base_state_dir) if use_unified_db else None
+        self.generation_db: GenerationDB = GenerationDB.for_state_dir(
+            base_state_dir, shared_connection=True
         )
         # Single shared Tier-2 DataAcquisitionService instantiated ONCE per run (not 16x).
         self.data_acquisition = DataAcquisitionService(base_config)
 
-        metric_store = MetricStore(
-            self.generation_db if self.generation_db is not None else (base_state_dir / "metrics_v2.sqlite3")
-        )
+        metric_store = MetricStore(self.generation_db)
         self._metric_store = metric_store
         state_accepts_db = "db" in inspect.signature(StateManager.__init__).parameters
 
@@ -369,6 +364,9 @@ class CohortOrchestrator:
             cohort_config = copy.deepcopy(base_config)
             cohort_config.setdefault("autoresearch", {})["state_dir"] = cfg.state_dir
             cohort_config["autoresearch"]["horizon"] = cfg.horizon
+            cohort_config["autoresearch"].setdefault("paper_ledger", {})[
+                "policy_id"
+            ] = policy_ids[cfg.name]
             profile = SIZE_PROFILES.get(cfg.size_profile)
             if profile is None:
                 raise ValueError(
@@ -389,9 +387,7 @@ class CohortOrchestrator:
             )
 
             ledger = PortfolioLedger(
-                self.generation_db
-                if self.generation_db is not None
-                else (Path(cfg.state_dir) / "portfolio.db"),
+                self.generation_db,
                 cfg.name,
                 Decimal(str(profile.total_capital)),
                 paper_ledger_config=cohort_config["autoresearch"].get("paper_ledger"),
@@ -452,10 +448,6 @@ class CohortOrchestrator:
         self._base_config = base_config
         self._price_source = price_source or build_price_source(base_config)
         self._epoch_id: str | None = None
-        self._after_gap_blocker = lambda marker: None
-        self._after_gap_marker = lambda marker: None
-        self._after_gap_p0_invalidation = lambda marker: None
-        self._after_gap_metric_invalidation = lambda marker: None
 
         # Optional enrichment availability check (supports new `enrichment` or legacy `openbb`)
         first_engine = self.cohorts[0]["engine"] if self.cohorts else None
@@ -473,6 +465,13 @@ class CohortOrchestrator:
                 "Enrichment source: UNAVAILABLE — optional enrichment skipped (Tier-2 isolated)"
             )
 
+    def close(self) -> None:
+        """Close the shared SQLite connection and cohort ledger handles."""
+        for cohort in self.cohorts:
+            cohort["ledger"].close()
+        if self.generation_db is not None:
+            self.generation_db.close()
+
     def _policy_id_for_horizon(self, horizon: str) -> str:
         configured_policy_id = (
             self._base_config.get("autoresearch", {})
@@ -480,7 +479,12 @@ class CohortOrchestrator:
             .get("policy_id")
         )
         if configured_policy_id:
-            return f"{configured_policy_id}:health:{horizon}"
+            base_policy_id = str(configured_policy_id).strip()
+            return (
+                base_policy_id
+                if base_policy_id.endswith(f":{horizon}")
+                else f"{base_policy_id}:{horizon}"
+            )
         return f"foundation-{horizon}"
 
     def _screen_for_horizon(
@@ -527,362 +531,112 @@ class CohortOrchestrator:
         )
         return False
 
-    @staticmethod
-    def _cohort_recovery_binding(ledger: Any) -> str:
-        from tradingagents.strategies.execution.ids import stable_id
-
-        hook = getattr(ledger, "recovery_binding_id", None)
-        if callable(hook):
-            return hook()
-        return stable_id("cohort_binding", ledger.cohort_id, str(ledger.path))
-
-    def _bound_critical_gap_cohorts(
-        self, marker: CriticalGapMarker
-    ) -> list[dict[str, Any]]:
-        """Resolve every original cohort to its exact opaque ledger binding."""
-        if marker.detail_status == "legacy_unbound" or not marker.affected_cohorts:
-            raise ValueError("critical gap cohort binding is missing")
-        current: dict[str, tuple[str, dict[str, Any]]] = {}
-        seen_bindings: set[str] = set()
-        for cohort in self.cohorts:
-            name = cohort["config"].name
-            binding = self._cohort_recovery_binding(cohort["ledger"])
-            if name in current or binding in seen_bindings:
-                raise ValueError("critical gap cohort binding is duplicated")
-            if cohort["ledger"].cohort_id != name:
-                raise ValueError("critical gap cohort binding is incompatible")
-            current[name] = (binding, cohort)
-            seen_bindings.add(binding)
-        resolved: list[dict[str, Any]] = []
-        for name, expected_binding in marker.affected_cohorts.items():
-            bound = current.get(name)
-            if bound is None:
-                raise ValueError(f"critical gap cohort binding is missing for {name}")
-            actual_binding, cohort = bound
-            if actual_binding != expected_binding:
-                raise ValueError(
-                    f"critical gap cohort binding is incompatible for {name}"
-                )
-            resolved.append(cohort)
-        return resolved
-
-    def _invalidate_gap_epoch_after_boundary_error(
-        self,
-        epoch_id: str,
-        gap_session: date,
-        error: Exception,
-    ) -> None:
-        """Close the exact epoch while retaining the boundary error as primary."""
-        try:
-            if self.cohorts:
-                self.cohorts[0]["executor"].invalidate_metric_epoch(
-                    gap_session,
-                    epoch_id=epoch_id,
-                )
-            else:
-                self._metric_store.invalidate_epoch(
-                    epoch_id,
-                    gap_session,
-                    "critical_market_data_gap",
-                )
-        except Exception as invalidation_error:
-            raise error from invalidation_error
-
-    def _build_critical_gap_detail_marker(
-        self,
-        minimal_marker: CriticalGapMarker,
-        session: date,
-        processed_at: datetime,
-        raw_bars: dict,
-        corporate_action_errors: dict[str, Any] | None,
-    ) -> CriticalGapMarker:
-        """Build provider-derived recovery detail after the blocker is durable."""
-        cohort_invalid_reasons: dict[str, dict[str, str]] = {}
-        for cohort in self.cohorts:
-            executor = cohort["executor"]
-            due = executor.due_outcome_signals(session, self._epoch_id)
-            if not due:
-                continue
-            _, invalid_reasons = executor.validated_outcome_bars(
-                session, self._epoch_id, raw_bars, processed_at
-            )
-            for signal, _ in due:
-                invalid_reasons.setdefault(signal.ticker, "critical_market_data_gap")
-            cohort_invalid_reasons[cohort["config"].name] = dict(
-                sorted(invalid_reasons.items())
-            )
-        corporate_action_rejections: dict[str, dict[str, object]] = {}
-        for cohort in self.cohorts:
-            name = cohort["config"].name
-            action_error = (corporate_action_errors or {}).get(name)
-            if action_error is None:
-                continue
-            actions = sorted(
-                action_error.actions,
-                key=lambda action: (
-                    action.action_id,
-                    action.ticker,
-                    action.session.isoformat(),
-                    action.action_type,
-                    str(action.ratio),
-                    str(action.cash_per_share),
-                    action.source,
-                    action.fetched_at.isoformat(),
-                    action.verified,
-                ),
-            )
-            corporate_action_rejections[name] = {
-                "actions": [
-                    {
-                        "action_id": action.action_id,
-                        "ticker": action.ticker,
-                        "session": action.session.isoformat(),
-                        "action_type": action.action_type,
-                        "ratio": (
-                            format(action.ratio, "f")
-                            if action.ratio is not None
-                            else None
-                        ),
-                        "cash_per_share": (
-                            format(action.cash_per_share, "f")
-                            if action.cash_per_share is not None
-                            else None
-                        ),
-                        "source": action.source,
-                        "fetched_at": action.fetched_at.isoformat(),
-                        "verified": action.verified,
-                    }
-                    for action in actions
-                ],
-                "governed_tickers": list(
-                    cohort["executor"].required_tickers(session, self._epoch_id)
-                ),
-                "errors": sorted(set(action_error.errors)),
-            }
-        return replace(
-            minimal_marker,
-            cohort_invalid_reasons=dict(sorted(cohort_invalid_reasons.items())),
-            detail_status="ready",
-            corporate_action_rejections=dict(
-                sorted(corporate_action_rejections.items())
-            ),
-        )
-
-    def _stop_for_critical_market_data_gap(
+    def _invalidate_epoch_for_market_data_gap(
         self,
         session: date,
         processed_at: datetime,
         results: dict[str, Any],
-        raw_bars: dict,
-        reason: str,
+        error: Exception,
         *,
+        raw_bars: dict[Any, Any] | None = None,
+        reason: str = "critical_market_data_gap",
         corporate_action_errors: dict[str, Any] | None = None,
-        original_error: Exception | None = None,
         governed_failure_map: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Start and complete one durable cross-database gap transition."""
-        from tradingagents.strategies.execution.ids import stable_id
-        from tradingagents.strategies.metrics.models import CriticalGapMarker
+        """Atomically invalidate uncommitted cohorts and close metric_epochs in one SQLite TX."""
+        from tradingagents.strategies.orchestration.session_executor import (
+            MARKET_DATA_GAP_ERRORS,
+        )
 
+        if not isinstance(error, MARKET_DATA_GAP_ERRORS):
+            raise error
         if self._epoch_id is None:
             raise RuntimeError("metric epoch is not initialized")
         epoch_id = self._epoch_id
-        store = self._metric_store
-        try:
-            affected_cohorts = {
-                cohort["config"].name: self._cohort_recovery_binding(cohort["ledger"])
-                for cohort in self.cohorts
-            }
-            minimal_marker = CriticalGapMarker(
-                marker_id=stable_id("critical_gap_marker", epoch_id, session),
-                epoch_id=epoch_id,
-                gap_session=session,
-                reason="critical_market_data_gap",
-                cohort_invalid_reasons={},
-                status="pending",
-                affected_cohorts=dict(sorted(affected_cohorts.items())),
-                detail_status="minimal",
-                corporate_action_rejections={},
-                governed_failure_map=dict(sorted((governed_failure_map or {}).items())),
-            )
-            minimal_marker = store.begin_critical_gap(minimal_marker)
-        except Exception as marker_error:
-            self._invalidate_gap_epoch_after_boundary_error(
-                epoch_id, session, marker_error
-            )
-            if original_error is not None:
-                raise original_error from marker_error
-            raise
-        try:
-            self._after_gap_blocker(minimal_marker)
-            marker = self._build_critical_gap_detail_marker(
-                minimal_marker,
-                session,
-                processed_at,
-                raw_bars,
-                corporate_action_errors,
-            )
-            marker = store.attach_critical_gap_details(marker)
-        except Exception as detail_error:
-            self._invalidate_gap_epoch_after_boundary_error(
-                epoch_id, session, detail_error
-            )
-            if original_error is not None:
-                raise original_error from detail_error
-            raise
-        self._after_gap_marker(marker)
-        return self._complete_pending_critical_gap(
-            marker,
-            processed_at,
-            results,
-            result_reason=reason,
-            original_error=original_error,
-        )
+        bars = raw_bars or {}
+        failure_map = dict(sorted((governed_failure_map or {}).items()))
 
-    def _complete_pending_critical_gap(
-        self,
-        marker: CriticalGapMarker,
-        processed_at: datetime,
-        results: dict[str, Any] | None = None,
-        *,
-        result_reason: str | None = None,
-        original_error: Exception | None = None,
-    ) -> dict[str, Any]:
-        """Idempotently finish outcomes, P0 invalidation, epoch close, and marker."""
-        from tradingagents.strategies.execution.models import CorporateAction
-        from tradingagents.strategies.orchestration.session_executor import PHASES
-
-        results = results if results is not None else {}
-        self._epoch_id = marker.epoch_id
-        try:
-            affected_cohorts = self._bound_critical_gap_cohorts(marker)
-            if marker.detail_status != "ready":
-                raise ValueError("critical gap recovery detail is not ready")
-        except Exception as boundary_error:
-            self._invalidate_gap_epoch_after_boundary_error(
-                marker.epoch_id, marker.gap_session, boundary_error
-            )
-            raise
-        committed = {
-            cohort["config"].name
-            for cohort in affected_cohorts
-            if cohort["ledger"].read_snapshots(
-                marker.gap_session,
-                marker.gap_session,
-                epoch_id=marker.epoch_id,
-                valid_only=True,
-            )
-            and all(
-                cohort["ledger"].phase_completed(marker.gap_session, phase)
-                for phase in PHASES
-            )
-        }
-        recovery_error: Exception | None = None
-        audit_error: Exception | None = None
-        try:
-            for cohort in affected_cohorts:
+        with self._metric_store.db.transaction(immediate=True) as conn:
+            for cohort in self.cohorts:
+                name = cohort["config"].name
+                ledger = cohort["ledger"]
                 executor = cohort["executor"]
-                invalid_reasons = marker.cohort_invalid_reasons.get(
-                    cohort["config"].name, {}
+                same_db = ledger.path == self._metric_store.path
+                tx_conn = conn if same_db else None
+                committed = bool(
+                    ledger.session_completed(session)
+                    and ledger.read_snapshots(
+                        session, session, epoch_id=epoch_id, valid_only=True
+                    )
                 )
-                if invalid_reasons:
+                due = executor.due_outcome_signals(session, epoch_id)
+                if due:
+                    _, invalid_reasons = executor.validated_outcome_bars(
+                        session, epoch_id, bars, processed_at
+                    )
+                    for signal, _ in due:
+                        invalid_reasons.setdefault(
+                            signal.ticker, "critical_market_data_gap"
+                        )
                     executor.record_due_invalid_outcomes(
-                        marker.gap_session,
-                        marker.epoch_id,
+                        session,
+                        epoch_id,
                         invalid_reasons,
                         preserve_existing=True,
                     )
-        except Exception as error:
-            recovery_error = error
-        for cohort in affected_cohorts:
-            name = cohort["config"].name
-            rejection = marker.corporate_action_rejections.get(name)
-            if rejection is None:
-                continue
-            try:
-                actions = tuple(
-                    CorporateAction(
-                        str(action["action_id"]),
-                        str(action["ticker"]),
-                        date.fromisoformat(str(action["session"])),
-                        str(action["action_type"]),
-                        (
-                            Decimal(str(action["ratio"]))
-                            if action["ratio"] is not None
-                            else None
-                        ),
-                        (
-                            Decimal(str(action["cash_per_share"]))
-                            if action["cash_per_share"] is not None
-                            else None
-                        ),
-                        str(action["source"]),
-                        datetime.fromisoformat(str(action["fetched_at"])),
-                        bool(action["verified"]),
+                action_error = (corporate_action_errors or {}).get(name)
+                if action_error is not None:
+                    ledger.reject_corporate_action_batch(
+                        session,
+                        action_error.actions,
+                        executor.required_tickers(session, epoch_id),
+                        action_error.errors,
+                        processed_at,
+                        preserve_committed_session=committed,
+                        conn=tx_conn,
                     )
-                    for action in rejection["actions"]
+                if committed:
+                    results.setdefault(
+                        name,
+                        failure_result(
+                            reason or "critical_market_data_gap",
+                            degraded=False,
+                            execution_valid=False,
+                            staging_valid=False,
+                            candidate_bar_quarantines=[],
+                        ),
+                    )
+                    continue
+                if not ledger.session_invalid_reason(session):
+                    ledger.invalidate_session_and_cancel_due(
+                        session,
+                        "critical_market_data_gap",
+                        processed_at,
+                        conn=tx_conn,
+                    )
+                results[name] = failure_result(
+                    ledger.session_invalid_reason(session)
+                    or reason
+                    or "critical_market_data_gap",
+                    degraded=False,
+                    execution_valid=False,
+                    staging_valid=False,
+                    candidate_bar_quarantines=[],
                 )
-                cohort["ledger"].reject_corporate_action_batch(
-                    marker.gap_session,
-                    actions,
-                    tuple(str(value) for value in rejection["governed_tickers"]),
-                    tuple(str(value) for value in rejection["errors"]),
-                    processed_at,
-                    preserve_committed_session=name in committed,
+            if self.cohorts:
+                self.cohorts[0]["executor"].invalidate_metric_epoch(
+                    session,
+                    epoch_id=epoch_id,
+                    conn=conn,
                 )
-            except Exception as error:
-                if audit_error is None:
-                    audit_error = error
-        for cohort in affected_cohorts:
-            name = cohort["config"].name
-            if name in committed:
-                results.setdefault(
-                    name,
-                    failure_result(
-                        result_reason or marker.reason,
-                        degraded=False,
-                        execution_valid=False,
-                        staging_valid=False,
-                        candidate_bar_quarantines=[],
-                    ),
+            else:
+                self._metric_store.invalidate_epoch(
+                    epoch_id,
+                    session,
+                    "critical_market_data_gap",
+                    conn=conn,
                 )
-                continue
-            ledger = cohort["ledger"]
-            if not ledger.session_invalid_reason(marker.gap_session):
-                ledger.invalidate_session_and_cancel_due(
-                    marker.gap_session, marker.reason, processed_at
-                )
-            results[name] = failure_result(
-                ledger.session_invalid_reason(marker.gap_session)
-                or result_reason
-                or marker.reason,
-                degraded=False,
-                execution_valid=False,
-                staging_valid=False,
-                candidate_bar_quarantines=[],
-            )
-        affected_names = set(marker.affected_cohorts)
-        for cohort in self.cohorts:
-            name = cohort["config"].name
-            if name not in affected_names:
-                results.setdefault(
-                    name,
-                    failure_result(
-                        marker.reason,
-                        degraded=False,
-                        execution_valid=False,
-                        staging_valid=False,
-                        candidate_bar_quarantines=[],
-                    ),
-                )
-        self._after_gap_p0_invalidation(marker)
-        self.cohorts[0]["executor"].invalidate_metric_epoch(
-            marker.gap_session,
-            epoch_id=marker.epoch_id,
-        )
-        self._after_gap_metric_invalidation(marker)
-        if recovery_error is None and audit_error is None:
-            self._metric_store.complete_critical_gap(marker.marker_id)
+
         for result in results.values():
             if not isinstance(result, dict):
                 continue
@@ -890,14 +644,8 @@ class CohortOrchestrator:
             result.setdefault("execution_valid", False)
             result.setdefault("staging_valid", False)
             result.setdefault("candidate_bar_quarantines", [])
-            result.setdefault("governed_failure_map", dict(marker.governed_failure_map))
+            result.setdefault("governed_failure_map", dict(failure_map))
             result.setdefault("governed_bar_recoveries", [])
-        if original_error is not None:
-            raise original_error
-        if recovery_error is not None:
-            raise recovery_error
-        if audit_error is not None:
-            raise audit_error
         return results
 
     def run_daily(self, trading_date: str | None = None) -> dict[str, Any]:
@@ -936,32 +684,6 @@ class CohortOrchestrator:
             epoch_id=self._epoch_id,
         )
         results = state.results
-
-        pending_gap = self._metric_store.pending_critical_gap()
-        if pending_gap is not None:
-            if session < pending_gap.gap_session:
-                raise ValueError(
-                    f"{session} precedes pending critical gap {pending_gap.gap_session}"
-                )
-            if not self.cohorts:
-                boundary_error = ValueError(
-                    "critical gap cohort binding is missing for every affected cohort"
-                )
-                self._invalidate_gap_epoch_after_boundary_error(
-                    pending_gap.epoch_id,
-                    pending_gap.gap_session,
-                    boundary_error,
-                )
-                raise boundary_error
-            self._epoch_id = pending_gap.epoch_id
-            state.epoch_id = self._epoch_id
-            recovered = self._complete_pending_critical_gap(
-                pending_gap,
-                processed_at,
-                results,
-            )
-            if session == pending_gap.gap_session:
-                return state.finalize(recovered)
 
         # The historical empty-roster result intentionally bypasses finalization.
         if not self.cohorts:

@@ -49,8 +49,23 @@ class CorporateActionsMixin:
         rejected_at: datetime,
         *,
         preserve_committed_session: bool = False,
+        conn: sqlite3.Connection | None = None,
     ) -> str:
         """Reject one response, optionally preserving an interleaved commit."""
+        if conn is not None and conn is not self._connection:
+            previous_conn = self._connection
+            self._connection = conn
+            try:
+                return self.reject_corporate_action_batch(
+                    session,
+                    actions,
+                    governed_tickers,
+                    errors,
+                    rejected_at,
+                    preserve_committed_session=preserve_committed_session,
+                )
+            finally:
+                self._connection = previous_conn
         _require_timezone_aware(rejected_at, "rejected_at")
         if not errors:
             raise ValueError("corporate action batch rejection requires errors")
@@ -143,17 +158,17 @@ class CorporateActionsMixin:
                 continue
             seen_actions[action.action_id] = action
             unique_actions.append(action)
-        lot_quantities: dict[str, list[Decimal]] = {}
+        lot_entries: dict[str, list[tuple[Decimal, date]]] = {}
         intent_quantities: dict[str, list[Decimal]] = {}
         allocation_quantities: dict[str, list[Decimal]] = {}
         for action in unique_actions:
             ticker = action.ticker
-            if ticker in lot_quantities:
+            if ticker in lot_entries:
                 continue
-            lot_quantities[ticker] = [
-                Decimal(int(row["open_qty"]))
+            lot_entries[ticker] = [
+                (Decimal(int(row["open_qty"])), _date(row["opened_session"]))
                 for row in self._connection.execute(
-                    """SELECT open_qty FROM lots
+                    """SELECT open_qty, opened_session FROM lots
                        WHERE cohort_id = ? AND ticker = ? AND open_qty > 0
                        ORDER BY lot_id""",
                     (self.cohort_id, ticker),
@@ -204,28 +219,41 @@ class CorporateActionsMixin:
             if ratio is None or not ratio.is_finite() or ratio <= 0:
                 errors.append(f"invalid split ratio {action.action_id}")
                 continue
-            groups = (
-                lot_quantities[action.ticker],
-                intent_quantities[action.ticker],
-                allocation_quantities[action.ticker],
-            )
-            scaled_groups = [
-                [quantity * ratio for quantity in group] for group in groups
+            prior_split = action.session < session
+            matching_lots = [
+                (qty, opened)
+                for qty, opened in lot_entries[action.ticker]
+                if not prior_split or opened < action.session
+            ]
+            if prior_split and not matching_lots:
+                continue
+            scaled_lot_entries = [
+                (qty * ratio, opened)
+                if (not prior_split or opened < action.session)
+                else (qty, opened)
+                for qty, opened in lot_entries[action.ticker]
+            ]
+            scaled_intents = [
+                quantity * ratio for quantity in intent_quantities[action.ticker]
+            ]
+            scaled_allocations = [
+                quantity * ratio for quantity in allocation_quantities[action.ticker]
             ]
             if any(
                 quantity != quantity.to_integral_value()
-                for group in scaled_groups
-                for quantity in group
+                for quantity in (
+                    *(qty for qty, _ in scaled_lot_entries),
+                    *scaled_intents,
+                    *scaled_allocations,
+                )
             ):
                 errors.append(
                     f"split produces fractional share quantity {action.action_id}"
                 )
                 continue
-            (
-                lot_quantities[action.ticker],
-                intent_quantities[action.ticker],
-                allocation_quantities[action.ticker],
-            ) = scaled_groups
+            lot_entries[action.ticker] = scaled_lot_entries
+            intent_quantities[action.ticker] = scaled_intents
+            allocation_quantities[action.ticker] = scaled_allocations
         return tuple(sorted(set(errors)))
 
     def corporate_action_batch_errors(
@@ -449,7 +477,9 @@ class CorporateActionsMixin:
                         )
                     )
                 elif action.action_type == "split":
-                    invalid_reason = self._invalid_split_reason(action)
+                    invalid_reason = self._invalid_split_reason(
+                        action, run_session=session
+                    )
                     if invalid_reason is not None:
                         events.append(
                             self._quarantine_action(
@@ -457,7 +487,9 @@ class CorporateActionsMixin:
                             )
                         )
                     else:
-                        events.extend(self._apply_split(action, processed))
+                        events.extend(
+                            self._apply_split(action, processed, run_session=session)
+                        )
                 elif action.action_type == "cash_dividend":
                     if (
                         action.cash_per_share is None
@@ -470,7 +502,9 @@ class CorporateActionsMixin:
                             )
                         )
                     else:
-                        events.extend(self._apply_dividend(action, processed))
+                        events.extend(
+                            self._apply_dividend(action, processed, run_session=session)
+                        )
                 else:
                     events.append(
                         self._quarantine_action(
@@ -604,11 +638,6 @@ class CorporateActionsMixin:
             (pay_iso, action.action_id),
         )
         self._connection.execute(
-            "UPDATE dividend_events SET payment_date = ? "
-            "WHERE action_id = ? AND payment_date IS NULL",
-            (pay_iso, action.action_id),
-        )
-        self._connection.execute(
             "UPDATE dividend_receivables SET payment_date = ? "
             "WHERE cohort_id = ? AND payment_date IS NULL AND settled_session IS NULL "
             "AND event_id IN (SELECT dividend_event_id FROM dividend_events WHERE action_id = ?)",
@@ -641,13 +670,24 @@ class CorporateActionsMixin:
             for row in rows
         )
 
-    def _invalid_split_reason(self, action: CorporateAction) -> str | None:
+    def _invalid_split_reason(
+        self, action: CorporateAction, *, run_session: date | None = None
+    ) -> str | None:
         if action.ratio is None or not action.ratio.is_finite() or action.ratio <= 0:
             return "invalid split ratio"
-        lots = self._connection.execute(
-            "SELECT * FROM lots WHERE cohort_id = ? AND ticker = ? AND open_qty > 0",
-            (self.cohort_id, action.ticker),
-        ).fetchall()
+        if run_session is not None and action.session < run_session:
+            lots = self._connection.execute(
+                """SELECT * FROM lots WHERE cohort_id = ? AND ticker = ? AND open_qty > 0
+                   AND opened_session < ?""",
+                (self.cohort_id, action.ticker, _encode(action.session)),
+            ).fetchall()
+            if not lots:
+                return None
+        else:
+            lots = self._connection.execute(
+                "SELECT * FROM lots WHERE cohort_id = ? AND ticker = ? AND open_qty > 0",
+                (self.cohort_id, action.ticker),
+            ).fetchall()
         pending = self._pending_exit_rows_for_ticker(action.ticker)
         for row in [*lots, *pending]:
             quantity = int(
@@ -680,14 +720,29 @@ class CorporateActionsMixin:
         return None
 
     def _apply_split(
-        self, action: CorporateAction, processed_at: datetime
+        self,
+        action: CorporateAction,
+        processed_at: datetime,
+        *,
+        run_session: date | None = None,
     ) -> list[LedgerEvent]:
         assert action.ratio is not None
-        lots = self._connection.execute(
-            """SELECT * FROM lots WHERE cohort_id = ? AND ticker = ? AND open_qty > 0
-               ORDER BY opened_session, lot_id""",
-            (self.cohort_id, action.ticker),
-        ).fetchall()
+        prior_split = run_session is not None and action.session < run_session
+        if prior_split:
+            lots = self._connection.execute(
+                """SELECT * FROM lots WHERE cohort_id = ? AND ticker = ? AND open_qty > 0
+                   AND opened_session < ?
+                   ORDER BY opened_session, lot_id""",
+                (self.cohort_id, action.ticker, _encode(action.session)),
+            ).fetchall()
+            if not lots:
+                return []
+        else:
+            lots = self._connection.execute(
+                """SELECT * FROM lots WHERE cohort_id = ? AND ticker = ? AND open_qty > 0
+                   ORDER BY opened_session, lot_id""",
+                (self.cohort_id, action.ticker),
+            ).fetchall()
         for lot in lots:
             original_qty = int(lot["original_qty"])
             open_qty = int(lot["open_qty"])
@@ -759,14 +814,26 @@ class CorporateActionsMixin:
         ]
 
     def _apply_dividend(
-        self, action: CorporateAction, processed_at: datetime
+        self,
+        action: CorporateAction,
+        processed_at: datetime,
+        *,
+        run_session: date | None = None,
     ) -> list[LedgerEvent]:
         assert action.cash_per_share is not None
-        lots = self._connection.execute(
-            """SELECT * FROM lots WHERE cohort_id = ? AND ticker = ? AND open_qty > 0
-               ORDER BY direction, opened_session, lot_id""",
-            (self.cohort_id, action.ticker),
-        ).fetchall()
+        if run_session is not None and action.session < run_session:
+            lots = self._connection.execute(
+                """SELECT * FROM lots WHERE cohort_id = ? AND ticker = ? AND open_qty > 0
+                   AND opened_session < ?
+                   ORDER BY direction, opened_session, lot_id""",
+                (self.cohort_id, action.ticker, _encode(action.session)),
+            ).fetchall()
+        else:
+            lots = self._connection.execute(
+                """SELECT * FROM lots WHERE cohort_id = ? AND ticker = ? AND open_qty > 0
+                   ORDER BY direction, opened_session, lot_id""",
+                (self.cohort_id, action.ticker),
+            ).fetchall()
         if not lots:
             return []
         shared_event_id = stable_id("dividend_event", action.action_id)

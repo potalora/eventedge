@@ -43,7 +43,7 @@ def test_daily_completed_policy_replay_excludes_foreign_signals(tmp_path, monkey
     try:
         manifest = ledger.read_policy_staging_audit_manifests()
         committee = ledger.committee_decision(FRIDAY, 'epoch', 'shared-policy')
-        digest = ledger.verify_session_phase_chain(FRIDAY, PHASES)
+        assert ledger.session_completed(FRIDAY)
         intents = ledger.pending_intents(MONDAY)
         ledger.record_signal(replace(_signal('foreign-only'), epoch_id='epoch', policy_id='shared-policy'))
         assert partition_daily_replay(state) is None
@@ -52,7 +52,7 @@ def test_daily_completed_policy_replay_excludes_foreign_signals(tmp_path, monkey
         assert state.results['cohort']['replayed'] is True
         assert ledger.read_policy_staging_audit_manifests() == manifest
         assert ledger.committee_decision(FRIDAY, 'epoch', 'shared-policy') == committee
-        assert ledger.verify_session_phase_chain(FRIDAY, PHASES) == digest
+        assert ledger.session_completed(FRIDAY)
         assert ledger.pending_intents(MONDAY) == intents
     finally:
         ledger.close()
@@ -75,6 +75,8 @@ def test_daily_completed_replay_keeps_legacy_global_projection(tmp_path, monkeyp
 
 @pytest.mark.parametrize('eligible', [False, True])
 def test_daily_completed_policy_membership_failure_uses_critical_gap(tmp_path, monkeypatch, eligible):
+    from tradingagents.strategies.state.portfolio_ledger import LedgerConflictError
+
     ledger, state, _ = _completed_state(tmp_path, monkeypatch)
     try:
         manifest, = ledger.read_policy_staging_audit_manifests()
@@ -87,10 +89,10 @@ def test_daily_completed_policy_membership_failure_uses_critical_gap(tmp_path, m
             failures.append((args, kwargs))
             return {'critical_gap': True}
         monkeypatch.setattr(state, 'critical_gap', critical_gap)
-        assert partition_daily_replay(state) == {'critical_gap': True}
-        assert state.results['cohort']['error'] is True
+        # LedgerConflictError must propagate directly without invoking critical_gap / epoch invalidation.
+        with pytest.raises(LedgerConflictError):
+            partition_daily_replay(state)
         assert state.completed == []
-        assert len(failures) == 1
-        assert isinstance(failures[0][1]['original_error'], Exception)
+        assert failures == []
     finally:
         ledger.close()

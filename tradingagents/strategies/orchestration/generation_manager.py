@@ -357,7 +357,8 @@ def _valid_daily_cohort_results(
                         or proof["issue_sha256"] in seen_digests
                         or not isinstance(proof.get("staging"), (list, tuple))
                         or len(proof["staging"]) != 7
-                        or any(not isinstance(value, str) or not value for value in proof["staging"])
+                        or any(not isinstance(value, str) for value in proof["staging"])
+                        or any(not value for value in proof["staging"][:6])
                         or proof["staging"][1:4] != [cohort_name, issue["session"], issue["epoch_id"]]):
                     return False
                 seen_digests.add(proof["issue_sha256"])

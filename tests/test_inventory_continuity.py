@@ -131,14 +131,14 @@ def test_caught_up_split_then_dividend_replay_immutable(tmp_path):
     def crash(phase):
         if phase=='apply_corporate_actions':raise RuntimeError('power loss')
     with pytest.raises(RuntimeError):SessionExecutor(l,cfg(),after_phase_commit=crash).execute_open_and_mark(resume,'epoch',source,{},at(resume))
-    source.actions=[]
+    # Single-TX ACID P0 rolls back completely on mid-P0 crash; retry applies cleanly once.
+    assert not l.session_completed(resume)
+    assert l.connection.execute('SELECT open_qty FROM lots').fetchone()[0]==10
     r=SessionExecutor(l,cfg()).execute_open_and_mark(resume,'epoch',source,{},at(resume))
     assert r.valid, r.invalid_reason
     assert r.snapshot.net_equity==10000 and r.snapshot.dividend_receivable==20
     assert l.connection.execute('SELECT open_qty FROM lots').fetchone()[0]==20
     assert l.connection.execute('SELECT COUNT(*) FROM dividend_events').fetchone()[0]==1
-    context=l.session_execution_context(resume)
-    assert MON.isoformat() in context['economic_inputs_json']
     l.close()
 
 
@@ -243,7 +243,7 @@ def test_legacy_ledger_remains_readable_without_schema_writes(tmp_path):
     ledger=PortfolioLedger.open_existing(path)
     assert ledger.read_snapshots(FRI,FRI)[0].dividend_receivable==0
     assert ledger.account_state().dividend_receivable==0
-    assert ledger.execution_starting_state(MON)['dividend_receivables']==[]
+    assert ledger.dividend_receivable()==0
     ledger.close()
     assert path.read_bytes()==before
 

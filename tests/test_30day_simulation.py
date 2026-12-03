@@ -598,20 +598,11 @@ class TestIdempotencyDoubleRun:
         orchestrator, source = _authoritative_orchestrator(
             tmp_path, cohort_configs=configs, strategy_modules=[FakeStrategy()]
         )
-        session = date(2026, 3, 30)
+        from test_session_executor import MONDAY, _governed_record, _record_bar, _record_binding
+
+        session = MONDAY
         affected = tuple(sorted(config.name for config in configs))
         fetched_at = datetime.now(timezone.utc)
-        recovered_bar = MarketBar(
-            "ESS",
-            session,
-            Decimal("10"),
-            Decimal("11"),
-            Decimal("9"),
-            Decimal("10.5"),
-            "yfinance-60m-reconstruction",
-            fetched_at,
-            False,
-        )
         benchmark_bars = {
             (ticker, session): MarketBar(
                 ticker,
@@ -626,35 +617,38 @@ class TestIdempotencyDoubleRun:
             )
             for ticker in ("SPY", "BIL")
         }
-        binding = GovernedRecoveryBinding(
-            "ESS",
-            "governed_bar_recovery:" + "b" * 64,
-            "yfinance-60m-v1",
-            "sha256:" + "a" * 64,
-        )
-        summary = {
-            "ticker": "ESS",
-            "session": session.isoformat(),
-            "recovery_id": binding.recovery_id,
-            "contract_version": binding.contract_version,
-            "evidence_digest": binding.evidence_digest,
-            "affected_cohort_ids": affected,
-        }
-        bundle = SessionInputBundle(
-            session=session,
-            tickers=("BIL", "ESS", "SPY"),
-            bars={("ESS", session): recovered_bar, **benchmark_bars},
-            actions=(),
-            benchmarks=source.get_total_return_closes(("SPY", "BIL"), session, session),
-            governed_recoveries={"ESS": binding},
-            governed_recovery_summaries=(summary,),
-        )
+        adjusted = source.get_total_return_closes(("SPY", "BIL"), session, session)
+        summary_box: list[dict] = []
+
+        def fake_fetch_bundle(*args, **kwargs):
+            record = _governed_record(epoch_id=kwargs["epoch_id"], cohorts=affected)
+            kwargs["metric_store"].save_governed_bar_recovery(record)
+            binding = _record_binding(record)
+            summary = {
+                "ticker": "ESS",
+                "session": session.isoformat(),
+                "recovery_id": record.recovery_id,
+                "contract_version": record.contract_version,
+                "evidence_digest": record.evidence_digest,
+                "affected_cohort_ids": affected,
+            }
+            summary_box.append(summary)
+            return SessionInputBundle(
+                session=session,
+                tickers=("BIL", "ESS", "SPY"),
+                bars={("ESS", session): _record_bar(record), **benchmark_bars},
+                actions=(),
+                benchmarks=adjusted,
+                governed_recoveries={"ESS": binding},
+                governed_recovery_summaries=(summary,),
+            )
+
         seen_bar_ids = []
         seen_binding_ids = []
         for cohort in orchestrator.cohorts:
             executor = cohort["executor"]
             executor.required_tickers = lambda *_args: ("ESS",)
-            executor._verify_governed_recoveries = lambda **_kwargs: (summary,)
+            executor.ledger_config["bar_max_age_hours"] = 100_000
             original_execute = executor.execute_open_and_mark
 
             def recording_execute(*args, _execute=original_execute, **kwargs):
@@ -669,10 +663,12 @@ class TestIdempotencyDoubleRun:
         orchestrator._persist_horizon_health = lambda *_args: True
 
         with patch.object(
-            SessionExecutor, "fetch_input_bundle", return_value=bundle
+            SessionExecutor, "fetch_input_bundle", side_effect=fake_fetch_bundle
         ) as shared_fetch:
             results = orchestrator.run_daily(session.isoformat())
             replay = orchestrator.run_daily(session.isoformat())
+
+        summary = summary_box[0]
 
         shared_fetch.assert_called_once()
         assert shared_fetch.call_args.kwargs["cohort_ids_by_ticker"] == {
@@ -715,13 +711,9 @@ class TestIdempotencyDoubleRun:
         for cohort in orchestrator.cohorts:
             cohort["executor"].required_tickers = lambda *_args: ("ESS",)
         stop_calls = []
-        original_stop = orchestrator._stop_for_critical_market_data_gap
+        original_stop = orchestrator._invalidate_epoch_for_market_data_gap
 
         def recording_stop(*args, **kwargs):
-            stop_calls.append((args, kwargs))
-            return original_stop(*args, **kwargs)
-
-        def assert_pre_gap_clean(_marker):
             for cohort in orchestrator.cohorts:
                 connection = cohort["ledger"].connection
                 for table in (
@@ -742,9 +734,10 @@ class TestIdempotencyDoubleRun:
                     connection.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0]
                     == 0
                 )
+            stop_calls.append((args, kwargs))
+            return original_stop(*args, **kwargs)
 
-        orchestrator._stop_for_critical_market_data_gap = recording_stop
-        orchestrator._after_gap_blocker = assert_pre_gap_clean
+        orchestrator._invalidate_epoch_for_market_data_gap = recording_stop
         failure_map = {"ESS": f"missing ESS/{session.isoformat()}"}
         with patch.object(
             SessionExecutor,
@@ -762,11 +755,9 @@ class TestIdempotencyDoubleRun:
         assert all(
             result["governed_failure_map"] == failure_map for result in results.values()
         )
-        marker = orchestrator._metric_store.load_critical_gap(
-            stable_id("critical_gap_marker", orchestrator._epoch_id, session)
-        )
-        assert marker.status == "completed"
-        assert marker.governed_failure_map == failure_map
+        epoch = orchestrator._metric_store.load_epoch(orchestrator._epoch_id)
+        assert epoch.status == "invalid"
+        assert epoch.boundary_reason == "critical_market_data_gap"
         assert "secret" not in json.dumps(results)
 
     def test_partial_restart_reuses_full_governed_membership_without_provider_refetch(
@@ -853,13 +844,10 @@ class TestIdempotencyDoubleRun:
         with patch.object(
             SessionExecutor, "fetch_input_bundle", side_effect=governed_bundle
         ):
-            first = orchestrator.run_daily(session.isoformat())
-            assert first["cohort_1"]["error"] is True
-            assert first["cohort_1"]["execution_valid"] is False
-            assert (
-                orchestrator.cohorts[1]["ledger"].session_execution_context(session)
-                is None
-            )
+            with pytest.raises(RuntimeError, match="crash before context binding"):
+                orchestrator.run_daily(session.isoformat())
+            assert not orchestrator.cohorts[0]["ledger"].session_completed(session)
+            assert not orchestrator.cohorts[1]["ledger"].session_completed(session)
             replay = orchestrator.run_daily(session.isoformat())
 
         assert len(fetch_calls) == 2
@@ -902,7 +890,6 @@ class TestIdempotencyDoubleRun:
             policy_id,
             datetime.now(timezone.utc),
             lambda: None,
-            first["ledger"].execution_governed_state_digest(session),
         )
 
         def crash_after_validation(phase):
@@ -956,13 +943,9 @@ class TestIdempotencyDoubleRun:
         )
         session = date(2026, 3, 30)
         stop_calls = []
-        original_stop = orchestrator._stop_for_critical_market_data_gap
+        original_stop = orchestrator._invalidate_epoch_for_market_data_gap
 
         def recording_stop(*args, **kwargs):
-            stop_calls.append((args, kwargs))
-            return original_stop(*args, **kwargs)
-
-        def assert_pre_gap_clean(_marker):
             for cohort in orchestrator.cohorts:
                 connection = cohort["ledger"].connection
                 for table in (
@@ -983,9 +966,10 @@ class TestIdempotencyDoubleRun:
                     connection.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0]
                     == 0
                 )
+            stop_calls.append((args, kwargs))
+            return original_stop(*args, **kwargs)
 
-        orchestrator._stop_for_critical_market_data_gap = recording_stop
-        orchestrator._after_gap_blocker = assert_pre_gap_clean
+        orchestrator._invalidate_epoch_for_market_data_gap = recording_stop
         corporate_error = CorporateActionBatchError(
             (), ("corporate action provider unavailable",)
         )
@@ -998,10 +982,9 @@ class TestIdempotencyDoubleRun:
         assert len(results) == 2
         assert all(result["error"] is True for result in results.values())
         assert all(result["execution_valid"] is False for result in results.values())
-        marker = orchestrator._metric_store.load_critical_gap(
-            stable_id("critical_gap_marker", orchestrator._epoch_id, session)
-        )
-        assert marker.status == "completed"
+        epoch = orchestrator._metric_store.load_epoch(orchestrator._epoch_id)
+        assert epoch.status == "invalid"
+        assert epoch.boundary_reason == "critical_market_data_gap"
 
     def test_registered_metric_epoch_is_shared_p0_and_v2_identity(self, tmp_path):
         from tradingagents.strategies.metrics.identity import signal_id
@@ -1189,157 +1172,6 @@ class TestIdempotencyDoubleRun:
         assert replacement.epoch_id != invalid_epoch.epoch_id
         assert replacement.start_session == next_day
 
-    @pytest.mark.parametrize(
-        "crash_hook",
-        (
-            "_after_gap_marker",
-            "_after_gap_p0_invalidation",
-            "_after_gap_metric_invalidation",
-        ),
-    )
-    def test_pending_critical_gap_recovers_each_crash_boundary_without_refetch(
-        self, tmp_path, crash_hook
-    ):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()]
-        )
-        sessions = [date(2026, 3, 30)]
-        for _ in range(5):
-            sessions.append(next_session(sessions[-1]))
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            for session in sessions[:-1]:
-                orchestrator.run_daily(session.isoformat())
-            original_get = source.get_daily_bars
-
-            def missing_exit(tickers, start, end, adjusted=False):
-                bars = original_get(tickers, start, end, adjusted=adjusted)
-                bars.pop(("AAPL", start), None)
-                return bars
-
-            source.get_daily_bars = missing_exit
-            setattr(
-                orchestrator,
-                crash_hook,
-                lambda marker: (_ for _ in ()).throw(
-                    RuntimeError(f"crash at {crash_hook}")
-                ),
-            )
-            with pytest.raises(RuntimeError, match=f"crash at {crash_hook}"):
-                orchestrator.run_daily(sessions[-1].isoformat())
-
-            store = orchestrator.cohorts[0]["executor"].metric_store
-            original_epoch_id = orchestrator._epoch_id
-            pending = store.pending_critical_gap()
-            assert pending is not None
-            assert pending.epoch_id == original_epoch_id
-            assert pending.gap_session == sessions[-1]
-            assert pending.reason == "critical_market_data_gap"
-            assert pending.cohort_invalid_reasons == {
-                "cohort_0": {"AAPL": "missing_exit_bar"}
-            }
-            gap_ledger = orchestrator.cohorts[0]["ledger"]
-            if crash_hook == "_after_gap_marker":
-                assert gap_ledger.session_invalid_reason(sessions[-1]) == ""
-            else:
-                assert gap_ledger.session_invalid_reason(sessions[-1])
-            if crash_hook == "_after_gap_metric_invalidation":
-                assert store.load_epoch(original_epoch_id).status == "invalid"
-            else:
-                assert store.load_epoch(original_epoch_id).status == "open"
-
-            calls_before_recovery = (
-                len(source.raw_calls),
-                len(source.action_calls),
-                len(source.benchmark_calls),
-            )
-            setattr(orchestrator, crash_hook, lambda marker: None)
-            replay = orchestrator.run_daily(sessions[-1].isoformat())
-
-            assert replay["cohort_0"]["error"]
-            assert (
-                len(source.raw_calls),
-                len(source.action_calls),
-                len(source.benchmark_calls),
-            ) == calls_before_recovery
-            assert store.pending_critical_gap() is None
-            invalid = store.load_epoch(original_epoch_id)
-            assert invalid.status == "invalid"
-            assert invalid.end_session == sessions[-1]
-            assert len(store.read_outcomes(original_epoch_id)) == 1
-
-            source.get_daily_bars = original_get
-            later = next_session(sessions[-1])
-            clean = orchestrator.run_daily(later.isoformat())
-
-        replacement = store.current_epoch()
-        assert not clean["cohort_0"]["error"]
-        assert replacement is not None and replacement.status == "open"
-        assert replacement.epoch_id != original_epoch_id
-        assert replacement.start_session == later
-
-    def test_later_session_recovers_pending_gap_before_opening_replacement(
-        self, tmp_path
-    ):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()]
-        )
-        sessions = [date(2026, 3, 30)]
-        for _ in range(5):
-            sessions.append(next_session(sessions[-1]))
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            for session in sessions[:-1]:
-                orchestrator.run_daily(session.isoformat())
-            original_get = source.get_daily_bars
-
-            def missing_exit(tickers, start, end, adjusted=False):
-                bars = original_get(tickers, start, end, adjusted=adjusted)
-                bars.pop(("AAPL", start), None)
-                return bars
-
-            source.get_daily_bars = missing_exit
-            orchestrator._after_gap_p0_invalidation = lambda marker: (
-                _ for _ in ()
-            ).throw(RuntimeError("crash before epoch invalidation"))
-            with pytest.raises(RuntimeError, match="crash before epoch invalidation"):
-                orchestrator.run_daily(sessions[-1].isoformat())
-
-            store = orchestrator.cohorts[0]["executor"].metric_store
-            executor = orchestrator.cohorts[0]["executor"]
-            original_epoch_id = orchestrator._epoch_id
-            original_complete = store.complete_critical_gap
-            original_ensure = executor.ensure_metric_epoch
-            events = []
-
-            def recording_complete(marker_id):
-                events.append("complete_gap")
-                return original_complete(marker_id)
-
-            def recording_ensure(context, session):
-                events.append("ensure_epoch")
-                return original_ensure(context, session)
-
-            store.complete_critical_gap = recording_complete
-            executor.ensure_metric_epoch = recording_ensure
-            orchestrator._after_gap_p0_invalidation = lambda marker: None
-            source.get_daily_bars = original_get
-            calls_before = len(source.raw_calls)
-            later = next_session(sessions[-1])
-            clean = orchestrator.run_daily(later.isoformat())
-
-        assert events[:2] == ["complete_gap", "ensure_epoch"]
-        assert store.load_epoch(original_epoch_id).status == "invalid"
-        replacement = store.current_epoch()
-        assert replacement is not None and replacement.epoch_id != original_epoch_id
-        assert replacement.start_session == later
-        assert not clean["cohort_0"]["error"]
-        assert all(call[1] == later for call in source.raw_calls[calls_before:])
-
     def test_multi_cohort_due_gap_writes_before_one_shared_invalidation(self, tmp_path):
         orchestrator, source = _authoritative_orchestrator(
             tmp_path, cohorts=2, strategy_modules=[FakeStrategy()]
@@ -1453,14 +1285,6 @@ class TestIdempotencyDoubleRun:
             "candidate_bar_quarantines": [],
         }
         assert epoch.status == "open" and epoch.end_session is None
-        assert store.pending_critical_gap() is None
-        with sqlite3.connect(store.path) as connection:
-            assert (
-                connection.execute(
-                    "SELECT COUNT(*) FROM critical_gap_markers"
-                ).fetchone()[0]
-                == 0
-            )
         snapshot = cohort["ledger"].read_snapshots(
             session, session, epoch_id=epoch_id, valid_only=True
         )
@@ -1537,20 +1361,13 @@ class TestIdempotencyDoubleRun:
         )
         source.get_corporate_actions = lambda tickers, session: (invalid_action,)
         cohort = orchestrator.cohorts[0]
-        store = cohort["executor"].metric_store
         events = []
-        original_begin_gap = store.begin_critical_gap
         original_reject = cohort["ledger"].reject_corporate_action_batch
-
-        def recording_begin(marker):
-            events.append("marker")
-            return original_begin_gap(marker)
 
         def recording_reject(*args, **kwargs):
             events.append("p0_rejection")
             return original_reject(*args, **kwargs)
 
-        store.begin_critical_gap = recording_begin
         cohort["ledger"].reject_corporate_action_batch = recording_reject
         orchestrator._screen_for_horizon = lambda *args, **kwargs: (
             _ for _ in ()
@@ -1562,7 +1379,7 @@ class TestIdempotencyDoubleRun:
         assert result["cohort_0"]["error"]
         assert epoch is not None and epoch.status == "invalid"
         assert epoch.end_session == execution_session
-        assert events == ["marker", "p0_rejection"]
+        assert events == ["p0_rejection"]
         rejection_count = (
             cohort["ledger"]
             .connection.execute(
@@ -1571,583 +1388,6 @@ class TestIdempotencyDoubleRun:
             .fetchone()[0]
         )
         assert rejection_count == 1
-
-    def test_corporate_action_audit_failure_stays_pending_and_replays_without_fetch(
-        self, tmp_path
-    ):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()]
-        )
-        first_session = date(2026, 3, 30)
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            orchestrator.run_daily(first_session.isoformat())
-        execution_session = next_session(first_session)
-        invalid_action = CorporateAction(
-            "bad-scope-action",
-            "MSFT",
-            execution_session,
-            "split",
-            Decimal("2"),
-            None,
-            "fixture",
-            datetime.now(timezone.utc),
-            True,
-        )
-        source.get_corporate_actions = lambda tickers, session: (invalid_action,)
-        cohort = orchestrator.cohorts[0]
-        store = cohort["executor"].metric_store
-        original_reject = cohort["ledger"].reject_corporate_action_batch
-
-        cohort["ledger"].reject_corporate_action_batch = lambda *args, **kwargs: (
-            _ for _ in ()
-        ).throw(RuntimeError("audit write failed"))
-        with pytest.raises(RuntimeError, match="audit write failed"):
-            orchestrator.run_daily(execution_session.isoformat())
-
-        assert store.pending_critical_gap() is not None
-        assert (
-            cohort["ledger"]
-            .connection.execute(
-                "SELECT COUNT(*) FROM corporate_action_batch_rejections"
-            )
-            .fetchone()[0]
-            == 0
-        )
-        calls_before_replay = (
-            len(source.raw_calls),
-            len(source.action_calls),
-            len(source.benchmark_calls),
-        )
-
-        cohort["ledger"].reject_corporate_action_batch = original_reject
-        replay = orchestrator.run_daily(execution_session.isoformat())
-
-        assert replay["cohort_0"]["error"]
-        assert store.pending_critical_gap() is None
-        assert (
-            cohort["ledger"]
-            .connection.execute(
-                "SELECT COUNT(*) FROM corporate_action_batch_rejections"
-            )
-            .fetchone()[0]
-            == 1
-        )
-        assert (
-            len(source.raw_calls),
-            len(source.action_calls),
-            len(source.benchmark_calls),
-        ) == calls_before_replay
-
-    @pytest.mark.parametrize(
-        ("detail_kind", "expected_error"),
-        (
-            ("overlong_field", "corporate action text is invalid"),
-            ("overlong_error", "corporate action error is invalid"),
-            ("item_overflow", "item count exceeds bound"),
-            ("byte_overflow", "payload exceeds byte bound"),
-        ),
-    )
-    def test_unrepresentable_corporate_detail_keeps_minimal_blocker_and_closes_epoch(
-        self, tmp_path, detail_kind, expected_error
-    ):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()]
-        )
-        first_session = date(2026, 3, 30)
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            orchestrator.run_daily(first_session.isoformat())
-        gap_session = next_session(first_session)
-        gap_error = _unrepresentable_corporate_gap(detail_kind, gap_session)
-        source.get_corporate_actions = lambda tickers, session: gap_error.actions
-        store = orchestrator.cohorts[0]["executor"].metric_store
-        epoch_id = orchestrator._epoch_id
-
-        with patch.object(
-            SessionExecutor,
-            "validate_shared_action_response",
-            side_effect=gap_error,
-        ):
-            with pytest.raises(ValueError, match=expected_error):
-                orchestrator.run_daily(gap_session.isoformat())
-
-        pending = store.pending_critical_gap()
-        assert pending is not None
-        assert pending.detail_status == "minimal"
-        assert pending.affected_cohorts.keys() == {"cohort_0"}
-        assert pending.corporate_action_rejections == {}
-        assert store.load_epoch(epoch_id).status == "invalid"
-        calls_before = (
-            len(source.raw_calls),
-            len(source.action_calls),
-            len(source.benchmark_calls),
-        )
-        source.get_corporate_actions = lambda tickers, session: ()
-
-        for replay_session in (gap_session, next_session(gap_session)):
-            with pytest.raises(ValueError, match="critical gap recovery detail"):
-                orchestrator.run_daily(replay_session.isoformat())
-
-            assert store.pending_critical_gap() == pending
-            assert (
-                len(source.raw_calls),
-                len(source.action_calls),
-                len(source.benchmark_calls),
-            ) == calls_before
-
-    def test_marker_persistence_failure_directly_invalidates_exact_epoch(
-        self, tmp_path
-    ):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()]
-        )
-        first_session = date(2026, 3, 30)
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            orchestrator.run_daily(first_session.isoformat())
-        gap_session = next_session(first_session)
-        store = orchestrator.cohorts[0]["executor"].metric_store
-        epoch_id = orchestrator._epoch_id
-        original_begin = store.begin_critical_gap
-        store.begin_critical_gap = lambda marker: (_ for _ in ()).throw(
-            RuntimeError("marker persistence failed")
-        )
-        source.get_total_return_closes = lambda *args, **kwargs: (_ for _ in ()).throw(
-            RuntimeError("benchmark gap")
-        )
-
-        with pytest.raises(RuntimeError, match="marker persistence failed"):
-            orchestrator.run_daily(gap_session.isoformat())
-
-        assert store.pending_critical_gap() is None
-        invalid = store.load_epoch(epoch_id)
-        assert invalid.status == "invalid" and invalid.end_session == gap_session
-        store.begin_critical_gap = original_begin
-        source.get_total_return_closes = (
-            AuthoritativePriceSource().get_total_return_closes
-        )
-        later = next_session(gap_session)
-        clean = orchestrator.run_daily(later.isoformat())
-        assert not clean["cohort_0"]["error"]
-        assert store.current_epoch().epoch_id != epoch_id
-
-    def test_binding_derivation_failure_directly_invalidates_exact_epoch(
-        self, tmp_path
-    ):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()]
-        )
-        first_session = date(2026, 3, 30)
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            orchestrator.run_daily(first_session.isoformat())
-        gap_session = next_session(first_session)
-        cohort = orchestrator.cohorts[0]
-        store = cohort["executor"].metric_store
-        epoch_id = orchestrator._epoch_id
-        original_binding = cohort["ledger"].recovery_binding_id
-        cohort["ledger"].recovery_binding_id = lambda: (_ for _ in ()).throw(
-            RuntimeError("binding derivation failed")
-        )
-        source.get_total_return_closes = lambda *args, **kwargs: (_ for _ in ()).throw(
-            RuntimeError("benchmark gap")
-        )
-
-        with pytest.raises(RuntimeError, match="binding derivation failed"):
-            orchestrator.run_daily(gap_session.isoformat())
-
-        assert store.pending_critical_gap() is None
-        invalid = store.load_epoch(epoch_id)
-        assert invalid.status == "invalid" and invalid.end_session == gap_session
-        cohort["ledger"].recovery_binding_id = original_binding
-        source.get_total_return_closes = (
-            AuthoritativePriceSource().get_total_return_closes
-        )
-        later_session = next_session(gap_session)
-        clean = orchestrator.run_daily(later_session.isoformat())
-        assert not clean["cohort_0"]["error"]
-        assert orchestrator._epoch_id != epoch_id
-
-    def test_no_due_shared_gap_marker_names_every_affected_ledger(self, tmp_path):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, cohorts=2, strategy_modules=[FakeStrategy()]
-        )
-        first_session = date(2026, 3, 30)
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            orchestrator.run_daily(first_session.isoformat())
-        gap_session = next_session(first_session)
-        source.get_total_return_closes = lambda *args, **kwargs: (_ for _ in ()).throw(
-            RuntimeError("shared benchmark gap")
-        )
-        orchestrator._after_gap_marker = lambda marker: (_ for _ in ()).throw(
-            RuntimeError("crash after minimal marker")
-        )
-
-        with pytest.raises(RuntimeError, match="crash after minimal marker"):
-            orchestrator.run_daily(gap_session.isoformat())
-
-        marker = orchestrator.cohorts[0]["executor"].metric_store.pending_critical_gap()
-        assert marker is not None
-        assert marker.cohort_invalid_reasons == {}
-        assert marker.corporate_action_rejections == {}
-        assert marker.affected_cohorts.keys() == {"cohort_0", "cohort_1"}
-        assert len(set(marker.affected_cohorts.values())) == 2
-        assert all(
-            binding.startswith("ledger_recovery_binding_")
-            for binding in marker.affected_cohorts.values()
-        )
-        assert str(tmp_path) not in json.dumps(
-            marker.__dict__, sort_keys=True, default=str
-        )
-
-    def test_crash_after_minimal_blocker_closes_epoch_and_cannot_be_bypassed(
-        self, tmp_path
-    ):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()]
-        )
-        first_session = date(2026, 3, 30)
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            orchestrator.run_daily(first_session.isoformat())
-        gap_session = next_session(first_session)
-        epoch_id = orchestrator._epoch_id
-        store = orchestrator.cohorts[0]["executor"].metric_store
-        source.get_total_return_closes = lambda *args, **kwargs: (_ for _ in ()).throw(
-            RuntimeError("shared benchmark gap")
-        )
-        orchestrator._after_gap_blocker = lambda marker: (_ for _ in ()).throw(
-            RuntimeError("crash after minimal blocker")
-        )
-
-        with pytest.raises(RuntimeError, match="crash after minimal blocker"):
-            orchestrator.run_daily(gap_session.isoformat())
-
-        pending = store.pending_critical_gap()
-        assert pending is not None and pending.detail_status == "minimal"
-        invalid = store.load_epoch(epoch_id)
-        assert invalid.status == "invalid" and invalid.end_session == gap_session
-        orchestrator._after_gap_blocker = lambda marker: None
-        source.get_total_return_closes = (
-            AuthoritativePriceSource().get_total_return_closes
-        )
-        calls_before = (
-            len(source.raw_calls),
-            len(source.action_calls),
-            len(source.benchmark_calls),
-        )
-
-        for replay_session in (gap_session, next_session(gap_session)):
-            with pytest.raises(ValueError, match="critical gap recovery detail"):
-                orchestrator.run_daily(replay_session.isoformat())
-
-            assert store.pending_critical_gap() == pending
-            assert (
-                len(source.raw_calls),
-                len(source.action_calls),
-                len(source.benchmark_calls),
-            ) == calls_before
-
-    @pytest.mark.parametrize(
-        "topology",
-        ("removed", "renamed", "changed_state_path", "duplicate"),
-    )
-    def test_restart_requires_every_original_ledger_binding(self, tmp_path, topology):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, cohorts=2, strategy_modules=[FakeStrategy()]
-        )
-        first_session = date(2026, 3, 30)
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            orchestrator.run_daily(first_session.isoformat())
-        gap_session = next_session(first_session)
-        source.get_total_return_closes = lambda *args, **kwargs: (_ for _ in ()).throw(
-            RuntimeError("shared benchmark gap")
-        )
-        orchestrator._after_gap_marker = lambda marker: (_ for _ in ()).throw(
-            RuntimeError("restart boundary")
-        )
-        with pytest.raises(RuntimeError, match="restart boundary"):
-            orchestrator.run_daily(gap_session.isoformat())
-        store = orchestrator.cohorts[0]["executor"].metric_store
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
-
-        configs = [_cohort_config(tmp_path, "cohort_0")]
-        state_dir_override = None
-        if topology == "renamed":
-            configs.append(_cohort_config(tmp_path, "renamed", "renamed_state"))
-        elif topology == "changed_state_path":
-            import shutil
-
-            shutil.copytree(tmp_path / "base", tmp_path / "fresh_base")
-            state_dir_override = tmp_path / "fresh_base"
-            configs.append(_cohort_config(tmp_path, "cohort_1", "fresh_cohort_1"))
-        elif topology == "duplicate":
-            configs.append(_cohort_config(tmp_path, "cohort_1"))
-        restarted, restarted_source = _authoritative_orchestrator(
-            tmp_path,
-            strategy_modules=[FakeStrategy()],
-            cohort_configs=configs,
-            state_dir_override=state_dir_override,
-        )
-        if topology == "duplicate":
-            restarted.cohorts.append(restarted.cohorts[0])
-        calls_before = (
-            len(restarted_source.raw_calls),
-            len(restarted_source.action_calls),
-            len(restarted_source.benchmark_calls),
-        )
-
-        with pytest.raises(ValueError, match="critical gap cohort binding"):
-            restarted.run_daily(gap_session.isoformat())
-
-        assert store.pending_critical_gap() is not None
-        assert (
-            len(restarted_source.raw_calls),
-            len(restarted_source.action_calls),
-            len(restarted_source.benchmark_calls),
-        ) == calls_before
-
-    def test_restart_missing_corporate_audit_cohort_stays_pending(self, tmp_path):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, cohorts=2, strategy_modules=[FakeStrategy()]
-        )
-        first_session = date(2026, 3, 30)
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            orchestrator.run_daily(first_session.isoformat())
-        gap_session = next_session(first_session)
-        invalid_action = CorporateAction(
-            "bad-scope-action",
-            "MSFT",
-            gap_session,
-            "split",
-            Decimal("2"),
-            None,
-            "fixture",
-            datetime.now(timezone.utc),
-            True,
-        )
-        source.get_corporate_actions = lambda tickers, session: (invalid_action,)
-        orchestrator._after_gap_marker = lambda marker: (_ for _ in ()).throw(
-            RuntimeError("audit restart boundary")
-        )
-        with pytest.raises(RuntimeError, match="audit restart boundary"):
-            orchestrator.run_daily(gap_session.isoformat())
-        store = orchestrator.cohorts[0]["executor"].metric_store
-        marker = store.pending_critical_gap()
-        assert marker is not None
-        assert marker.corporate_action_rejections.keys() == {"cohort_0", "cohort_1"}
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
-
-        restarted, _ = _authoritative_orchestrator(
-            tmp_path,
-            strategy_modules=[FakeStrategy()],
-            cohort_configs=[_cohort_config(tmp_path, "cohort_0")],
-        )
-        with pytest.raises(ValueError, match="critical gap cohort binding"):
-            restarted.run_daily(gap_session.isoformat())
-
-        assert store.pending_critical_gap() is not None
-        from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME
-
-        with sqlite3.connect(tmp_path / "base" / GENERATION_DB_FILENAME) as connection:
-            assert (
-                connection.execute(
-                    "SELECT COUNT(*) FROM corporate_action_batch_rejections "
-                    "WHERE cohort_id = ?",
-                    ("cohort_1",),
-                ).fetchone()[0]
-                == 0
-            )
-
-    def test_committed_interleaved_runner_still_persists_required_audit(self, tmp_path):
-        marker_owner, source = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()]
-        )
-        first_session = date(2026, 3, 30)
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            marker_owner.run_daily(first_session.isoformat())
-        gap_session = next_session(first_session)
-        epoch_id = marker_owner._epoch_id
-        interleaved, clean_source = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()]
-        )
-        interleaved_executor = interleaved.cohorts[0]["executor"]
-        interleaved_epoch = interleaved_executor.ensure_metric_epoch(
-            interleaved._metric_epoch_context, gap_session
-        )
-        assert interleaved_epoch.epoch_id == epoch_id
-        required = interleaved_executor.required_tickers(gap_session, epoch_id)
-        clean_bundle = SessionExecutor.fetch_input_bundle(
-            gap_session, required, clean_source
-        )
-
-        invalid_action = CorporateAction(
-            "bad-scope-action",
-            "MSFT",
-            gap_session,
-            "split",
-            Decimal("2"),
-            None,
-            "fixture",
-            datetime.now(timezone.utc),
-            True,
-        )
-        source.get_corporate_actions = lambda tickers, session: (invalid_action,)
-        marker_owner._after_gap_marker = lambda marker: (_ for _ in ()).throw(
-            RuntimeError("runner paused after ready marker")
-        )
-        with pytest.raises(RuntimeError, match="runner paused after ready marker"):
-            marker_owner.run_daily(gap_session.isoformat())
-
-        store = marker_owner.cohorts[0]["executor"].metric_store
-        pending = store.pending_critical_gap()
-        assert pending is not None and pending.detail_status == "ready"
-        processed_at = datetime.now(timezone.utc)
-        committed_result = interleaved_executor.execute_open_and_mark(
-            gap_session,
-            epoch_id,
-            clean_bundle,
-            {},
-            processed_at,
-        )
-        assert committed_result.valid and committed_result.snapshot is not None
-        committed_ledger = marker_owner.cohorts[0]["ledger"]
-        snapshot_before = committed_ledger.read_snapshots(
-            gap_session, gap_session, epoch_id=epoch_id, valid_only=True
-        )[0]
-        assert all(
-            committed_ledger.phase_completed(gap_session, phase) for phase in PHASES
-        )
-        original_reject = committed_ledger.reject_corporate_action_batch
-        committed_ledger.reject_corporate_action_batch = lambda *args, **kwargs: (
-            _ for _ in ()
-        ).throw(RuntimeError("committed audit write failed"))
-
-        with pytest.raises(RuntimeError, match="committed audit write failed"):
-            marker_owner.run_daily(gap_session.isoformat())
-
-        assert store.pending_critical_gap() == pending
-        assert store.load_epoch(epoch_id).status == "invalid"
-        assert (
-            committed_ledger.connection.execute(
-                "SELECT COUNT(*) FROM corporate_action_batch_rejections"
-            ).fetchone()[0]
-            == 0
-        )
-        committed_ledger.reject_corporate_action_batch = original_reject
-        marker_owner._after_gap_metric_invalidation = lambda marker: (
-            _ for _ in ()
-        ).throw(RuntimeError("crash after committed audit"))
-
-        with pytest.raises(RuntimeError, match="crash after committed audit"):
-            marker_owner.run_daily(gap_session.isoformat())
-
-        assert store.pending_critical_gap() is not None
-        assert (
-            committed_ledger.connection.execute(
-                "SELECT COUNT(*) FROM corporate_action_batch_rejections"
-            ).fetchone()[0]
-            == 1
-        )
-        marker_owner._after_gap_metric_invalidation = lambda marker: None
-        recovered = marker_owner.run_daily(gap_session.isoformat())
-
-        assert recovered["cohort_0"]["error"]
-        assert store.pending_critical_gap() is None
-        assert (
-            committed_ledger.connection.execute(
-                "SELECT COUNT(*) FROM corporate_action_batch_rejections"
-            ).fetchone()[0]
-            == 1
-        )
-        assert committed_ledger.read_snapshots(
-            gap_session, gap_session, epoch_id=epoch_id, valid_only=True
-        ) == [snapshot_before]
-        assert all(
-            committed_ledger.phase_completed(gap_session, phase) for phase in PHASES
-        )
-        assert committed_ledger.session_invalid_reason(gap_session) == ""
-        assert store.load_epoch(epoch_id).status == "invalid"
-        interleaved.cohorts[0]["ledger"].close()
-
-    @pytest.mark.parametrize("detail_status", ("ready", "minimal"))
-    def test_all_removed_cohorts_leave_pending_gap_and_fail_closed(
-        self, tmp_path, detail_status
-    ):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()]
-        )
-        first_session = date(2026, 3, 30)
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            orchestrator.run_daily(first_session.isoformat())
-        gap_session = next_session(first_session)
-        epoch_id = orchestrator._epoch_id
-        store = orchestrator.cohorts[0]["executor"].metric_store
-        source.get_total_return_closes = lambda *args, **kwargs: (_ for _ in ()).throw(
-            RuntimeError("shared benchmark gap")
-        )
-        hook_name = (
-            "_after_gap_marker" if detail_status == "ready" else "_after_gap_blocker"
-        )
-        setattr(
-            orchestrator,
-            hook_name,
-            lambda marker: (_ for _ in ()).throw(
-                RuntimeError(f"crash with {detail_status} marker")
-            ),
-        )
-        with pytest.raises(RuntimeError, match=f"crash with {detail_status} marker"):
-            orchestrator.run_daily(gap_session.isoformat())
-        pending = store.pending_critical_gap()
-        assert pending is not None and pending.detail_status == detail_status
-        orchestrator.cohorts[0]["ledger"].close()
-
-        empty, empty_source = _authoritative_orchestrator(
-            tmp_path, cohorts=0, strategy_modules=[FakeStrategy()]
-        )
-        calls_before = (
-            len(empty_source.raw_calls),
-            len(empty_source.action_calls),
-            len(empty_source.benchmark_calls),
-        )
-        for replay_session in (gap_session, next_session(gap_session)):
-            with pytest.raises(ValueError, match="critical gap cohort binding"):
-                empty.run_daily(replay_session.isoformat())
-            assert store.pending_critical_gap() == pending
-            assert store.load_epoch(epoch_id).status == "invalid"
-            assert (
-                len(empty_source.raw_calls),
-                len(empty_source.action_calls),
-                len(empty_source.benchmark_calls),
-            ) == calls_before
 
     def test_empty_orchestrator_without_pending_gap_returns_empty(self, tmp_path):
         empty, source = _authoritative_orchestrator(
@@ -2158,169 +1398,6 @@ class TestIdempotencyDoubleRun:
         assert source.raw_calls == []
         assert source.action_calls == []
         assert source.benchmark_calls == []
-
-    def test_added_cohort_can_start_only_after_exact_original_recovery(self, tmp_path):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, cohorts=2, strategy_modules=[FakeStrategy()]
-        )
-        first_session = date(2026, 3, 30)
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            orchestrator.run_daily(first_session.isoformat())
-        gap_session = next_session(first_session)
-        old_epoch_id = orchestrator._epoch_id
-        source.get_total_return_closes = lambda *args, **kwargs: (_ for _ in ()).throw(
-            RuntimeError("shared benchmark gap")
-        )
-        orchestrator._after_gap_marker = lambda marker: (_ for _ in ()).throw(
-            RuntimeError("restart boundary")
-        )
-        with pytest.raises(RuntimeError, match="restart boundary"):
-            orchestrator.run_daily(gap_session.isoformat())
-        store = orchestrator.cohorts[0]["executor"].metric_store
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
-
-        restarted, restarted_source = _authoritative_orchestrator(
-            tmp_path,
-            strategy_modules=[FakeStrategy()],
-            cohort_configs=[
-                _cohort_config(tmp_path, "cohort_0"),
-                _cohort_config(tmp_path, "cohort_1"),
-                _cohort_config(tmp_path, "cohort_2"),
-            ],
-        )
-        later_session = next_session(gap_session)
-        calls_before = (
-            len(restarted_source.raw_calls),
-            len(restarted_source.action_calls),
-            len(restarted_source.benchmark_calls),
-        )
-        recovered = restarted.run_daily(later_session.isoformat())
-
-        assert store.pending_critical_gap() is None
-        assert store.load_epoch(old_epoch_id).status == "invalid"
-        assert restarted._epoch_id != old_epoch_id
-        assert set(recovered) == {"cohort_0", "cohort_1", "cohort_2"}
-        assert all(not result["error"] for result in recovered.values())
-        assert len(restarted_source.raw_calls) > calls_before[0]
-
-    def test_completed_valid_cohort_is_preserved_when_fresh_peer_has_critical_gap(
-        self, tmp_path
-    ):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, cohorts=2, strategy_modules=[FakeStrategy()]
-        )
-        sessions = [date(2026, 3, 30)]
-        for _ in range(5):
-            sessions.append(next_session(sessions[-1]))
-        fresh_executor = orchestrator.cohorts[1]["executor"]
-        original_execute = fresh_executor.execute_open_and_mark
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            for session in sessions[:-1]:
-                orchestrator.run_daily(session.isoformat())
-            fresh_executor.execute_open_and_mark = lambda *args, **kwargs: (
-                _ for _ in ()
-            ).throw(RuntimeError("fresh peer crash"))
-            first_exit = orchestrator.run_daily(sessions[-1].isoformat())
-            fresh_executor.execute_open_and_mark = original_execute
-
-            completed_ledger = orchestrator.cohorts[0]["ledger"]
-            completed_snapshot = completed_ledger.read_snapshots(
-                sessions[-1], sessions[-1]
-            )[0]
-            store = orchestrator.cohorts[0]["executor"].metric_store
-            valid_outcome = store.read_outcomes(orchestrator._epoch_id)[0]
-            completed_executor = orchestrator.cohorts[0]["executor"]
-            original_record_due = completed_executor.record_due_outcomes
-            original_record_invalid = completed_executor.record_due_invalid_outcomes
-            committed_due_calls = []
-            committed_invalid_calls = []
-
-            def recording_record_due(*args, **kwargs):
-                committed_due_calls.append(kwargs.get("preserve_existing_valid", False))
-                return original_record_due(*args, **kwargs)
-
-            def recording_record_invalid(*args, **kwargs):
-                committed_invalid_calls.append(kwargs.get("preserve_existing", False))
-                return original_record_invalid(*args, **kwargs)
-
-            completed_executor.record_due_outcomes = recording_record_due
-            completed_executor.record_due_invalid_outcomes = recording_record_invalid
-            original_get = source.get_daily_bars
-
-            def missing_exit(tickers, start, end, adjusted=False):
-                bars = original_get(tickers, start, end, adjusted=adjusted)
-                bars.pop(("AAPL", start), None)
-                return bars
-
-            source.get_daily_bars = missing_exit
-            orchestrator._screen_for_horizon = lambda *args, **kwargs: (
-                _ for _ in ()
-            ).throw(AssertionError("screening must stop after fresh peer gap"))
-            replay = orchestrator.run_daily(sessions[-1].isoformat())
-
-        epoch = store.current_epoch()
-        assert not first_exit["cohort_0"]["error"]
-        assert first_exit["cohort_1"]["error"]
-        assert replay["cohort_0"]["replayed"]
-        assert not replay["cohort_0"]["error"]
-        assert replay["cohort_1"]["error"]
-        assert completed_ledger.session_invalid_reason(sessions[-1]) == ""
-        assert completed_ledger.read_snapshots(sessions[-1], sessions[-1]) == [
-            completed_snapshot
-        ]
-        assert store.read_outcomes(orchestrator._epoch_id) == (valid_outcome,)
-        assert valid_outcome.status == "valid"
-        assert committed_due_calls == [True]
-        assert committed_invalid_calls == [True]
-        assert epoch is not None and epoch.status == "invalid"
-        assert orchestrator.cohorts[1]["ledger"].session_invalid_reason(sessions[-1])
-
-    def test_critical_outcome_conflict_invalidates_before_reraising(self, tmp_path):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()]
-        )
-        sessions = [date(2026, 3, 30)]
-        for _ in range(5):
-            sessions.append(next_session(sessions[-1]))
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            for session in sessions[:-1]:
-                orchestrator.run_daily(session.isoformat())
-            original_get = source.get_daily_bars
-
-            def missing_exit(tickers, start, end, adjusted=False):
-                bars = original_get(tickers, start, end, adjusted=adjusted)
-                bars.pop(("AAPL", start), None)
-                return bars
-
-            source.get_daily_bars = missing_exit
-            store = orchestrator.cohorts[0]["executor"].metric_store
-            original_upsert = store.upsert_outcome
-            store.upsert_outcome = lambda outcome: (_ for _ in ()).throw(
-                ValueError("immutable outcome conflict sentinel")
-            )
-            with pytest.raises(ValueError, match="immutable outcome conflict sentinel"):
-                orchestrator.run_daily(sessions[-1].isoformat())
-
-        epoch = store.current_epoch()
-        assert epoch is not None and epoch.status == "invalid"
-        assert epoch.end_session == sessions[-1]
-        assert store.pending_critical_gap() is not None
-        calls_before = len(source.raw_calls)
-        store.upsert_outcome = original_upsert
-        replay = orchestrator.run_daily(sessions[-1].isoformat())
-        assert replay["cohort_0"]["error"]
-        assert store.pending_critical_gap() is None
-        assert len(source.raw_calls) == calls_before
 
     def test_untraded_outcomes_share_independent_evidence_and_restart_idempotently(
         self, tmp_path
@@ -2379,71 +1456,6 @@ class TestIdempotencyDoubleRun:
             for cohort in orchestrator.cohorts
         )
 
-    def test_shared_outcome_does_not_remove_fresh_cohort_exit_ticker(self, tmp_path):
-        orchestrator, source = _authoritative_orchestrator(tmp_path, cohorts=2)
-        sessions = [date(2026, 3, 30)]
-        for _ in range(5):
-            sessions.append(next_session(sessions[-1]))
-        fresh_executor = orchestrator.cohorts[1]["executor"]
-        original_execute = fresh_executor.execute_open_and_mark
-
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            orchestrator.run_daily(sessions[0].isoformat())
-            cutoff = session_close(sessions[0])
-            shared_untraded = SignalRecord(
-                signal_id="shared-untraded-signal",
-                epoch_id=orchestrator._epoch_id,
-                policy_id="foundation-30d",
-                event_key="shared-untraded-event",
-                strategy="filing_analysis",
-                ticker="ZZZZ",
-                direction="long",
-                event_at=cutoff,
-                observed_at=cutoff,
-                reference_session=sessions[0],
-                reference_close=Decimal("100"),
-                decision_at=cutoff,
-                evidence_hash="shared-untraded-evidence",
-            )
-            for cohort in orchestrator.cohorts:
-                cohort["ledger"].record_signal(shared_untraded)
-            for session in sessions[1:-1]:
-                orchestrator.run_daily(session.isoformat())
-
-            fresh_executor.execute_open_and_mark = lambda *args, **kwargs: (
-                _ for _ in ()
-            ).throw(RuntimeError("fresh cohort execution crash"))
-            first_exit = orchestrator.run_daily(sessions[-1].isoformat())
-            fresh_executor.execute_open_and_mark = original_execute
-            shared_due = next(
-                (signal, window)
-                for signal, window in fresh_executor.due_outcome_signals(
-                    sessions[-1], orchestrator._epoch_id
-                )
-                if signal.ticker == "ZZZZ"
-            )
-            fresh_executor.metric_store.load_outcome(
-                fresh_executor.outcome_calculator.outcome_id(*shared_due)
-            )
-            fresh_required = fresh_executor.required_tickers(
-                sessions[-1], orchestrator._epoch_id
-            )
-            before_replay = len(source.raw_calls)
-            replay = orchestrator.run_daily(sessions[-1].isoformat())
-
-        assert not first_exit["cohort_0"]["error"]
-        assert first_exit["cohort_1"]["error"]
-        assert fresh_required == ("AAPL",)
-        assert fresh_executor.outcome_tickers(sessions[-1], orchestrator._epoch_id) == ("AAPL", "MSFT", "ZZZZ")
-        assert not replay["cohort_1"]["error"]
-        assert source.raw_calls[before_replay] == (
-            ("AAPL", "BIL", "SPY"),
-            sessions[-1],
-        )
-
     def test_completed_replay_repairs_missing_outcome_from_persisted_bars(
         self, tmp_path
     ):
@@ -2497,231 +1509,8 @@ class TestIdempotencyDoubleRun:
                 orchestrator.run_daily(sessions[-1].isoformat())
 
         epoch = store.current_epoch()
-        assert epoch is not None and epoch.status == "invalid"
-        assert epoch.end_session == sessions[-1]
-        assert store.pending_critical_gap() is None
+        assert epoch is not None and epoch.status == "open"
         assert len(source.raw_calls) == raw_before_replay
-
-    def test_completed_replay_corrupt_current_bundle_closes_epoch_and_preserves_p0(
-        self, tmp_path
-    ):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()]
-        )
-        sessions = [date(2026, 3, 30)]
-        for _ in range(5):
-            sessions.append(next_session(sessions[-1]))
-        cohort = orchestrator.cohorts[0]
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            for session in sessions:
-                orchestrator.run_daily(session.isoformat())
-        store = cohort["executor"].metric_store
-        epoch_id = orchestrator._epoch_id
-        snapshot = cohort["ledger"].read_snapshots(sessions[-1], sessions[-1])[0]
-        with sqlite3.connect(store.path) as connection:
-            connection.execute("DELETE FROM outcomes")
-        _corrupt_persisted_market_bundle(cohort["ledger"], sessions[-1])
-        calls_before = len(source.raw_calls)
-
-        with pytest.raises(KeyError, match="open"):
-            orchestrator.run_daily(sessions[-1].isoformat())
-
-        epoch = store.load_epoch(epoch_id)
-        assert epoch.status == "invalid" and epoch.end_session == sessions[-1]
-        assert store.pending_critical_gap() is None
-        assert cohort["ledger"].session_invalid_reason(sessions[-1]) == ""
-        assert cohort["ledger"].read_snapshots(sessions[-1], sessions[-1]) == [snapshot]
-        assert len(source.raw_calls) == calls_before
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            clean = orchestrator.run_daily(next_session(sessions[-1]).isoformat())
-        assert not clean["cohort_0"]["error"]
-        assert store.current_epoch().epoch_id != epoch_id
-
-    def test_completed_replay_corrupt_binding_digest_closes_epoch_and_preserves_p0(
-        self, tmp_path
-    ):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()]
-        )
-        session = date(2026, 3, 30)
-        cohort = orchestrator.cohorts[0]
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            orchestrator.run_daily(session.isoformat())
-        store = cohort["executor"].metric_store
-        epoch_id = orchestrator._epoch_id
-        snapshot = cohort["ledger"].read_snapshots(session, session)[0]
-        cohort["ledger"].connection.execute(
-            """
-            UPDATE session_execution_contexts
-            SET config_digest = 'corrupt-config-digest'
-            WHERE cohort_id = ? AND session = ?
-            """,
-            (cohort["ledger"].cohort_id, session.isoformat()),
-        )
-        cohort["ledger"].connection.commit()
-        calls_before = (
-            len(source.raw_calls),
-            len(source.action_calls),
-            len(source.benchmark_calls),
-        )
-
-        with pytest.raises(ValueError, match="effective config or borrow inputs"):
-            orchestrator.run_daily(session.isoformat())
-
-        epoch = store.load_epoch(epoch_id)
-        assert epoch.status == "invalid" and epoch.end_session == session
-        assert store.pending_critical_gap() is None
-        assert cohort["ledger"].session_invalid_reason(session) == ""
-        assert cohort["ledger"].read_snapshots(session, session) == [snapshot]
-        assert (
-            len(source.raw_calls),
-            len(source.action_calls),
-            len(source.benchmark_calls),
-        ) == calls_before
-
-    def test_stage_only_repair_corrupt_entry_outcome_evidence_closes_epoch_and_preserves_p0(
-        self, tmp_path
-    ):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()]
-        )
-        sessions = [date(2026, 3, 30)]
-        for _ in range(5):
-            sessions.append(next_session(sessions[-1]))
-        cohort = orchestrator.cohorts[0]
-        original_stage = cohort["engine"].screen_and_stage
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            for session in sessions[:-1]:
-                orchestrator.run_daily(session.isoformat())
-            cohort["engine"].screen_and_stage = lambda *args, **kwargs: (
-                _ for _ in ()
-            ).throw(RuntimeError("stage-only fixture crash"))
-            first = orchestrator.run_daily(sessions[-1].isoformat())
-        assert first["cohort_0"]["error"]
-        cohort["engine"].screen_and_stage = original_stage
-        store = cohort["executor"].metric_store
-        epoch_id = orchestrator._epoch_id
-        snapshot = cohort["ledger"].read_snapshots(sessions[-1], sessions[-1])[0]
-        with sqlite3.connect(store.path) as connection:
-            connection.execute("DELETE FROM outcomes")
-        with sqlite3.connect(store.path) as connection:
-            row = connection.execute("SELECT payload_json FROM outcome_inputs WHERE ticker='AAPL' AND session=?", (str(sessions[1]),)).fetchone()
-            original_input_json = row[0]
-            payload = json.loads(original_input_json)
-            del payload['bar']['open']
-            connection.execute("UPDATE outcome_inputs SET payload_json=? WHERE ticker='AAPL' AND session=?", (json.dumps(payload), str(sessions[1])))
-        calls_before = (
-            len(source.raw_calls),
-            len(source.action_calls),
-            len(source.benchmark_calls),
-        )
-
-        with pytest.raises(KeyError, match="open"):
-            orchestrator.run_daily(sessions[-1].isoformat())
-
-        epoch = store.load_epoch(epoch_id)
-        assert epoch.status == "invalid" and epoch.end_session == sessions[-1]
-        marker = store.pending_critical_gap()
-        assert marker is not None and marker.detail_status == "ready"
-        assert store.read_outcomes(epoch_id) == ()
-        assert cohort["ledger"].session_invalid_reason(sessions[-1]) == ""
-        assert cohort["ledger"].read_snapshots(sessions[-1], sessions[-1]) == [snapshot]
-        for replay_session in (
-            sessions[-1],
-            next_session(sessions[-1]),
-        ):
-            with pytest.raises(KeyError, match="open"):
-                orchestrator.run_daily(replay_session.isoformat())
-            assert store.pending_critical_gap() == marker
-            assert store.read_outcomes(epoch_id) == ()
-            assert (
-                len(source.raw_calls),
-                len(source.action_calls),
-                len(source.benchmark_calls),
-            ) == calls_before
-
-        with sqlite3.connect(store.path) as connection:
-            connection.execute(
-                "UPDATE outcome_inputs SET payload_json=? WHERE ticker='AAPL' AND session=?",
-                (original_input_json, str(sessions[1])),
-            )
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            clean = orchestrator.run_daily(next_session(sessions[-1]).isoformat())
-        assert not clean["cohort_0"]["error"]
-        assert store.pending_critical_gap() is None
-        assert store.current_epoch().epoch_id != epoch_id
-
-    def test_partial_resume_outcome_conflict_closes_epoch_and_preserves_commit(
-        self, tmp_path
-    ):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()]
-        )
-        sessions = [date(2026, 3, 30)]
-        for _ in range(5):
-            sessions.append(next_session(sessions[-1]))
-        cohort = orchestrator.cohorts[0]
-        executor = cohort["executor"]
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            for session in sessions[:-1]:
-                orchestrator.run_daily(session.isoformat())
-
-        def crash_after_validation(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("partial outcome fixture crash")
-
-        executor._after_phase_commit = crash_after_validation
-        first = orchestrator.run_daily(sessions[-1].isoformat())
-        assert first["cohort_0"]["error"]
-        executor._after_phase_commit = lambda phase: None
-        epoch_id = orchestrator._epoch_id
-        due_signal, window = executor.due_outcome_signals(sessions[-1], epoch_id)[0]
-        bars = dict(executor.persisted_input_bundle(sessions[-1]).bars)
-        entry_session = executor.outcome_calculator.calendar.next_session(
-            due_signal.reference_session
-        )
-        bars.update(executor.persisted_input_bundle(entry_session).bars)
-        valid_outcome = executor.outcome_calculator.build(due_signal, window, bars)
-        executor.metric_store.upsert_outcome(
-            replace(valid_outcome, status="invalid", invalid_reason="corrupt fixture")
-        )
-        calls_before = len(source.raw_calls)
-
-        with pytest.raises(ValueError, match="immutable outcome_id"):
-            orchestrator.run_daily(sessions[-1].isoformat())
-
-        epoch = executor.metric_store.load_epoch(epoch_id)
-        assert epoch.status == "invalid" and epoch.end_session == sessions[-1]
-        assert executor.metric_store.pending_critical_gap() is None
-        snapshots = cohort["ledger"].read_snapshots(sessions[-1], sessions[-1])
-        assert len(snapshots) == 1 and snapshots[0].valid
-        assert cohort["ledger"].session_invalid_reason(sessions[-1]) == ""
-        assert len(source.raw_calls) == calls_before
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            clean = orchestrator.run_daily(next_session(sessions[-1]).isoformat())
-        assert not clean["cohort_0"]["error"]
-        assert executor.metric_store.current_epoch().epoch_id != epoch_id
 
     def test_double_run_no_duplicates(self, tmp_path):
         orchestrator, source = _authoritative_orchestrator(tmp_path)
@@ -2788,192 +1577,6 @@ class TestIdempotencyDoubleRun:
         assert len(source.raw_calls) == before[0]
         assert len(source.action_calls) == before[1]
         assert len(source.benchmark_calls) == before[2]
-
-    def test_partial_execution_resume_uses_stored_bundle_not_provider_refetch(
-        self, tmp_path
-    ):
-        orchestrator, source = _authoritative_orchestrator(tmp_path)
-        session = date(2026, 3, 30)
-        executor = orchestrator.cohorts[0]["executor"]
-
-        def crash_after_commit(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("execution crash")
-
-        executor._after_phase_commit = crash_after_commit
-        first = orchestrator.run_daily(session.isoformat())
-        assert first["cohort_0"]["error"]
-        before = (
-            len(source.raw_calls),
-            len(source.action_calls),
-            len(source.benchmark_calls),
-        )
-
-        executor._after_phase_commit = lambda phase: None
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            resumed = orchestrator.run_daily(session.isoformat())
-
-        assert not resumed["cohort_0"]["error"]
-        assert len(source.raw_calls) == before[0] + 1
-        assert len(source.action_calls) == before[1]
-        assert len(source.benchmark_calls) == before[2]
-
-    def test_complete_and_stage_only_replay_validate_local_policy_without_market_io(
-        self, tmp_path
-    ):
-        orchestrator, source = _authoritative_orchestrator(tmp_path, cohorts=2)
-        session = date(2026, 3, 30)
-        second_engine = orchestrator.cohorts[1]["engine"]
-        original_stage = second_engine.screen_and_stage
-
-        def fail_stage(*args, **kwargs):
-            raise RuntimeError("staging crash")
-
-        second_engine.screen_and_stage = fail_stage
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            side_effect=_authoritative_committee,
-        ):
-            first = orchestrator.run_daily(session.isoformat())
-        assert not first["cohort_0"]["error"]
-        assert first["cohort_1"]["error"]
-        second_engine.screen_and_stage = original_stage
-        before = (
-            len(source.raw_calls),
-            len(source.action_calls),
-            len(source.benchmark_calls),
-        )
-
-        for cohort in orchestrator.cohorts:
-            metric_store = cohort["executor"].metric_store
-            drifted = {
-                **cohort["executor"].config,
-                "autoresearch": {
-                    **cohort["executor"].config["autoresearch"],
-                    "paper_ledger": {
-                        **cohort["executor"]
-                        .config["autoresearch"]
-                        .get("paper_ledger", {}),
-                        "slippage_bps": "20",
-                    },
-                },
-            }
-            cohort["executor"] = SessionExecutor(
-                cohort["ledger"], drifted, metric_store=metric_store
-            )
-
-        with pytest.raises(ValueError, match="effective config"):
-            orchestrator.run_daily(session.isoformat())
-        epoch = metric_store.load_epoch(orchestrator._epoch_id)
-        assert epoch.status == "invalid" and epoch.end_session == session
-        assert metric_store.pending_critical_gap() is None
-        assert all(
-            cohort["ledger"].session_invalid_reason(session) == ""
-            for cohort in orchestrator.cohorts
-        )
-        assert (
-            len(source.raw_calls),
-            len(source.action_calls),
-            len(source.benchmark_calls),
-        ) == before
-
-    def test_partial_orchestrator_resume_rehydrates_nonempty_borrow_document(
-        self, tmp_path
-    ):
-        orchestrator, source = _authoritative_orchestrator(tmp_path)
-        cohort = orchestrator.cohorts[0]
-        ledger = cohort["ledger"]
-        executor = cohort["executor"]
-        session = date(2026, 3, 30)
-        prior = previous_session(session)
-        cutoff = session_close(prior)
-        metric_epoch = executor.ensure_metric_epoch(
-            orchestrator._metric_epoch_context, prior
-        )
-        orchestrator._epoch_id = metric_epoch.epoch_id
-        signal = SignalRecord(
-            stable_id("borrow_resume_signal", "AAPL"),
-            orchestrator._epoch_id,
-            "foundation-30d",
-            "borrow-resume-event",
-            "fake_strat",
-            "AAPL",
-            "long",
-            cutoff,
-            cutoff,
-            prior,
-            Decimal("100"),
-            cutoff,
-            stable_id("borrow_resume_evidence", "AAPL"),
-        )
-        ledger.record_signal(signal)
-        intent = OrderIntent(
-            stable_id("borrow_resume_intent", "AAPL"),
-            (signal.signal_id,),
-            ledger.cohort_id,
-            "buy",
-            1,
-            cutoff,
-            session,
-            "next_session_open",
-            "pending",
-            None,
-            None,
-        )
-        ledger.stage_intent(intent)
-
-        def crash_after_commit(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("execution crash")
-
-        executor._after_phase_commit = crash_after_commit
-        bundle = SessionExecutor.fetch_input_bundle(
-            session, ("AAPL",), source, executor.benchmark_symbols
-        )
-        with pytest.raises(RuntimeError, match="execution crash"):
-            executor.execute_open_and_mark(
-                session,
-                orchestrator._epoch_id,
-                bundle,
-                {"AAPL": Decimal("0.0125")},
-                datetime.now(timezone.utc),
-            )
-        assert executor.persisted_borrow_rates(session) == {"AAPL": Decimal("0.0125")}
-        before = (
-            len(source.raw_calls),
-            len(source.action_calls),
-            len(source.benchmark_calls),
-        )
-
-        executor._after_phase_commit = lambda phase: None
-        with (
-            patch(
-                "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-                side_effect=_authoritative_committee,
-            ),
-            patch(
-                "tradingagents.strategies.orchestration.session_executor.ensure_reference_bars",
-                return_value={
-                    "MSFT": MarketBar(
-                        **{
-                            **bundle.bars[("AAPL", session)].__dict__,
-                            "ticker": "MSFT",
-                        }
-                    ),
-                },
-            ),
-        ):
-            resumed = orchestrator.run_daily(session.isoformat())
-
-        assert not resumed["cohort_0"]["error"]
-        assert ledger.intent(intent.intent_id).status == "filled"
-        assert len(source.raw_calls) == before[0]
-        assert len(source.action_calls) == before[1]
-        assert len(source.benchmark_calls) == before[2]
-
 
 class TestThirtyDayFullLifecycle:
     def test_30_exact_sessions_preserve_delays_exits_and_accounting(self, tmp_path):

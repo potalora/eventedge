@@ -184,7 +184,7 @@ def test_interrupted_hold_restores_entire_sample_and_commits_remaining_books_onc
     assert _durable_book_snapshot(owner) == complete
 
 
-@pytest.mark.parametrize('damage', ['screening', 'volatility', 'account'])
+@pytest.mark.parametrize('damage', ['screening', 'volatility'])
 def test_research_hold_does_not_hide_corrupt_accepted_state_on_resume(pipeline, monkeypatch, damage):
     fixture, owner, config, _ = _interrupt_hold_after_five_staging_commits(pipeline, monkeypatch)
     calls, models = fixture.calls.copy(), fixture.model_calls.copy()

@@ -73,35 +73,7 @@ def _open_metrics_service(gen_state_dir: str):
                 ledger.close()
             raise
 
-    metrics_path = root / "metrics_v2.sqlite3"
-    ledger_paths = {
-        cohort_id: Path(cohort_dir) / "portfolio.db"
-        for cohort_id, cohort_dir in _cohort_dirs(gen_state_dir).items()
-        if (Path(cohort_dir) / "portfolio.db").is_file()
-    }
-    if not ledger_paths:
-        return None, ()
-    if not metrics_path.is_file():
-        raise FileNotFoundError(f"missing v2 metric store: {metrics_path}")
-    ledgers = []
-    try:
-        bindings = {}
-        for cohort_id, path in ledger_paths.items():
-            ledger = PortfolioLedger.open_existing(path)
-            ledgers.append(ledger)
-            if ledger.cohort_id != cohort_id:
-                raise ValueError(
-                    f"cohort directory {cohort_id!r} contains ledger {ledger.cohort_id!r}"
-                )
-            bindings[cohort_id] = ledger
-        return (
-            MetricsService(root, bindings, read_only=True),
-            tuple(ledgers),
-        )
-    except BaseException:
-        for ledger in ledgers:
-            ledger.close()
-        raise
+    return None, ()
 
 
 def cohort_metric_books(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -244,28 +216,7 @@ def load_regime_history(gen_id: str, gen_state_dir: str) -> list[dict[str, Any]]
             results.append(entry)
         return results
 
-    # Legacy fallback for pre-gen_003 per-cohort JSON regime files.
-    best: list[dict[str, Any]] = []
-    for h in HORIZONS:
-        for s in SIZES:
-            name = f"horizon_{h}_size_{s}"
-            rs_path = root / name / "regime_snapshots.json"
-            if not rs_path.exists():
-                continue
-            try:
-                snapshots = json.loads(rs_path.read_text())
-            except (json.JSONDecodeError, OSError):
-                continue
-            if len(snapshots) > len(best):
-                best = snapshots
-
-    by_date: dict[str, dict[str, Any]] = {}
-    for snap in best:
-        ts = snap.get("timestamp", "")
-        date = ts[:10] if len(ts) >= 10 else ts
-        by_date[date] = snap
-
-    return [by_date[d] for d in sorted(by_date)]
+    return []
 
 
 # ------------------------------------------------------------------

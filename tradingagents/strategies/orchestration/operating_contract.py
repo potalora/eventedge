@@ -120,7 +120,7 @@ def profile_contract(
         version=POLICY,
         profile_sha256=profile_sha256,
         roster=ROSTER,
-        horizon_policies={h: f"{policy}:health:{h}" for h in HORIZONS},
+        horizon_policies={h: f"{policy}:{h}" for h in HORIZONS},
         strategies=enabled,
         supported_strategies=enabled,
         declared_exclusions={},

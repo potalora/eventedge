@@ -8,12 +8,13 @@ separating shared once-per-session tables from cohort-scoped tables indexed by
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Any, Iterator, Mapping
 
 from tradingagents.strategies.orchestration._io import open_sqlite, snapshot_sqlite
@@ -39,7 +40,6 @@ SHARED_TABLES: frozenset[str] = frozenset(
         "outcomes",
         "bar_recoveries",
         "candidate_input_issues",
-        "session_shared_seals",
     }
 )
 
@@ -47,8 +47,6 @@ COHORT_TABLES: frozenset[str] = frozenset(
     {
         "accounting_state",
         "session_runs",
-        "session_phases",
-        "session_execution_contexts",
         "committee_decisions",
         "order_intents",
         "intent_signals",
@@ -206,21 +204,8 @@ DDL_STATEMENTS: tuple[str, ...] = (
         created_at TEXT NOT NULL,
         UNIQUE(epoch_id, session, dependency_kind, ticker)
     )""",
-    """CREATE TABLE IF NOT EXISTS session_shared_seals (
-        session TEXT PRIMARY KEY,
-        epoch_id TEXT NOT NULL,
-        generation_id TEXT NOT NULL,
-        config_sha256 TEXT NOT NULL,
-        source_digest TEXT NOT NULL,
-        regime_digest TEXT NOT NULL,
-        signals_digest TEXT NOT NULL,
-        marks_digest TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        payload_sha256 TEXT NOT NULL,
-        sealed_at TEXT NOT NULL
-    )""",
     # ------------------------------------------------------------------
-    # Cohort-scoped tables (17) — partitioned & indexed by cohort_id
+    # Cohort-scoped tables (15) — partitioned & indexed by cohort_id
     # ------------------------------------------------------------------
     """CREATE TABLE IF NOT EXISTS accounting_state (
         cohort_id TEXT PRIMARY KEY,
@@ -242,35 +227,6 @@ DDL_STATEMENTS: tuple[str, ...] = (
         invalid_reason TEXT NOT NULL DEFAULT '',
         started_at TEXT,
         completed_at TEXT,
-        UNIQUE(cohort_id, session)
-    )""",
-    """CREATE TABLE IF NOT EXISTS session_phases (
-        session_phase_id TEXT PRIMARY KEY,
-        cohort_id TEXT NOT NULL,
-        session TEXT NOT NULL,
-        phase TEXT NOT NULL,
-        started_at TEXT,
-        completed_at TEXT,
-        pre_state_digest TEXT,
-        post_state_digest TEXT,
-        UNIQUE(cohort_id, session, phase)
-    )""",
-    """CREATE TABLE IF NOT EXISTS session_execution_contexts (
-        execution_context_id TEXT PRIMARY KEY,
-        cohort_id TEXT NOT NULL,
-        session TEXT NOT NULL,
-        epoch_id TEXT NOT NULL,
-        input_digest TEXT NOT NULL,
-        market_digest TEXT NOT NULL,
-        config_digest TEXT NOT NULL,
-        borrow_digest TEXT NOT NULL,
-        required_tickers_json TEXT NOT NULL,
-        economic_inputs_json TEXT NOT NULL,
-        provenance_json TEXT NOT NULL,
-        provenance_digest TEXT NOT NULL,
-        bound_at TEXT NOT NULL,
-        starting_state_digest TEXT NOT NULL DEFAULT '',
-        borrow_inputs_json TEXT NOT NULL DEFAULT '{}',
         UNIQUE(cohort_id, session)
     )""",
     """CREATE TABLE IF NOT EXISTS committee_decisions (
@@ -452,10 +408,6 @@ DDL_STATEMENTS: tuple[str, ...] = (
     # ------------------------------------------------------------------
     """CREATE INDEX IF NOT EXISTS ix_session_runs_cohort_session
         ON session_runs(cohort_id, session)""",
-    """CREATE INDEX IF NOT EXISTS ix_session_phases_cohort_session
-        ON session_phases(cohort_id, session, phase)""",
-    """CREATE INDEX IF NOT EXISTS ix_session_exec_ctx_cohort_session
-        ON session_execution_contexts(cohort_id, session)""",
     """CREATE INDEX IF NOT EXISTS ix_committee_decisions_cohort_session
         ON committee_decisions(cohort_id, session)""",
     """CREATE INDEX IF NOT EXISTS ix_order_intents_cohort_pending
@@ -520,12 +472,17 @@ class GenerationDB:
         readonly: bool = False,
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         immutable: bool = False,
+        shared_connection: bool = False,
     ) -> None:
         self.path = Path(path)
         self.readonly = bool(readonly)
         self.busy_timeout_ms = busy_timeout_ms
         self.immutable = bool(immutable)
+        self._shared_connection: sqlite3.Connection | None = None
+        self._shared_conn_thread_id: int | None = None
         if self.readonly:
+            if shared_connection:
+                raise ValueError("shared_connection=True requires readonly=False")
             if not self.path.is_file():
                 raise FileNotFoundError(self.path)
             present = self.table_names()
@@ -537,7 +494,55 @@ class GenerationDB:
         else:
             if self.immutable:
                 raise ValueError("immutable=True requires readonly=True")
-            self.initialize()
+            if shared_connection:
+                self._shared_connection = self._open_shared_connection()
+                self._shared_conn_thread_id = threading.get_ident()
+            try:
+                self.initialize()
+            except BaseException:
+                self.close()
+                raise
+
+    def _open_shared_connection(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(
+            str(self.path),
+            isolation_level=None,
+            timeout=self.busy_timeout_ms / 1000.0,
+        )
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
+            conn.execute("PRAGMA foreign_keys=ON")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=FULL")
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    @property
+    def shared_connection(self) -> sqlite3.Connection | None:
+        if (
+            self._shared_connection is not None
+            and threading.get_ident() == self._shared_conn_thread_id
+        ):
+            return self._shared_connection
+        return None
+
+    def close(self) -> None:
+        conn = self._shared_connection
+        self._shared_connection = None
+        self._shared_conn_thread_id = None
+        if conn is not None:
+            with closing(conn):
+                pass
+
+    def __enter__(self) -> GenerationDB:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
 
     @classmethod
     def for_state_dir(
@@ -547,6 +552,7 @@ class GenerationDB:
         readonly: bool = False,
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         immutable: bool = False,
+        shared_connection: bool = False,
     ) -> GenerationDB:
         """Open ``<state_dir>/generation.sqlite3``."""
         return cls(
@@ -554,6 +560,7 @@ class GenerationDB:
             readonly=readonly,
             busy_timeout_ms=busy_timeout_ms,
             immutable=immutable,
+            shared_connection=shared_connection,
         )
 
     @classmethod
@@ -582,6 +589,10 @@ class GenerationDB:
         use_ro = self.readonly if readonly is None else bool(readonly)
         if self.readonly and not use_ro:
             raise PermissionError("GenerationDB was opened readonly")
+        shared = self.shared_connection
+        if shared is not None and not self.readonly:
+            yield shared
+            return
         with open_sqlite(
             self.path,
             readonly=use_ro,
@@ -595,6 +606,22 @@ class GenerationDB:
         """Yield a read-write SQLite connection wrapped in an explicit transaction."""
         if self.readonly:
             raise PermissionError("cannot start write transaction on readonly GenerationDB")
+        shared = self.shared_connection
+        if shared is not None:
+            if shared.in_transaction:
+                yield shared
+                return
+            shared.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            try:
+                yield shared
+            except BaseException:
+                if shared.in_transaction:
+                    shared.execute("ROLLBACK")
+                raise
+            else:
+                if shared.in_transaction:
+                    shared.execute("COMMIT")
+            return
         with open_sqlite(
             self.path,
             readonly=False,
@@ -613,7 +640,7 @@ class GenerationDB:
                     conn.execute("COMMIT")
 
     def initialize(self) -> None:
-        """Idempotently create all 31 tables, indexes, and schema_metadata rows."""
+        """Idempotently create all 28 tables, indexes, and schema_metadata rows."""
         if self.readonly:
             raise PermissionError("cannot initialize readonly GenerationDB")
         created_at = _utc_now_iso()
@@ -781,114 +808,6 @@ class GenerationDB:
                     }
                 )
             return records
-
-        if conn is not None:
-            return _query(conn)
-        with self.connect(readonly=True) as ro_conn:
-            return _query(ro_conn)
-
-    def write_session_shared_seal(
-        self,
-        *,
-        session: str,
-        epoch_id: str,
-        generation_id: str,
-        config_sha256: str,
-        source_digest: str,
-        regime_digest: str,
-        signals_digest: str,
-        marks_digest: str,
-        payload: Mapping[str, Any],
-        sealed_at: str | None = None,
-        conn: sqlite3.Connection | None = None,
-    ) -> str:
-        """Persist the immutable shared once-per-session seal."""
-        payload_json, payload_sha256 = _canonical_json_and_sha256(payload)
-        timestamp = sealed_at or _utc_now_iso()
-
-        def _apply(active_conn: sqlite3.Connection) -> str:
-            existing = active_conn.execute(
-                """SELECT epoch_id, generation_id, config_sha256, source_digest,
-                          regime_digest, signals_digest, marks_digest,
-                          payload_json, payload_sha256
-                   FROM session_shared_seals WHERE session = ?""",
-                (session,),
-            ).fetchone()
-            if existing is not None:
-                if (
-                    existing["epoch_id"] == epoch_id
-                    and existing["generation_id"] == generation_id
-                    and existing["config_sha256"] == config_sha256
-                    and existing["source_digest"] == source_digest
-                    and existing["regime_digest"] == regime_digest
-                    and existing["signals_digest"] == signals_digest
-                    and existing["marks_digest"] == marks_digest
-                    and existing["payload_sha256"] == payload_sha256
-                    and existing["payload_json"] == payload_json
-                ):
-                    return payload_sha256
-                raise ValueError(f"session_shared_seals conflict for session {session!r}")
-            active_conn.execute(
-                """INSERT INTO session_shared_seals (
-                       session, epoch_id, generation_id, config_sha256,
-                       source_digest, regime_digest, signals_digest, marks_digest,
-                       payload_json, payload_sha256, sealed_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    session,
-                    epoch_id,
-                    generation_id,
-                    config_sha256,
-                    source_digest,
-                    regime_digest,
-                    signals_digest,
-                    marks_digest,
-                    payload_json,
-                    payload_sha256,
-                    timestamp,
-                ),
-            )
-            return payload_sha256
-
-        if conn is not None:
-            return _apply(conn)
-        with self.transaction(immediate=True) as tx_conn:
-            return _apply(tx_conn)
-
-    def read_session_shared_seal(
-        self,
-        session: str,
-        *,
-        conn: sqlite3.Connection | None = None,
-    ) -> dict[str, Any] | None:
-        """Read and digest-verify the shared session seal if present."""
-        sql = (
-            "SELECT session, epoch_id, generation_id, config_sha256, source_digest, "
-            "regime_digest, signals_digest, marks_digest, payload_json, "
-            "payload_sha256, sealed_at "
-            "FROM session_shared_seals WHERE session = ?"
-        )
-
-        def _query(active_conn: sqlite3.Connection) -> dict[str, Any] | None:
-            row = active_conn.execute(sql, (session,)).fetchone()
-            if row is None:
-                return None
-            actual_sha = hashlib.sha256(row["payload_json"].encode("utf-8")).hexdigest()
-            if actual_sha != row["payload_sha256"]:
-                raise ValueError(f"session_shared_seals digest mismatch for {session!r}")
-            return {
-                "session": row["session"],
-                "epoch_id": row["epoch_id"],
-                "generation_id": row["generation_id"],
-                "config_sha256": row["config_sha256"],
-                "source_digest": row["source_digest"],
-                "regime_digest": row["regime_digest"],
-                "signals_digest": row["signals_digest"],
-                "marks_digest": row["marks_digest"],
-                "payload": json.loads(row["payload_json"]),
-                "payload_sha256": row["payload_sha256"],
-                "sealed_at": row["sealed_at"],
-            }
 
         if conn is not None:
             return _query(conn)

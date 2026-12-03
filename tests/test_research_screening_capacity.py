@@ -26,7 +26,7 @@ def aggregate(owner):
     owner._active_strategy_names = {strategy.name for strategy in strategies}
     policy = 'generation-config-' + 'a' * 64
     owner._base_config['autoresearch']['paper_ledger'] = {'policy_id': policy}
-    owner._policy_id_for_horizon = lambda horizon: policy + ':health:' + horizon
+    owner._policy_id_for_horizon = lambda horizon: policy + ':' + horizon
     source = {name: {} for strategy in strategies for name in strategy.data_sources}
     store, identity = daily_source_store(owner, SESSION.isoformat())
     acquired = datetime(2026, 10, 9, 20, tzinfo=timezone.utc)

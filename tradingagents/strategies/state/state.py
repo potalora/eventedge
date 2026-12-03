@@ -88,7 +88,7 @@ class StateManager:
         gen_db = self._resolve_generation_db_path()
         if gen_db is not None:
             return gen_db
-        return self.state_dir / "portfolio.db"
+        return self.state_dir / GENERATION_DB_FILENAME
 
     @property
     def has_portfolio_ledger(self) -> bool:

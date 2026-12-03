@@ -15,7 +15,6 @@ from tradingagents.strategies.metrics.epochs import (
     _semantic_hash,
 )
 from tradingagents.strategies.metrics.models import (
-    CriticalGapMarker,
     METRIC_SCHEMA_VERSION,
     MetricEpoch,
     OutcomeRecord,
@@ -96,35 +95,6 @@ def _health(health_id: str = "health-1") -> StrategyHealthRecord:
     )
 
 
-def _critical_gap(status: str = "pending") -> CriticalGapMarker:
-    return CriticalGapMarker(
-        marker_id="gap-epoch-1-2026-08-10",
-        epoch_id="epoch-1",
-        gap_session=date(2026, 8, 10),
-        reason="critical_market_data_gap",
-        cohort_invalid_reasons={
-            "cohort-a": {"AAPL": "missing_exit_bar"},
-            "cohort-b": {"MSFT": "critical_market_data_gap"},
-        },
-        status=status,
-        affected_cohorts={
-            "cohort-a": "ledger_recovery_binding_a",
-            "cohort-b": "ledger_recovery_binding_b",
-        },
-        detail_status="ready",
-        governed_failure_map={"AAPL": "missing AAPL/2026-08-10"},
-    )
-
-
-def _minimal_critical_gap() -> CriticalGapMarker:
-    return replace(
-        _critical_gap(),
-        cohort_invalid_reasons={},
-        detail_status="minimal",
-        corporate_action_rejections={},
-    )
-
-
 def test_candidate_input_issue_does_not_change_epoch_selection(tmp_path) -> None:
     store = MetricStore(tmp_path / "metrics_v2.sqlite3")
     manager = EpochManager(store)
@@ -152,38 +122,6 @@ def test_candidate_input_issue_does_not_change_epoch_selection(tmp_path) -> None
     store.save_candidate_input_issue(issue)
 
     assert manager.ensure_epoch(_context(), date(2026, 8, 4)) == epoch
-
-
-def test_critical_gap_governed_failure_map_round_trips_and_rejects_noncanonical(
-    tmp_path,
-) -> None:
-    path = tmp_path / "metrics_v2.sqlite3"
-    store = MetricStore(path)
-    minimal = _minimal_critical_gap()
-
-    store.begin_critical_gap(minimal)
-    assert MetricStore(path).pending_critical_gap().governed_failure_map == {
-        "AAPL": "missing AAPL/2026-08-10"
-    }
-    with pytest.raises(ValueError, match="unequal blocker"):
-        store.attach_critical_gap_details(
-            replace(
-                _critical_gap(),
-                governed_failure_map={"MSFT": "invalid MSFT/2026-08-10"},
-            )
-        )
-
-    for index, invalid in enumerate(
-        (
-            {"AAPL": "provider secret token"},
-            {"AAPL": "missing AAPL/2026-08-11"},
-            {"aapl": "missing aapl/2026-08-10"},
-        )
-    ):
-        with pytest.raises(ValueError):
-            MetricStore(tmp_path / f"invalid-{index}.sqlite3").begin_critical_gap(
-                replace(minimal, governed_failure_map=invalid)
-            )
 
 
 def test_identical_context_reuses_open_epoch_across_later_sessions(tmp_path) -> None:
@@ -332,122 +270,11 @@ def test_store_reopen_and_current_selection_are_deterministic(tmp_path) -> None:
 
         assert ALL_TABLES | {
             "outcome_inputs",
-            "critical_gap_markers",
             "candidate_signal_identity_bindings",
             "candidate_signal_identity_rows",
         } <= tables
+        assert "critical_gap_markers" not in tables
     assert journal_mode == "wal"
-
-
-def test_pending_critical_gap_round_trips_and_completes_idempotently(tmp_path) -> None:
-    path = tmp_path / "metrics_v2.sqlite3"
-    store = MetricStore(path)
-    minimal = _minimal_critical_gap()
-    marker = _critical_gap()
-
-    assert store.begin_critical_gap(minimal) == minimal
-    assert store.begin_critical_gap(minimal) == minimal
-    assert MetricStore(path).pending_critical_gap() == minimal
-    assert store.attach_critical_gap_details(marker) == marker
-    assert store.attach_critical_gap_details(marker) == marker
-    assert MetricStore(path).pending_critical_gap() == marker
-
-    completed = store.complete_critical_gap(marker.marker_id)
-    assert completed == replace(marker, status="completed")
-    assert store.complete_critical_gap(marker.marker_id) == completed
-    assert MetricStore(path).pending_critical_gap() is None
-    assert MetricStore(path).load_critical_gap(marker.marker_id) == completed
-
-
-def test_critical_gap_schema_migrates_existing_store_and_indexes_pending(
-    tmp_path,
-) -> None:
-    from tradingagents.strategies.state.generation_db import GenerationDB
-
-    db = GenerationDB.for_state_dir(tmp_path)
-    store = MetricStore(db)
-    store.begin_critical_gap(_minimal_critical_gap())
-    store.attach_critical_gap_details(_critical_gap())
-
-    with sqlite3.connect(db.path) as connection:
-        indexes = {
-            row[1]
-            for row in connection.execute("PRAGMA index_list('critical_gap_markers')")
-        }
-        payload = connection.execute(
-            "SELECT payload_json FROM critical_gap_markers"
-        ).fetchone()[0]
-    assert "idx_critical_gap_pending" in indexes
-    assert "prices" not in payload
-    assert "positions" not in payload
-    assert "state_dir" not in payload
-
-
-@pytest.mark.parametrize(
-    "changes",
-    (
-        {"reason": "raw provider error details"},
-        {"cohort_invalid_reasons": {"cohort-a": {"AAPL": "secret-token"}}},
-        {"cohort_invalid_reasons": {"": {"AAPL": "missing_exit_bar"}}},
-        {"cohort_invalid_reasons": {"cohort-a": {"": "missing_exit_bar"}}},
-    ),
-)
-def test_critical_gap_marker_rejects_unbounded_or_unstable_payload(
-    tmp_path, changes
-) -> None:
-    store = MetricStore(tmp_path / "metrics_v2.sqlite3")
-    store.begin_critical_gap(_minimal_critical_gap())
-    with pytest.raises(ValueError):
-        store.attach_critical_gap_details(replace(_critical_gap(), **changes))
-
-
-def test_minimal_critical_gap_requires_unique_opaque_ledger_bindings(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics_v2.sqlite3")
-    with pytest.raises(ValueError, match="affected cohorts are required"):
-        store.begin_critical_gap(replace(_minimal_critical_gap(), affected_cohorts={}))
-    with pytest.raises(ValueError, match="bindings must be unique"):
-        store.begin_critical_gap(
-            replace(
-                _minimal_critical_gap(),
-                affected_cohorts={"cohort-a": "same", "cohort-b": "same"},
-            )
-        )
-
-
-def test_legacy_pending_gap_without_bindings_is_loaded_but_cannot_complete(
-    tmp_path,
-) -> None:
-    path = tmp_path / "metrics_v2.sqlite3"
-    store = MetricStore(path)
-    legacy = _critical_gap().__dict__.copy()
-    legacy.pop("affected_cohorts")
-    legacy.pop("detail_status")
-    payload = store._json(_critical_gap())
-    parsed = json.loads(payload)
-    parsed.pop("affected_cohorts")
-    parsed.pop("detail_status")
-    legacy_payload = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
-    with sqlite3.connect(path) as connection:
-        connection.execute(
-            """
-            INSERT INTO critical_gap_markers
-              (marker_id, status, gap_session, payload_json)
-            VALUES (?, ?, ?, ?)
-            """,
-            (
-                legacy["marker_id"],
-                legacy["status"],
-                legacy["gap_session"].isoformat(),
-                legacy_payload,
-            ),
-        )
-
-    pending = store.pending_critical_gap()
-    assert pending is not None
-    assert pending.detail_status == "legacy_unbound"
-    assert pending.affected_cohorts == {}
-    with pytest.raises(ValueError, match="recovery detail is not ready"):
-        store.complete_critical_gap(pending.marker_id)
 
 
 def test_immutable_epoch_outcome_and_health_writes_are_idempotent(tmp_path) -> None:

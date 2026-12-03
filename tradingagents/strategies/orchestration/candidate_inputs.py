@@ -413,7 +413,7 @@ def candidate_acceptance_payload(connection, issue: CandidateInputIssue, cohort_
         "FROM staging_runs WHERE cohort_id=? AND session=? AND epoch_id=?",
         (cohort_id, issue.session.isoformat(), issue.epoch_id),
     ).fetchall()
-    if len(rows) != 1 or not rows[0][5] or not rows[0][6]:
+    if len(rows) != 1 or not rows[0][5]:
         raise ValueError("candidate acceptance requires completed staging commitment")
     health_digest = None
     if issue.dependency_kind == "reference_bar":

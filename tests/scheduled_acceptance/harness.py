@@ -30,7 +30,6 @@ _BOOK_TABLES = frozenset({
     'staging_runs',
     'order_intents',
     'committee_decisions',
-    'session_execution_contexts',
     'signals',
     'intent_signals',
     'policy_session_contexts',
@@ -146,6 +145,9 @@ def _session_template():
             text=True,
         ).stdout
     )
+    for path in sys.path:
+        if "site-packages" in path and path not in dependency_paths:
+            dependency_paths.append(path)
     tpl_python = tpl_venv / 'bin/python'
     sites = json.loads(
         subprocess.run(

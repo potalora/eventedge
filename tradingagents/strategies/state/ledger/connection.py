@@ -353,6 +353,9 @@ class LedgerConnection:
     cohort_id: str
     _connection: sqlite3.Connection
     _read_only: bool
+    _owns_connection: bool
+    _session_opening_equity: dict[date, Decimal]
+    _active_p0_session: date | None
 
     def _init_connection(
         self,
@@ -361,11 +364,15 @@ class LedgerConnection:
         initial_cash: Decimal,
         *,
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
         if not isinstance(initial_cash, Decimal):
             raise TypeError("initial_cash must be Decimal")
         if not isinstance(cohort_id, str) or not cohort_id.strip():
             raise ValueError("cohort_id must be a nonempty string")
+        self._owns_connection = True
+        self._session_opening_equity = {}
+        self._active_p0_session = None
         if isinstance(path_or_db, GenerationDB):
             if path_or_db.readonly:
                 raise PermissionError("cannot initialize writable ledger on readonly GenerationDB")
@@ -373,9 +380,14 @@ class LedgerConnection:
             self.path = path_or_db.path
             self.cohort_id = cohort_id
             self._read_only = False
-            self._connection = _open_ledger_connection(
-                self.path, readonly=False, busy_timeout_ms=busy_timeout_ms
-            )
+            shared = connection if connection is not None else path_or_db.shared_connection
+            if shared is not None:
+                self._connection = shared
+                self._owns_connection = False
+            else:
+                self._connection = _open_ledger_connection(
+                    self.path, readonly=False, busy_timeout_ms=busy_timeout_ms
+                )
         elif str(path_or_db) == ":memory:":
             from tradingagents.strategies.state.generation_db import DDL_STATEMENTS
 
@@ -383,21 +395,29 @@ class LedgerConnection:
             self.db = None  # type: ignore[assignment]
             self.cohort_id = cohort_id
             self._read_only = False
-            conn = sqlite3.connect(":memory:", isolation_level=None)
-            conn.row_factory = sqlite3.Row
-            conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-            conn.execute("PRAGMA foreign_keys=ON")
-            for stmt in DDL_STATEMENTS:
-                conn.execute(stmt)
-            self._connection = conn
+            if connection is not None:
+                self._connection = connection
+                self._owns_connection = False
+            else:
+                conn = sqlite3.connect(":memory:", isolation_level=None)
+                conn.row_factory = sqlite3.Row
+                conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+                conn.execute("PRAGMA foreign_keys=ON")
+                for stmt in DDL_STATEMENTS:
+                    conn.execute(stmt)
+                self._connection = conn
         else:
             self.path = Path(path_or_db)
             self.db = GenerationDB(self.path, busy_timeout_ms=busy_timeout_ms)
             self.cohort_id = cohort_id
             self._read_only = False
-            self._connection = _open_ledger_connection(
-                self.path, readonly=False, busy_timeout_ms=busy_timeout_ms
-            )
+            if connection is not None:
+                self._connection = connection
+                self._owns_connection = False
+            else:
+                self._connection = _open_ledger_connection(
+                    self.path, readonly=False, busy_timeout_ms=busy_timeout_ms
+                )
         try:
             self._initialize_cohort(initial_cash)
         except BaseException:
@@ -476,6 +496,8 @@ class LedgerConnection:
         return self._connection
 
     def close(self) -> None:
+        if not getattr(self, "_owns_connection", True):
+            return
         conn = getattr(self, "_connection", None)
         if conn is not None:
             with closing(conn):

@@ -430,10 +430,17 @@ class TestGenerationDB:
         assert db.check_integrity() is True
 
         tables = db.table_names()
-        assert len(SHARED_TABLES) == 14
-        assert len(COHORT_TABLES) == 17
-        assert len(ALL_TABLES) == 31
+        assert len(SHARED_TABLES) == 13
+        assert len(COHORT_TABLES) == 15
+        assert len(ALL_TABLES) == 28
         assert tables == ALL_TABLES
+        for retired in (
+            "session_shared_seals",
+            "session_phases",
+            "session_execution_contexts",
+            "critical_gap_markers",
+        ):
+            assert retired not in tables
 
         with db.connect(readonly=False) as conn:
             assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
@@ -552,53 +559,21 @@ class TestGenerationDB:
         with pytest.raises(ValueError, match="digest mismatch"):
             db.read_policy_audit_records(cohort_id="horizon_30d_size_5k")
 
-    def test_session_shared_seals_readonly_and_snapshot(self, tmp_path: Path) -> None:
+    def test_readonly_and_snapshot_preserve_integrity(self, tmp_path: Path) -> None:
         db = GenerationDB.for_state_dir(tmp_path)
-        seal_sha = db.write_session_shared_seal(
+        sha = db.write_policy_audit_record(
+            cohort_id="horizon_30d_size_5k",
+            record_type="staging_manifest",
+            record_id="manifest_ro_001",
             session="2026-11-10",
             epoch_id="epoch_001",
-            generation_id="gen_003",
-            config_sha256=GenerationConfig().sha256(),
-            source_digest="1" * 64,
-            regime_digest="2" * 64,
-            signals_digest="3" * 64,
-            marks_digest="4" * 64,
             payload={"signal_count": 5, "cohorts": list(CANONICAL_COHORTS)},
         )
-        # Idempotent replay
-        assert (
-            db.write_session_shared_seal(
-                session="2026-11-10",
-                epoch_id="epoch_001",
-                generation_id="gen_003",
-                config_sha256=GenerationConfig().sha256(),
-                source_digest="1" * 64,
-                regime_digest="2" * 64,
-                signals_digest="3" * 64,
-                marks_digest="4" * 64,
-                payload={"cohorts": list(CANONICAL_COHORTS), "signal_count": 5},
-            )
-            == seal_sha
-        )
-        # Conflicting seal raises ValueError
-        with pytest.raises(ValueError, match="conflict"):
-            db.write_session_shared_seal(
-                session="2026-11-10",
-                epoch_id="epoch_001",
-                generation_id="gen_003",
-                config_sha256=GenerationConfig().sha256(),
-                source_digest="9" * 64,
-                regime_digest="2" * 64,
-                signals_digest="3" * 64,
-                marks_digest="4" * 64,
-                payload={"signal_count": 5, "cohorts": list(CANONICAL_COHORTS)},
-            )
 
         ro = GenerationDB.open_readonly(db.path)
-        seal = ro.read_session_shared_seal("2026-11-10")
-        assert seal is not None
-        assert seal["payload_sha256"] == seal_sha
-        assert seal["generation_id"] == "gen_003"
+        rows = ro.read_policy_audit_records(cohort_id="horizon_30d_size_5k")
+        assert len(rows) == 1
+        assert rows[0]["payload_sha256"] == sha
         with pytest.raises(PermissionError):
             with ro.transaction():
                 pass
@@ -608,4 +583,4 @@ class TestGenerationDB:
         db.snapshot(snap_path)
         snap_db = GenerationDB.open_readonly(snap_path)
         assert snap_db.check_integrity() is True
-        assert snap_db.read_session_shared_seal("2026-11-10") == seal
+        assert snap_db.read_policy_audit_records(cohort_id="horizon_30d_size_5k") == rows

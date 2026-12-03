@@ -145,9 +145,7 @@ def validate_completed_replay(owner, session: date, epoch: str, completed) -> di
     protected = set()
     for cohort in owner.cohorts:
         executor = cohort['executor']
-        executor.validate_bound_context(session, epoch)
-        bundle = executor.persisted_input_bundle(session)
-        protected.update(bundle.tickers)
+        protected.update(executor.validated_execution_reference_bars(session, epoch))
         protected.update(executor.benchmark_symbols)
     candidate_scope = {item['ticker'] for item in binding.identities} - protected
     eligibility = load_new_entry_eligibility(owner, session, candidate_scope, protected,
@@ -383,8 +381,7 @@ def _validate_completed_research_inputs(owner, session, epoch, completed):
         protected = set()
         for cohort in owner.cohorts:
             executor = cohort['executor']
-            executor.validate_bound_context(session, epoch)
-            protected.update(executor.persisted_input_bundle(session).tickers)
+            protected.update(executor.validated_execution_reference_bars(session, epoch))
             protected.update(executor.benchmark_symbols)
         eligibility = load_new_entry_eligibility(owner, session,
             {item['ticker'] for item in binding.identities} - protected, protected,

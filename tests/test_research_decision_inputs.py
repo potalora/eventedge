@@ -95,8 +95,7 @@ def test_missing_decision_checkpoint_after_durable_effect_is_hard_failure(owner,
     elif durable == 'committee':
         ledger.record_committee_decision(SESSION, owner._epoch_id, 'paper-30d', {'hold': True})
     else:
-        ledger.complete_staging(SESSION, owner._epoch_id, 'paper-30d', NOW, lambda: None,
-            ledger.execution_governed_state_digest(SESSION))
+        ledger.complete_staging(SESSION, owner._epoch_id, 'paper-30d', NOW, lambda: None)
     with pytest.raises(ValueError, match='decision inputs'):
         clock.prepare_decision_inputs(owner, SESSION, data, digest, forbid)
 
@@ -232,8 +231,7 @@ def test_completed_historical_research_revalidates_original_decision_inputs(owne
     cohort = owner.cohorts[0]
     cohort['ledger'].record_committee_decision(SESSION, owner._epoch_id, 'paper-30d',
         {'status': {'research_enrichment_scope': scope}})
-    cohort['ledger'].complete_staging(SESSION, owner._epoch_id, 'paper-30d', NOW, lambda: None,
-        cohort['ledger'].execution_governed_state_digest(SESSION))
+    cohort['ledger'].complete_staging(SESSION, owner._epoch_id, 'paper-30d', NOW, lambda: None)
     path = accepted_path(owner)
     if damage == 'delete': path.unlink()
     elif damage == 'corrupt': path.write_text('{}')
@@ -300,8 +298,7 @@ def test_completed_research_replay_checks_every_durable_committee_scope(owner, d
         if damage == 'missing_scope': status.clear()
         elif damage == 'changed_scope': status['research_enrichment_scope']['original_sha256'] = 'f'*64
         ledger.record_committee_decision(SESSION, owner._epoch_id, policy_id, {'status': status})
-    ledger.complete_staging(SESSION, owner._epoch_id, policy_id, NOW, lambda: None,
-        ledger.execution_governed_state_digest(SESSION))
+    ledger.complete_staging(SESSION, owner._epoch_id, policy_id, NOW, lambda: None)
     path = accepted_path(owner)
     if damage == 'resealed_enrichment':
         document = SourceInputStore.decode(path.read_text()); payload = document['payload']

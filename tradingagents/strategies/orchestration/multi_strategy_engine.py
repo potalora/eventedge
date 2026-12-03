@@ -881,7 +881,12 @@ class MultiStrategyEngine:
                         if getattr(strategy, "retirement_reason", None))
         consumed = set()
         pending = {}
+        owned_signal_ids = self.ledger.cohort_signal_ids(
+            epoch_id=epoch_id, policy_id=policy_id, end_session=session
+        )
         for record in self.ledger.read_signals(end_session=session, epoch_id=epoch_id, policy_id=policy_id):
+            if record.signal_id not in owned_signal_ids:
+                continue
             if record.reference_session >= session:
                 continue
             identity = (record.event_key, record.strategy)
@@ -943,7 +948,6 @@ class MultiStrategyEngine:
             next_session,
             session_close,
         )
-        from tradingagents.strategies.orchestration.session_executor import PHASES
         from tradingagents.strategies.trading.execution_bridge import (
             ExecutionBridge,
             ZeroShareIntentError,
@@ -972,7 +976,7 @@ class MultiStrategyEngine:
             or marked_account.cohort_id != self.ledger.cohort_id
         ):
             raise ValueError("marked_account is not the valid current cohort snapshot")
-        account_state = self.ledger.account_state()
+        account_state = self.ledger.account_state(max_mark_session=session)
         if (
             account_state.cash != marked_account.cash
             or account_state.net_equity != marked_account.net_equity
@@ -1014,9 +1018,8 @@ class MultiStrategyEngine:
         decision_context = data.get('_decision_context')
         cutoff = resolve_cutoff(self.config, session, decision_context)
         eligible_session = next_session(session)
-        expected_staging_state_digest = self.ledger.verify_session_phase_chain(
-            session, PHASES
-        )
+        if not self.ledger.session_completed(session):
+            raise LedgerConflictError(f"missing completed P0 session for {session}")
         replaying = self.ledger.staging_completed(session, epoch_id, policy_id)
         if decision_context is not None and not replaying:
             require_live_staging(self.config, session, decision_context)
@@ -1239,7 +1242,12 @@ class MultiStrategyEngine:
         late_ids: list[str] = []
         seen_signal_ids: set[str] = set()
         prior_by_event = {}
+        owned_prior_signal_ids = self.ledger.cohort_signal_ids(
+            epoch_id=epoch_id, policy_id=policy_id, end_session=session
+        )
         for row in self.ledger.read_signals(end_session=session, epoch_id=epoch_id, policy_id=policy_id):
+            if row.signal_id not in owned_prior_signal_ids:
+                continue
             if row.reference_session < session:
                 prior_by_event.setdefault((row.event_key, row.strategy), []).append(row)
         for signal in shared_signals:
@@ -1750,7 +1758,7 @@ class MultiStrategyEngine:
                     intent = bridge.stage_intent(
                         recommendation,
                         contributor_records,
-                        self.ledger.account_state(),
+                        self.ledger.account_state(max_mark_session=session),
                         publication_at,
                         eligible_session,
                     )
@@ -1850,7 +1858,6 @@ class MultiStrategyEngine:
             policy_id,
             cutoff,
             persist_staging,
-            expected_staging_state_digest,
         )
         if not executed:
             staged_ids = []

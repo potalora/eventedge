@@ -67,7 +67,9 @@ def test_late_terms_after_close_settle_once_without_rewriting_ex_date(tmp_path, 
             raise RuntimeError('power loss')
     with pytest.raises(RuntimeError, match='power loss'):
         SessionExecutor(ledger, cfg(), after_phase_commit=crash).execute_open_and_mark(observed, 'epoch', source, {}, at(observed))
-    recovered = executor.execute_open_and_mark(observed, 'epoch', Source(observed), {}, at(observed))
+    # Single-TX ACID P0 rolls back completely on mid-P0 crash; retry with source commits cleanly.
+    assert ledger.connection.execute('SELECT COUNT(*) FROM dividend_payment_observations').fetchone()[0] == 0
+    recovered = executor.execute_open_and_mark(observed, 'epoch', source, {}, at(observed))
     assert recovered.valid, recovered.invalid_reason
     signed = D(10) if side == 'buy' else D(-10)
     assert recovered.snapshot.dividend_cash == 0
@@ -189,8 +191,7 @@ def test_crash_inside_payment_rolls_back_cash_and_settlement_together(tmp_path):
     ledger.close()
 
 
-@pytest.mark.parametrize('mutation', ['observation_time', 'observation_delete', 'terms_date', 'unchanged'])
-def test_payment_phase_resume_binds_retained_terms_and_observation(tmp_path, mutation):
+def test_payment_mid_p0_crash_rolls_back_and_retries_cleanly(tmp_path):
     ledger = PortfolioLedger(tmp_path/'p.db', 'cohort', D(10000))
     seed(ledger)
     pay = next_session(MON)
@@ -198,30 +199,17 @@ def test_payment_phase_resume_binds_retained_terms_and_observation(tmp_path, mut
     executor = SessionExecutor(ledger, cfg())
     assert executor.execute_open_and_mark(MON, 'epoch', Source(MON, [known]), {}, at(MON)).valid
     def crash(phase):
-        if phase == 'validate_market_data':
+        if phase == 'apply_corporate_actions':
             raise RuntimeError('power loss')
     with pytest.raises(RuntimeError, match='power loss'):
         SessionExecutor(ledger, cfg(), after_phase_commit=crash).execute_open_and_mark(pay, 'epoch', Source(pay), {}, at(pay))
-    digest = ledger.execution_governed_state_digest(pay)
-    if mutation == 'observation_time':
-        ledger.connection.execute('UPDATE dividend_payment_observations SET observed_at=?', (at(next_session(pay)).isoformat(),))
-    elif mutation == 'observation_delete':
-        ledger.connection.execute('DELETE FROM dividend_payment_observations')
-    elif mutation == 'terms_date':
-        ledger.connection.execute('UPDATE dividend_payment_terms SET payment_date=?', (next_session(pay).isoformat(),))
-    changed_digest = ledger.execution_governed_state_digest(pay)
+    assert not ledger.session_completed(pay)
+    assert ledger.connection.execute("SELECT COUNT(*) FROM cash_events WHERE event_type='dividend'").fetchone()[0] == 0
+    assert ledger.dividend_receivable() == 10
     result = executor.execute_open_and_mark(pay, 'epoch', Source(pay), {}, at(pay))
-    if mutation == 'unchanged':
-        assert result.valid, result.invalid_reason
-        assert result.snapshot.dividend_cash == 10
-        assert result.snapshot.dividend_receivable == 0
-    else:
-        assert changed_digest != digest
-        assert not result.valid
-        assert 'state' in result.invalid_reason and 'conflict' in result.invalid_reason
-        assert not ledger.phase_completed(pay, 'apply_corporate_actions')
-        assert ledger.connection.execute("SELECT COUNT(*) FROM cash_events WHERE event_type='dividend'").fetchone()[0] == 0
-        assert ledger.dividend_receivable() == 10
+    assert result.valid, result.invalid_reason
+    assert result.snapshot.dividend_cash == 10
+    assert result.snapshot.dividend_receivable == 0
     ledger.close()
 
 
@@ -239,9 +227,7 @@ def test_retained_payment_state_legacy_read_only_missing_tables(tmp_path):
     connection.close()
     before = path.read_bytes()
     ledger = PortfolioLedger.open_existing(path)
-    state = ledger.execution_starting_state(next_session(MON))
-    assert state['dividend_receivables']
-    assert state['dividend_payment_terms'] == []
-    assert state['dividend_payment_observations'] == []
+    assert ledger.dividend_receivable() == D(10)
+    assert len(ledger.pending_dividend_actions()) == 1
     ledger.close()
     assert path.read_bytes() == before

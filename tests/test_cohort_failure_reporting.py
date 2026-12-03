@@ -510,60 +510,6 @@ def test_invalid_metric_epoch_exit_lazily_hydrates_persisted_candidate_issue(
         assert result["committee_decision_status"] == committee_status
 
 
-def test_pending_gap_exact_session_exit_lazily_hydrates_persisted_candidate_issue():
-    session = date(2026, 8, 10)
-    issue = CandidateInputIssue.create(
-        issue_id="candidate_input_issue_" + "a" * 32,
-        epoch_id="gen_001-2026-08-10-" + "b" * 16,
-        session=session,
-        dependency_kind="reference_bar",
-        reason_code="provider_error",
-        ticker="UI",
-        source="yfinance",
-        fetched_at=datetime(2026, 8, 10, 21, tzinfo=timezone.utc),
-        requested_history_digest="sha256:" + "c" * 64,
-        returned_history_digest="sha256:" + "d" * 64,
-        expected_sessions=(session,),
-        observed_sessions=(),
-        retryable=False,
-        affected_signal_identities=(),
-        affected_cohorts=("cohort-a",),
-    )
-    marker = SimpleNamespace(epoch_id=issue.epoch_id, gap_session=session)
-
-    class Store:
-        def pending_critical_gap(self):
-            return marker
-
-        def read_session_candidate_input_issues(self, epoch_id, exact_session):
-            assert (epoch_id, exact_session) == (issue.epoch_id, session)
-            return [issue]
-
-    orchestrator = CohortOrchestrator.__new__(CohortOrchestrator)
-    orchestrator._metric_store = Store()
-    orchestrator._epoch_id = None
-    orchestrator.cohorts = [{"config": SimpleNamespace(name="cohort-a")}]
-    orchestrator._complete_pending_critical_gap = lambda marker, processed, results: {
-        "cohort-a": {
-            "error": True,
-            "invalid_reason": "critical_market_data_gap",
-            "degraded": False,
-            "execution_valid": False,
-            "staging_valid": False,
-            "candidate_bar_quarantines": [],
-        }
-    }
-
-    result = orchestrator.run_daily(session.isoformat())["cohort-a"]
-
-    assert result["error"] is True
-    assert result["degraded"] is True
-    assert result["execution_valid"] is False
-    assert result["staging_valid"] is False
-    assert result["candidate_bar_quarantines"] == ["UI"]
-    assert result["candidate_input_issues"] == [issue.reference()]
-
-
 def test_reference_issue_tamper_emits_only_reconstructed_safe_scope_without_io(
     tmp_path,
 ):

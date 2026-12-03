@@ -30,7 +30,6 @@ from .calendar import XNYSCalendar
 from .models import (
     CandidateBarRecoveryRecord,
     CandidateSignalIdentityBinding,
-    CriticalGapMarker,
     GovernedBarRecoveryRecord,
     MetricEpoch,
     OutcomeRecord,
@@ -46,31 +45,7 @@ _AUXILIARY_METRIC_DDL: tuple[str, ...] = (
         payload_json TEXT NOT NULL,
         UNIQUE (ticker, session)
     )""",
-    """CREATE TABLE IF NOT EXISTS critical_gap_markers (
-        marker_id TEXT PRIMARY KEY,
-        status TEXT NOT NULL,
-        gap_session TEXT NOT NULL,
-        payload_json TEXT NOT NULL
-    )""",
-    """CREATE UNIQUE INDEX IF NOT EXISTS idx_critical_gap_pending
-        ON critical_gap_markers(status) WHERE status = 'pending'""",
 )
-
-_CRITICAL_GAP_REASON = "critical_market_data_gap"
-_OUTCOME_GAP_REASONS = frozenset(
-    {
-        _CRITICAL_GAP_REASON,
-        "missing_exit_bar",
-        "stale_exit_bar",
-        "invalid_exit_bar",
-    }
-)
-_MAX_GAP_COHORTS = 64
-_MAX_GAP_TICKERS = 2_048
-_MAX_GAP_TEXT = 256
-_MAX_GAP_DETAIL_TEXT = 4_096
-_MAX_GAP_AUDIT_ITEMS = 2_048
-_MAX_GAP_PAYLOAD_BYTES = 2_000_000
 
 
 class MetricStore:
@@ -177,16 +152,6 @@ class MetricStore:
         return StrategyHealthRecord(**data)
 
     @staticmethod
-    def _critical_gap(payload: str) -> CriticalGapMarker:
-        data = json.loads(payload)
-        data["gap_session"] = date.fromisoformat(data["gap_session"])
-        data.setdefault("governed_failure_map", {})
-        if "affected_cohorts" not in data:
-            data["affected_cohorts"] = {}
-            data["detail_status"] = "legacy_unbound"
-        return CriticalGapMarker(**data)
-
-    @staticmethod
     def _validate_limit(limit: int) -> None:
         if type(limit) is not int or limit <= 0:
             raise ValueError("limit must be positive")
@@ -273,12 +238,15 @@ class MetricStore:
         end_session: date,
         reason: str,
         invalid: bool = False,
+        *,
+        conn: sqlite3.Connection | None = None,
     ) -> MetricEpoch:
         if not self._calendar.is_session(end_session):
             raise ValueError(f"{end_session} is not an XNYS session")
         target_status = "invalid" if invalid else "closed"
-        with self.db.transaction(immediate=True) as conn:
-            row = conn.execute(
+
+        def _apply(active_conn: sqlite3.Connection) -> MetricEpoch:
+            row = active_conn.execute(
                 "SELECT payload_json FROM metric_epochs WHERE epoch_id = ?",
                 (epoch_id,),
             ).fetchone()
@@ -297,7 +265,7 @@ class MetricStore:
                 raise ValueError(f"conflicting epoch closure for {epoch_id!r}")
             if end_session < current.start_session:
                 raise ValueError("epoch end session cannot precede start session")
-            conn.execute(
+            active_conn.execute(
                 """UPDATE metric_epochs
                    SET status = ?, end_session = ?, payload_json = ?
                    WHERE epoch_id = ?""",
@@ -305,333 +273,20 @@ class MetricStore:
             )
             return updated
 
+        if conn is not None:
+            return _apply(conn)
+        with self.db.transaction(immediate=True) as tx_conn:
+            return _apply(tx_conn)
+
     def invalidate_epoch(
-        self, epoch_id: str, end_session: date, reason: str
+        self,
+        epoch_id: str,
+        end_session: date,
+        reason: str,
+        *,
+        conn: sqlite3.Connection | None = None,
     ) -> MetricEpoch:
-        return self.close_epoch(epoch_id, end_session, reason, invalid=True)
-
-    # ------------------------------------------------------------------
-    # Critical Gap Markers
-    # ------------------------------------------------------------------
-
-    def _validate_critical_gap(self, marker: CriticalGapMarker) -> None:
-        for label, value in (
-            ("marker_id", marker.marker_id),
-            ("epoch_id", marker.epoch_id),
-        ):
-            if (
-                not isinstance(value, str)
-                or not value.strip()
-                or len(value) > _MAX_GAP_TEXT
-            ):
-                raise ValueError(f"critical gap {label} is invalid")
-        if not self._calendar.is_session(marker.gap_session):
-            raise ValueError(f"{marker.gap_session} is not an XNYS session")
-        if marker.reason != _CRITICAL_GAP_REASON:
-            raise ValueError("critical gap reason must be stable")
-        if marker.status not in {"pending", "completed"}:
-            raise ValueError("critical gap status is invalid")
-        if marker.detail_status not in {"minimal", "ready", "legacy_unbound"}:
-            raise ValueError("critical gap detail status is invalid")
-        if not isinstance(marker.affected_cohorts, dict) or not marker.affected_cohorts:
-            raise ValueError("critical gap affected cohorts are required")
-        if len(marker.affected_cohorts) > _MAX_GAP_COHORTS:
-            raise ValueError("critical gap affected cohort count exceeds bound")
-        bindings: list[str] = []
-        for cohort, binding in marker.affected_cohorts.items():
-            if (
-                not isinstance(cohort, str)
-                or not cohort.strip()
-                or len(cohort) > _MAX_GAP_TEXT
-                or not isinstance(binding, str)
-                or not binding.strip()
-                or len(binding) > _MAX_GAP_TEXT
-            ):
-                raise ValueError("critical gap affected cohort binding is invalid")
-            bindings.append(binding)
-        if len(set(bindings)) != len(bindings):
-            raise ValueError("critical gap affected cohort bindings must be unique")
-        if not isinstance(marker.cohort_invalid_reasons, dict):
-            raise ValueError("critical gap cohort reasons must be a mapping")
-        if not isinstance(marker.corporate_action_rejections, dict):
-            raise ValueError("critical gap corporate action intents must be a mapping")
-        if not isinstance(marker.governed_failure_map, dict):
-            raise ValueError("critical gap governed failure map must be a mapping")
-        if len(marker.governed_failure_map) > _MAX_GAP_TICKERS:
-            raise ValueError("critical gap governed failure count exceeds bound")
-        if list(marker.governed_failure_map) != sorted(marker.governed_failure_map):
-            raise ValueError("critical gap governed failure map is not canonical")
-        for ticker, failure in marker.governed_failure_map.items():
-            if (
-                not isinstance(ticker, str)
-                or not ticker
-                or ticker != ticker.strip().upper()
-                or len(ticker) > _MAX_GAP_TEXT
-                or not isinstance(failure, str)
-                or len(failure) > _MAX_GAP_DETAIL_TEXT
-            ):
-                raise ValueError("critical gap governed failure is invalid")
-            parts = failure.split(" ")
-            if len(parts) != 2 or parts[0] not in {
-                "missing",
-                "incoherent",
-                "invalid",
-                "invalid_benchmark",
-            }:
-                raise ValueError("critical gap governed failure is invalid")
-            if parts[1] != f"{ticker}/{marker.gap_session.isoformat()}":
-                raise ValueError("critical gap governed failure scope is invalid")
-        if marker.detail_status == "minimal":
-            if marker.cohort_invalid_reasons or marker.corporate_action_rejections:
-                raise ValueError("minimal critical gap cannot contain recovery detail")
-            return
-        if marker.detail_status != "ready":
-            raise ValueError("critical gap recovery detail is not ready")
-        if len(marker.cohort_invalid_reasons) > _MAX_GAP_COHORTS:
-            raise ValueError("critical gap cohort count exceeds bound")
-        ticker_count = 0
-        for cohort, reasons in marker.cohort_invalid_reasons.items():
-            if (
-                not isinstance(cohort, str)
-                or not cohort.strip()
-                or len(cohort) > _MAX_GAP_TEXT
-                or not isinstance(reasons, dict)
-            ):
-                raise ValueError("critical gap cohort payload is invalid")
-            ticker_count += len(reasons)
-            for ticker, invalid_reason in reasons.items():
-                if (
-                    not isinstance(ticker, str)
-                    or not ticker.strip()
-                    or len(ticker) > _MAX_GAP_TEXT
-                    or invalid_reason not in _OUTCOME_GAP_REASONS
-                ):
-                    raise ValueError("critical gap ticker payload is invalid")
-        if ticker_count > _MAX_GAP_TICKERS:
-            raise ValueError("critical gap ticker count exceeds bound")
-        if not set(marker.cohort_invalid_reasons) <= set(marker.affected_cohorts):
-            raise ValueError("critical gap outcome cohort is not affected")
-        audit_intents = marker.corporate_action_rejections
-        if len(set(marker.cohort_invalid_reasons) | set(audit_intents)) > _MAX_GAP_COHORTS:
-            raise ValueError("critical gap total cohort count exceeds bound")
-        if not set(audit_intents) <= set(marker.affected_cohorts):
-            raise ValueError("critical gap audit cohort is not affected")
-        audit_items = 0
-        for cohort, intent in audit_intents.items():
-            if (
-                not isinstance(cohort, str)
-                or not cohort.strip()
-                or len(cohort) > _MAX_GAP_TEXT
-                or not isinstance(intent, dict)
-                or set(intent) != {"actions", "governed_tickers", "errors"}
-            ):
-                raise ValueError("critical gap corporate action intent is invalid")
-            actions, governed, errors = (
-                intent["actions"],
-                intent["governed_tickers"],
-                intent["errors"],
-            )
-            if not all(isinstance(v, list) for v in (actions, governed, errors)):
-                raise ValueError("critical gap corporate action lists are invalid")
-            if not errors:
-                raise ValueError("critical gap corporate action errors are required")
-            audit_items += len(actions) + len(governed) + len(errors)
-            for ticker in governed:
-                if (
-                    not isinstance(ticker, str)
-                    or not ticker.strip()
-                    or len(ticker) > _MAX_GAP_TEXT
-                ):
-                    raise ValueError("critical gap governed ticker is invalid")
-            for err in errors:
-                if (
-                    not isinstance(err, str)
-                    or not err.strip()
-                    or len(err) > _MAX_GAP_DETAIL_TEXT
-                ):
-                    raise ValueError("critical gap corporate action error is invalid")
-            if governed != sorted(set(governed)) or errors != sorted(set(errors)):
-                raise ValueError(
-                    "critical gap corporate action lists are not canonical"
-                )
-            expected_action_keys = {
-                "action_id",
-                "ticker",
-                "session",
-                "action_type",
-                "ratio",
-                "cash_per_share",
-                "source",
-                "fetched_at",
-                "verified",
-            }
-            for action in actions:
-                if not isinstance(action, dict) or set(action) != expected_action_keys:
-                    raise ValueError("critical gap corporate action is invalid")
-                for key in (
-                    "action_id",
-                    "ticker",
-                    "session",
-                    "action_type",
-                    "source",
-                    "fetched_at",
-                ):
-                    val = action[key]
-                    if not isinstance(val, str) or len(val) > _MAX_GAP_TEXT:
-                        raise ValueError(
-                            "critical gap corporate action text is invalid"
-                        )
-                try:
-                    date.fromisoformat(action["session"])
-                    datetime.fromisoformat(action["fetched_at"])
-                    for key in ("ratio", "cash_per_share"):
-                        val = action[key]
-                        if val is not None:
-                            if not isinstance(val, str) or len(val) > _MAX_GAP_TEXT:
-                                raise ValueError
-                            Decimal(val)
-                except (TypeError, ValueError, ArithmeticError) as error:
-                    raise ValueError(
-                        "critical gap corporate action value is invalid"
-                    ) from error
-                if not isinstance(action["verified"], bool):
-                    raise ValueError(
-                        "critical gap corporate action verified is invalid"
-                    )
-        if audit_items > _MAX_GAP_AUDIT_ITEMS:
-            raise ValueError("critical gap corporate action item count exceeds bound")
-        if len(self._json(marker).encode("utf-8")) > _MAX_GAP_PAYLOAD_BYTES:
-            raise ValueError("critical gap payload exceeds byte bound")
-
-    def begin_critical_gap(self, marker: CriticalGapMarker) -> CriticalGapMarker:
-        self._validate_critical_gap(marker)
-        if marker.status != "pending":
-            raise ValueError("new critical gap marker must be pending")
-        if marker.detail_status != "minimal":
-            raise ValueError("new critical gap marker must be minimal")
-        payload = self._json(marker)
-        with self.db.transaction(immediate=True) as conn:
-            row = conn.execute(
-                "SELECT payload_json FROM critical_gap_markers WHERE marker_id = ?",
-                (marker.marker_id,),
-            ).fetchone()
-            if row is not None:
-                existing = self._critical_gap(row[0])
-                if existing == marker:
-                    return existing
-                raise ValueError(
-                    f"critical gap marker {marker.marker_id!r} has unequal payload"
-                )
-            try:
-                conn.execute(
-                    """INSERT INTO critical_gap_markers
-                           (marker_id, status, gap_session, payload_json)
-                       VALUES (?, ?, ?, ?)""",
-                    (
-                        marker.marker_id,
-                        marker.status,
-                        marker.gap_session.isoformat(),
-                        payload,
-                    ),
-                )
-            except sqlite3.IntegrityError as error:
-                raise ValueError("another critical gap recovery is pending") from error
-        return marker
-
-    def attach_critical_gap_details(
-        self, marker: CriticalGapMarker
-    ) -> CriticalGapMarker:
-        self._validate_critical_gap(marker)
-        if marker.status != "pending" or marker.detail_status != "ready":
-            raise ValueError("critical gap recovery detail must be ready and pending")
-        payload = self._json(marker)
-        with self.db.transaction(immediate=True) as conn:
-            row = conn.execute(
-                "SELECT payload_json FROM critical_gap_markers WHERE marker_id = ?",
-                (marker.marker_id,),
-            ).fetchone()
-            if row is None:
-                raise KeyError(marker.marker_id)
-            current = self._critical_gap(row[0])
-            core = (
-                marker.marker_id,
-                marker.epoch_id,
-                marker.gap_session,
-                marker.reason,
-                marker.affected_cohorts,
-                marker.governed_failure_map,
-                marker.status,
-            )
-            current_core = (
-                current.marker_id,
-                current.epoch_id,
-                current.gap_session,
-                current.reason,
-                current.affected_cohorts,
-                current.governed_failure_map,
-                current.status,
-            )
-            if current_core != core:
-                raise ValueError("critical gap recovery detail has unequal blocker")
-            if current.detail_status == "ready":
-                if current == marker:
-                    return current
-                raise ValueError(
-                    f"critical gap marker {marker.marker_id!r} has unequal detail"
-                )
-            if current.detail_status != "minimal":
-                raise ValueError("critical gap blocker cannot accept recovery detail")
-            conn.execute(
-                "UPDATE critical_gap_markers SET payload_json = ? WHERE marker_id = ?",
-                (payload, marker.marker_id),
-            )
-        return marker
-
-    def load_critical_gap(self, marker_id: str) -> CriticalGapMarker:
-        with self.db.connect(readonly=True) as conn:
-            row = conn.execute(
-                "SELECT payload_json FROM critical_gap_markers WHERE marker_id = ?",
-                (marker_id,),
-            ).fetchone()
-        if row is None:
-            raise KeyError(marker_id)
-        return self._critical_gap(row[0])
-
-    def pending_critical_gap(self) -> CriticalGapMarker | None:
-        with self.db.connect(readonly=True) as conn:
-            exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='critical_gap_markers'"
-            ).fetchone()
-            if exists is None:
-                return None
-            row = conn.execute(
-                """SELECT payload_json FROM critical_gap_markers
-                   WHERE status = 'pending'
-                   ORDER BY gap_session, marker_id LIMIT 1"""
-            ).fetchone()
-        return self._critical_gap(row[0]) if row else None
-
-    def complete_critical_gap(self, marker_id: str) -> CriticalGapMarker:
-        with self.db.transaction(immediate=True) as conn:
-            row = conn.execute(
-                "SELECT payload_json FROM critical_gap_markers WHERE marker_id = ?",
-                (marker_id,),
-            ).fetchone()
-            if row is None:
-                raise KeyError(marker_id)
-            current = self._critical_gap(row[0])
-            if current.status == "completed":
-                return current
-            if current.detail_status != "ready":
-                raise ValueError("critical gap recovery detail is not ready")
-            completed = replace(current, status="completed")
-            conn.execute(
-                """UPDATE critical_gap_markers
-                   SET status = 'completed', payload_json = ?
-                   WHERE marker_id = ?""",
-                (self._json(completed), marker_id),
-            )
-        return completed
+        return self.close_epoch(epoch_id, end_session, reason, invalid=True, conn=conn)
 
     # ------------------------------------------------------------------
     # Outcomes & Strategy Health

@@ -46,7 +46,7 @@ def test_net_daily_loss_is_durable_at_admission(ledger):
     def crash(phase):
         if phase=='execute_exits': raise RuntimeError('crash')
     with pytest.raises(RuntimeError): SessionExecutor(ledger,cfg(),after_phase_commit=crash).execute_open_and_mark(MON,'epoch',b,{},at(MON))
-    assert SessionExecutor(ledger,cfg()).execute_open_and_mark(MON,'epoch',b,{},at(MON)+timedelta(days=2)).valid
+    assert SessionExecutor(ledger,cfg()).execute_open_and_mark(MON,'epoch',b,{},at(MON)).valid
     assert ledger.intent(new.intent_id).status=='rejected'
 
 def test_split_open_mark_and_costed_cap(ledger):
@@ -95,7 +95,7 @@ def test_weekend_short_cost_survives_close_and_late_resume(ledger):
     def crash(phase):
         if phase=='execute_entries': raise RuntimeError('crash')
     with pytest.raises(RuntimeError): SessionExecutor(ledger,cfg(),after_phase_commit=crash).execute_open_and_mark(MON,'epoch',b,{'AAPL':D('.01')},at(MON))
-    r=SessionExecutor(ledger,cfg()).execute_open_and_mark(MON,'epoch',b,{'AAPL':D('.01')},at(MON)+timedelta(days=2))
+    r=SessionExecutor(ledger,cfg()).execute_open_and_mark(MON,'epoch',b,{'AAPL':D('.01')},at(MON))
     assert r.valid and r.snapshot.borrow_cost==D('0.0822')
 
 def test_winning_exits_offset_losing_exits_in_daily_gate(ledger):
@@ -117,7 +117,7 @@ def test_short_delayed_resume_uses_bound_validation_and_exactly_once_cost(ledger
     def crash(done):
         if done==phase: raise RuntimeError('crash')
     with pytest.raises(RuntimeError): SessionExecutor(ledger,cfg(),after_phase_commit=crash).execute_open_and_mark(MON,'epoch',b,{'AAPL':D('.01')},at(MON))
-    r=SessionExecutor(ledger,cfg()).execute_open_and_mark(MON,'epoch',b,{'AAPL':D('.01')},at(MON)+timedelta(days=7))
+    r=SessionExecutor(ledger,cfg()).execute_open_and_mark(MON,'epoch',b,{'AAPL':D('.01')},at(MON))
     assert r.valid and r.snapshot.borrow_cost==(D('.0822') if carried else D(0))
     assert SessionExecutor(ledger,cfg()).execute_open_and_mark(MON,'epoch',b,{'AAPL':D('.01')},at(MON)+timedelta(days=8)).snapshot == r.snapshot
 

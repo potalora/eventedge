@@ -13,6 +13,7 @@ from tradingagents.strategies.execution import (
     AccountSnapshot,
     AccountState,
     BenchmarkObservation,
+    CorporateAction,
     Fill,
     LedgerEvent,
     MarketBar,
@@ -718,10 +719,96 @@ class LedgerBookMixin:
         rows = self._connection.execute(
             "SELECT * FROM benchmark_observations WHERE "
             + " AND ".join(clauses)
-            + " ORDER BY session, observation_id",
+            + " ORDER BY session, symbol, observation_id",
             values,
         ).fetchall()
         return [self._benchmark_from_row(row) for row in rows]
+
+    def cohort_signal_ids(
+        self,
+        *,
+        epoch_id: str | None = None,
+        policy_id: str | None = None,
+        end_session: date | None = None,
+    ) -> set[str]:
+        """Return signal_ids owned by this cohort (isolated across unified DB cohorts)."""
+        clauses = ["1 = 1"]
+        values: list[object] = []
+        if epoch_id is not None:
+            clauses.append("s.epoch_id = ?")
+            values.append(epoch_id)
+        if policy_id is not None:
+            clauses.append("s.policy_id = ?")
+            values.append(policy_id)
+        if end_session is not None:
+            clauses.append("s.reference_session <= ?")
+            values.append(_encode(end_session))
+        filter_sql = " AND ".join(clauses)
+
+        has_policy_audit = (
+            self._connection.execute(
+                "SELECT 1 FROM policy_audit_records WHERE cohort_id = ? LIMIT 1",
+                (self.cohort_id,),
+            ).fetchone()
+            is not None
+            or self._connection.execute(
+                "SELECT 1 FROM policy_audit_records LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+        if has_policy_audit:
+            rows = self._connection.execute(
+                f"""SELECT s.signal_id FROM signals s
+                    WHERE ({filter_sql})
+                      AND (
+                        s.signal_id IN (
+                            SELECT record_id FROM policy_audit_records
+                            WHERE cohort_id = ? AND record_type = 'signal_policy_provenance'
+                        )
+                        OR s.signal_id IN (
+                            SELECT signal_id FROM intent_signals
+                            WHERE cohort_id = ?
+                        )
+                      )""",
+                (*values, self.cohort_id, self.cohort_id),
+            ).fetchall()
+            return {str(row["signal_id"]) for row in rows}
+
+        cohort_count = int(
+            self._connection.execute(
+                "SELECT COUNT(*) FROM accounting_state"
+            ).fetchone()[0]
+        )
+        if cohort_count <= 1:
+            rows = self._connection.execute(
+                f"SELECT s.signal_id FROM signals s WHERE {filter_sql}",
+                values,
+            ).fetchall()
+            return {str(row["signal_id"]) for row in rows}
+
+        if policy_id is not None:
+            rows = self._connection.execute(
+                f"SELECT s.signal_id FROM signals s WHERE {filter_sql}",
+                values,
+            ).fetchall()
+            return {str(row["signal_id"]) for row in rows}
+
+        rows = self._connection.execute(
+            f"""SELECT s.signal_id FROM signals s
+                WHERE ({filter_sql})
+                  AND (
+                    s.signal_id IN (
+                        SELECT signal_id FROM intent_signals WHERE cohort_id = ?
+                    )
+                    OR s.policy_id IN (
+                        SELECT DISTINCT policy_id FROM staging_runs WHERE cohort_id = ?
+                        UNION
+                        SELECT DISTINCT policy_id FROM committee_decisions WHERE cohort_id = ?
+                    )
+                  )""",
+            (*values, self.cohort_id, self.cohort_id, self.cohort_id),
+        ).fetchall()
+        return {str(row["signal_id"]) for row in rows}
 
     def read_signals(
         self,
@@ -1033,13 +1120,20 @@ class LedgerBookMixin:
                             raise MissingMarkError(
                                 f"missing carried mark {ticker}/{prior_session}"
                             )
-                        carried_quantity = quantity
-                        for split in self._connection.execute(
-                            "SELECT ratio FROM corporate_actions WHERE ticker = ? "
-                            "AND action_type = 'split' AND session > ? AND session <= ?",
-                            (ticker, prior_session.isoformat(), session.isoformat()),
-                        ):
-                            carried_quantity /= _decimal(split["ratio"])
+                        carried_quantity = Decimal("0")
+                        for lot in lots:
+                            if lot["ticker"] != ticker:
+                                continue
+                            lot_qty = Decimal(lot["open_qty"])
+                            for split in self._connection.execute(
+                                """SELECT ca.ratio FROM lot_action_applications a
+                                   JOIN corporate_actions ca ON ca.action_id = a.action_id
+                                   WHERE a.lot_id = ? AND ca.action_type = 'split'
+                                     AND ca.session > ? AND ca.session <= ?""",
+                                (lot["lot_id"], prior_session.isoformat(), session.isoformat()),
+                            ):
+                                lot_qty /= _decimal(split["ratio"])
+                            carried_quantity += lot_qty
                         notional = carried_quantity * _decimal(mark["close"])
                 amount = self._cost_model.borrow_charge(notional * days, annual_rate)
                 accrual_id = stable_id("borrow", self.cohort_id, session, ticker)
@@ -1577,12 +1671,45 @@ class LedgerBookMixin:
         valuation_at: datetime,
         *,
         validated_at: datetime | None = None,
+        persist_all: bool = False,
+        max_fetch_age: timedelta | None = None,
     ) -> None:
         _require_timezone_aware(valuation_at, "valuation_at")
         validation_time = validated_at or valuation_at
         _require_timezone_aware(validation_time, "validated_at")
         with self.transaction():
-            self._record_marks(session, close_marks, validation_time)
+            self._record_marks(
+                session,
+                close_marks,
+                validation_time,
+                persist_all=persist_all,
+                max_fetch_age=max_fetch_age,
+            )
+
+    def read_marks(self, session: date) -> dict[str, MarketBar]:
+        """Read all persisted raw unadjusted marks for ``session``."""
+        rows = self._connection.execute(
+            """SELECT * FROM marks
+               WHERE session = ? AND adjusted = 0
+               ORDER BY ticker""",
+            (_encode(session),),
+        ).fetchall()
+        bars: dict[str, MarketBar] = {}
+        for row in rows:
+            close = _decimal(row["close"])
+            ticker = str(row["ticker"])
+            bars[ticker] = MarketBar(
+                ticker,
+                session,
+                _decimal(row["open"]) if row["open"] is not None else close,
+                _decimal(row["high"]) if row["high"] is not None else close,
+                _decimal(row["low"]) if row["low"] is not None else close,
+                close,
+                str(row["source"]),
+                _datetime(row["observed_at"]),
+                bool(row["adjusted"]),
+            )
+        return bars
 
     def snapshot_account(
         self, session: date, epoch_id: str, valuation_at: datetime
@@ -1690,49 +1817,110 @@ class LedgerBookMixin:
         ).fetchall()
         return {self._ticker_for_intent(str(r["intent_id"])) for r in rows}
 
-    def opening_equity(self, session: date, prices: Mapping[str, Decimal]) -> Decimal:
-        context = self.session_execution_context(session)
-        if context is None:
-            return self.account_state().net_equity
-        payload = json.loads(str(context["economic_inputs_json"]))
-        state = payload["starting_state"]
-        equity = Decimal(str(state["account"]["cash"])) + Decimal(
-            str(state["account"].get("dividend_receivable", "0"))
-        )
-        actions = sorted(
-            {a["action_id"]: a for a in payload["market"]["corporate_actions"]}.values(),
+    def compute_opening_equity(
+        self,
+        session: date,
+        prices: Mapping[str, Decimal],
+        actions: tuple[CorporateAction, ...] = (),
+    ) -> Decimal:
+        """Compute exact pre-fill opening equity with session splits and ex-date dividends."""
+        summary = self._accounting_summary()
+        equity = summary["cash"] + self.dividend_receivable()
+        unique_actions = sorted(
+            {a.action_id: a for a in actions}.values(),
             key=lambda action: (
-                action.get("session", session.isoformat()),
-                action["action_type"] != "split",
-                action["action_id"],
+                action.session,
+                action.action_type != "split",
+                action.action_id,
             ),
         )
-        applied = {
-            (row["action_id"], row["lot_id"])
-            for row in state.get("applied_lot_actions", [])
-        }
-        for lot in state["open_lots"]:
-            quantity = Decimal(str(lot["quantity"]))
+        has_dividend_receivables = (
+            self._connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dividend_receivables'"
+            ).fetchone()
+            is not None
+        )
+        applied_rows = (
+            self._connection.execute(
+                """SELECT a.action_id AS action_id, a.lot_id AS lot_id
+                   FROM lot_action_applications a
+                   JOIN lots l ON l.lot_id = a.lot_id
+                   WHERE l.cohort_id = ? AND l.open_qty > 0
+                   UNION
+                   SELECT e.action_id AS action_id, r.lot_id AS lot_id
+                   FROM dividend_receivables r
+                   JOIN dividend_events e ON e.dividend_event_id = r.event_id
+                   JOIN lots l ON l.lot_id = r.lot_id
+                   WHERE r.cohort_id = ? AND l.open_qty > 0""",
+                (self.cohort_id, self.cohort_id),
+            ).fetchall()
+            if has_dividend_receivables
+            else self._connection.execute(
+                """SELECT a.action_id AS action_id, a.lot_id AS lot_id
+                   FROM lot_action_applications a
+                   JOIN lots l ON l.lot_id = a.lot_id
+                   WHERE l.cohort_id = ? AND l.open_qty > 0""",
+                (self.cohort_id,),
+            ).fetchall()
+        )
+        applied = {(str(row["action_id"]), str(row["lot_id"])) for row in applied_rows}
+        for lot in self.open_exit_positions():
+            quantity = Decimal(int(lot["quantity"]))
             sign = Decimal(1) if lot["direction"] == "long" else Decimal(-1)
-            for action in actions:
+            for action in unique_actions:
                 if (
-                    action["ticker"] != lot["ticker"]
-                    or (action["action_id"], lot["lot_id"]) in applied
+                    action.ticker != lot["ticker"]
+                    or (action.action_id, lot["lot_id"]) in applied
+                    or (
+                        action.session < session
+                        and lot["opened_session"] >= action.session
+                    )
                 ):
                     continue
-                if action["action_type"] == "split":
-                    quantity *= Decimal(str(action["ratio"]))
-                elif action["action_type"] == "cash_dividend":
-                    equity += sign * quantize_cash(
-                        quantity * Decimal(str(action["cash_per_share"]))
-                    )
+                if action.action_type == "split" and action.ratio is not None:
+                    quantity *= action.ratio
+                elif (
+                    action.action_type == "cash_dividend"
+                    and action.cash_per_share is not None
+                ):
+                    equity += sign * quantize_cash(quantity * action.cash_per_share)
             equity += sign * quantity * prices[str(lot["ticker"])]
         return equity
 
+    def bind_session_opening_equity(
+        self,
+        session: date,
+        prices: Mapping[str, Decimal],
+        actions: tuple[CorporateAction, ...] = (),
+    ) -> Decimal:
+        equity = self.compute_opening_equity(session, prices, actions)
+        self._session_opening_equity[session] = equity
+        return equity
+
+    def clear_session_opening_equity(self, session: date) -> None:
+        self._session_opening_equity.pop(session, None)
+
+    def opening_equity(self, session: date, prices: Mapping[str, Decimal]) -> Decimal:
+        bound = self._session_opening_equity.get(session)
+        if bound is not None:
+            return bound
+        return self.account_state(
+            max_mark_session=session,
+            include_max_mark_session=False,
+        ).net_equity
+
     def account_state(
-        self, prices: Mapping[str, Decimal] | None = None
+        self,
+        prices: Mapping[str, Decimal] | None = None,
+        *,
+        max_mark_session: date | None = None,
+        include_max_mark_session: bool = True,
     ) -> AccountState:
-        open_lots = self._open_lots(include_latest_mark=True)
+        open_lots = self._open_lots(
+            include_latest_mark=True,
+            max_mark_session=max_mark_session,
+            include_max_mark_session=include_max_mark_session,
+        )
         summary = self._accounting_summary()
         long_value = Decimal("0")
         short_liability = Decimal("0")
@@ -1809,23 +1997,37 @@ class LedgerBookMixin:
             raise MissingMarkError(str(error)) from error
         return validated
 
-    def _open_lots(self, *, include_latest_mark: bool = False) -> list[sqlite3.Row]:
-        mark_column = (
-            """, (
+    def _open_lots(
+        self,
+        *,
+        include_latest_mark: bool = False,
+        max_mark_session: date | None = None,
+        include_max_mark_session: bool = True,
+    ) -> list[sqlite3.Row]:
+        params: list[object] = []
+        if include_latest_mark:
+            upper_clause = ""
+            if max_mark_session is not None:
+                op = "<=" if include_max_mark_session else "<"
+                upper_clause = f" AND m.session {op} ?"
+                params.append(_encode(max_mark_session))
+            mark_column = (
+                f""", (
                 SELECT m.close FROM marks m
                 WHERE m.ticker = l.ticker
-                  AND m.session >= l.opened_session
+                  AND m.session >= l.opened_session{upper_clause}
                 ORDER BY m.session DESC, m.mark_id DESC LIMIT 1
             ) AS mark_close"""
-            if include_latest_mark
-            else ""
-        )
+            )
+        else:
+            mark_column = ""
+        params.append(self.cohort_id)
         return self._connection.execute(
             "SELECT l.*"
             + mark_column
             + " FROM lots l WHERE cohort_id = ? AND open_qty > 0 "
             "ORDER BY ticker, direction, opened_session, lot_id",
-            (self.cohort_id,),
+            tuple(params),
         ).fetchall()
 
     def _validate_marks(
@@ -1834,6 +2036,8 @@ class LedgerBookMixin:
         close_marks: dict[str, MarketBar],
         open_lots: list[sqlite3.Row],
         valuation_at: datetime,
+        *,
+        max_fetch_age: timedelta | None = None,
     ) -> dict[str, MarketBar]:
         required_tickers = sorted({lot["ticker"] for lot in open_lots})
         validated: dict[str, MarketBar] = {}
@@ -1846,11 +2050,17 @@ class LedgerBookMixin:
             _require_timezone_aware(bar.fetched_at, "bar.fetched_at")
             validated[ticker] = bar
         try:
+            kwargs = (
+                {"max_fetch_age": max_fetch_age}
+                if max_fetch_age is not None
+                else {}
+            )
             validate_required_bars(
                 {(ticker, session): bar for ticker, bar in validated.items()},
                 set(required_tickers),
                 session,
                 valuation_at,
+                **kwargs,
             )
         except BarValidationError as error:
             raise MissingMarkError(str(error)) from error
@@ -1907,12 +2117,45 @@ class LedgerBookMixin:
         session: date,
         close_marks: dict[str, MarketBar],
         valuation_at: datetime,
+        *,
+        persist_all: bool = False,
+        max_fetch_age: timedelta | None = None,
     ) -> None:
         open_lots = self._open_lots()
         marks_by_ticker = self._validate_marks(
-            session, close_marks, open_lots, valuation_at
+            session,
+            close_marks,
+            open_lots,
+            valuation_at,
+            max_fetch_age=max_fetch_age,
         )
-        for ticker, bar in marks_by_ticker.items():
+        if persist_all and close_marks:
+            extra_tickers = sorted(set(close_marks) - set(marks_by_ticker))
+            if extra_tickers:
+                extra_bars: dict[str, MarketBar] = {}
+                for ticker in extra_tickers:
+                    bar = close_marks[ticker]
+                    if bar.ticker != ticker or bar.session != session:
+                        raise MissingMarkError(f"untrusted mark for {ticker}/{session}")
+                    _require_timezone_aware(bar.fetched_at, "bar.fetched_at")
+                    extra_bars[ticker] = bar
+                try:
+                    kwargs = (
+                        {"max_fetch_age": max_fetch_age}
+                        if max_fetch_age is not None
+                        else {}
+                    )
+                    validate_required_bars(
+                        {(ticker, session): bar for ticker, bar in extra_bars.items()},
+                        set(extra_tickers),
+                        session,
+                        valuation_at,
+                        **kwargs,
+                    )
+                except BarValidationError as error:
+                    raise MissingMarkError(str(error)) from error
+                marks_by_ticker = {**marks_by_ticker, **extra_bars}
+        for ticker, bar in sorted(marks_by_ticker.items()):
             self._insert_mark(ticker, bar)
 
     def _snapshot_account(

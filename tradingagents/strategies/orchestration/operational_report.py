@@ -52,15 +52,11 @@ _CONFIG_DIGEST = re.compile(r'[0-9a-f]{64}')
 
 
 def _metrics_db_path(state: Path) -> Path:
-    unified = state / GENERATION_DB_FILENAME
-    return unified if unified.is_file() else (state / 'metrics_v2.sqlite3')
+    return state / GENERATION_DB_FILENAME
 
 
 def _cohort_db_path(state: Path, cohort_name: str) -> tuple[Path, bool]:
-    unified = state / GENERATION_DB_FILENAME
-    if unified.is_file():
-        return unified, True
-    return state / cohort_name / 'portfolio.db', False
+    return state / GENERATION_DB_FILENAME, True
 
 
 def _safe_id(value: Any) -> bool:
@@ -351,7 +347,6 @@ def _book(state: Path, name: str, generation: str, session: str, epoch: str | No
                 identity_ok = True
                 runs = connection.execute('SELECT * FROM session_runs WHERE cohort_id=? AND session=?', (name, session)).fetchall()
                 snapshots = connection.execute('SELECT * FROM account_snapshots WHERE cohort_id=? AND session=?', (name, session)).fetchall()
-                contexts = connection.execute('SELECT * FROM session_execution_contexts WHERE cohort_id=? AND session=?', (name, session)).fetchall()
             else:
                 identity = connection.execute("SELECT metadata_value FROM schema_metadata WHERE metadata_key='cohort_id'").fetchone()
                 identity_ok = identity is not None and identity[0] == name
@@ -359,11 +354,9 @@ def _book(state: Path, name: str, generation: str, session: str, epoch: str | No
                     diagnose('ledger_cohort_conflict', name)
                 runs = connection.execute('SELECT * FROM session_runs WHERE session=?', (session,)).fetchall()
                 snapshots = connection.execute('SELECT * FROM account_snapshots WHERE session=?', (session,)).fetchall()
-                contexts = connection.execute('SELECT * FROM session_execution_contexts WHERE session=?', (session,)).fetchall()
             valid = (identity_ok and epoch is not None
                      and len(runs)==1 and runs[0]['cohort_id']==name and runs[0]['valid']==1 and bool(runs[0]['completed_at']) and not runs[0]['invalid_reason']
-                     and len(snapshots)==1 and snapshots[0]['cohort_id']==name and snapshots[0]['epoch_id']==epoch and snapshots[0]['valid']==1 and not snapshots[0]['invalid_reason']
-                     and len(contexts)==1 and contexts[0]['cohort_id']==name and contexts[0]['epoch_id']==epoch)
+                     and len(snapshots)==1 and snapshots[0]['cohort_id']==name and snapshots[0]['epoch_id']==epoch and snapshots[0]['valid']==1 and not snapshots[0]['invalid_reason'])
             if not valid:
                 diagnose('ledger_session_invalid', name)
             if len(snapshots)==1:
@@ -483,12 +476,12 @@ def _health_coverage(health: list[dict], epoch: str | None, session: str, diagno
     scoped = {}
     for row in health:
         key = (row['policy_id'], row['strategy'])
-        bound_policy = any(row['policy_id']=='foundation-'+horizon or row['policy_id'].endswith(':health:'+horizon) for horizon in ('30d','3m','6m','1y'))
+        bound_policy = any(row['policy_id']=='foundation-'+horizon or row['policy_id'].endswith(':'+horizon) for horizon in ('30d','3m','6m','1y'))
         if key in scoped or row['strategy'] not in strategies or not bound_policy:
             diagnose('health_scope_conflict', row['health_id'])
         scoped[key] = row
     for horizon in ('30d','3m','6m','1y'):
-        policies = {row['policy_id'] for row in health if row['policy_id']=='foundation-'+horizon or row['policy_id'].endswith(':health:'+horizon)}
+        policies = {row['policy_id'] for row in health if row['policy_id']=='foundation-'+horizon or row['policy_id'].endswith(':'+horizon)}
         if len(policies)!=1:
             diagnose('health_policy_missing_or_ambiguous', horizon)
             policy = 'foundation-'+horizon
@@ -928,7 +921,7 @@ def build_operational_report(repo_root: str | Path, generation: str, session: st
                     continue
                 for horizon in ('30d','3m','6m','1y'):
                     failures=[failure for failure in report['source_health_failures'] if failure['strategy']==strategy.name and
-                        (failure['policy_id']=='foundation-'+horizon or failure['policy_id'].endswith(':health:'+horizon))]
+                        (failure['policy_id']=='foundation-'+horizon or failure['policy_id'].endswith(':'+horizon))]
                     shared_hold = False
                     if operating_profile is not None and source in {'fred','yfinance'} and len(failures) == 1:
                         capabilities = report['sources'].get('capability_scope', {}).get('capabilities', {})
@@ -973,7 +966,7 @@ def build_operational_report(repo_root: str | Path, generation: str, session: st
                     horizon = name.split('_')[1]
                     expected_scope = source_scope_limits_from_health(
                         item for item in health if item['policy_id'] == 'foundation-' + horizon
-                        or item['policy_id'].endswith(':health:' + horizon))
+                        or item['policy_id'].endswith(':' + horizon))
                     if canonical_source_scope_limits(row.get('source_scope_limits', {})) != expected_scope:
                         diagnose('wire_source_scope_conflict')
                     book=report['cohorts'][name]
@@ -1076,14 +1069,17 @@ def _completion_facts(state, profile, report, health, source_envelope, diagnose,
                     if unified
                     else connection.execute('SELECT policy_id FROM staging_runs WHERE session=?', (report['session'],)).fetchall()
                 )
-                if len(stages) != 1 or stages[0]['policy_id'] != profile.ledger_policy_id:
+                horizon = name.split('_')[1]
+                expected_policies = {f"{profile.ledger_policy_id}:{horizon}", profile.ledger_policy_id}
+                if len(stages) != 1 or stages[0]['policy_id'] not in expected_policies:
                     raise ValueError('staging policy differs from frozen profile')
+                cohort_policy_id = stages[0]['policy_id']
                 rows = (
                     connection.execute('SELECT * FROM committee_decisions WHERE cohort_id=? AND session=?', (name, report['session'])).fetchall()
                     if unified
                     else connection.execute('SELECT * FROM committee_decisions WHERE session=?', (report['session'],)).fetchall()
                 )
-                if len(rows) != 1 or rows[0]['epoch_id'] != report['epoch_id'] or rows[0]['policy_id'] != profile.ledger_policy_id:
+                if len(rows) != 1 or rows[0]['epoch_id'] != report['epoch_id'] or rows[0]['policy_id'] != cohort_policy_id:
                     raise ValueError('committee identity differs from frozen profile')
                 raw = rows[0]['payload_json']
                 document = json.loads(raw, parse_constant=lambda _: (_ for _ in ()).throw(ValueError('nonfinite JSON')))
@@ -1127,20 +1123,21 @@ def _completion_facts(state, profile, report, health, source_envelope, diagnose,
                     if unified
                     else sample[name.split('_')[1]][0]
                 )
-                _validate_committee_content(connection, name, profile, report, document, accepted_pool)
+                _validate_committee_content(connection, name, profile, report, document, accepted_pool, cohort_policy_id=cohort_policy_id)
                 facts['committees'][name] = document
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
             diagnose('accepted_committee_invalid', name)
     return facts
 
 
-def _validate_committee_content(connection, name, profile, report, document, accepted_signals):
+def _validate_committee_content(connection, name, profile, report, document, accepted_signals, *, cohort_policy_id=None):
     """Use native replay types/attribution and the book's accepted input IDs."""
     from dataclasses import asdict
     from ..execution.ids import stable_id
     from ..modules.base import OptionSpec
     from ..trading.portfolio_committee import TradeRecommendation, PortfolioCommittee
     from ..trading.portfolio_policy import PortfolioPolicyDecision
+    effective_policy_id = cohort_policy_id or profile.ledger_policy_id
     status = document['status']
     authority = status['research_authority']
     identities = authority.get('eligible_signal_ids')
@@ -1154,7 +1151,7 @@ def _validate_committee_content(connection, name, profile, report, document, acc
     session = date.fromisoformat(report['session'])
     manifest_row = ledger._read_policy_envelope(
         'policy_staging_audit_manifest',
-        f"{session.isoformat()}:{report['epoch_id']}:{profile.ledger_policy_id}",
+        f"{session.isoformat()}:{report['epoch_id']}:{effective_policy_id}",
     )
     if manifest_row is not None and 'input_signal_ids' in json.loads(manifest_row['payload_json']):
         # Revalidate the exact completed native proof, never the committee's claims.
@@ -1165,7 +1162,7 @@ def _validate_committee_content(connection, name, profile, report, document, acc
         # old fail-closed global-input check rather than silently repairing them.
         expected_inputs = []
         for record in ledger.read_signals(start_session=session, end_session=session,
-                epoch_id=report['epoch_id'], policy_id=profile.ledger_policy_id):
+                epoch_id=report['epoch_id'], policy_id=effective_policy_id):
             provenance = ledger.read_signal_policy_provenance(record.signal_id)
             if provenance is None:
                 raise ValueError('committee signal lacks native admission provenance')
@@ -1183,7 +1180,7 @@ def _validate_committee_content(connection, name, profile, report, document, acc
         record, candidate, _ = observation
         signal = candidate.get('signal')
         if (record.epoch_id != report['epoch_id'] or record.reference_session.isoformat() != report['session']
-                or record.policy_id != profile.ledger_policy_id or not isinstance(signal, dict)
+                or record.policy_id != effective_policy_id or not isinstance(signal, dict)
                 or any(signal.get(key) != getattr(record, key) for key in ('ticker','strategy','direction'))
                 or receipts[identity] != signal.get('metadata', {}).get('research_admission')):
             raise ValueError('committee input differs from native signal')
@@ -1194,7 +1191,7 @@ def _validate_committee_content(connection, name, profile, report, document, acc
         if not any(encoded == json.dumps(value, sort_keys=True, default=str) for value in accepted_signals):
             from .research_resilience import validate_retained_signal
             validate_retained_signal(signal, ledger, date.fromisoformat(report['session']),
-                report['epoch_id'], profile.ledger_policy_id)
+                report['epoch_id'], effective_policy_id)
         signals.append({**signal, 'event_key':record.event_key, '_signal_id':identity})
     eligible = [signal for signal in signals if not signal.get('journal_only')
         and not (signal.get('metadata') or {}).get('non_actionable_reason')]

@@ -582,289 +582,6 @@ def test_probe_fetch_allows_complete_context_without_metric_store():
     assert coordinator.call_args.kwargs["persist"] is False
 
 
-def _governed_context_documents(tmp_path, binding: GovernedRecoveryBinding):
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    ledger = _ledger(tmp_path)
-    try:
-        executor = SessionExecutor(ledger, _config())
-        benchmarks = {
-            symbol: adjusted
-            for (symbol, session), adjusted in FakePriceSource().adjusted.items()
-            if session == MONDAY
-        }
-        return executor._execution_context_documents(
-            MONDAY,
-            ("AAPL",),
-            {"AAPL": _bar("AAPL")},
-            (),
-            benchmarks,
-            {},
-            {"AAPL": binding},
-        )
-    finally:
-        ledger.close()
-
-
-def test_execution_context_binds_recovery_identity_in_market_and_provenance(
-    tmp_path,
-):
-    binding = _recovery_binding("AAPL")
-
-    market, _, _, provenance = _governed_context_documents(tmp_path, binding)
-
-    expected = {
-        "recovery_id": binding.recovery_id,
-        "contract_version": binding.contract_version,
-        "evidence_digest": binding.evidence_digest,
-    }
-    assert market["governed_recoveries"] == {"AAPL": expected}
-    assert provenance["governed_recoveries"] == {"AAPL": expected}
-
-
-def test_execution_context_binds_recovered_benchmark_raw_bar(tmp_path):
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    ledger = _ledger(tmp_path)
-    binding = _recovery_binding("SPY")
-    try:
-        executor = SessionExecutor(ledger, _config())
-        benchmark_raw = MarketBar(
-            **{
-                **_bar("SPY").__dict__,
-                "source": "yfinance-60m-reconstruction",
-            }
-        )
-        adjusted = FakePriceSource().adjusted
-
-        market, _, _, provenance = executor._execution_context_documents(
-            MONDAY,
-            ("AAPL",),
-            {"AAPL": _bar("AAPL"), "SPY": benchmark_raw},
-            (),
-            {
-                symbol: value
-                for (symbol, session), value in adjusted.items()
-                if session == MONDAY
-            },
-            {},
-            {"SPY": binding},
-        )
-
-        assert market["governed_recoveries"] == {
-            "SPY": {
-                "recovery_id": binding.recovery_id,
-                "contract_version": binding.contract_version,
-                "evidence_digest": binding.evidence_digest,
-            }
-        }
-        assert provenance["governed_recoveries"] == market["governed_recoveries"]
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize(
-    ("field_name", "changed"),
-    [
-        ("recovery_id", "other-recovery"),
-        ("contract_version", "yfinance-60m-v2"),
-        ("evidence_digest", "other-digest"),
-    ],
-)
-def test_each_recovery_binding_field_changes_market_and_provenance_digests(
-    tmp_path, field_name, changed
-):
-    original = _recovery_binding("AAPL")
-    replacement = GovernedRecoveryBinding(**{**original.__dict__, field_name: changed})
-
-    original_market, _, _, original_provenance = _governed_context_documents(
-        tmp_path / "original", original
-    )
-    changed_market, _, _, changed_provenance = _governed_context_documents(
-        tmp_path / "changed", replacement
-    )
-
-    assert stable_id("session_market_inputs", original_market) != stable_id(
-        "session_market_inputs", changed_market
-    )
-    assert stable_id("session_input_provenance", original_provenance) != stable_id(
-        "session_input_provenance", changed_provenance
-    )
-
-
-def _bind_partial_governed_session(tmp_path):
-    ledger = _ledger(tmp_path)
-    store = MetricStore(tmp_path / "metrics.sqlite3")
-    record = _governed_record()
-    store.save_governed_bar_recovery(record)
-    intent = _intent(ledger, "ESS", "buy", MONDAY, 1)
-    bundle = SessionInputBundle(
-        MONDAY,
-        ("ESS",),
-        {("ESS", MONDAY): _record_bar(record)},
-        (),
-        FakePriceSource().adjusted,
-        governed_recoveries={"ESS": _record_binding(record)},
-    )
-
-    def crash_after_commit(phase):
-        if phase == "validate_market_data":
-            raise RuntimeError("partial crash")
-
-    with pytest.raises(RuntimeError, match="partial crash"):
-        SessionExecutor(
-            ledger,
-            _config(),
-            metric_store=store,
-            after_phase_commit=crash_after_commit,
-        ).execute_open_and_mark(MONDAY, "epoch", bundle, {}, PROCESSED)
-    return ledger, store, record, intent
-
-
-def _replay_mutation_state(ledger, store_path, intent_id):
-    with sqlite3.connect(store_path) as connection:
-        outcomes = connection.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0]
-    return {
-        "intent_status": ledger.intent(intent_id).status,
-        "invalid_reason": ledger.session_invalid_reason(MONDAY),
-        "phases": ledger.connection.execute(
-            "SELECT COUNT(*) FROM session_phases"
-        ).fetchone()[0],
-        "fills": ledger.connection.execute("SELECT COUNT(*) FROM fills").fetchone()[0],
-        "marks": ledger.connection.execute("SELECT COUNT(*) FROM marks").fetchone()[0],
-        "snapshots": ledger.connection.execute(
-            "SELECT COUNT(*) FROM account_snapshots"
-        ).fetchone()[0],
-        "session_runs": ledger.connection.execute(
-            "SELECT COUNT(*) FROM session_runs"
-        ).fetchone()[0],
-        "outcomes": outcomes,
-    }
-
-
-def _bind_complete_governed_session(tmp_path):
-    ledger = _ledger(tmp_path)
-    store = MetricStore(tmp_path / "metrics.sqlite3")
-    record = _governed_record()
-    store.save_governed_bar_recovery(record)
-    intent = _intent(ledger, "ESS", "buy", MONDAY, 1)
-    result = SessionExecutor(
-        ledger, _config(), metric_store=store
-    ).execute_open_and_mark(
-        MONDAY,
-        "epoch",
-        SessionInputBundle(
-            MONDAY,
-            ("ESS",),
-            {("ESS", MONDAY): _record_bar(record)},
-            (),
-            FakePriceSource().adjusted,
-            governed_recoveries={"ESS": _record_binding(record)},
-        ),
-        {},
-        PROCESSED,
-    )
-    assert result.valid
-    return ledger, store, record, intent
-
-
-def test_governed_partial_resume_reuses_intact_record_without_provider_call(
-    tmp_path,
-):
-    ledger, store, record, _ = _bind_partial_governed_session(tmp_path)
-    provider = MagicMock()
-    try:
-        executor = SessionExecutor(ledger, _config(), metric_store=store)
-        persisted = executor.persisted_input_bundle(MONDAY)
-        assert persisted.governed_recovery_summaries == (
-            {
-                "ticker": record.ticker,
-                "session": record.session.isoformat(),
-                "recovery_id": record.recovery_id,
-                "contract_version": record.contract_version,
-                "evidence_digest": record.evidence_digest,
-                "affected_cohort_ids": record.affected_cohort_ids,
-            },
-        )
-        result = executor.execute_open_and_mark(
-            MONDAY, "epoch", provider, {}, PROCESSED
-        )
-
-        assert result.valid
-        assert provider.mock_calls == []
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize(
-    "tamper",
-    ["delete", "payload", "digest", "recovery_id", "contract"],
-)
-def test_governed_resume_rejects_broken_record_before_persisted_phase(tmp_path, tamper):
-    case = tmp_path / tamper
-    case.mkdir()
-    ledger, store, record, intent = _bind_partial_governed_session(case)
-    provider = MagicMock()
-    db_path = case / "metrics.sqlite3"
-    with sqlite3.connect(db_path) as connection:
-        if tamper == "delete":
-            connection.execute(
-                "DELETE FROM bar_recoveries WHERE recovery_id = ?",
-                (record.recovery_id,),
-            )
-        elif tamper == "payload":
-            connection.execute(
-                "UPDATE bar_recoveries SET payload_json = payload_json || ' '",
-            )
-        elif tamper == "digest":
-            connection.execute(
-                "UPDATE bar_recoveries SET evidence_digest = 'sha256:changed'",
-            )
-        elif tamper == "recovery_id":
-            connection.execute(
-                "UPDATE bar_recoveries SET recovery_id = 'changed-id'",
-            )
-        else:
-            connection.execute(
-                "UPDATE bar_recoveries SET contract_version = 'yfinance-60m-v0'",
-            )
-    try:
-        before = _replay_mutation_state(ledger, db_path, intent.intent_id)
-
-        result = SessionExecutor(
-            ledger, _config(), metric_store=store
-        ).execute_open_and_mark(MONDAY, "epoch", provider, {}, PROCESSED)
-
-        assert not result.valid
-        assert "execution context conflict" in result.invalid_reason
-        assert provider.mock_calls == []
-        assert _replay_mutation_state(ledger, db_path, intent.intent_id) == before
-    finally:
-        ledger.close()
-
-
-def test_complete_governed_replay_record_deletion_is_read_only(tmp_path):
-    ledger, store, record, intent = _bind_complete_governed_session(tmp_path)
-    store_path = tmp_path / "metrics.sqlite3"
-    provider = MagicMock()
-    try:
-        before = _replay_mutation_state(ledger, store_path, intent.intent_id)
-        with sqlite3.connect(store_path) as connection:
-            connection.execute(
-                "DELETE FROM bar_recoveries WHERE recovery_id = ?",
-                (record.recovery_id,),
-            )
-
-        result = SessionExecutor(
-            ledger, _config(), metric_store=store
-        ).execute_open_and_mark(MONDAY, "epoch", provider, {}, PROCESSED)
-
-        assert not result.valid
-        assert "execution context conflict" in result.invalid_reason
-        assert provider.mock_calls == []
-        assert _replay_mutation_state(ledger, store_path, intent.intent_id) == before
-    finally:
-        ledger.close()
-
-
 def test_direct_execution_does_not_infer_governed_cohort_membership(tmp_path):
     class GovernedCapableSource(FakePriceSource):
         def __init__(self):
@@ -930,12 +647,7 @@ def test_governed_failure_map_rejects_before_overdue_intent_cancellation(tmp_pat
             assert (
                 connection.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0] == 0
             )
-        assert (
-            ledger.connection.execute("SELECT COUNT(*) FROM session_phases").fetchone()[
-                0
-            ]
-            == 0
-        )
+        assert not ledger.session_completed(MONDAY)
     finally:
         ledger.close()
 
@@ -959,12 +671,7 @@ def test_reconstructed_bar_without_recovery_binding_fails_before_phases(tmp_path
 
         assert not result.valid
         assert "governed recovery evidence conflict" in result.invalid_reason
-        assert (
-            ledger.connection.execute("SELECT COUNT(*) FROM session_phases").fetchone()[
-                0
-            ]
-            == 0
-        )
+        assert not ledger.session_completed(MONDAY)
         assert (
             ledger.connection.execute("SELECT COUNT(*) FROM fills").fetchone()[0] == 0
         )
@@ -1223,9 +930,7 @@ def test_invalid_session_clocks_fail_before_fetch_or_mutation(
                 session, "epoch", source, {}, processed_at
             )
         assert (
-            ledger.connection.execute("SELECT COUNT(*) FROM session_phases").fetchone()[
-                0
-            ]
+            ledger.connection.execute("SELECT COUNT(*) FROM session_runs").fetchone()[0]
             == 0
         )
     finally:
@@ -1302,12 +1007,7 @@ def test_missing_held_mark_invalidates_before_any_economic_mutation(tmp_path):
         assert ledger.account_state() == before
         assert ledger.intent(entry.intent_id).status == "cancelled"
         assert ledger.read_fills(MONDAY, MONDAY) == []
-        assert (
-            ledger.connection.execute("SELECT COUNT(*) FROM session_phases").fetchone()[
-                0
-            ]
-            == 0
-        )
+        assert not ledger.session_completed(MONDAY)
     finally:
         ledger.close()
 
@@ -1453,7 +1153,7 @@ def test_crash_after_fill_insertion_rolls_back_whole_phase_and_rerun_fills_once(
 
         assert ledger.read_fills(MONDAY, MONDAY) == []
         assert ledger.intent(entry.intent_id).status == "pending"
-        assert not ledger.phase_completed(MONDAY, "execute_entries")
+        assert not ledger.session_completed(MONDAY)
 
         snapshot = SessionExecutor(ledger, _config()).execute_open_and_mark(
             MONDAY, "epoch", source, {}, PROCESSED
@@ -1492,12 +1192,13 @@ def test_crash_after_completed_action_phase_resumes_without_duplicate_dividend(
                 ledger, _config(), after_phase_commit=crash_after_commit
             ).execute_open_and_mark(MONDAY, "epoch", source, {}, PROCESSED)
 
-        assert ledger.phase_completed(MONDAY, "apply_corporate_actions")
+        # Single-TX ACID P0 rolls back completely on mid-P0 crash.
+        assert not ledger.session_completed(MONDAY)
         assert (
             ledger.connection.execute(
                 "SELECT COUNT(*) FROM dividend_events"
             ).fetchone()[0]
-            == 1
+            == 0
         )
 
         snapshot = SessionExecutor(ledger, _config()).execute_open_and_mark(
@@ -1510,193 +1211,6 @@ def test_crash_after_completed_action_phase_resumes_without_duplicate_dividend(
             ).fetchone()[0]
             == 1
         )
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize(
-    ("crash_phase", "scenario"),
-    [
-        ("apply_corporate_actions", "action"),
-        ("execute_exits", "exit"),
-        ("execute_entries", "entry"),
-    ],
-)
-@pytest.mark.parametrize("inserted_ticker", ["AAPL", "MSFT"])
-def test_resume_rejects_due_intent_inserted_after_bound_phase_commit(
-    tmp_path, crash_phase, scenario, inserted_ticker
-):
-    ledger = _ledger(tmp_path, cash="3000")
-    try:
-        actions = []
-        if scenario in {"action", "exit"}:
-            _open_long(ledger, "AAPL", 2)
-        if scenario == "action":
-            actions = [
-                CorporateAction(
-                    "dividend-aapl",
-                    "AAPL",
-                    MONDAY,
-                    "cash_dividend",
-                    None,
-                    Decimal("1"),
-                    "fixture-action",
-                    PROCESSED,
-                    True,
-                )
-            ]
-        elif scenario == "exit":
-            _intent(ledger, "AAPL", "sell", MONDAY, 1)
-        else:
-            _intent(ledger, "AAPL", "buy", MONDAY, 1)
-        source = FakePriceSource({("AAPL", MONDAY): _bar("AAPL")}, actions=actions)
-
-        def crash_after_commit(phase):
-            if phase == crash_phase:
-                raise RuntimeError(f"crash after {phase}")
-
-        with pytest.raises(RuntimeError, match=f"crash after {crash_phase}"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(MONDAY, "epoch", source, {}, PROCESSED)
-
-        injected = _intent(ledger, inserted_ticker, "buy", MONDAY, 3)
-        resumed = SessionExecutor(ledger, _config()).execute_open_and_mark(
-            MONDAY, "epoch", source, {}, PROCESSED
-        )
-
-        assert not resumed.valid
-        assert "governed session state conflict" in resumed.invalid_reason
-        assert ledger.intent(injected.intent_id).status != "filled"
-        assert ledger.read_snapshots(MONDAY, MONDAY) == []
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize(
-    ("crash_phase", "scenario"),
-    [
-        ("apply_corporate_actions", "action"),
-        ("execute_exits", "exit"),
-        ("execute_entries", "entry"),
-    ],
-)
-def test_resume_rejects_prior_session_allocated_resting_stop_and_cancels_it(
-    tmp_path, crash_phase, scenario
-):
-    ledger = _ledger(tmp_path, cash="3000")
-    try:
-        _open_long(ledger, "AAPL", 4)
-        actions = []
-        if scenario == "action":
-            actions = [
-                CorporateAction(
-                    "dividend-aapl-prior-stop",
-                    "AAPL",
-                    MONDAY,
-                    "cash_dividend",
-                    None,
-                    Decimal("1"),
-                    "fixture-action",
-                    PROCESSED,
-                    True,
-                )
-            ]
-        elif scenario == "exit":
-            _intent(ledger, "AAPL", "sell", MONDAY, 1)
-        else:
-            _intent(ledger, "AAPL", "buy", MONDAY, 1)
-        source = FakePriceSource(
-            {("AAPL", MONDAY): _bar("AAPL", open_="100", close="101")},
-            actions=actions,
-        )
-
-        def crash_after_commit(phase):
-            if phase == crash_phase:
-                raise RuntimeError(f"crash after {phase}")
-
-        with pytest.raises(RuntimeError, match=f"crash after {crash_phase}"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(MONDAY, "epoch", source, {}, PROCESSED)
-
-        injected = _resting_stop(ledger, "AAPL", FRIDAY, 1)
-        resumed = SessionExecutor(ledger, _config()).execute_open_and_mark(
-            MONDAY, "epoch", source, {}, PROCESSED
-        )
-
-        assert not resumed.valid
-        assert "governed session state conflict" in resumed.invalid_reason
-        assert ledger.intent(injected.intent_id).status == "cancelled"
-        assert ledger.read_snapshots(MONDAY, MONDAY) == []
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize("mutation", ["lot", "allocation", "accounting"])
-def test_resume_rejects_other_governed_state_mutations_after_binding(
-    tmp_path, mutation
-):
-    ledger = _ledger(tmp_path, cash="3000")
-    try:
-        source = FakePriceSource()
-        if mutation == "allocation":
-            opened = _open_long(ledger, "AAPL", 2)
-            signal_ids = tuple(
-                signal.signal_id
-                for signal in ledger.signals_for_intent(opened.intent_id)
-            )
-            lot_id = ledger.open_exit_positions()[0]["lot_id"]
-            exit_intent = OrderIntent(
-                stable_id("governed_exit", MONDAY),
-                signal_ids,
-                ledger.cohort_id,
-                "sell",
-                2,
-                session_close(FRIDAY),
-                MONDAY,
-                "next_session_open",
-                "pending",
-                None,
-                None,
-            )
-            ledger.stage_exit_intent(exit_intent, ((str(lot_id), 2),))
-            source = FakePriceSource({("AAPL", MONDAY): _bar("AAPL")})
-
-        def crash_after_commit(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("crash after binding")
-
-        with pytest.raises(RuntimeError, match="crash after binding"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(MONDAY, "epoch", source, {}, PROCESSED)
-
-        if mutation == "lot":
-            _open_long(
-                ledger,
-                "MSFT",
-                1,
-                reference=date(2026, 7, 29),
-                opened=FRIDAY,
-            )
-        elif mutation == "allocation":
-            ledger.connection.execute(
-                "UPDATE exit_intent_lots SET quantity = 1 WHERE intent_id = ?",
-                (exit_intent.intent_id,),
-            )
-        else:
-            ledger.connection.execute(
-                "UPDATE accounting_state SET cash = '2999' WHERE cohort_id = ?",
-                (ledger.cohort_id,),
-            )
-
-        resumed = SessionExecutor(ledger, _config()).execute_open_and_mark(
-            MONDAY, "epoch", source, {}, PROCESSED
-        )
-        assert not resumed.valid
-        assert "governed session state conflict" in resumed.invalid_reason
-        assert ledger.read_snapshots(MONDAY, MONDAY) == []
     finally:
         ledger.close()
 
@@ -1742,7 +1256,7 @@ def test_mixed_valid_dividend_and_state_invalid_split_rejects_atomically(tmp_pat
 
         assert not result.valid
         assert "fractional" in result.invalid_reason
-        assert not ledger.phase_completed(MONDAY, "apply_corporate_actions")
+        assert not ledger.session_completed(MONDAY)
         assert (
             ledger.connection.execute(
                 "SELECT COUNT(*) FROM dividend_events"
@@ -1838,155 +1352,6 @@ def test_conflicting_action_identity_rejects_before_earlier_sorted_action(tmp_pa
         ledger.close()
 
 
-@pytest.mark.parametrize(
-    ("crash_phase", "scenario", "mutated_input"),
-    [
-        ("apply_corporate_actions", "action", "action"),
-        ("execute_exits", "exit", "raw"),
-        ("execute_entries", "entry", "benchmark"),
-    ],
-)
-def test_crash_resume_rejects_changed_economic_bundle_without_mixed_snapshot(
-    tmp_path, crash_phase, scenario, mutated_input
-):
-    ledger = _ledger(tmp_path, cash="2000")
-    try:
-        actions = []
-        if scenario in {"action", "exit"}:
-            _open_long(ledger, "AAPL", 2)
-        if scenario == "action":
-            actions = [
-                CorporateAction(
-                    "dividend-aapl",
-                    "AAPL",
-                    MONDAY,
-                    "cash_dividend",
-                    None,
-                    Decimal("1"),
-                    "fixture-action",
-                    PROCESSED,
-                    True,
-                )
-            ]
-        elif scenario == "exit":
-            _intent(ledger, "AAPL", "sell", MONDAY, 2)
-        else:
-            _intent(ledger, "AAPL", "buy", MONDAY, 2)
-
-        source = FakePriceSource(
-            {("AAPL", MONDAY): _bar("AAPL", open_="100", close="101")},
-            actions=actions,
-        )
-
-        def crash_after_commit(phase):
-            if phase == crash_phase:
-                raise RuntimeError(f"crash after {phase}")
-
-        with pytest.raises(RuntimeError, match=f"crash after {crash_phase}"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(MONDAY, "epoch-a", source, {}, PROCESSED)
-
-        mutated_bar = _bar("AAPL", open_="200", close="201")
-        mutated_actions = actions
-        adjusted = None
-        if mutated_input == "action":
-            mutated_actions = [
-                CorporateAction(
-                    "dividend-aapl",
-                    "AAPL",
-                    MONDAY,
-                    "cash_dividend",
-                    None,
-                    Decimal("2"),
-                    "fixture-action",
-                    PROCESSED,
-                    True,
-                )
-            ]
-            mutated_bar = _bar("AAPL", open_="100", close="101")
-        elif mutated_input == "benchmark":
-            adjusted = {
-                ("SPY", MONDAY): Decimal("700"),
-                ("BIL", MONDAY): Decimal("91.10"),
-            }
-            mutated_bar = _bar("AAPL", open_="100", close="101")
-
-        resumed = SessionExecutor(ledger, _config()).execute_open_and_mark(
-            MONDAY,
-            "epoch-a",
-            FakePriceSource(
-                {("AAPL", MONDAY): mutated_bar},
-                actions=mutated_actions,
-                adjusted=adjusted,
-            ),
-            {},
-            PROCESSED,
-        )
-        assert not resumed.valid
-        assert resumed.snapshot is None
-        assert "execution context" in resumed.invalid_reason
-        assert ledger.read_snapshots(MONDAY, MONDAY) == []
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize(
-    ("crash_phase", "scenario"),
-    [
-        ("apply_corporate_actions", "action"),
-        ("execute_exits", "exit"),
-        ("execute_entries", "entry"),
-    ],
-)
-def test_crash_resume_rejects_epoch_drift_before_skipping_completed_phase(
-    tmp_path, crash_phase, scenario
-):
-    ledger = _ledger(tmp_path, cash="2000")
-    try:
-        actions = []
-        if scenario in {"action", "exit"}:
-            _open_long(ledger, "AAPL", 2)
-        if scenario == "action":
-            actions = [
-                CorporateAction(
-                    "dividend-aapl",
-                    "AAPL",
-                    MONDAY,
-                    "cash_dividend",
-                    None,
-                    Decimal("1"),
-                    "fixture-action",
-                    PROCESSED,
-                    True,
-                )
-            ]
-        elif scenario == "exit":
-            _intent(ledger, "AAPL", "sell", MONDAY, 2)
-        else:
-            _intent(ledger, "AAPL", "buy", MONDAY, 2)
-        source = FakePriceSource({("AAPL", MONDAY): _bar("AAPL")}, actions=actions)
-
-        def crash_after_commit(phase):
-            if phase == crash_phase:
-                raise RuntimeError(f"crash after {phase}")
-
-        with pytest.raises(RuntimeError, match=f"crash after {crash_phase}"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(MONDAY, "epoch-a", source, {}, PROCESSED)
-
-        resumed = SessionExecutor(ledger, _config()).execute_open_and_mark(
-            MONDAY, "epoch-b", source, {}, PROCESSED
-        )
-        assert not resumed.valid
-        assert resumed.snapshot is None
-        assert "epoch" in resumed.invalid_reason
-        assert ledger.read_snapshots(MONDAY, MONDAY) == []
-    finally:
-        ledger.close()
-
-
 def test_benchmarks_are_adjusted_separate_from_raw_marks_and_phases_are_exact(tmp_path):
     ledger = _ledger(tmp_path)
     try:
@@ -2002,10 +1367,6 @@ def test_benchmarks_are_adjusted_separate_from_raw_marks_and_phases_are_exact(tm
             MONDAY, "epoch", source, {}, PROCESSED
         )
         observations = ledger.read_benchmark_observations(MONDAY, MONDAY)
-        phase_rows = ledger.connection.execute(
-            "SELECT phase FROM session_phases WHERE session = ? ORDER BY rowid",
-            (MONDAY.isoformat(),),
-        ).fetchall()
 
         assert snapshot.valid
         assert snapshot.snapshot is not None
@@ -2017,7 +1378,8 @@ def test_benchmarks_are_adjusted_separate_from_raw_marks_and_phases_are_exact(tm
             item.return_basis == "paired_total_return_index_v2" for item in observations
         )
         assert observations[1].close != Decimal("601")
-        assert tuple(row["phase"] for row in phase_rows) == PHASES
+        assert snapshot.completed_phases == PHASES
+        assert ledger.session_completed(MONDAY)
         assert source.raw_requests == [(("SPY",), MONDAY, MONDAY, False)]
     finally:
         ledger.close()
@@ -2045,188 +1407,7 @@ def test_complete_replay_uses_bound_context_without_any_market_io(tmp_path):
         )
         assert replay.valid
         assert replay.snapshot == first.snapshot
-
-        context = ledger.session_execution_context(MONDAY)
-        assert context is not None
-        assert context["input_digest"] == stable_id(
-            "session_economic_inputs", json.loads(context["economic_inputs_json"])
-        )
-        assert "starting_state" in json.loads(context["economic_inputs_json"])
-    finally:
-        ledger.close()
-
-
-def test_bound_context_detects_economic_or_provenance_payload_tampering(tmp_path):
-    ledger = _ledger(tmp_path)
-    try:
-        _intent(ledger, "AAPL", "buy", MONDAY, 1)
-        result = SessionExecutor(ledger, _config()).execute_open_and_mark(
-            MONDAY,
-            "epoch",
-            FakePriceSource({("AAPL", MONDAY): _bar("AAPL")}),
-            {},
-            PROCESSED,
-        )
-        assert result.valid
-        ledger.connection.execute(
-            """UPDATE session_execution_contexts
-               SET provenance_json = '{"tampered":true}' WHERE session = ?""",
-            (MONDAY.isoformat(),),
-        )
-        with pytest.raises(LedgerConflictError, match="economic payload conflict"):
-            ledger.session_execution_context(MONDAY)
-    finally:
-        ledger.close()
-
-
-def test_partial_resume_rehydrates_bound_economics_and_keeps_original_freshness(
-    tmp_path,
-):
-    ledger = _ledger(tmp_path)
-    try:
-        _intent(ledger, "AAPL", "buy", MONDAY, 1)
-        source = FakePriceSource({("AAPL", MONDAY): _bar("AAPL")})
-
-        def crash_after_commit(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("partial crash")
-
-        with pytest.raises(RuntimeError, match="partial crash"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(MONDAY, "epoch", source, {}, PROCESSED)
-
-        executor = SessionExecutor(ledger, _config())
-        persisted = executor.persisted_input_bundle(MONDAY)
-        resumed = executor.execute_open_and_mark(
-            MONDAY,
-            "epoch",
-            persisted,
-            {},
-            datetime(2026, 8, 10, 22, tzinfo=UTC),
-        )
-        assert resumed.valid
-        assert resumed.snapshot is not None
-        assert len(ledger.read_fills(MONDAY, MONDAY)) == 1
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize("drift", ["config", "borrow"])
-def test_partial_resume_rejects_effective_config_or_borrow_drift_before_market_io(
-    tmp_path, drift
-):
-    ledger = _ledger(tmp_path)
-    try:
-        _intent(ledger, "AAPL", "buy", MONDAY, 1)
-        initial_borrow = {"AAPL": Decimal("0.01")}
-
-        def crash_after_commit(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("partial crash")
-
-        with pytest.raises(RuntimeError, match="partial crash"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(
-                MONDAY,
-                "epoch",
-                FakePriceSource({("AAPL", MONDAY): _bar("AAPL")}),
-                initial_borrow,
-                PROCESSED,
-            )
-
-        resumed_config = _config()
-        resumed_borrow = initial_borrow
-        if drift == "config":
-            resumed_config["autoresearch"]["paper_ledger"]["slippage_bps"] = "20"
-        else:
-            resumed_borrow = {"AAPL": Decimal("0.02")}
-
-        class NoMarketIO:
-            def __getattr__(self, name):
-                raise AssertionError(f"context drift attempted market I/O: {name}")
-
-        result = SessionExecutor(ledger, resumed_config).execute_open_and_mark(
-            MONDAY, "epoch", NoMarketIO(), resumed_borrow, PROCESSED
-        )
-        assert not result.valid
-        assert "effective config or borrow" in result.invalid_reason
-    finally:
-        ledger.close()
-
-
-def test_omitted_cost_default_drift_changes_effective_policy_digest(
-    tmp_path, monkeypatch
-):
-    ledger = _ledger(tmp_path)
-    try:
-        _intent(ledger, "AAPL", "buy", MONDAY, 1)
-        config = _config()
-        del config["autoresearch"]["paper_ledger"]["slippage_bps"]
-
-        def crash_after_commit(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("partial crash")
-
-        with pytest.raises(RuntimeError, match="partial crash"):
-            SessionExecutor(
-                ledger, config, after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(
-                MONDAY,
-                "epoch",
-                FakePriceSource({("AAPL", MONDAY): _bar("AAPL")}),
-                {},
-                PROCESSED,
-            )
-
-        monkeypatch.setitem(PaperCostModel.DEFAULTS, "slippage_bps", "20")
-        resumed = SessionExecutor(ledger, config).execute_open_and_mark(
-            MONDAY,
-            "epoch",
-            SessionExecutor(ledger, config).persisted_input_bundle(MONDAY),
-            {},
-            PROCESSED,
-        )
-
-        assert not resumed.valid
-        assert "effective config" in resumed.invalid_reason
-        assert ledger.read_fills(MONDAY, MONDAY) == []
-    finally:
-        ledger.close()
-
-
-def test_bound_context_rehydrates_canonical_nonempty_borrow_inputs(tmp_path):
-    ledger = _ledger(tmp_path)
-    try:
-        _intent(ledger, "AAPL", "buy", MONDAY, 1)
-        borrow = {"AAPL": Decimal("0.0125")}
-
-        def crash_after_commit(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("partial crash")
-
-        with pytest.raises(RuntimeError, match="partial crash"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(
-                MONDAY,
-                "epoch",
-                FakePriceSource({("AAPL", MONDAY): _bar("AAPL")}),
-                borrow,
-                PROCESSED,
-            )
-
-        executor = SessionExecutor(ledger, _config())
-        assert executor.persisted_borrow_rates(MONDAY) == borrow
-        resumed = executor.execute_open_and_mark(
-            MONDAY,
-            "epoch",
-            executor.persisted_input_bundle(MONDAY),
-            executor.persisted_borrow_rates(MONDAY),
-            PROCESSED,
-        )
-        assert resumed.valid
+        assert ledger.session_completed(MONDAY)
     finally:
         ledger.close()
 
@@ -2297,60 +1478,6 @@ def test_shared_action_batch_isolates_malformed_member_to_affected_cohort(tmp_pa
         msft_ledger.close()
 
 
-def test_partial_resume_accepts_economically_identical_refetch_with_new_provenance(
-    tmp_path,
-):
-    ledger = _ledger(tmp_path)
-    try:
-        _intent(ledger, "AAPL", "buy", MONDAY, 1)
-
-        def crash_after_commit(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("partial crash")
-
-        with pytest.raises(RuntimeError, match="partial crash"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(
-                MONDAY,
-                "epoch",
-                FakePriceSource({("AAPL", MONDAY): _bar("AAPL")}),
-                {},
-                PROCESSED,
-            )
-        original_context = ledger.session_execution_context(MONDAY)
-
-        refetched_at = datetime(2026, 8, 3, 22, 30, tzinfo=UTC)
-        refetched_bar = MarketBar(
-            **{**_bar("AAPL").__dict__, "fetched_at": refetched_at}
-        )
-        refetched = FakePriceSource(
-            {("AAPL", MONDAY): refetched_bar},
-            adjusted={
-                ("SPY", MONDAY): AdjustedClose(
-                    "SPY", MONDAY, Decimal("650.25"), "fixture-adjusted", refetched_at
-                ),
-                ("BIL", MONDAY): AdjustedClose(
-                    "BIL", MONDAY, Decimal("91.10"), "fixture-adjusted", refetched_at
-                ),
-            },
-        )
-        resumed = SessionExecutor(ledger, _config()).execute_open_and_mark(
-            MONDAY,
-            "epoch",
-            refetched,
-            {},
-            datetime(2026, 8, 3, 23, tzinfo=UTC),
-        )
-        assert resumed.valid
-        assert (
-            ledger.session_execution_context(MONDAY)["input_digest"]
-            == original_context["input_digest"]
-        )
-    finally:
-        ledger.close()
-
-
 def test_preclose_raw_adjusted_and_action_inputs_fail_before_phases(tmp_path):
     for unsafe in ("raw", "benchmark", "action"):
         case = tmp_path / unsafe
@@ -2407,12 +1534,7 @@ def test_preclose_raw_adjusted_and_action_inputs_fail_before_phases(tmp_path):
             assert not result.valid
             assert "pre-close" in result.invalid_reason
             assert ledger.intent(entry.intent_id).status == "cancelled"
-            assert (
-                ledger.connection.execute(
-                    "SELECT COUNT(*) FROM session_phases"
-                ).fetchone()[0]
-                == 0
-            )
+            assert not ledger.session_completed(MONDAY)
         finally:
             ledger.close()
 

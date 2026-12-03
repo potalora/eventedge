@@ -84,13 +84,7 @@ class MetricsService:
             if store is not None:
                 self.store = store
             else:
-                unified_path = self.generation_state_dir / GENERATION_DB_FILENAME
-                legacy_path = self.generation_state_dir / "metrics_v2.sqlite3"
-                target = (
-                    unified_path
-                    if unified_path.is_file() or not legacy_path.is_file()
-                    else legacy_path
-                )
+                target = self.generation_state_dir / GENERATION_DB_FILENAME
                 self.store = (
                     MetricStore.open_existing(target)
                     if read_only
@@ -154,7 +148,28 @@ class MetricsService:
         try:
             snapshots = tuple(ledger.read_snapshots(epoch_id=epoch_id))
             benchmarks = tuple(ledger.read_benchmark_observations(epoch_id=epoch_id))
-            signal_observations = ledger.read_signal_observations(epoch_id=epoch_id)
+            owned_signal_ids = ledger.cohort_signal_ids(epoch_id=epoch_id)
+            raw_signal_observations = ledger.read_signal_observations(epoch_id=epoch_id)
+            if not owned_signal_ids and raw_signal_observations:
+                has_db_scope = (
+                    connection.execute(
+                        "SELECT 1 FROM staging_runs WHERE cohort_id = ? AND epoch_id = ? LIMIT 1",
+                        (cohort_id, epoch_id),
+                    ).fetchone()
+                    is not None
+                    or connection.execute(
+                        "SELECT 1 FROM signals WHERE epoch_id = ? LIMIT 1",
+                        (epoch_id,),
+                    ).fetchone()
+                    is not None
+                )
+                signal_observations = [] if has_db_scope else list(raw_signal_observations)
+            else:
+                signal_observations = [
+                    obs
+                    for obs in raw_signal_observations
+                    if obs[0].signal_id in owned_signal_ids
+                ]
             window = (
                 validate_snapshot_series(
                     cohort_id=cohort_id,
@@ -266,11 +281,46 @@ class MetricsService:
         if owns_snapshot:
             connection.execute("BEGIN")
         try:
+            cohort_count = int(
+                connection.execute("SELECT COUNT(*) FROM accounting_state").fetchone()[0]
+            )
             rows = connection.execute(
-                """SELECT signal_id, reference_session, policy_id
-                   FROM signals WHERE epoch_id = ?
-                   ORDER BY reference_session, signal_id LIMIT ?""",
-                (epoch_id, _POLICY_AUDIT_MAX_RECORDS + 1),
+                """SELECT s.signal_id, s.reference_session, s.policy_id
+                   FROM signals s
+                   WHERE s.epoch_id = ?
+                     AND (
+                       s.signal_id IN (
+                           SELECT record_id FROM policy_audit_records
+                           WHERE cohort_id = ? AND record_type = 'signal_policy_provenance'
+                       )
+                       OR s.signal_id IN (
+                           SELECT signal_id FROM intent_signals
+                           WHERE cohort_id = ?
+                       )
+                       OR (
+                           s.signal_id NOT IN (
+                               SELECT record_id FROM policy_audit_records
+                               WHERE record_type = 'signal_policy_provenance'
+                           )
+                           AND (
+                               ? <= 1
+                               OR s.policy_id IN (
+                                   SELECT DISTINCT policy_id FROM staging_runs
+                                   WHERE cohort_id = ? AND epoch_id = ?
+                               )
+                           )
+                       )
+                     )
+                   ORDER BY s.reference_session, s.signal_id LIMIT ?""",
+                (
+                    epoch_id,
+                    cohort_id,
+                    cohort_id,
+                    cohort_count,
+                    cohort_id,
+                    epoch_id,
+                    _POLICY_AUDIT_MAX_RECORDS + 1,
+                ),
             ).fetchall()
             if len(rows) > _POLICY_AUDIT_MAX_RECORDS:
                 return self._unavailable_policy_audit(
@@ -468,9 +518,11 @@ class MetricsService:
         calculator = OutcomeCalculator()
         for cohort_id in self.cohort_ids:
             ledger = self._ledger(cohort_id)
+            owned_signal_ids = ledger.cohort_signal_ids()
             signals = tuple(
                 self._metric_signal(row, obs, journal)
                 for row, obs, journal in ledger.read_signal_observations()
+                if row.signal_id in owned_signal_ids
             )
             dates = [row.reference_session for row in signals]
             dates.extend(row.session for row in ledger.read_snapshots())

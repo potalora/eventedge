@@ -172,32 +172,10 @@ def test_primary_executor_accepts_and_persists_normal_sip_input(tmp_path):
     try:
         result = executor_type(ledger, config).execute_open_and_mark(SESSION, "epoch", bundle, {}, NOW)
         assert result.valid, result.invalid_reason
-        restored = executor_type(ledger, config).persisted_input_bundle(SESSION)
-        assert restored.bars == bundle.bars
-        assert restored.governed_recoveries == {}
-        context = ledger.session_execution_context(SESSION)
-        document, _ = executor_type(ledger, config)._static_context_documents((), {})
-        assert document["price_source_policy"] == "raw-alpaca-sip-v1"
-        assert context["config_digest"] == prices.stable_id("session_execution_config", document)
-    finally:
-        ledger.close()
-
-
-def test_primary_resume_reuses_frozen_inputs_without_provider(tmp_path):
-    ledger, config, bundle, executor_type = _executor_fixture(tmp_path)
-    try:
-        def crash(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("interrupted after binding")
-        with pytest.raises(RuntimeError, match="interrupted"):
-            executor_type(ledger, config, after_phase_commit=crash).execute_open_and_mark(SESSION, "epoch", bundle, {}, NOW)
-        context = ledger.session_execution_context(SESSION)
-        provider = Mock(get_daily_bars=Mock(side_effect=AssertionError("never refetch frozen SIP")))
-        later = NOW + timedelta(days=2)
-        result = executor_type(ledger, config).execute_open_and_mark(SESSION, "epoch", provider, {}, later)
-        assert result.valid, result.invalid_reason
-        assert ledger.session_execution_context(SESSION)["input_digest"] == context["input_digest"]
-        provider.get_daily_bars.assert_not_called()
+        assert ledger.session_completed(SESSION)
+        marks = ledger.read_marks(SESSION)
+        assert marks["AYI"] == bundle.bars[("AYI", SESSION)]
+        assert marks["AYI"].source == SOURCE
     finally:
         ledger.close()
 
@@ -209,19 +187,7 @@ def test_primary_executor_rejects_yahoo_raw_even_when_coherent(tmp_path):
         result = executor_type(ledger, config).execute_open_and_mark(SESSION, "epoch", bad, {}, NOW)
         assert not result.valid
         assert "primary SIP" in result.invalid_reason
-        assert ledger.session_execution_context(SESSION) is None
-    finally:
-        ledger.close()
-
-
-def test_bound_price_policy_cannot_change_same_session(tmp_path):
-    ledger, config, bundle, executor_type = _executor_fixture(tmp_path)
-    try:
-        assert executor_type(ledger, config).execute_open_and_mark(SESSION, "epoch", bundle, {}, NOW).valid
-        config["autoresearch"]["paper_ledger"].pop("pricing_version")
-        result = executor_type(ledger, config).execute_open_and_mark(SESSION, "epoch", bundle, {}, NOW)
-        assert not result.valid
-        assert "effective config" in result.invalid_reason
+        assert not ledger.session_completed(SESSION)
     finally:
         ledger.close()
 

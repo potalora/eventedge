@@ -8,6 +8,7 @@ import logging
 import math
 import re
 import traceback
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -132,11 +133,20 @@ class DailyRunState:
             self, self.results if finalized is None else finalized
         )
 
-    def critical_gap(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+    def critical_gap(
+        self,
+        session: date,
+        processed_at: datetime,
+        results: dict[str, Any],
+        error: Exception,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
         from .outcome_evidence import capture_outcome_inputs
         capture_outcome_inputs(self)
         return self.finalize(
-            self.owner._stop_for_critical_market_data_gap(*args, **kwargs)
+            self.owner._invalidate_epoch_for_market_data_gap(
+                session, processed_at, results, error, **kwargs
+            )
         )
 
     def fail_candidates(
@@ -332,7 +342,8 @@ def finalize_daily_results(
                     cohort["ledger"]._connection, issue, cohort["config"].name))
                     for issue in ordered_issues]
                 result["candidate_input_acceptance"] = proofs[0] if len(proofs) == 1 else proofs
-            except Exception:
+            except (ValueError, KeyError, json.JSONDecodeError) as error:
+                _log_boundary_failure("candidate_acceptance", state.session, error)
                 result["staging_valid"] = False
                 result["degraded"] = True
     apply_source_coverage(state, finalized)
@@ -1207,8 +1218,6 @@ def _candidate_identity_conflict_tickers(
 
 def partition_daily_replay(state: DailyRunState) -> dict[str, Any] | None:
     """Partition complete replay, stage-only, stored-resume, and fresh work."""
-    from tradingagents.strategies.orchestration.session_executor import PHASES
-
     owner, session = state.owner, state.session
     state.preexisting_candidate_issue_ids = {
         issue.issue_id for issue in owner._metric_store.read_session_candidate_input_issues(state.epoch_id, session)
@@ -1230,10 +1239,28 @@ def partition_daily_replay(state: DailyRunState) -> dict[str, Any] | None:
             issue.ticker for issue in replay_issues if issue.dependency_kind == "reference_bar"
         ]
     )
+    governed_recovery_records: list[Any] = []
+    metric_db = getattr(owner._metric_store, "db", None)
+    if state.epoch_id is not None and metric_db is not None:
+        with metric_db.connect(readonly=True) as conn:
+            recovery_rows = conn.execute(
+                """SELECT recovery_id FROM bar_recoveries
+                   WHERE recovery_kind = 'governed' AND epoch_id = ? AND session = ?
+                   ORDER BY ticker, recovery_id""",
+                (state.epoch_id, session.isoformat()),
+            ).fetchall()
+        for row in recovery_rows:
+            record = owner._metric_store.load_governed_bar_recovery_by_id(
+                str(row["recovery_id"])
+            )
+            if record is not None:
+                governed_recovery_records.append(record)
     complete_replays: dict[str, Any] = {}
     for cohort in owner.cohorts:
         name, ledger = cohort["config"].name, cohort["ledger"]
-        invalid_reason = ledger.session_invalid_reason(session)
+        invalid_reason = (
+            ledger.session_failed(session) or ledger.session_invalid_reason(session)
+        )
         if invalid_reason:
             state.results[name] = failure_result(invalid_reason)
             continue
@@ -1246,20 +1273,26 @@ def partition_daily_replay(state: DailyRunState) -> dict[str, Any] | None:
                 "policy_id", f"foundation-{horizon}"
             )
         )
-        phases_complete = all(
-            ledger.phase_completed(session, phase) for phase in PHASES
-        )
+        p0_complete = ledger.session_completed(session)
         staging_complete = ledger.staging_completed(
             session, state.epoch_id, policy_id
         )
-        if len(snapshots) == 1 and phases_complete:
-            try:
-                cohort["executor"].validate_bound_context(session, state.epoch_id)
-                persisted = cohort["executor"].persisted_input_bundle(session)
-                state.governed_summaries_by_cohort[name] = [
-                    dict(summary) for summary in persisted.governed_recovery_summaries
-                ]
-                if staging_complete:
+        replay_signals: list[Any] = []
+        if len(snapshots) == 1 and p0_complete:
+            state.governed_summaries_by_cohort[name] = [
+                {
+                    "ticker": record.ticker,
+                    "session": record.session.isoformat(),
+                    "recovery_id": record.recovery_id,
+                    "contract_version": record.contract_version,
+                    "evidence_digest": record.evidence_digest,
+                    "affected_cohort_ids": record.affected_cohort_ids,
+                }
+                for record in governed_recovery_records
+                if name in record.affected_cohort_ids
+            ]
+            if staging_complete:
+                try:
                     replay_signals = (
                         ledger.read_policy_staging_signals(session, state.epoch_id, policy_id)
                         if cohort.get("size_profile") is not None
@@ -1268,17 +1301,10 @@ def partition_daily_replay(state: DailyRunState) -> dict[str, Any] | None:
                             session, session, epoch_id=state.epoch_id, policy_id=policy_id
                         )
                     )
-            except Exception as error:
-                state.results[name] = failure_result(str(error))
-                return state.critical_gap(
-                    session,
-                    state.processed_at,
-                    state.results,
-                    {},
-                    str(error),
-                    original_error=error,
-                )
-        if len(snapshots) == 1 and phases_complete and staging_complete:
+                except Exception as error:
+                    _log_boundary_failure("replay_staging_signals", session, error)
+                    raise
+        if len(snapshots) == 1 and p0_complete and staging_complete:
             state.completed.append(cohort)
             summaries = state.governed_summaries_by_cohort.get(name, [])
             fills = ledger.read_fills(session, session)
@@ -1307,40 +1333,14 @@ def partition_daily_replay(state: DailyRunState) -> dict[str, Any] | None:
                 "governed_bar_recoveries": summaries,
                 "governed_failure_map": {},
             }
-        elif len(snapshots) == 1 and phases_complete:
+        elif len(snapshots) == 1 and p0_complete:
             cohort["marked_account"] = snapshots[0]
             state.stage_only.append(cohort)
         else:
             state.execution_needed.append(cohort)
+            state.fresh.append(cohort)
     state.results.update(complete_replays)
     state.valid.extend(state.stage_only)
-    for cohort in state.execution_needed:
-        name = cohort["config"].name
-        try:
-            context = cohort["ledger"].session_execution_context(session)
-            if context is None:
-                state.fresh.append(cohort)
-                continue
-            persisted = cohort["executor"].persisted_input_bundle(session)
-            state.governed_summaries_by_cohort[name] = [
-                dict(summary) for summary in persisted.governed_recovery_summaries
-            ]
-            state.persisted[name] = persisted
-            state.persisted_borrow[name] = cohort["executor"].persisted_borrow_rates(
-                session
-            )
-            state.stored.append(cohort)
-        except Exception as error:
-            logger.error("Cohort %s stored resume preparation failed", name)
-            state.results[name] = failure_result(str(error))
-            return state.critical_gap(
-                session,
-                state.processed_at,
-                state.results,
-                {},
-                str(error),
-                original_error=error,
-            )
     if state.completed:
         try:
             from .decision_clock import validate_completed_replay
@@ -1390,8 +1390,9 @@ def _record_due_outcomes(
 ) -> dict[str, Any] | None:
     from .outcome_evidence import capture_outcome_inputs
     capture_outcome_inputs(state)
+    seen_outcome_ids: set[str] = set()
     for cohort in cohorts:
-        name, executor = cohort["config"].name, cohort["executor"]
+        executor = cohort["executor"]
         if not executor.due_outcome_signals(state.session, state.epoch_id):
             continue
         try:
@@ -1399,59 +1400,31 @@ def _record_due_outcomes(
                 state.session,
                 state.epoch_id,
                 {},
+                seen_outcome_ids=seen_outcome_ids,
             )
         except Exception as error:
-            state.results[name] = failure_result(str(error))
-            return state.critical_gap(
-                state.session,
-                state.processed_at,
-                state.results,
-                {},
-                str(error),
-                original_error=error,
-            )
+            _log_boundary_failure("due_outcomes", state.session, error)
+            raise
     return None
 
 
+class _CrossCohortP0Abort(Exception):
+    """Internal control-flow signal to roll back a cross-cohort P0 transaction."""
+
+
 def run_governed_execution(state: DailyRunState) -> dict[str, Any] | None:
-    """Fetch, validate, and execute the governed session boundary."""
+    """Fetch, validate, and execute the governed session boundary atomically."""
     from tradingagents.strategies.orchestration.governed_market_data import (
         GovernedMarketDataError,
     )
     from tradingagents.strategies.orchestration.session_executor import (
+        MARKET_DATA_GAP_ERRORS,
         CorporateActionBatchError,
         SessionInputAcquisitionError,
         SessionExecutor,
     )
 
     owner, session = state.owner, state.session
-    from .shared_execution import configured, load_shared_execution, prepare_shared_execution, freeze_shared_execution
-    accepted_seal = load_shared_execution(owner, session) if configured(owner) else None
-    if accepted_seal is not None:
-        # Ordinary retries share recovery's no-acquisition/no-new-decision boundary.
-        from .runtime_recovery import recover_owner
-        recovered = recover_owner(owner, session, now=state.processed_at)
-        if recovered['reason_code'] == 'complete':
-            from .runtime_recovery import persisted_only
-            restored = DailyRunState(owner=owner, trading_date=state.trading_date, session=session,
-                                     processed_at=state.processed_at, epoch_id=state.epoch_id)
-            with persisted_only():
-                early = partition_daily_replay(restored)
-            return early if early is not None else restored.finalize()
-        for cohort in owner.cohorts:
-            name, ledger = cohort["config"].name, cohort["ledger"]
-            snapshots = ledger.read_snapshots(session, session)
-            complete = recovered['reason_code'] == 'complete'
-            state.results[name] = {"error": not complete, "execution_valid": bool(snapshots and snapshots[0].valid),
-                "staging_valid": complete, "invalid_reason": '' if complete else recovered['reason_code'],
-                "recovery": recovered, "replayed": True}
-            if snapshots:
-                state.results[name]['account'] = snapshots[0].__dict__
-        return state.finalize()
-    if configured(owner) and state.fresh and len(state.fresh) != len(owner.cohorts):
-        # Old mixed sessions cannot be newly accepted from a replacement fetch.
-        raise ValueError("shared execution seal missing for mixed historical contexts")
-    sealed_books = {}
     if state.fresh:
         from .runtime_recovery import require_acquisition_allowed
         require_acquisition_allowed('execution_inputs')
@@ -1469,12 +1442,7 @@ def run_governed_execution(state: DailyRunState) -> dict[str, Any] | None:
         memberships: dict[str, set[str]] = {}
         for cohort in owner.cohorts:
             name, executor = cohort["config"].name, cohort["executor"]
-            context = cohort["ledger"].session_execution_context(session)
-            required = set(
-                context["required_tickers"]
-                if context is not None
-                else executor.required_tickers(session, state.epoch_id)
-            )
+            required = set(executor.required_tickers(session, state.epoch_id))
             for ticker in sorted(
                 (required | set(executor.benchmark_symbols)) & set(governed_tickers)
             ):
@@ -1503,8 +1471,6 @@ def run_governed_execution(state: DailyRunState) -> dict[str, Any] | None:
                 continuity_requirements={day: tuple(sorted(tickers)) for day, tickers in continuity_requirements.items()},
                 dividend_actions=tuple(pending_dividends[key] for key in sorted(pending_dividends)),
             )
-            from .outcome_evidence import capture_outcome_inputs
-            capture_outcome_inputs(state)
             if state.bundle.governed_failure_map:
                 raise GovernedMarketDataError(state.bundle.governed_failure_map)
             SessionExecutor.validate_shared_action_response(
@@ -1519,8 +1485,9 @@ def run_governed_execution(state: DailyRunState) -> dict[str, Any] | None:
                 session,
                 state.processed_at,
                 state.results,
-                {},
-                "critical_market_data_gap",
+                error,
+                raw_bars={},
+                reason="critical_market_data_gap",
                 governed_failure_map=dict(error.failure_map),
             )
         except SessionInputAcquisitionError as error:
@@ -1530,7 +1497,12 @@ def run_governed_execution(state: DailyRunState) -> dict[str, Any] | None:
             reason = "shared session input fetch failed"
             assign_failures(state.results, state.fresh, reason)
             return state.critical_gap(
-                session, state.processed_at, state.results, error.bundle.bars, reason,
+                session,
+                state.processed_at,
+                state.results,
+                error,
+                raw_bars=error.bundle.bars,
+                reason=reason,
                 governed_failure_map=dict(error.bundle.governed_failure_map),
             )
         except CorporateActionBatchError as error:
@@ -1546,24 +1518,37 @@ def run_governed_execution(state: DailyRunState) -> dict[str, Any] | None:
                 session,
                 state.processed_at,
                 state.results,
-                state.bundle.bars if state.bundle is not None else {},
-                "critical_market_data_gap",
+                error,
+                raw_bars=state.bundle.bars if state.bundle is not None else {},
+                reason="critical_market_data_gap",
                 corporate_action_errors=corporate_errors,
             )
-        except Exception as error:
+        except MARKET_DATA_GAP_ERRORS as error:
             _log_boundary_failure("shared_session_input", session, error)
             reason = "shared session input fetch failed"
             assign_failures(state.results, state.fresh, reason)
             return state.critical_gap(
-                session, state.processed_at, state.results, {}, reason
+                session,
+                state.processed_at,
+                state.results,
+                error,
+                raw_bars={},
+                reason=reason,
             )
+        except Exception as error:
+            _log_boundary_failure("shared_session_input", session, error)
+            raise
+
+        from .outcome_evidence import capture_outcome_inputs
+        capture_outcome_inputs(state)
 
         for name, scope in state.cohort_scopes.items():
             scoped = state.bundle.for_tickers(scope)
             state.governed_summaries_by_cohort[name] = [
                 dict(summary) for summary in scoped.governed_recovery_summaries
             ]
-        preflight_gap, corporate_errors = False, {}
+        preflight_gap_error: Exception | None = None
+        corporate_errors: dict[str, Any] = {}
         for cohort in state.fresh:
             name, executor = cohort["config"].name, cohort["executor"]
             governed = tuple(
@@ -1584,95 +1569,88 @@ def run_governed_execution(state: DailyRunState) -> dict[str, Any] | None:
                     sorted(set(error.errors))
                 )
                 state.results[name], corporate_errors[name] = failure_result(reason), error
-                preflight_gap = True
-            except Exception as error:
+                if preflight_gap_error is None:
+                    preflight_gap_error = error
+            except MARKET_DATA_GAP_ERRORS as error:
                 _log_boundary_failure("market_data_validation", session, error)
                 state.results[name] = failure_result(
                     f"market data validation failed: {error}"
                 )
-                preflight_gap = True
-        if preflight_gap:
+                if preflight_gap_error is None:
+                    preflight_gap_error = error
+        if preflight_gap_error is not None:
             return state.critical_gap(
                 session,
                 state.processed_at,
                 state.results,
-                state.bundle.bars,
-                "critical_market_data_gap",
+                preflight_gap_error,
+                raw_bars=state.bundle.bars,
+                reason="critical_market_data_gap",
                 corporate_action_errors=corporate_errors,
             )
 
-    if configured(owner) and state.fresh:
-        prepared_seal = prepare_shared_execution(owner, session, state.epoch_id, state.bundle,
-                                                 state.processed_at, {})
-        accepted_seal = freeze_shared_execution(owner, prepared_seal)
-        sealed_books = accepted_seal['books']
     early = _record_due_outcomes(state, state.completed)
     if early is not None:
         return early
     if not state.execution_needed and not state.stage_only:
         return state.finalize()
-    for cohort in state.stored:
-        name = cohort["config"].name
-        try:
-            lifecycle = cohort["executor"].execute_open_and_mark(
-                session,
-                state.epoch_id,
-                state.persisted[name],
-                state.persisted_borrow[name],
-                state.processed_at,
-            )
-        except Exception as error:
-            logger.error("Cohort %s stored resume failed", name, exc_info=True)
-            state.results[name] = failure_result(str(error))
-            return state.critical_gap(
-                session,
-                state.processed_at,
-                state.results,
-                {},
-                str(error),
-                original_error=error,
-            )
-        if not lifecycle.valid or lifecycle.snapshot is None:
-            state.results[name] = {
-                "error": True,
-                "invalid_reason": lifecycle.invalid_reason,
-            }
-        else:
-            cohort["marked_account"] = lifecycle.snapshot
-            state.valid.append(cohort)
-    execution_bundle_gap = False
-    if state.bundle is not None:
-        for cohort in state.fresh:
-            name = cohort["config"].name
-            try:
-                lifecycle = cohort["executor"].execute_open_and_mark(
-                    session,
-                    state.epoch_id,
-                    state.bundle.for_tickers(state.cohort_scopes[name]),
-                    {},
-                    state.processed_at,
-                    **({"sealed_precondition": sealed_books[name]} if sealed_books else {}),
-                )
-            except Exception as error:
-                logger.error("Cohort %s execution failed", name, exc_info=True)
-                state.results[name] = failure_result(str(error))
-                continue
-            if not lifecycle.valid or lifecycle.snapshot is None:
-                state.results[name] = failure_result(lifecycle.invalid_reason)
-                execution_bundle_gap |= lifecycle.invalid_reason.startswith(
-                    "market data validation failed:"
-                )
-            else:
-                cohort["marked_account"] = lifecycle.snapshot
-                state.valid.append(cohort)
-    if execution_bundle_gap:
-        return state.critical_gap(
-            session,
-            state.processed_at,
-            state.results,
-            state.bundle.bars if state.bundle is not None else {},
-            "critical_market_data_gap",
+
+    execution_gap_error: Exception | None = None
+    execution_ca_errors: dict[str, Any] = {}
+    if state.bundle is not None and state.fresh:
+        tx_cm = (
+            owner.generation_db.transaction(immediate=True)
+            if getattr(owner, "generation_db", None) is not None
+            else state.fresh[0]["ledger"].transaction()
         )
+        fresh_valid: list[tuple[dict[str, Any], Any]] = []
+        try:
+            with tx_cm:
+                for cohort in state.fresh:
+                    name = cohort["config"].name
+                    lifecycle = cohort["executor"].execute_open_and_mark(
+                        session,
+                        state.epoch_id,
+                        state.bundle.for_tickers(state.cohort_scopes[name]),
+                        {},
+                        state.processed_at,
+                    )
+                    if not lifecycle.valid or lifecycle.snapshot is None:
+                        state.results[name] = failure_result(lifecycle.invalid_reason)
+                        if isinstance(lifecycle.error, MARKET_DATA_GAP_ERRORS):
+                            execution_gap_error = lifecycle.error
+                            if isinstance(lifecycle.error, CorporateActionBatchError):
+                                execution_ca_errors[name] = lifecycle.error
+                        raise _CrossCohortP0Abort()
+                    fresh_valid.append((cohort, lifecycle.snapshot))
+        except _CrossCohortP0Abort:
+            for cohort in state.fresh:
+                cohort["ledger"].clear_session_opening_equity(session)
+            if execution_gap_error is not None:
+                return state.critical_gap(
+                    session,
+                    state.processed_at,
+                    state.results,
+                    execution_gap_error,
+                    raw_bars=state.bundle.bars,
+                    reason="critical_market_data_gap",
+                    corporate_action_errors=execution_ca_errors or None,
+                )
+            for cohort in state.fresh:
+                name = cohort["config"].name
+                state.results.setdefault(
+                    name,
+                    failure_result("cross-cohort P0 execution aborted"),
+                )
+            return state.finalize()
+        except BaseException:
+            for cohort in state.fresh:
+                cohort["ledger"].clear_session_opening_equity(session)
+            raise
+        for cohort, snapshot in fresh_valid:
+            cohort["marked_account"] = snapshot
+            state.valid.append(cohort)
+
     if not state.valid:
         return state.finalize()
     return _record_due_outcomes(state, state.valid)
@@ -1894,8 +1872,20 @@ def run_horizon_screening(state: DailyRunState) -> dict[str, Any] | None:
         return health_failure
     try:
         for cohort in [*state.valid, *state.completed]:
-            bars = cohort["executor"].validated_execution_reference_bars(
-                session, state.epoch_id
+            name = getattr(cohort.get("config"), "name", None)
+            cohort_bundle = (
+                state.bundle.for_tickers(state.cohort_scopes[name])
+                if state.bundle is not None and name in state.cohort_scopes
+                else state.bundle
+            )
+            bars = (
+                cohort["executor"].validated_execution_reference_bars(
+                    session, state.epoch_id, cohort_bundle
+                )
+                if cohort_bundle is not None
+                else cohort["executor"].validated_execution_reference_bars(
+                    session, state.epoch_id
+                )
             )
             for ticker, bar in bars.items():
                 existing = state.governed_reference_bars.get(ticker)
@@ -1905,25 +1895,8 @@ def run_horizon_screening(state: DailyRunState) -> dict[str, Any] | None:
                     )
                 state.governed_reference_bars[ticker] = bar
     except Exception as error:
-        reason = f"governed execution reference-bar validation failed: {error}"
-        governed_cohorts = [*state.completed, *state.valid]
-        assign_failures(
-            state.results,
-            governed_cohorts,
-            reason,
-            degraded=False,
-            execution_valid=False,
-            staging_valid=False,
-            candidate_bar_quarantines=[],
-        )
-        return state.critical_gap(
-            session,
-            state.processed_at,
-            state.results,
-            state.bundle.bars if state.bundle is not None else {},
-            "critical_market_data_gap",
-            original_error=error,
-        )
+        _log_boundary_failure("governed_reference_bars", session, error)
+        raise
     return None
 
 
@@ -2038,7 +2011,8 @@ def _restore_candidate_reference_issue_references(
                 signal_identity_scope=state.issue_identity_scope,
                 cohorts=state.owner.cohorts,
             )
-        except Exception:
+        except Exception as error:
+            _log_boundary_failure("candidate_reference_issue_restore", state.session, error)
             continue
         state.candidate_issue_references.append(issue.reference())
 
@@ -2620,6 +2594,8 @@ def run_candidate_volatility_validation(
             expected_sessions=expected_sessions,
         )
         if governed_refetch:
+            from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+
             try:
                 # Missing-only acquisition treats any cached frame as a hit.
                 # Evict stale/invalid Tier-1 governed frames before refetching.
@@ -2628,8 +2604,8 @@ def run_candidate_volatility_validation(
                 state.first_engine._fetch_missing_prices(
                     governed_refetch, volatility_start, state.trading_date
                 )
-            except Exception:
-                raise ValueError("provider_error") from None
+            except (SourceFetchError, OSError, TimeoutError, ConnectionError, RuntimeError, ValueError) as error:
+                raise ValueError("provider_error") from error
         governed_evidence = build_annualized_volatility_evidence(
             state.first_engine._price_cache,
             governed_tickers,

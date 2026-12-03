@@ -129,7 +129,7 @@ def _screening(state, source, epoch, config, strategies, wire, session, start, f
     envelope = SourceInputStore.decode(path.read_text(), **limits)
     policy = config['autoresearch']['paper_ledger']['policy_id']
     binding = {'policy':POLICY,'source_identity':source['identity'],'epoch_id':epoch,
-        'source_digest':source['digest'], 'horizon_policies':{h:policy+':health:'+h for h in _HORIZONS},
+        'source_digest':source['digest'], 'horizon_policies':{h:policy+':'+h for h in _HORIZONS},
         'strategies':sorted(strategies)}
     identity = {**source['identity'],'purpose':VERSION,'epoch_id':epoch,
         'research_resilience_policy':POLICY,'screening_binding_sha256':_digest(store,binding)}
@@ -324,8 +324,10 @@ def _collect(repo, generation, session, expected_commit, expected_profile, repla
                 else:
                     decisions=db.execute('SELECT epoch_id,policy_id,payload_json FROM committee_decisions WHERE session=?',(session,)).fetchall()
                     carried = db.execute('SELECT 1 FROM lots WHERE opened_session<? AND CAST(open_qty AS REAL)>0 LIMIT 1',(session,)).fetchone()
+                horizon = name.split('_')[1]
+                base_policy = ar['paper_ledger']['policy_id']
                 _require(len(decisions)==1 and decisions[0]['epoch_id']==epoch
-                    and decisions[0]['policy_id']==ar['paper_ledger']['policy_id']
+                    and decisions[0]['policy_id'] in {base_policy, f"{base_policy}:{horizon}"}
                     and json.loads(decisions[0]['payload_json'])['status']==status)
                 if carried:
                     row['carried_positions_observed']=True
