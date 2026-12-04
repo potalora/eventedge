@@ -1093,25 +1093,11 @@ class DataAcquisitionService:
                 "data": result,
                 **({"coverage": contracts.coverage} if hasattr(contracts, "coverage") else {}),
             }
-            policy = self.ar_config.get("award_attribution_policy")
-            if policy is not None:
-                from tradingagents.strategies.data_sources.award_attribution_policy import (
-                    POLICY,
-                    apply_attribution_policy,
-                )
-
-                if policy != POLICY:
-                    raise ValueError("unsupported award attribution policy")
-                scoped = apply_attribution_policy(
-                    list(contracts), getattr(contracts, "coverage", None), session=trading_date
-                )
-                payload.update(scoped)
-                result["coverage"] = scoped["coverage"]
-            elif (
+            if (
                 hasattr(contracts, "coverage")
-                and contracts.coverage.get("issuer_attribution", {}).get("complete") is False
+                and contracts.coverage.get("issuer_attribution", {}).get("lookup_failures", 0) > 0
             ):
-                payload["error"] = "USASpending issuer attribution incomplete"
+                payload["error"] = "USASpending recipient identity lookup failed"
                 payload["_coverage"] = _tier2_error_coverage(
                     status="partial" if result["contracts"] else "unavailable",
                     reason_code="provider_error",

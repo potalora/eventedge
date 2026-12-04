@@ -150,9 +150,9 @@ def _render_one_generation(gen_meta: dict[str, Any], date: str) -> str:
 
 
 def render_dashboard_html(
-    gen_metadatas: Iterable[dict[str, Any]], date: str, no_prices: bool = False
+    gen_metadatas: Iterable[dict[str, Any]], date: str
 ) -> str:
-    """Render only persisted metric-v2 evidence; ``no_prices`` is retained for API compatibility."""
+    """Render only persisted metric-v2 evidence."""
     gens = list(gen_metadatas)
     body = (
         "".join(_render_one_generation(item, date) for item in gens)
@@ -162,7 +162,3 @@ def render_dashboard_html(
     return f"""<!doctype html><html><head><title>EventEdge Daily — {escape(date)}</title><style>
 body{{background:#0e1117;color:#fafafa;font:14px sans-serif;margin:auto;max-width:900px;padding:24px}} section,.gen{{background:#1a1d24;padding:16px;margin:16px 0;border-radius:8px}} table{{width:100%;border-collapse:collapse}}th,td{{padding:8px;border-bottom:1px solid #333;text-align:left}}.muted{{color:#a1a1aa}}
 </style></head><body><h1>EventEdge Daily</h1>{body}</body></html>"""
-
-
-def suppress_streamlit_warnings() -> None:
-    """Compatibility no-op; this module does not initialize Streamlit."""

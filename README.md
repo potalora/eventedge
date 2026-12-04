@@ -95,8 +95,7 @@ python -m tradingagents.cli check-sources --repo-root /path/to/repo
 # Retire a generation while preserving generation.sqlite3
 python -m tradingagents.cli retire gen_007 --repo-root /path/to/repo --reason "superseded"
 
-# Streamlit dashboard and HTML email snapshot
-python -m streamlit run tradingagents/dashboard/app.py
+# HTML email snapshot
 python scripts/email_dashboard.py
 ```
 

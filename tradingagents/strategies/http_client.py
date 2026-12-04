@@ -117,43 +117,30 @@ def stream_bounded_bytes(
                 pass
 
 
-def http_get(
+def httpx_request(
+    method: str,
     url: str,
     *,
     params: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
-    timeout: float | int | tuple[float, float] = 30.0,
-    max_bytes: int = 16 * 1024 * 1024,
-    deadline: float | None = None,
-    provider: str | None = None,
-    client: httpx.Client | None = None,
-) -> tuple[int, dict[str, str], bytes]:
-    """Perform a bounded GET returning (status_code, headers, body)."""
-    return stream_bounded_bytes(
-        url,
-        params=params,
-        headers=headers,
-        timeout=timeout,
-        max_bytes=max_bytes,
-        deadline=deadline,
-        provider=provider,
-        client=client,
-    )
-
-
-def httpx_stream_get(
-    url: str,
-    *,
-    params: dict[str, Any] | None = None,
-    headers: dict[str, str] | None = None,
+    json: Any = None,
+    data: Any = None,
     timeout: float | int | tuple[float, float] = 30.0,
     stream: bool = False,
     allow_redirects: bool = False,
     client: httpx.Client | None = None,
 ) -> httpx.Response:
-    """Thin transport adapter for provider_request() callers migrating from requests.get."""
+    """Send an HTTP request through the shared httpx.Client (redirects disabled)."""
     if allow_redirects:
         raise ValueError("redirects are disabled on shared httpx transport")
     session = client or get_http_client()
-    request = session.build_request("GET", url, params=params, headers=headers, timeout=build_timeout(timeout))
+    request = session.build_request(
+        method.upper(),
+        url,
+        params=params,
+        headers=headers,
+        json=json,
+        data=data,
+        timeout=build_timeout(timeout),
+    )
     return session.send(request, stream=stream)

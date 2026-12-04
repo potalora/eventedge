@@ -4,10 +4,15 @@ All API calls are mocked — no real requests.
 """
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
+import httpx
 import pytest
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+
+
+def _resp(status: int = 200, payload=None):
+    return httpx.Response(status, json=payload) if payload is not None else httpx.Response(status)
 
 
 @pytest.fixture()
@@ -97,11 +102,7 @@ MOCK_NASS_RESPONSE = {
 
 class TestFetchCropProgress:
     def test_parses_condition_ratings(self, source):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = MOCK_NASS_RESPONSE
-
-        with patch("requests.get", return_value=mock_resp) as mock_get:
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_NASS_RESPONSE)) as mock_get:
             result = source.fetch_crop_progress("CORN", 2025)
 
         assert len(result) == 1
@@ -121,11 +122,7 @@ class TestFetchCropProgress:
         assert call_kwargs[1]["params"]["key"] == "test-key-123"
 
     def test_caches_by_commodity_year(self, source):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = MOCK_NASS_RESPONSE
-
-        with patch("requests.get", return_value=mock_resp) as mock_get:
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_NASS_RESPONSE)) as mock_get:
             result1 = source.fetch_crop_progress("CORN", 2025)
             result2 = source.fetch_crop_progress("CORN", 2025)
 
@@ -133,27 +130,19 @@ class TestFetchCropProgress:
         assert result1 == result2
 
     def test_different_commodity_not_cached(self, source):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = MOCK_NASS_RESPONSE
-
-        with patch("requests.get", return_value=mock_resp) as mock_get:
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_NASS_RESPONSE)) as mock_get:
             source.fetch_crop_progress("CORN", 2025)
             source.fetch_crop_progress("SOYBEANS", 2025)
 
         assert mock_get.call_count == 2
 
     def test_graceful_degradation_on_api_failure(self, source):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 500
-
-        with patch("requests.get", return_value=mock_resp):
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(500)):
             with pytest.raises(SourceFetchError):
                 source.fetch_crop_progress("CORN", 2025)
 
     def test_graceful_degradation_on_network_error(self, source):
-        import requests as req
-        with patch("requests.get", side_effect=req.RequestException("timeout")):
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=httpx.ReadTimeout("timeout")):
             with pytest.raises(SourceFetchError):
                 source.fetch_crop_progress("CORN", 2025)
 
@@ -165,11 +154,7 @@ class TestFetchCropProgress:
             "unit_desc": "PCT EXCELLENT",
             "Value": " (D)",
         }]}
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = response
-
-        with patch("requests.get", return_value=mock_resp):
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, response)):
             with pytest.raises(SourceFetchError) as exc:
                 source.fetch_crop_progress("CORN", 2025)
             result = exc.value.partial_data["crop_progress"]["CORN"]
@@ -188,11 +173,7 @@ class TestFetchCropProgress:
 
 class TestFetchDispatch:
     def test_dispatch_crop_progress(self, source):
-        mock_resp = MagicMock()
-        mock_resp.status_code = 200
-        mock_resp.json.return_value = MOCK_NASS_RESPONSE
-
-        with patch("requests.get", return_value=mock_resp):
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_NASS_RESPONSE)):
             result = source.fetch({
                 "method": "crop_progress",
                 "commodity": "CORN",
@@ -205,9 +186,8 @@ class TestFetchDispatch:
 
 class TestIncidentRegression:
     def test_request_uses_repeated_states_and_condition_units(self, source):
-        response = MagicMock(status_code=200)
-        response.json.return_value = {"data": MOCK_NASS_RESPONSE["data"] + [dict(row, state_alpha="IL") for row in MOCK_NASS_RESPONSE["data"]]}
-        with patch("requests.get", return_value=response) as get:
+        payload = {"data": MOCK_NASS_RESPONSE["data"] + [dict(row, state_alpha="IL") for row in MOCK_NASS_RESPONSE["data"]]}
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, payload)) as get:
             source.fetch_crop_progress("CORN", 2025, "IA,IL")
         params = get.call_args.kwargs["params"]
         assert params["state_alpha"] == ["IA", "IL"]
@@ -216,45 +196,22 @@ class TestIncidentRegression:
 
     def test_cache_respects_requested_states(self, source, monkeypatch):
         monkeypatch.setattr("tradingagents.strategies.data_sources.usda_source.current_session_date", lambda: "2026-06-18")
-        def request(url, **kwargs):
-            response = MagicMock(status_code=200)
+        def request(method, url, **kwargs):
             state = kwargs["params"]["state_alpha"][0]
-            response.json.return_value = {"data": [dict(row, state_alpha=state, week_ending="2026-06-15") for row in MOCK_NASS_RESPONSE["data"]]}
-            return response
-        with patch("requests.get", side_effect=request) as get:
+            return _resp(200, {"data": [dict(row, state_alpha=state, week_ending="2026-06-15") for row in MOCK_NASS_RESPONSE["data"]]})
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=request) as get:
             source.fetch_crop_progress("CORN", 2026, "IA")
             source.fetch_crop_progress("CORN", 2026, "IL")
         assert get.call_count == 2
 
-    def test_primary_failure_still_falls_back_for_next_crop(self, source):
-        import requests
-        with patch("requests.get", side_effect=requests.Timeout("offline")), patch.object(source, "_esmis_fallback", return_value=[{"state": "IA"}]) as fallback:
-            with pytest.raises(SourceFetchError) as exc:
-                source.fetch_crop_progress("SOYBEANS", 2026)
-        assert exc.value.partial_data["crop_progress"]["SOYBEANS"] == [{"state": "IA"}]
-        fallback.assert_called_once()
-
-    def test_esmis_singular_soybean_and_default_state_scope(self, source):
-        report = "Soybean Condition - Selected States: Week Ending September 13, 2026\nIowa ....: 1 4 20 50 25\nTexas ...: 5 10 30 40 15\n"
-        with patch.object(source, "_esmis_fetch_latest_report", return_value=report):
-            rows = source._esmis_fallback("SOYBEANS", 2026, None)
-        assert [row["state"] for row in rows] == ["IA"]
-        assert rows[0]["week_ending"] == "2026-09-13"
-
-    def test_esmis_does_not_substitute_another_year(self, source):
-        report = "Corn Condition - Selected States: Week Ending September 13, 2026\nIowa ....: 1 4 20 50 25\n"
-        with patch.object(source, "_esmis_fetch_latest_report", return_value=report):
-            assert source._esmis_fallback("CORN", 2025, "IA") == []
-
     def test_primary_preserves_wheat_class_identity(self, source):
-        response = MagicMock(status_code=200)
-        response.json.return_value = {"data": [
+        payload = {"data": [
             dict(MOCK_NASS_RESPONSE["data"][0], class_desc="WINTER", Value="10"),
             dict(MOCK_NASS_RESPONSE["data"][0], class_desc="SPRING", Value="30"),
             dict(MOCK_NASS_RESPONSE["data"][1], class_desc="WINTER", Value="40"),
             dict(MOCK_NASS_RESPONSE["data"][1], class_desc="SPRING", Value="40"),
         ]}
-        with patch("requests.get", return_value=response):
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, payload)):
             rows = source.fetch_crop_progress("WHEAT", 2025, "IA")
         assert {(r["crop_class"], r["excellent_pct"]) for r in rows} == {("WINTER", 10), ("SPRING", 30)}
 
@@ -269,9 +226,7 @@ class TestIncidentRegression:
                 row("2026-09-20", "PCT EXCELLENT", "20")]
         if latest_good is not None:
             rows.append(row("2026-09-20", "PCT GOOD", latest_good))
-        response = MagicMock(status_code=200)
-        response.json.return_value = {"data": rows}
-        with patch("requests.get", return_value=response):
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, {"data": rows})):
             with pytest.raises(SourceFetchError) as exc:
                 source.fetch_crop_progress("CORN", 2026, "IA")
             observations = exc.value.partial_data["crop_progress"]["CORN"]
@@ -291,9 +246,7 @@ class TestIncidentRegression:
             ("2026-09-20", "PCT GOOD", values[0]), ("2026-09-20", "PCT GOOD", values[1]),
         ]:
             rows.append(dict(MOCK_NASS_RESPONSE["data"][0], week_ending=week, unit_desc=unit, Value=value))
-        response = MagicMock(status_code=200)
-        response.json.return_value = {"data": rows}
-        with patch("requests.get", return_value=response):
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, {"data": rows})):
             with pytest.raises(SourceFetchError) as exc:
                 source.fetch_crop_progress("CORN", 2026, "IA")
             observations = exc.value.partial_data["crop_progress"]["CORN"]
@@ -316,12 +269,11 @@ class TestIncidentRegression:
             observations.append(("2026-09-20", "PCT EXCELLENT", "10"))
         if invalid_latest == "conflict":
             observations.extend([("2026-09-20", "PCT GOOD", "20"), ("2026-09-20", "PCT GOOD", "30")])
-        response = MagicMock(status_code=200)
-        response.json.return_value = {"data": [
+        payload = {"data": [
             dict(MOCK_NASS_RESPONSE["data"][0], week_ending=week, unit_desc=unit, Value=value)
             for week, unit, value in observations
         ]}
-        with patch("requests.get", return_value=response):
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, payload)):
             with pytest.raises(SourceFetchError) as exc:
                 source.fetch_crop_progress("CORN", 2026, "IA")
             rows = exc.value.partial_data["crop_progress"]["CORN"]

@@ -44,8 +44,6 @@ from tradingagents.strategies.execution.price_source import (
     BarValidationError,
     CandidateBarAttempt,
     CandidateBarResolution,
-    GovernedDailyBarAttempt,
-    GovernedDailyBarResolution,
     GovernedMarketDataError,
 )
 from tradingagents.strategies.metrics.service import MetricsService
@@ -192,30 +190,6 @@ class _DeterministicPriceSource:
             (ticker, start_session): self._bar(ticker, start_session)
             for ticker in tickers
         }
-
-    def resolve_governed_daily_bars(
-        self, tickers: list[str], session: date, *, processed_at: datetime
-    ) -> GovernedDailyBarResolution:
-        bars = {ticker: self._bar(ticker, session) for ticker in tickers}
-        attempts = {
-            ticker: GovernedDailyBarAttempt(
-                ticker=ticker,
-                session=session,
-                source=bar.source,
-                fetched_at=bar.fetched_at,
-                raw_ohlc={
-                    "open": bar.open,
-                    "high": bar.high,
-                    "low": bar.low,
-                    "close": bar.close,
-                },
-                validation_error=None,
-            )
-            for ticker, bar in bars.items()
-        }
-        return GovernedDailyBarResolution(
-            bars=bars, attempts=attempts, failure_map={}
-        )
 
     def resolve_candidate_daily_bars(
         self,

@@ -17,10 +17,15 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-import requests
 
 from .evidence import current_session_date, require_current_vintage, acquisition_time
-from .request_policy import provider_request, provider_budget, current_provider_deadline, provider_timeout
+from .request_policy import (
+    current_provider_deadline,
+    provider_budget,
+    provider_request,
+    provider_timeout,
+    read_bounded_response,
+)
 from .fetch_errors import SourceFetchError, source_date, source_number, source_text
 
 logger = logging.getLogger(__name__)
@@ -57,45 +62,32 @@ def _zip_freshness_scope(as_of: str, assessed_at: str) -> dict[str, Any]:
     }
 
 
-def _archive_get(url: str, **options) -> requests.Response:
-    """Bounded in-process httpx stream; the shared request policy owns retries."""
-    from tradingagents.strategies.http_client import stream_bounded_bytes
-
-    status_code, resp_headers, body = stream_bounded_bytes(
-        url,
-        timeout=options["timeout"],
-        max_bytes=MAX_ARCHIVE_BYTES,
-        provider="cftc",
-    )
-    response = requests.Response()
-    response.status_code = status_code
-    response.headers.update(resp_headers)
-    response._content = body
-    response._content_consumed = True
-    return response
-
-
 def _annual_report(year: int, prefix: str, member: str) -> pd.DataFrame:
-    response = provider_request('cftc', 'GET',
-        f'https://cftc.gov/files/dea/history/{prefix}{year}.zip',
-        operation='cot_report', transport=_archive_get)
+    response = provider_request(
+        "cftc",
+        "GET",
+        f"https://cftc.gov/files/dea/history/{prefix}{year}.zip",
+        operation="cot_report",
+        stream=True,
+    )
     try:
-        provider_timeout('cftc')
-        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        raw = read_bounded_response(response, provider="cftc", max_bytes=MAX_ARCHIVE_BYTES)
+        provider_timeout("cftc")
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             entries = [entry for entry in archive.infolist() if entry.filename == member]
             if len(entries) != 1 or entries[0].file_size > MAX_REPORT_BYTES:
-                raise ValueError('invalid annual archive member')
+                raise ValueError("invalid annual archive member")
             with archive.open(entries[0]) as report:
                 body = report.read(MAX_REPORT_BYTES + 1)
             if len(body) > MAX_REPORT_BYTES:
-                raise ValueError('oversized annual report')
+                raise ValueError("oversized annual report")
         frame = pd.read_csv(io.BytesIO(body), low_memory=False)
-        provider_timeout('cftc')
+        provider_timeout("cftc")
         return frame
     except SourceFetchError:
         raise
     except (zipfile.BadZipFile, zlib.error, KeyError, ValueError, OSError, RuntimeError, UnicodeError):
-        raise SourceFetchError('CFTC annual archive invalid', reason_code='invalid_response') from None
+        raise SourceFetchError("CFTC annual archive invalid", reason_code="invalid_response") from None
     finally:
         response.close()
 

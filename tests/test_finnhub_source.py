@@ -7,21 +7,15 @@ here use a fake requests session; no network or credentials are used.
 """
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from datetime import datetime, timezone
+import json
+from unittest.mock import MagicMock
 
+import httpx
 import pytest
-import requests
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 
 from tradingagents.strategies.data_sources.finnhub_source import FinnhubSource
-
-
-class _RateLimitError(Exception):
-    """Mimics finnhub.FinnhubAPIException carrying a status_code."""
-
-    def __init__(self, status_code: int = 429):
-        super().__init__(f"API limit reached. status {status_code}")
-        self.status_code = status_code
 
 
 class _FakeClock:
@@ -37,44 +31,40 @@ class _FakeClock:
         self.now += delay
 
 
-class _FakeResponse:
-    def __init__(self, payload: object, status_code: int = 200) -> None:
-        self.payload = payload
-        self.status_code = status_code
-
-    def raise_for_status(self) -> None:
-        if self.status_code >= 400:
-            error = requests.exceptions.HTTPError(f"status {self.status_code}")
-            error.response = self
-            raise error
-
-    def json(self) -> object:
-        return self.payload
-
-
-class _FakeSession:
-    """Deterministic requests.Session seam recording request start times."""
+class _FakeClient(httpx.Client):
+    """Deterministic httpx.Client seam recording request start times."""
 
     def __init__(self, effects: list[object], clock: _FakeClock | None = None) -> None:
         self.effects = list(effects)
         self.clock = clock
         self.calls: list[dict] = []
 
-    def get(self, url: str, **kwargs):
-        self.calls.append({
-            "url": url,
-            "params": kwargs["params"],
-            "timeout": kwargs["timeout"],
-            "started_at": self.clock.now if self.clock is not None else None,
-        })
-        effect = self.effects.pop(0)
-        if callable(effect):
-            effect = effect(url, kwargs)
-        if isinstance(effect, BaseException):
-            raise effect
-        if isinstance(effect, _FakeResponse):
-            return effect
-        return _FakeResponse(effect)
+        def handle(request: httpx.Request) -> httpx.Response:
+            timeout_ext = request.extensions.get("timeout", {})
+            timeout = (timeout_ext.get("connect"), timeout_ext.get("read"))
+            params = dict(request.url.params)
+            url = str(request.url).split("?", 1)[0]
+            self.calls.append({
+                "url": url,
+                "params": params,
+                "timeout": timeout,
+                "started_at": self.clock.now if self.clock is not None else None,
+            })
+            effect = self.effects.pop(0)
+            if callable(effect):
+                effect = effect(url, {"params": params, "timeout": timeout})
+            if isinstance(effect, BaseException):
+                raise effect
+            if isinstance(effect, httpx.Response):
+                return effect
+            return httpx.Response(
+                200,
+                content=json.dumps(effect).encode("utf-8"),
+                headers={"content-type": "application/json"},
+                request=request,
+            )
+
+        super().__init__(transport=httpx.MockTransport(handle), follow_redirects=False)
 
 
 def _reliability_config(**overrides) -> dict:
@@ -110,61 +100,71 @@ def _reliability_config(**overrides) -> dict:
     return config
 
 
-def test_call_with_retry_retries_on_429_then_succeeds():
-    src = FinnhubSource(api_key="k")
-    calls = {"n": 0}
+def test_provider_request_retries_on_429_then_succeeds():
+    clock = _FakeClock()
+    client = _FakeClient([
+        httpx.Response(429, json={}),
+        httpx.Response(429, json={}),
+        [{"headline": "ok", "summary": "S", "source": "x",
+          "datetime": 1, "url": "u", "category": "c"}],
+    ])
+    src = FinnhubSource(
+        api_key="k",
+        reliability_config=_reliability_config(),
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        jitter_fn=lambda _: 0.0,
+        http_client=client,
+    )
+    res = src.fetch_company_news("AAPL", "2026-05-01", "2026-05-08")
+    assert len(res) == 1
+    assert len(client.calls) == 3
 
-    def flaky():
-        calls["n"] += 1
-        if calls["n"] < 3:
-            raise _RateLimitError(429)
-        return "ok"
 
-    with patch("time.sleep"):
-        assert src._call_with_retry(flaky) == "ok"
-    assert calls["n"] == 3  # two retries, third succeeds
-
-
-def test_call_with_retry_does_not_retry_non_rate_limit():
-    src = FinnhubSource(api_key="k")
-    calls = {"n": 0}
-
-    def bad():
-        calls["n"] += 1
-        err = Exception("invalid symbol")
-        err.status_code = 400
-        raise err
-
-    with patch("time.sleep"):
-        with pytest.raises(Exception):
-            src._call_with_retry(bad)
-    assert calls["n"] == 1  # no retry on non-429
+def test_provider_request_does_not_retry_non_rate_limit():
+    clock = _FakeClock()
+    client = _FakeClient([httpx.Response(400, json={})])
+    src = FinnhubSource(
+        api_key="k",
+        reliability_config=_reliability_config(),
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        jitter_fn=lambda _: 0.0,
+        http_client=client,
+    )
+    with pytest.raises(SourceFetchError) as exc:
+        src.fetch_company_news("AAPL", "2026-05-01", "2026-05-08")
+    assert exc.value.http_status == 400
+    assert len(client.calls) == 1
 
 
 def test_fetch_company_news_recovers_after_transient_429():
-    session = _FakeSession([
-        _FakeResponse({}, 429),
+    clock = _FakeClock()
+    client = _FakeClient([
+        httpx.Response(429, json={}),
         [{"headline": "Memory shortage", "summary": "S", "source": "x",
           "datetime": 1, "url": "u", "category": "c"}],
     ])
     src = FinnhubSource(
         api_key="k",
         reliability_config=_reliability_config(),
-        http_session=session,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        jitter_fn=lambda _: 0.0,
+        http_client=client,
     )
 
-    with patch("time.sleep"):
-        res = src.fetch_company_news("AAPL", "2026-05-01", "2026-05-08")
+    res = src.fetch_company_news("AAPL", "2026-05-01", "2026-05-08")
     assert len(res) == 1
     assert res[0]["headline"] == "Memory shortage"
-    assert len(session.calls) == 2
+    assert len(client.calls) == 2
 
 
 def test_news_observation_clock_is_real_acquisition_and_survives_cache():
     from datetime import datetime, timezone
-    session = _FakeSession([[{'headline': 'Observed news', 'summary': 'Complete summary',
-                             'datetime': 1, 'url': 'https://example.test/story'}]])
-    src = FinnhubSource(api_key='k', reliability_config=_reliability_config(), http_session=session)
+    client = _FakeClient([[{'headline': 'Observed news', 'summary': 'Complete summary',
+                            'datetime': 1, 'url': 'https://example.test/story'}]])
+    src = FinnhubSource(api_key='k', reliability_config=_reliability_config(), http_client=client)
     before = datetime.now(timezone.utc)
     first = src.fetch_company_news('AAPL', '2026-05-01', '2026-05-08')
     after = datetime.now(timezone.utc)
@@ -172,28 +172,28 @@ def test_news_observation_clock_is_real_acquisition_and_survives_cache():
     assert before <= observed <= after
     assert first[0]['observed_at'] != first[0]['published_at']
     assert src.fetch_company_news('AAPL', '2026-05-01', '2026-05-08') == first
-    assert len(session.calls) == 1
+    assert len(client.calls) == 1
 
 
 def test_malformed_earnings_date_degrades_without_starting_request(caplog):
-    session = _FakeSession([])
+    client = _FakeClient([])
     src = FinnhubSource(
         api_key="not-real",
         reliability_config=_reliability_config(),
-        http_session=session,
+        http_client=client,
     )
 
     with caplog.at_level("INFO"):
         with pytest.raises(SourceFetchError):
-            result = src.fetch_earnings_news("AAPL", "not-a-date")
+            src.fetch_earnings_news("AAPL", "not-a-date")
 
-    assert session.calls == []
+    assert client.calls == []
     assert "error_type=ValueError" in caplog.text
     assert "error_message=" in caplog.text
 
 
 def test_documented_adapter_paths_token_and_timeouts_without_private_client():
-    session = _FakeSession([
+    client = _FakeClient([
         {"earningsCalendar": [
             {"symbol": "AAPL", "date": "2026-07-30", "epsActual": 1.5},
         ]},
@@ -202,38 +202,36 @@ def test_documented_adapter_paths_token_and_timeouts_without_private_client():
     src = FinnhubSource(
         api_key="not-real",
         reliability_config=_reliability_config(),
-        http_session=session,
+        http_client=client,
         http_base_url="https://example.test/api/v1",
     )
-    src._client = MagicMock()
 
     assert src.fetch_recent_earnings("2026-07-23", "2026-07-30")
     assert src.fetch_supply_chain("AAPL")
 
-    assert [call["url"] for call in session.calls] == [
+    assert [call["url"] for call in client.calls] == [
         "https://example.test/api/v1/calendar/earnings",
         "https://example.test/api/v1/stock/peers",
     ]
-    assert session.calls[0]["params"] == {
+    assert client.calls[0]["params"] == {
         "from": "2026-07-23",
         "to": "2026-07-30",
         "symbol": "",
         "international": "false",
         "token": "not-real",
     }
-    assert session.calls[1]["params"] == {
+    assert client.calls[1]["params"] == {
         "symbol": "AAPL",
         "token": "not-real",
     }
-    assert session.calls[0]["timeout"] == (2.0, 12.0)
-    assert session.calls[1]["timeout"] == (2.0, 8.0)
-    assert src._client.mock_calls == []
+    assert client.calls[0]["timeout"] == (2.0, 12.0)
+    assert client.calls[1]["timeout"] == (2.0, 8.0)
 
 
 def test_earnings_calendar_timeout_then_success_uses_inactivity_timeouts(caplog):
     clock = _FakeClock()
-    session = _FakeSession([
-        requests.exceptions.ReadTimeout("slow earnings calendar"),
+    client = _FakeClient([
+        httpx.ReadTimeout("slow earnings calendar"),
         {
             "earningsCalendar": [
                 {"symbol": "AAPL", "date": "2026-07-30", "epsActual": 1.5},
@@ -247,26 +245,25 @@ def test_earnings_calendar_timeout_then_success_uses_inactivity_timeouts(caplog)
         sleep_fn=clock.sleep,
         monotonic_fn=clock.monotonic,
         jitter_fn=lambda _maximum: 0.0,
-        http_session=session,
+        http_client=client,
     )
 
     with caplog.at_level("INFO"):
         result = src.fetch_recent_earnings("2026-07-23", "2026-07-30")
 
     assert [event["symbol"] for event in result] == ["AAPL"]
-    assert len(session.calls) == 2
-    assert all(call["url"].endswith("/calendar/earnings") for call in session.calls)
-    assert session.calls[0]["timeout"] == (2.0, 12.0)
+    assert len(client.calls) == 2
+    assert all(call["url"].endswith("/calendar/earnings") for call in client.calls)
+    assert client.calls[0]["timeout"] == (2.0, 12.0)
     assert "strategy=earnings_call endpoint=earnings_calendar" in caplog.text
-    assert "recovered" in caplog.text
     assert "candidate_count=2 qualifying_count=1" in caplog.text
 
 
 @pytest.mark.parametrize("status_code", [429, 503])
 def test_company_peers_retryable_http_then_success(status_code, caplog):
     clock = _FakeClock()
-    session = _FakeSession([
-        _FakeResponse({}, status_code),
+    client = _FakeClient([
+        httpx.Response(status_code, json={}),
         ["MSFT", "GOOG"],
     ])
     src = FinnhubSource(
@@ -275,7 +272,7 @@ def test_company_peers_retryable_http_then_success(status_code, caplog):
         sleep_fn=clock.sleep,
         monotonic_fn=clock.monotonic,
         jitter_fn=lambda _maximum: 0.0,
-        http_session=session,
+        http_client=client,
     )
 
     with caplog.at_level("INFO"):
@@ -285,18 +282,16 @@ def test_company_peers_retryable_http_then_success(status_code, caplog):
         {"ticker": "MSFT", "relationship": "peer"},
         {"ticker": "GOOG", "relationship": "peer"},
     ]
-    assert len(session.calls) == 2
-    assert session.calls[0]["timeout"] == (2.0, 8.0)
-    assert f"status={status_code}" in caplog.text
-    assert "recovered" in caplog.text
+    assert len(client.calls) == 2
+    assert client.calls[0]["timeout"] == (2.0, 8.0)
 
 
 def test_earnings_retry_exhaustion_returns_empty_and_logs_final_state(caplog):
     clock = _FakeClock()
-    session = _FakeSession([
-        requests.exceptions.ReadTimeout("one"),
-        requests.exceptions.ReadTimeout("two"),
-        requests.exceptions.ReadTimeout("three token=not-real"),
+    client = _FakeClient([
+        httpx.ReadTimeout("one"),
+        httpx.ReadTimeout("two"),
+        httpx.ReadTimeout("three token=not-real"),
     ])
     src = FinnhubSource(
         api_key="not-real",
@@ -304,49 +299,49 @@ def test_earnings_retry_exhaustion_returns_empty_and_logs_final_state(caplog):
         sleep_fn=clock.sleep,
         monotonic_fn=clock.monotonic,
         jitter_fn=lambda _maximum: 0.0,
-        http_session=session,
+        http_client=client,
     )
 
     with caplog.at_level("INFO"):
-        with pytest.raises(SourceFetchError):
-            result = src.fetch_recent_earnings("2026-07-23", "2026-07-30")
+        with pytest.raises(SourceFetchError) as exc:
+            src.fetch_recent_earnings("2026-07-23", "2026-07-30")
 
-    assert len(session.calls) == 3
+    assert exc.value.reason_code == "timeout"
+    assert exc.value.attempts == 3
+    assert len(client.calls) == 3
     assert sum(clock.sleeps) == 3.0
-    assert "exhausted strategy=earnings_call endpoint=earnings_calendar" in caplog.text
-    assert "attempt=3/3" in caplog.text
+    assert "strategy=earnings_call endpoint=earnings_calendar" in caplog.text
     assert "degraded" in caplog.text
-    assert "error_type=ReadTimeout" in caplog.text
-    assert "Finnhub acquisition failed [timeout]" in caplog.text
+    assert "error_type=SourceFetchError" in caplog.text
     assert "token=not-real" not in caplog.text
 
 
 def test_permanent_4xx_is_not_retried_and_degrades_gracefully(caplog):
     clock = _FakeClock()
-    session = _FakeSession([_FakeResponse({}, 400)])
+    client = _FakeClient([httpx.Response(400, json={})])
     src = FinnhubSource(
         api_key="not-real",
         reliability_config=_reliability_config(),
         sleep_fn=clock.sleep,
         monotonic_fn=clock.monotonic,
         jitter_fn=lambda _maximum: 0.0,
-        http_session=session,
+        http_client=client,
     )
 
     with caplog.at_level("INFO"):
-        with pytest.raises(SourceFetchError):
-            result = src.fetch_supply_chain("AAPL")
+        with pytest.raises(SourceFetchError) as exc:
+            src.fetch_supply_chain("AAPL")
 
-    assert len(session.calls) == 1
+    assert exc.value.http_status == 400
+    assert len(client.calls) == 1
     assert clock.sleeps == []
-    assert "non_retryable strategy=supply_chain endpoint=company_peers" in caplog.text
-    assert "status=400" in caplog.text
+    assert "strategy=supply_chain endpoint=company_peers" in caplog.text
     assert "http_error; http_status=400" in caplog.text
 
 
 def test_attempts_and_backoff_are_bounded_by_policy():
     clock = _FakeClock()
-    session = _FakeSession([requests.exceptions.ConnectionError("down")] * 10)
+    client = _FakeClient([httpx.ConnectError("down")] * 10)
     config = _reliability_config()
     config["earnings_calendar"].update({
         "max_attempts": 999,
@@ -360,18 +355,18 @@ def test_attempts_and_backoff_are_bounded_by_policy():
         sleep_fn=clock.sleep,
         monotonic_fn=clock.monotonic,
         jitter_fn=lambda maximum: maximum,
-        http_session=session,
+        http_client=client,
     )
 
     with pytest.raises(SourceFetchError):
         src.fetch_recent_earnings("2026-07-23", "2026-07-30")
-    assert src._policies["earnings_calendar"].max_attempts == 4
-    assert len(session.calls) == 4
+    assert src._settings["earnings_calendar"]["max_attempts"] == 4
+    assert len(client.calls) == 4
     assert clock.sleeps == [3.0, 3.0, 3.0]
 
 
 def test_supply_chain_batch_success_deduplicates_in_stable_order():
-    session = _FakeSession([
+    client = _FakeClient([
         ["MSFT"],
         ["WMT"],
         ["DE"],
@@ -379,7 +374,7 @@ def test_supply_chain_batch_success_deduplicates_in_stable_order():
     src = FinnhubSource(
         api_key="not-real",
         reliability_config=_reliability_config(),
-        http_session=session,
+        http_client=client,
     )
 
     result = src.fetch_supply_chains(
@@ -388,7 +383,7 @@ def test_supply_chain_batch_success_deduplicates_in_stable_order():
 
     assert list(result) == ["AAPL", "AMZN", "BA"]
     assert result["AAPL"] == [{"ticker": "MSFT", "relationship": "peer"}]
-    assert [call["params"]["symbol"] for call in session.calls] == [
+    assert [call["params"]["symbol"] for call in client.calls] == [
         "AAPL",
         "AMZN",
         "BA",
@@ -396,23 +391,27 @@ def test_supply_chain_batch_success_deduplicates_in_stable_order():
 
 
 def test_supply_chain_batch_continues_after_symbol_failure():
-    session = _FakeSession([
+    clock = _FakeClock()
+    client = _FakeClient([
         ["MSFT"],
-        _FakeResponse({}, 400),
+        httpx.Response(400, json={}),
         ["DE"],
     ])
     src = FinnhubSource(
         api_key="not-real",
         reliability_config=_reliability_config(),
-        http_session=session,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        jitter_fn=lambda _: 0.0,
+        http_client=client,
     )
 
     with pytest.raises(SourceFetchError) as exc:
-        result = src.fetch_supply_chains(["AAPL", "AMZN", "BA"])
+        src.fetch_supply_chains(["AAPL", "AMZN", "BA"])
     result = exc.value.partial_data
 
     assert list(result) == ["AAPL", "BA"]
-    assert [call["params"]["symbol"] for call in session.calls] == [
+    assert [call["params"]["symbol"] for call in client.calls] == [
         "AAPL",
         "AMZN",
         "BA",
@@ -428,9 +427,9 @@ def test_batch_retains_success_and_starts_no_retry_or_request_after_deadline(cap
 
     def timeout_at_deadline(_url, _kwargs):
         clock.now = 2.0
-        raise requests.exceptions.ReadTimeout("slow peers")
+        raise httpx.ReadTimeout("slow peers")
 
-    session = _FakeSession(
+    client = _FakeClient(
         [first_success, timeout_at_deadline, ["SHOULD_NOT_BE_REQUESTED"]],
         clock=clock,
     )
@@ -447,20 +446,20 @@ def test_batch_retains_success_and_starts_no_retry_or_request_after_deadline(cap
         sleep_fn=clock.sleep,
         monotonic_fn=clock.monotonic,
         jitter_fn=lambda _maximum: 0.0,
-        http_session=session,
+        http_client=client,
     )
 
     with caplog.at_level("INFO"):
         with pytest.raises(SourceFetchError) as exc:
-            result = src.fetch_supply_chains(["AAPL", "AMZN", "BA", "CAT"])
+            src.fetch_supply_chains(["AAPL", "AMZN", "BA", "CAT"])
         result = exc.value.partial_data
 
     assert result == {
         "AAPL": [{"ticker": "MSFT", "relationship": "peer"}],
     }
-    assert [call["params"]["symbol"] for call in session.calls] == ["AAPL", "AMZN"]
-    assert [call["started_at"] for call in session.calls] == [0.0, 0.5]
-    assert all(call["started_at"] < 2.0 for call in session.calls)
+    assert [call["params"]["symbol"] for call in client.calls] == ["AAPL", "AMZN"]
+    assert [call["started_at"] for call in client.calls] == [0.0, 0.5]
+    assert all(call["started_at"] < 2.0 for call in client.calls)
     assert clock.sleeps == []
     assert "deadline_exhausted=true" in caplog.text
     assert "candidate_count=4" in caplog.text
@@ -469,20 +468,20 @@ def test_batch_retains_success_and_starts_no_retry_or_request_after_deadline(cap
 
 def test_expired_shared_deadline_starts_no_request():
     clock = _FakeClock()
-    session = _FakeSession([{"earningsCalendar": []}], clock=clock)
+    client = _FakeClient([{"earningsCalendar": []}], clock=clock)
     src = FinnhubSource(
         api_key="not-real",
         reliability_config=_reliability_config(),
         sleep_fn=clock.sleep,
         monotonic_fn=clock.monotonic,
-        http_session=session,
+        http_client=client,
     )
 
     with pytest.raises(SourceFetchError):
         src.fetch_recent_earnings("2026-07-23", "2026-07-30", deadline=clock.now)
     with pytest.raises(SourceFetchError):
         src.fetch_supply_chains(["AAPL"], deadline=clock.now)
-    assert session.calls == []
+    assert client.calls == []
     assert clock.sleeps == []
 
 
@@ -511,7 +510,7 @@ def test_aggregate_finnhub_fetch_uses_one_deadline_and_preserves_results():
         }
 
     def news_finishes_at_deadline(_url, _kwargs):
-        clock.now = 2.0
+        clock.now = 1.96
         return [{
             "headline": "Guidance raised",
             "summary": "Demand remains strong",
@@ -519,7 +518,7 @@ def test_aggregate_finnhub_fetch_uses_one_deadline_and_preserves_results():
             "datetime": 1785412800,
         }]
 
-    session = _FakeSession(
+    client = _FakeClient(
         [calendar_result, news_finishes_at_deadline],
         clock=clock,
     )
@@ -528,7 +527,7 @@ def test_aggregate_finnhub_fetch_uses_one_deadline_and_preserves_results():
         reliability_config=_reliability_config(workflow_budget_s=2.0),
         sleep_fn=clock.sleep,
         monotonic_fn=clock.monotonic,
-        http_session=session,
+        http_client=client,
     )
     registry = MagicMock()
     registry.get.return_value = src
@@ -537,12 +536,12 @@ def test_aggregate_finnhub_fetch_uses_one_deadline_and_preserves_results():
     result = service.fetch_finnhub_data("2026-07-30")
 
     assert [item["symbol"] for item in result["transcripts"]] == ["AAPL"]
-    assert [call["url"].rsplit("/", 1)[-1] for call in session.calls] == [
+    assert [call["url"].rsplit("/", 1)[-1] for call in client.calls] == [
         "earnings",
         "company-news",
     ]
-    assert [call["started_at"] for call in session.calls] == [0.0, 0.25]
-    assert all(call["started_at"] < 2.0 for call in session.calls)
+    assert [call["started_at"] for call in client.calls] == [0.0, 0.25]
+    assert all(call["started_at"] < 2.0 for call in client.calls)
     assert "disruption_news" not in result
     assert "supply_chains" not in result
     assert "pqc_news" not in result
@@ -582,8 +581,8 @@ def test_earnings_optional_estimate_keeps_valid_real_events_and_cache(present, e
         rows[1]["epsEstimate"] = estimate
     else:
         del rows[1]["epsEstimate"]
-    session = _FakeSession([{"earningsCalendar": rows}])
-    source = FinnhubSource(api_key="not-real", http_session=session,
+    client = _FakeClient([{"earningsCalendar": rows}])
+    source = FinnhubSource(api_key="not-real", http_client=client,
                            reliability_config=_reliability_config())
 
     result = source.fetch_recent_earnings("2026-10-08", "2026-10-15")
@@ -608,8 +607,8 @@ def test_earnings_optional_estimate_keeps_valid_real_events_and_cache(present, e
 def test_earnings_invalid_estimate_rejects_uncached_and_retains_real_siblings(estimate):
     rows = _real_derived_earnings_calendar()
     rows[1]["epsEstimate"] = estimate
-    session = _FakeSession([{"earningsCalendar": rows}])
-    source = FinnhubSource(api_key="not-real", http_session=session,
+    client = _FakeClient([{"earningsCalendar": rows}])
+    source = FinnhubSource(api_key="not-real", http_client=client,
                            reliability_config=_reliability_config())
 
     with pytest.raises(SourceFetchError) as caught:

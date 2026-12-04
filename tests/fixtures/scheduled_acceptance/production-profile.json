@@ -1,7 +1,6 @@
 {
   "autoresearch": {
     "autoresearch_model": "gpt-6-luna",
-    "award_attribution_policy": "verified_listed_targets_v1",
     "bounded_document_decision_policy": "verified_scoped_claims_v1",
     "bounded_document_registry": [
       {

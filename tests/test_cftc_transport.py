@@ -67,16 +67,17 @@ def no_live_io(monkeypatch):
 def install_transport(monkeypatch, replies):
     replies, calls = iter(replies), []
 
-    def send(url, *, timeout=30.0, max_bytes=16 * 1024 * 1024, provider=None, **_kwargs):
-        calls.append((url, timeout, max_bytes, provider))
+    def send(method, url, *, timeout=30.0, **kwargs):
+        calls.append((url, timeout, cftc_source.MAX_ARCHIVE_BYTES, 'cftc'))
         item = next(replies)
         if isinstance(item, BaseException):
             raise item
         if callable(item):
-            return item()
-        return item
+            item = item()
+        status, headers, body = item
+        return httpx.Response(status, headers=headers, content=body)
 
-    monkeypatch.setattr(http_client, 'stream_bounded_bytes', send)
+    monkeypatch.setattr(http_client, 'httpx_request', send)
     return calls
 
 
@@ -176,7 +177,7 @@ def test_cftc_deadline_prevents_follow_on_retry(monkeypatch):
     assert calls[0][1] <= 2
 
 
-def test_archive_get_preserves_bytes_and_ignores_error_bodies(monkeypatch):
+def test_cftc_stream_preserves_bytes_and_ignores_error_bodies(monkeypatch):
     class RawStream(httpx.SyncByteStream):
         def __init__(self, payload: bytes, fail_on_read: bool = False) -> None:
             self.payload = payload
@@ -187,7 +188,7 @@ def test_archive_get_preserves_bytes_and_ignores_error_bodies(monkeypatch):
                 pytest.fail('HTTP error body should not be read')
             yield self.payload
 
-    mode = {'status': 200, 'headers': {}, 'fail': False, 'payload': b'\x00\xffPK\x03\x04'}
+    mode = {'status': 200, 'headers': {}, 'fail': False, 'payload': archive()}
     transport = httpx.MockTransport(
         lambda req: httpx.Response(
             mode['status'],
@@ -198,20 +199,21 @@ def test_archive_get_preserves_bytes_and_ignores_error_bodies(monkeypatch):
     )
     with httpx.Client(transport=transport, follow_redirects=False) as client:
         monkeypatch.setattr(http_client, 'get_http_client', lambda: client)
-        ok = cftc_source._archive_get('https://cftc.gov/fixture', timeout=1)
-        assert ok.status_code == 200 and ok.content == b'\x00\xffPK\x03\x04'
+        frame = fetch()
+        assert frame.iloc[0]['M_Money_Positions_Long_All'] == 100
 
         mode.update(status=403, headers={'Retry-After': '2'}, fail=True)
-        err = cftc_source._archive_get('https://cftc.gov/fixture', timeout=1)
-        assert err.status_code == 403 and err.headers['Retry-After'] == '2' and err.content == b''
+        with pytest.raises(SourceFetchError) as exc:
+            fetch()
+        assert exc.value.reason_code == 'http_error' and exc.value.http_status == 403
 
 
-def test_archive_get_rejects_oversized_body(monkeypatch):
+def test_cftc_stream_rejects_oversized_body(monkeypatch):
     transport = httpx.MockTransport(
         lambda req: httpx.Response(200, content=b'x' * (cftc_source.MAX_ARCHIVE_BYTES + 1), request=req)
     )
     with httpx.Client(transport=transport, follow_redirects=False) as client:
         monkeypatch.setattr(http_client, 'get_http_client', lambda: client)
         with pytest.raises(SourceFetchError) as exc:
-            cftc_source._archive_get('https://cftc.gov/fixture', timeout=1)
+            fetch()
     assert exc.value.reason_code == 'invalid_response'

@@ -217,6 +217,42 @@ def test_nonzero_financing_replay_uses_persisted_amount_across_restart(tmp_path)
         reopened.close()
 
 
+def test_zero_rate_financing_short_circuits_writes_and_rejects_conflicts(tmp_path):
+    clean = PortfolioLedger(tmp_path / "clean.db", COHORT, Decimal("500"))
+    try:
+        zero_event = clean.accrue_financing(SESSION, Decimal("0"))
+        assert zero_event.amount == Decimal("0")
+        assert zero_event.flagged is False
+        assert clean.connection.execute(
+            "SELECT COUNT(*) FROM financing_accruals"
+        ).fetchone()[0] == 0
+        assert clean.connection.execute(
+            "SELECT COUNT(*) FROM cash_events WHERE event_type = 'financing'"
+        ).fetchone()[0] == 0
+    finally:
+        clean.close()
+
+    conflicting = PortfolioLedger(tmp_path / "conflict.db", COHORT, Decimal("500"))
+    order = _intent("buy")
+    try:
+        conflicting.record_signal(_signal())
+        conflicting.stage_intent(order)
+        conflicting.apply_fill(
+            order,
+            PaperCostModel().fill(
+                order,
+                Decimal("100"),
+                datetime(2026, 8, 3, 13, 30, tzinfo=UTC),
+                datetime(2026, 8, 3, 22, tzinfo=UTC),
+            ),
+        )
+        conflicting.accrue_financing(SESSION, Decimal("0.365"))
+        with pytest.raises(LedgerConflictError, match="conflicting financing accrual"):
+            conflicting.accrue_financing(SESSION, Decimal("0"))
+    finally:
+        conflicting.close()
+
+
 def test_financing_default_audit_time_is_aware_and_after_session_close(tmp_path):
     ledger = PortfolioLedger(tmp_path / "ledger.db", COHORT, Decimal("5000"))
     try:

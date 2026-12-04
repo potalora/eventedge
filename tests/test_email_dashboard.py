@@ -71,40 +71,16 @@ def test_no_generations_message() -> None:
 
 
 def test_dashboard_pruned_unused_charts_and_noop_loaders() -> None:
-    from tradingagents.dashboard import charts, data_loaders
-    from tradingagents.dashboard.pages import (
-        cohort_matrix,
-        overview,
-        returns,
-    )
-
-    for removed_chart in (
-        "make_capital_bars",
-        "make_strategy_bars",
-        "make_gen_comparison",
-        "make_drawdown_chart",
-        "make_strategy_pnl_chart",
-        "make_winners_losers_bars",
-        "make_position_treemap",
-    ):
-        assert not hasattr(charts, removed_chart)
-
-    for live_chart in (
-        "make_cohort_heatmap",
-        "make_regime_timeline",
-        "make_equity_curves_facet",
-    ):
-        assert hasattr(charts, live_chart)
+    from tradingagents.dashboard import data_loaders
 
     for removed_loader in (
         "load_all_trades",
         "load_position_pnl",
         "load_strategy_pnl",
+        "load_cohort_metrics",
+        "load_cohort_heatmap",
     ):
         assert not hasattr(data_loaders, removed_loader)
-
-    for page in (cohort_matrix, overview, returns):
-        assert callable(page.render)
 
 
 def test_dashboard_reads_regime_and_metrics_from_generation_db(tmp_path) -> None:
@@ -128,7 +104,7 @@ def test_dashboard_reads_regime_and_metrics_from_generation_db(tmp_path) -> None
     )
     ledger.close()
 
-    history = data_loaders.load_regime_history.__wrapped__("gen_003", str(tmp_path))
+    history = data_loaders.load_regime_history("gen_003", str(tmp_path))
     assert len(history) == 1
     assert history[0]["overall_regime"] == "normal"
     assert history[0]["vix_level"] == 16.4

@@ -243,13 +243,6 @@ class MultiStrategyEngine:
 
         self.ledger = ledger
 
-        # Signal journal (shared across methods)
-        from tradingagents.strategies.learning.signal_journal import SignalJournal
-
-        self._journal = SignalJournal(
-            self.ar_config.get("state_dir", "data/state"), ledger=self.ledger
-        )
-
     def _emit(self, kind: str, **data: Any) -> None:
         self._on_event(kind, **data)
 
@@ -1056,8 +1049,6 @@ class MultiStrategyEngine:
                 for signal, record in timely
                 if record.signal_id in eligible_signal_ids
             ]
-
-        self._journal.mirror_signals(records, {})
 
         strategy_confidence = {record.strategy: 0.5 for _, record in timely}
         committee_signals = [signal for signal, _ in timely]

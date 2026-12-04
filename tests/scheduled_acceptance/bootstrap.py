@@ -109,7 +109,6 @@ def _install():
     sys.path.insert(0, os.environ['EVENTEDGE_ACCEPTANCE_WORKTREE'])
     from test_source_reliability_pipeline import TransportFixture
     import pandas as pd
-    import requests
     import httpx
     import yfinance
 
@@ -279,10 +278,6 @@ def _install():
         result.url = url
         return result
 
-    requests.sessions.Session.request = request
-    noaa_yearly_source = importlib.import_module('tradingagents.strategies.data_sources.noaa_yearly_source')
-    noaa_yearly_source._yearly_http_get = lambda url, **kwargs: request(None, 'GET', url, _yearly=True, **kwargs)
-
     def yahoo(*args, **kwargs):
         url = 'https://query1.finance.yahoo.com/v8/finance/chart'
         trace('sdk', endpoint='yfinance.download', tickers=args[0] if args else kwargs.get('tickers'))
@@ -374,7 +369,11 @@ def _install():
             return model_response(httpx, req)
         raw_url = str(req.url)
         base_url = raw_url.split('?', 1)[0]
-        params = dict(req.url.params)
+        params = {
+            k: (vs if len(vs) > 1 else vs[0])
+            for k in req.url.params
+            if (vs := req.url.params.get_list(k))
+        }
         kwargs = {'params': params, 'headers': dict(req.headers), 'stream': True, 'allow_redirects': False}
         if req.content:
             try:

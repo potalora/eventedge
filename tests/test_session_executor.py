@@ -438,9 +438,9 @@ def test_direct_execution_does_not_infer_governed_cohort_membership(tmp_path):
             super().__init__({("AAPL", MONDAY): _bar("AAPL")})
             self.governed_calls = []
 
-        def resolve_governed_daily_bars(self, *args, **kwargs):
+        def resolve_candidate_daily_bars(self, *args, **kwargs):
             self.governed_calls.append((args, kwargs))
-            raise AssertionError("direct execution must not invoke governed resolution")
+            raise AssertionError("direct execution must not invoke candidate resolution")
 
     ledger = _ledger(tmp_path)
     store = MetricStore(tmp_path / "metrics.sqlite3")
@@ -1728,10 +1728,7 @@ def _production_finnhub_payload(tmp_path):
         "category": "company",
     }
     adapter = FinnhubSource(api_key="fixture-key")
-    with (
-        patch.object(adapter, "_wait_for_request_slot", return_value=True),
-        patch.object(adapter, "_call_with_retry", return_value=[raw_news]),
-    ):
+    with patch.object(adapter, "_request_json", return_value=[raw_news]):
         normalized_news = adapter.fetch_company_news(
             "CRWD", "2026-07-24", FRIDAY.isoformat()
         )
@@ -1861,13 +1858,12 @@ def test_production_finnhub_supply_chain_normalization_stages_real_candidate(
 
 
 def test_production_usaspending_availability_stages_real_candidate(tmp_path):
+    import httpx
     from tradingagents.strategies.data_sources.usaspending_source import (
         USASpendingSource,
     )
 
-    response = MagicMock()
-    response.status_code = 200
-    response.json.return_value = {
+    payload = {
         "page_metadata": {"page": 1, "hasNext": False},
         "results": [
             {
@@ -1882,10 +1878,13 @@ def test_production_usaspending_availability_stages_real_candidate(tmp_path):
                 "Last Modified Date": "2026-07-30",
                 "Description": "Production contract",
             }
-        ]
+        ],
     }
     source = USASpendingSource()
-    with patch("requests.post", return_value=response):
+    with patch(
+        "tradingagents.strategies.http_client.httpx_request",
+        side_effect=lambda *a, **kw: httpx.Response(200, json=payload),
+    ):
         contracts = source.search_contracts(
             date_from="2026-07-01", date_to=FRIDAY.isoformat()
         )
@@ -2035,7 +2034,6 @@ def test_screen_and_stage_persists_all_events_partitions_late_and_replays(tmp_pa
 
         records = ledger.read_signals(FRIDAY, FRIDAY)
         intents = ledger.pending_intents(MONDAY)
-        journal = engine._journal.get_entries()
         assert len(records) == 3
         assert len(result["cutoff_late"]) == 1
         assert len(intents) == 1
@@ -2045,8 +2043,6 @@ def test_screen_and_stage_persists_all_events_partitions_late_and_replays(tmp_pa
             if record.event_key in {"timely-event", "second-timely-event"}
         }
         assert set(intents[0].signal_ids) == timely_signal_ids
-        assert {entry["status"] for entry in journal} == {"timely", "cutoff-late"}
-        assert all(entry["entry_price"] is None for entry in journal)
         assert ledger.read_fills() == []
 
         signals[0]["metadata"]["llm_analysis"] = {"conviction": 0.1}
@@ -2062,7 +2058,6 @@ def test_screen_and_stage_persists_all_events_partitions_late_and_replays(tmp_pa
         assert replay["replayed"]
         assert len(ledger.read_signals(FRIDAY, FRIDAY)) == 3
         assert len(ledger.pending_intents(MONDAY)) == 1
-        assert len(engine._journal.get_entries()) == 3
     finally:
         ledger.close()
 

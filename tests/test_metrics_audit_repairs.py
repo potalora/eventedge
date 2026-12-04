@@ -80,29 +80,17 @@ def test_ratio_availability_distinguishes_count_from_zero_variance(count,reason)
     from dataclasses import asdict
     from test_portfolio_metrics_v2 import _snapshot, _observation, COHORT, EPOCH
     from tradingagents.strategies.metrics.portfolio import portfolio_metrics
-    from tradingagents.dashboard.pages.returns import _rows, SHARPE_LABEL
+    from tradingagents.dashboard.email_export import SHARPE_LABEL, _book_rows
+    from tradingagents.strategies.metrics.availability import ratio_display
     dates=[date.fromisoformat(s) for s in sessions()[:count]]
     report=portfolio_metrics(cohort_id=COHORT,epoch_id=EPOCH,snapshots=[_snapshot(s,'100') for s in dates],benchmark_observations=[_observation(s,symbol,'100') for s in dates for symbol in ('SPY','BIL')],signals=[],fills=[])
     assert report.sharpe_unavailable_reason==reason
     assert report.information_ratio_unavailable_reason==reason
     assert report.max_drawdown==0 and report.closed_trades==0
-    text=_rows({'book':asdict(report)})[0][SHARPE_LABEL]
+    book=asdict(report)
+    text=ratio_display(book,'annualized_daily_net_sharpe')
     assert ('zero variance' in text) if count==31 else ('29/30 returns' in text)
-
-def _capture_independent_outcome_inputs(executor, source, session):
-    from tradingagents.strategies.orchestration.daily_pipeline import DailyRunState
-    from tradingagents.strategies.orchestration.outcome_evidence import capture_outcome_inputs
-
-    class SessionClock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return at(session)
-
-    cohort = {"executor": executor, "ledger": executor.ledger}
-    owner = SimpleNamespace(cohorts=[cohort], _metric_store=executor.metric_store, _price_source=source)
-    state = DailyRunState(owner, str(session), session, at(session), fresh=[cohort])
-    with patch("tradingagents.strategies.orchestration.outcome_evidence.datetime", SessionClock):
-        capture_outcome_inputs(state)
+    assert SHARPE_LABEL and text in _book_rows({'book':book})
 
 
 @pytest.mark.parametrize('direction,expected',[('long',D('.02')),('short',D('-.02'))])
@@ -114,13 +102,16 @@ def test_native_untraded_outcome_has_continuous_action_coverage(tmp_path,directi
     l=PortfolioLedger(tmp_path/'p.db','cohort',D(1000)); ex=SessionExecutor(l,_config())
     signal=replace(_ledger_signal('AAPL',date(2026,8,3)),direction=direction)
     l.record_signal(signal)
+    all_bars={}
+    all_actions=[]
     for day in (4,5,6,7,10):
         session=date(2026,8,day); price='50' if day>=6 else '100'; b=replace(bar('AAPL',session,p=price),source='fixture-raw')
+        all_bars[('AAPL',session)]=b
         actions=[CorporateAction('z-split','AAPL',session,'split',D(2),None,'fixture',at(session),True),CorporateAction('a-div','AAPL',session,'cash_dividend',None,D(1),'fixture',at(session),True)] if day==6 else []
+        all_actions.extend(actions)
         source=FakePriceSource(bars={('AAPL',session):b},actions=actions,adjusted={(s,session):D(100) for s in ('SPY','BIL')})
-        _capture_independent_outcome_inputs(ex, source, session)
         assert ex.execute_open_and_mark(session,'epoch-1',source,{},at(session)).valid
-    assert ex.record_due_outcomes(session,'epoch-1',{('AAPL',session):b})==1
+    assert ex.record_due_outcomes(session,'epoch-1',all_bars,current_actions=all_actions)==1
     outcome=ex.metric_store.read_outcomes('epoch-1')[0]
     assert outcome.status=='valid' and outcome.signed_return==expected
     assert not l.read_fills() and l.account_state().cash==D(1000)
@@ -153,23 +144,4 @@ def test_legacy_unpaired_benchmark_report_is_explicitly_unavailable(tmp_path):
     assert not book['metrics_available'] and book['unavailable_reason']=='legacy_unpaired_benchmark_basis'
     assert report['cohort_series'][cohort]['matched_benchmark_returns']==[]
     assert {r.return_basis for r in l.read_benchmark_observations()}=={'total_return_adjusted'}
-    l.close()
-
-
-def test_untraded_outcome_with_missing_intermediate_action_coverage_is_invalid(tmp_path):
-    from test_session_executor import FakePriceSource, _config, _bar
-    from test_outcome_metrics_v2 import _ledger_signal
-    from tradingagents.strategies.orchestration.session_executor import SessionExecutor
-    from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
-    l=PortfolioLedger(tmp_path/'p.db','cohort',D(1000)); ex=SessionExecutor(l,_config())
-    l.record_signal(_ledger_signal('AAPL',date(2026,8,3)))
-    for day in (4,5,7,10):  # Aug 6 corporate-action evidence was never accepted.
-        session=date(2026,8,day); b=_bar('AAPL',session,'100','100')
-        source=FakePriceSource(bars={('AAPL',session):b},adjusted={(s,session):D(100) for s in ('SPY','BIL')})
-        _capture_independent_outcome_inputs(ex, source, session)
-        assert ex.execute_open_and_mark(session,'epoch-1',source,{},at(session)).valid
-    ex.record_due_outcomes(session,'epoch-1',{('AAPL',session):b})
-    outcome=ex.metric_store.read_outcomes('epoch-1')[0]
-    assert outcome.status=='invalid' and outcome.invalid_reason=='missing_action_coverage:AAPL/2026-08-06'
-    assert outcome.raw_return is None
     l.close()

@@ -264,4 +264,4 @@ def test_existing_dashboard_and_email_show_shared_fixed_etf_table_from_real_repo
     for symbol in SYMBOLS:
         assert f"<td>{symbol}</td>" in html
     assert "Persisted benchmark observations (SPY/BIL/VTI/VT)" in html
-    assert "etf_comparison_rows(report)" in Path("tradingagents/dashboard/pages/returns.py").read_text()
+    assert "etf_comparison_rows(report)" in Path("tradingagents/dashboard/email_export.py").read_text()

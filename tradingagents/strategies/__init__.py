@@ -4,12 +4,10 @@ from tradingagents.strategies.orchestration.cohort_orchestrator import (
     CohortConfig,
     build_default_cohorts,
 )
-from tradingagents.strategies.learning.signal_journal import SignalJournal
 
 __all__ = [
     "MultiStrategyEngine",
     "CohortOrchestrator",
     "CohortConfig",
     "build_default_cohorts",
-    "SignalJournal",
 ]

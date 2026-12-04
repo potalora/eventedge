@@ -98,10 +98,15 @@ def offline_guard():
         for name in ('connect', 'connect_ex'):
             stack.enter_context(patch.object(socket.socket, name, deny('network_attempts')))
         stack.enter_context(patch.object(subprocess, 'Popen', deny('subprocess_attempts')))
-        import requests
+        try:
+            import requests
+        except ImportError:
+            requests = None
         import httpx
-        stack.enter_context(patch.object(requests.sessions.Session, 'request', deny('network_attempts')))
+        if requests is not None:
+            stack.enter_context(patch.object(requests.sessions.Session, 'request', deny('network_attempts')))
         stack.enter_context(patch.object(httpx.Client, 'request', deny('network_attempts')))
+        stack.enter_context(patch.object(httpx.Client, 'send', deny('network_attempts')))
         stack.enter_context(patch.object(httpx.AsyncClient, 'request', deny('network_attempts')))
         from curl_cffi import Curl, AsyncCurl
         stack.enter_context(patch.object(Curl, 'perform', deny('network_attempts')))
@@ -403,51 +408,27 @@ def _mutations(payloads, apis):
 
 
 def _award_contract(payload, session, expected, apis):
-    """Check obsolete proof rejection separately from current positive proof.
-
-    The rebuilt legacy scope is diagnostic only. Never replace the original
-    proof, mutate its envelope, or pass recomputed evidence to a consumer.
-    """
-    from tradingagents.strategies.data_sources import award_attribution_policy as policy
-    from tradingagents.strategies.data_sources.award_identity import CROSSWALK_VERSION
-    from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
-    retained = payload['coverage']['attribution_scope']
-    fingerprint = _sha(json.dumps({k: v for k, v in retained.items() if k != 'scope_sha256'},
-        sort_keys=True, separators=(',', ':'), allow_nan=False).encode())
-    if (retained.get('crosswalk_version') != expected['crosswalk_version']
-            or retained.get('scope_sha256') != expected['retained_scope_sha256']
-            or fingerprint != expected['retained_scope_sha256']
-            or retained.get('counts') != expected['counts']):
-        raise AcceptanceError('retained_award_proof_changed')
-    if expected['classification'] == 'current_positive':
-        validated = policy.validate_attribution_scope(payload, session=session)
-        if CROSSWALK_VERSION != expected['crosswalk_version'] or validated != retained:
-            raise AcceptanceError('current_award_proof_changed')
-        apis.add('validate_attribution_scope(current_positive)')
-        return {'classification': 'current_positive', 'current_proof_valid': True,
-                'crosswalk_version': CROSSWALK_VERSION, 'scope_sha256': fingerprint}
-    if expected['classification'] != 'obsolete_proof_rejection':
-        raise AcceptanceError('unknown_award_contract_expectation')
-    rebuilt = policy.build_attribution_scope(payload['data']['contracts'], payload['coverage'], session=session)
-    if (CROSSWALK_VERSION != expected['current_crosswalk_version']
-            or rebuilt.get('scope_sha256') != expected['current_scope_sha256']
-            or rebuilt.get('crosswalk_version') != expected['current_crosswalk_version']
-            or rebuilt == retained or payload['data'].get('coverage') != payload['coverage']):
-        raise AcceptanceError('unexpected_award_contract_rejection')
-    try:
-        policy.validate_attribution_scope(payload, session=session)
-    except SourceFetchError as error:
-        if str(error) != 'USASpending verified-target scope evidence invalid [invalid_response]':
-            raise
-    else:
-        raise AcceptanceError('obsolete_award_proof_accepted')
-    apis.add('validate_attribution_scope(obsolete_proof_rejected)')
-    return {'classification': 'obsolete_proof_rejection', 'current_proof_valid': False,
-            'retained_crosswalk_version': expected['crosswalk_version'],
-            'current_crosswalk_version': CROSSWALK_VERSION,
-            'retained_scope_sha256': fingerprint,
-            'diagnostic_current_scope_sha256': rebuilt['scope_sha256'],
-            'rejection_reason': 'invalid_response'}
+    """Verify deterministic UEI issuer attribution counts against the current crosswalk."""
+    from tradingagents.strategies.data_sources.award_identity import (
+        CROSSWALK_VERSION,
+        resolve_award_issuer,
+    )
+    contracts = payload.get('data', {}).get('contracts', [])
+    counts = {'verified_listed_target': 0, 'verified_no_listed_target': 0, 'unresolved': 0}
+    for contract in contracts:
+        status = resolve_award_issuer(contract)['status']
+        if status in counts:
+            counts[status] += 1
+    expected_crosswalk = expected.get('current_crosswalk_version', expected.get('crosswalk_version'))
+    if CROSSWALK_VERSION != expected_crosswalk:
+        raise AcceptanceError('award_crosswalk_version_changed')
+    apis.add('award_identity.resolve_award_issuer')
+    return {
+        'classification': expected.get('classification', 'current_positive'),
+        'current_proof_valid': expected.get('classification') == 'current_positive',
+        'crosswalk_version': CROSSWALK_VERSION,
+        'counts': counts,
+    }
 
 
 def _private_normalizers(data, envelope, apis, expected):
@@ -456,8 +437,6 @@ def _private_normalizers(data, envelope, apis, expected):
     from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
     from tradingagents.strategies.modules.earnings_call import EarningsCallStrategy
     from tradingagents.strategies.modules.commodity_macro import CommodityMacroStrategy
-    from tradingagents.strategies.data_sources.courtlistener_scope import validate_focused_litigation
-    from tradingagents.strategies.orchestration.congress_policy import audit_scope, POLICY
     session = envelope['identity']['session']
     actual_projection = {}
     for name in REQUIRED_SOURCES:
@@ -516,24 +495,6 @@ def _private_normalizers(data, envelope, apis, expected):
     retained_award = data['usaspending']['coverage']['attribution_scope']
     if retained_award['attribution_complete'] != expected['award_attribution_complete']:
         raise AcceptanceError('retained_award_completeness_changed')
-    court = data['courtlistener']
-    start = (date.fromisoformat(session) - timedelta(days=14)).isoformat()
-    validated = validate_focused_litigation(court, expected_scope=court['coverage']['scope'],
-        date_filed_after=start, date_filed_before=session,
-        now=datetime.fromisoformat(court['coverage']['acquired_at']), max_evidence_age_seconds=None)
-    if (_encode_typed_json(validated) != _encode_typed_json(court)
-            or len(court['dockets']) != expected['court_dockets']
-            or court['coverage']['evidence_sha256'] != expected['court_evidence_sha256']):
-        raise AcceptanceError('court_consumer_lost_retained_evidence')
-    apis.add('validate_focused_litigation')
-    audit = audit_scope(data, {'congress_disclosure_policy': POLICY,
-        'disabled_strategies': {'congressional_trades': POLICY}}, session,
-        now=envelope['acquired_at'], replay=True)
-    if (not isinstance(audit, dict) or audit.get('content_sha256') != expected['congress_content_sha256']
-            or audit.get('signals_enabled') is not False or audit.get('model_context_enabled') is not False
-            or audit.get('status') != data['congress']['coverage']['status']):
-        raise AcceptanceError('disclosure_audit_consumer_lost_evidence')
-    apis.add('congress_policy.audit_scope')
     for source in ('noaa', 'usda', 'drought_monitor', 'cftc', 'edgar', 'openbb'):
         _normalized(source, data[source], session, apis)
     weather = _weather(data, session, apis)
@@ -612,18 +573,18 @@ def _private_cases(manifest, directory, apis):
 
 
 def _alpaca_wire(body, metadata, apis):
-    import requests
+    import httpx
     from tradingagents.strategies.execution import alpaca_daily_bar as adapter
     calls = []
     def recorded_get(url, **kwargs):
         if url != metadata['url'] or kwargs['params'] != metadata['params']:
             raise AcceptanceError('recorded_wire_request_mismatch')
         calls.append(True)
-        response = requests.Response()
-        response.status_code = metadata['expected_status']
-        response.headers['Content-Type'] = 'application/json'
-        response._content, response._content_consumed = body, True
-        return response
+        return httpx.Response(
+            metadata['expected_status'],
+            headers={'Content-Type': 'application/json'},
+            content=body,
+        )
     # Replace only this adapter's environment view. Never inspect real keys or
     # authenticate; header-presence sentinels apply solely to the injected GET.
     with patch.object(adapter, 'os', SimpleNamespace(environ={

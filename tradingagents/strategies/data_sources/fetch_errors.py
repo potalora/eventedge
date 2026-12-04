@@ -12,8 +12,6 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 
 import httpx
-import requests
-from urllib3.exceptions import ProtocolError, TimeoutError as Urllib3TimeoutError
 
 _REASON_CODES = frozenset(
     {
@@ -96,11 +94,11 @@ def source_fetch_error(message: str, error: Exception) -> SourceFetchError:
         seen.add(id(current))
         if isinstance(current, SourceFetchError):
             return current
-        if isinstance(current, (TimeoutError, requests.Timeout, httpx.TimeoutException, Urllib3TimeoutError)) or (
+        if isinstance(current, (TimeoutError, httpx.TimeoutException)) or (
             isinstance(current, URLError) and isinstance(current.reason, TimeoutError)
         ):
             return SourceFetchError(message, reason_code="timeout")
-        if isinstance(current, (HTTPError, requests.HTTPError, httpx.HTTPStatusError)):
+        if isinstance(current, (HTTPError, httpx.HTTPStatusError)):
             status = (
                 current.code
                 if isinstance(current, HTTPError)
@@ -109,11 +107,9 @@ def source_fetch_error(message: str, error: Exception) -> SourceFetchError:
             return SourceFetchError(
                 message, reason_code="http_error", http_status=status
             )
-        if isinstance(
-            current, (json.JSONDecodeError, requests.exceptions.JSONDecodeError)
-        ):
+        if isinstance(current, json.JSONDecodeError):
             return SourceFetchError(message, reason_code="invalid_response")
-        if isinstance(current, (requests.RequestException, httpx.TransportError, httpx.HTTPError, ProtocolError, URLError, OSError)):
+        if isinstance(current, (httpx.TransportError, httpx.HTTPError, URLError, OSError)):
             return SourceFetchError(message, reason_code="transport_error")
         current = current.__cause__ or current.__context__
     return SourceFetchError(message, reason_code="provider_error")

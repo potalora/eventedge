@@ -22,7 +22,12 @@ from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
 from .fetch_errors import SourceFetchError, source_fetch_error
-from .request_policy import provider_request, provider_subbudget, provider_timeout
+from .request_policy import (
+    provider_request,
+    provider_subbudget,
+    provider_timeout,
+    read_bounded_response,
+)
 
 # Key US agricultural states (Corn Belt + Plains)
 AG_STATES = {
@@ -105,33 +110,16 @@ def _invalid(message="NOAA station response invalid"):
     return SourceFetchError(message, reason_code="invalid_response")
 
 
-class _BytesHTTPResponse:
-    """In-memory bounded HTTP response matching the _yearly_http_get hook contract."""
-
-    def __init__(self, status_code: int, headers: dict[str, str], body: bytes = b"") -> None:
-        self.status_code = status_code
-        self.headers = headers
-        self._body = body
-
-    def iter_content(self, chunk_size: int = CHUNK_BYTES):
-        for offset in range(0, len(self._body), chunk_size):
-            yield self._body[offset : offset + chunk_size]
-
-    def close(self) -> None:
-        self._body = b""
-
-
 def _attach_diagnostics(exc: SourceFetchError, diag: dict[str, Any]) -> SourceFetchError:
     if diag:
         exc.partial_data = {**exc.partial_data, "_diagnostics": diag}
     return exc
 
 
-def _yearly_http_get(url, *, stream, allow_redirects, timeout, headers, max_bytes):
-    """Bounded in-process httpx GET preserving the _yearly_http_get hook contract."""
-    from tradingagents.strategies.http_client import stream_bounded_bytes, strip_url_query
+def _yearly_http_get(url, *, stream=True, allow_redirects=False, timeout=(5, 15), headers=None):
+    """Streaming in-process httpx GET hook for NOAA station CSV downloads."""
+    from tradingagents.strategies.http_client import httpx_request, strip_url_query
 
-    _ = stream
     if allow_redirects:
         raise _invalid("NOAA redirects unsupported")
     provider_timeout("noaa")
@@ -142,12 +130,13 @@ def _yearly_http_get(url, *, stream, allow_redirects, timeout, headers, max_byte
         if headers.get("Accept-Encoding"):
             req_headers["Accept-Encoding"] = str(headers["Accept-Encoding"])
     try:
-        status, raw_headers, body = stream_bounded_bytes(
+        return httpx_request(
+            "GET",
             url,
             headers=req_headers,
             timeout=timeout,
-            max_bytes=max_bytes,
-            provider="noaa",
+            stream=stream,
+            allow_redirects=False,
         )
     except SourceFetchError as exc:
         raise _attach_diagnostics(
@@ -159,23 +148,6 @@ def _yearly_http_get(url, *, stream, allow_redirects, timeout, headers, max_byte
             source_fetch_error("NOAA network acquisition failed", exc),
             {"error_class": type(exc).__name__, "error_message": strip_url_query(str(exc))},
         ) from None
-
-    header_lookup = {k.lower(): v for k, v in raw_headers.items()}
-    safe_headers = {
-        name: header_lookup[name.lower()]
-        for name in ("Content-Length", "Content-Encoding", "Retry-After", "ETag")
-        if name.lower() in header_lookup and len(header_lookup[name.lower()]) <= 128
-    }
-    if status == 304 or not 200 <= status < 300:
-        return _BytesHTTPResponse(status, safe_headers)
-    if safe_headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
-        raise _invalid("NOAA response encoding unsupported")
-    declared = safe_headers.get("Content-Length")
-    if declared is not None and (not declared.isascii() or not declared.isdigit() or len(declared) > 12 or int(declared) > max_bytes):
-        raise _invalid("NOAA response length invalid")
-    if not body or (declared is not None and len(body) != int(declared)):
-        raise _invalid("NOAA response incomplete")
-    return _BytesHTTPResponse(status, safe_headers, body)
 
 
 class NOAAYearlySource:
@@ -344,11 +316,11 @@ class NOAAYearlySource:
             return_statuses=(304,) if cached_etag else (),
             timeout=(5, 15),
             headers=req_headers,
-            max_bytes=MAX_CSV_BYTES,
         )
         try:
             resp_headers = getattr(response, "headers", {})
-            etag = resp_headers.get("ETag")
+            header_lookup = {str(k).lower(): v for k, v in resp_headers.items()}
+            etag = header_lookup.get("etag")
             if getattr(response, "status_code", None) == 304 and self._cache_dir is not None:
                 csv_path = self._cache_dir / f"{cache_key}.csv"
                 if csv_path.is_file():
@@ -369,24 +341,20 @@ class NOAAYearlySource:
                     return raw, evidence
                 raise _invalid("NOAA 304 cache miss")
 
-            length = resp_headers.get("Content-Length")
+            length = header_lookup.get("content-length")
             if length is not None:
-                if not isinstance(length, str) or not length.isdigit() or len(length) > 12:
+                if not isinstance(length, str) or not length.isascii() or not length.isdigit() or len(length) > 12:
                     raise _invalid("NOAA response length invalid")
                 if int(length) > MAX_CSV_BYTES:
                     raise _invalid("NOAA response exceeds byte limit")
-            if resp_headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
+            if str(header_lookup.get("content-encoding", "identity")).lower() not in ("", "identity"):
                 raise _invalid("NOAA response encoding unsupported")
-            buf = bytearray()
-            for chunk in response.iter_content(chunk_size=CHUNK_BYTES):
-                provider_timeout("noaa")
-                if not isinstance(chunk, bytes):
-                    raise _invalid("NOAA response bytes invalid")
-                if len(buf) + len(chunk) > MAX_CSV_BYTES:
-                    raise _invalid("NOAA response exceeds byte limit")
-                buf.extend(chunk)
-            provider_timeout("noaa")
-            raw = bytes(buf)
+            raw = read_bounded_response(
+                response,
+                provider="noaa",
+                max_bytes=MAX_CSV_BYTES,
+                chunk_size=CHUNK_BYTES,
+            )
             if not raw or (length is not None and len(raw) != int(length)):
                 raise _invalid("NOAA response incomplete")
             self._write_cache(cache_key, vintage, raw, etag)

@@ -168,7 +168,7 @@ def test_enrichment_paginates_process_dates_then_matches_ex_date(monkeypatch):
 @pytest.mark.parametrize('status', [401, 403, 429, 500])
 def test_native_provider_failure_never_creates_payment_terms(monkeypatch, status):
     source, response = provider(monkeypatch, [native_row()], next_session(MON))
-    with patch('tradingagents.strategies.http_client.http_get', return_value=(status, {}, b'{}')) as get:
+    with patch('tradingagents.strategies.http_client.stream_bounded_bytes', return_value=(status, {}, b'{}')) as get:
         assert source.enrich_dividend_payment_terms([action()]) == [action()]
         assert get.call_count == 1
 

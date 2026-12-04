@@ -215,10 +215,6 @@ class GovtContractsStrategy:
         # Try USASpending contract data first
         usaspending = data.get("usaspending", {})
         contracts = usaspending.get("data", {}).get("contracts", [])
-        scope = None
-        if usaspending.get("award_attribution_policy") is not None:
-            from ..data_sources.award_attribution_policy import validate_attribution_scope
-            scope = validate_attribution_scope(usaspending, session=date)
 
         crosswalk = load_govt_contracts_crosswalk()
 
@@ -288,19 +284,6 @@ class GovtContractsStrategy:
                             ),
                             "issuer_attribution": attribution,
                             **(
-                                {
-                                    "award_attribution_policy": scope["policy"],
-                                    "award_attribution_scope_sha256": scope["scope_sha256"],
-                                    **(
-                                        {"attribution_coverage_gap": "unresolved_recipient_issuer"}
-                                        if attribution["status"] == "unresolved"
-                                        else {}
-                                    ),
-                                }
-                                if scope is not None
-                                else {}
-                            ),
-                            **(
                                 {"non_actionable_reason": attribution["reason"]}
                                 if not attribution["verified"]
                                 else {}
@@ -319,9 +302,6 @@ class GovtContractsStrategy:
             rank_key=lambda candidate: (candidate.journal_only, -float(candidate.score), candidate.ticker),
             policy="verified_issuer_first_score_desc_ticker_source_identity_v1",
         )
-        if scope is not None:
-            from copy import deepcopy
-            population.admission_manifest["award_attribution_scope"] = deepcopy(scope)
         return population
 
     def check_exit(

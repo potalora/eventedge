@@ -217,12 +217,11 @@ def _native_gap(skip, action_kind='split'):
             if skip=='control':
                 middle=orch.run_daily(days[1].isoformat());assert middle[c.name]['execution_valid'],middle
             elif skip=='invalid':
-                resolve=source.resolve_governed_daily_bars
-                def unavailable(tickers,s,*,processed_at):
-                    result=resolve(tickers,s,processed_at=processed_at)
-                    if s==days[1]:return replace(result,bars={},failure_map={'AAPL':'injected gap'})
-                    return result
-                source.resolve_governed_daily_bars=unavailable
+                original_get_bars=source.get_daily_bars
+                def unavailable(tickers,start,end,adjusted=False):
+                    if start==days[1]:return {}
+                    return original_get_bars(tickers,start,end,adjusted)
+                source.get_daily_bars=unavailable
                 middle=orch.run_daily(days[1].isoformat()); assert not middle[c.name]['execution_valid'],middle
             final=orch.run_daily(days[2].isoformat())
             snap=l.read_snapshots(days[2],days[2])[0]

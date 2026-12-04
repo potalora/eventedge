@@ -8,15 +8,14 @@ API docs: https://droughtmonitor.unl.edu/DmData/DataDownload/WebServiceInfo.aspx
 from __future__ import annotations
 
 import copy
+import json
 import logging
 from datetime import datetime, timedelta, time as day_time
 from typing import Any
 from zoneinfo import ZoneInfo
 
-import requests
-
 from .evidence import current_session_date, require_current_vintage, acquisition_time
-from .request_policy import provider_request
+from .request_policy import provider_request, read_bounded_response
 from .fetch_errors import SourceFetchError, source_fetch_error, source_text, source_date, source_number
 
 logger = logging.getLogger(__name__)
@@ -120,14 +119,27 @@ class DroughtMonitorSource:
             "statisticsType": 2,  # Disjoint categorical areas, not cumulative exceedances
         }
 
-        response = provider_request("drought_monitor", "GET", BASE_URL, operation="severity",
-                                    params=params, headers={"Accept": "application/json"}, timeout=60)
+        response = provider_request(
+            "drought_monitor",
+            "GET",
+            BASE_URL,
+            operation="severity",
+            params=params,
+            headers={"Accept": "application/json"},
+            timeout=60,
+            stream=True,
+        )
         try:
-            data = response.json()
+            raw = read_bounded_response(response, provider="drought_monitor", max_bytes=8 * 1024 * 1024)
+            data = json.loads(raw)
             if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
                 raise ValueError("invalid drought schema")
+        except SourceFetchError:
+            raise
         except Exception:
             raise SourceFetchError("Drought Monitor response invalid", reason_code="invalid_response") from None
+        finally:
+            response.close()
 
         acquired_at = acquisition_time()
         result: dict[str, dict[str, Any]] = {}

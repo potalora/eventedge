@@ -6,9 +6,11 @@ import importlib
 import json
 from pathlib import Path
 
+import httpx
 import pytest
-import requests
 
+from tradingagents.strategies import http_client
+from tradingagents.strategies.data_sources import finra_query
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.data_sources.request_policy import provider_budget
 
@@ -49,21 +51,18 @@ class Response:
 def transport(monkeypatch, responses):
     """Replace only external HTTP; acquisition and normalizer remain real."""
     calls, sessions = [], []
-    class Session:
-        def __init__(self):
-            self.trust_env = True
-            self.closed = False
-            sessions.append(self)
-        def post(self, url, **options):
-            calls.append((url, options, self.trust_env))
-            response = responses.pop(0)
-            if isinstance(response, Exception):
-                raise response
-            response.headers.setdefault('record-limit', str(options['json']['limit']))
-            return response
-        def close(self):
-            self.closed = True
-    monkeypatch.setattr(requests, 'Session', Session)
+    trust_env = http_client.get_http_client().trust_env
+
+    def request(method, url, **options):
+        assert method.upper() == 'POST'
+        calls.append((url, options, trust_env))
+        response = responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        response.headers.setdefault('record-limit', str(options['json']['limit']))
+        return response
+
+    monkeypatch.setattr(finra_query, 'httpx_request', request)
     return calls, sessions
 
 
@@ -97,7 +96,7 @@ def test_official_query_returns_current_value_without_claiming_archive_coverage(
     assert options['json'] == {'limit': 2,
         'compareFilters': [{'fieldName': 'settlementDate', 'fieldValue': '2026-10-15', 'compareType': 'EQUAL'}],
         'domainFilters': [{'fieldName': 'symbolCode', 'values': ['AAPL']}]}
-    assert response.closed and sessions[0].closed
+    assert response.closed
     original = receipt(module, attempt, ['AAPL'])
     copied = module.validated_acquisition(original)
     copied['attempts'][0]['query_coverage']['accepted_symbols'].clear()
@@ -146,7 +145,7 @@ def test_batches_are_bounded_and_late_failure_discards_prior_success(monkeypatch
     assert len(calls) == 2 and [call[1]['json']['limit'] for call in calls] == [101, 2]
     assert attempt['query_coverage']['accepted_symbols'] == []
     assert attempt['query_coverage']['missing_symbols'] == symbols
-    assert first.closed and second.closed and all(session.closed for session in sessions)
+    assert first.closed and second.closed
     module.validated_acquisition(receipt(module, attempt, symbols))
 
 
@@ -166,16 +165,16 @@ def test_malformed_oversized_or_non_success_response_is_safe(monkeypatch, respon
     module.validated_acquisition(receipt(module, attempt, ['AAPL']))
 
 
-@pytest.mark.parametrize('error,reason', [(requests.Timeout('PRIVATE'), 'timeout'),
-    (requests.ConnectionError('PRIVATE'), 'transport_error')])
+@pytest.mark.parametrize('error,reason', [(httpx.ReadTimeout('PRIVATE'), 'timeout'),
+    (httpx.ConnectError('PRIVATE'), 'transport_error')])
 def test_transport_errors_do_not_retry_or_leak(monkeypatch, error, reason):
-    calls, sessions = transport(monkeypatch, [error])
+    calls, _ = transport(monkeypatch, [error])
     module = importlib.import_module('tradingagents.strategies.data_sources.finra_query')
     attempt = module.new_attempt()
     with pytest.raises(SourceFetchError) as failure:
         module.acquire(['AAPL'], attempt, acquired_at=NOW)
     assert failure.value.reason_code == reason and 'PRIVATE' not in str(failure.value)
-    assert len(calls) == 1 and sessions[0].closed
+    assert len(calls) == 1
     module.validated_acquisition(receipt(module, attempt, ['AAPL']))
 
 
@@ -351,7 +350,7 @@ def test_canonicalization_failure_is_sanitized_and_always_closes_transport(monke
     with pytest.raises(SourceFetchError) as failure:
         module.acquire(['AAPL'], attempt, acquired_at=NOW)
     assert failure.value.reason_code == 'invalid_response' and 'PRIVATE' not in str(failure.value)
-    assert response.closed and sessions[0].closed
+    assert response.closed
     assert attempt['status'] == 'error' and attempt['query_coverage']['accepted_symbols'] == []
     module.validated_acquisition(receipt(module, attempt, ['AAPL']))
 

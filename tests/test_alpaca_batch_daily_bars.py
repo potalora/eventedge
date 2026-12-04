@@ -5,8 +5,8 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
 
+import httpx
 import pytest
-import requests
 
 from tradingagents.strategies.data_sources.request_policy import provider_budget
 from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaHistoricalSIPSource
@@ -204,7 +204,7 @@ def test_batch_deadline_does_not_reset_or_publish_partial_pagination():
 def test_batch_provider_error_preserves_only_safe_fixed_diagnostics():
     clock, diagnostics = Clock(), []
     source = AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(
-        get=lambda *a, **kw: (_ for _ in ()).throw(requests.Timeout("PRIVATE_SECRET"))), now=lambda: NOW)
+        get=lambda *a, **kw: (_ for _ in ()).throw(httpx.ReadTimeout("PRIVATE_SECRET"))), now=lambda: NOW)
     with provider_budget("alpaca", 300, clock=clock, sleep=clock.sleep,
                          random_fn=lambda: 0, diagnostics=diagnostics):
         result = resolve(source, ["BRC", "ICE"])

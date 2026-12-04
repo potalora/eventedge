@@ -1034,6 +1034,15 @@ class LedgerBookMixin:
                     False,
                     "debit financing ACT/365",
                 )
+            if annual_rate == Decimal("0"):
+                return LedgerEvent(
+                    accrual_id,
+                    session,
+                    "financing",
+                    Decimal("0"),
+                    False,
+                    "zero financing rate",
+                )
             debit_balance = max(-self._accounting_summary()["cash"], Decimal("0"))
             days = 1
             if carried_calendar:

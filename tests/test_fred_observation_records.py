@@ -2,10 +2,11 @@
 from datetime import datetime, timezone
 import json
 
+import httpx
 import pandas as pd
 import pytest
-import requests
 
+from tradingagents.strategies import http_client
 from tradingagents.strategies.data_sources.fred_source import FREDSource
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 
@@ -16,14 +17,11 @@ def row(period, value, first="2026-09-18", last="9999-12-31"):
 
 def install_pages(monkeypatch, pages):
     calls = []
-    def transport(url, **options):
+    def transport(method, url, **options):
         calls.append(dict(options["params"]))
         payload = pages[len(calls) - 1]
-        response = requests.Response()
-        response.status_code = 200
-        response._content = json.dumps(payload).encode()
-        return response
-    monkeypatch.setattr(FREDSource, "_transport_get", staticmethod(transport))
+        return httpx.Response(200, json=payload)
+    monkeypatch.setattr(http_client, "httpx_request", transport)
     return calls
 
 
@@ -70,21 +68,19 @@ def test_snapshot_retains_plain_records_and_forward_capture_clock(monkeypatch):
 
 
 def test_later_page_deadline_failure_cannot_cache_a_successful_prefix(monkeypatch):
-    import tradingagents.strategies.data_sources.fred_source as fred
+    from tradingagents.strategies.data_sources.request_policy import provider_budget
     calls = []
-    def request(*args, **kwargs):
+    def transport(method, url, **kwargs):
         calls.append(kwargs["params"]["offset"])
         if len(calls) == 2:
-            raise SourceFetchError("provider deadline exhausted", reason_code="timeout")
-        response = requests.Response()
-        response.status_code = 200
-        response._content = json.dumps({"count": 2, "offset": 0, "limit": 1,
-            "observations": [row("2026-07-01", "4.5")]}).encode()
-        return response
-    monkeypatch.setattr(fred, "provider_request", request)
+            raise httpx.ReadTimeout("provider deadline exhausted")
+        return httpx.Response(200, json={"count": 2, "offset": 0, "limit": 1,
+            "observations": [row("2026-07-01", "4.5")]})
+    monkeypatch.setattr(http_client, "httpx_request", transport)
     source = FREDSource("offline")
-    with pytest.raises(SourceFetchError, match="timeout") as caught:
-        source.fetch_series("TXUR", "2026-07-01", "2026-10-11")
+    with provider_budget("fred", 60, clock=lambda: 0, sleep=lambda _: None, limits=(), max_attempts=1):
+        with pytest.raises(SourceFetchError, match="timeout") as caught:
+            source.fetch_series("TXUR", "2026-07-01", "2026-10-11")
     assert caught.value.failed_operations == {"TXUR": "timeout"}
     assert calls == [0, 1]
     assert not source._cache
@@ -109,14 +105,13 @@ MAINTENANCE_HTML = b"""<!doctype html><html><head>
 def install_responses(monkeypatch, bodies):
     from tradingagents.strategies.data_sources.request_policy import provider_budget
     calls = []
-    def transport(url, **options):
-        response = requests.Response()
-        response.status_code = 200
-        response.headers['Content-Type'] = 'text/html' if bodies[len(calls)].startswith(b'<') else 'application/json'
-        response._content = bodies[len(calls)]
+    def transport(method, url, **options):
+        body = bodies[len(calls)]
+        content_type = 'text/html' if body.startswith(b'<') else 'application/json'
+        response = httpx.Response(200, content=body, headers={'Content-Type': content_type})
         calls.append(response)
         return response
-    monkeypatch.setattr(FREDSource, '_transport_get', staticmethod(transport))
+    monkeypatch.setattr(http_client, 'httpx_request', transport)
     return calls, provider_budget('fred', 60, clock=lambda: 0, sleep=lambda _: None,
                                   random_fn=lambda: 0, limits=())
 

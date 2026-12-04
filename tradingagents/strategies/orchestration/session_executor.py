@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import MappingProxyType
-from typing import Callable, Mapping
+from typing import Callable, Iterable, Mapping
 
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.execution import (
@@ -504,6 +504,44 @@ class SessionExecutor:
                     due.append((metric_signal, window))
         return tuple(due)
 
+    def _persisted_corporate_actions(
+        self,
+        ticker: str,
+        after_session: date,
+        end_session: date,
+    ) -> tuple[CorporateAction, ...]:
+        rows = self.ledger.connection.execute(
+            """SELECT action_id, ticker, session, action_type, ratio,
+                      cash_per_share, payment_date, source, fetched_at, verified
+               FROM corporate_actions
+               WHERE ticker = ? AND session > ? AND session <= ?
+               ORDER BY session, action_id""",
+            (ticker, after_session.isoformat(), end_session.isoformat()),
+        ).fetchall()
+        return tuple(
+            CorporateAction(
+                action_id=str(row["action_id"]),
+                ticker=str(row["ticker"]),
+                session=date.fromisoformat(str(row["session"])),
+                action_type=str(row["action_type"]),
+                ratio=Decimal(str(row["ratio"])) if row["ratio"] is not None else None,
+                cash_per_share=(
+                    Decimal(str(row["cash_per_share"]))
+                    if row["cash_per_share"] is not None
+                    else None
+                ),
+                source=str(row["source"]),
+                fetched_at=datetime.fromisoformat(str(row["fetched_at"])),
+                verified=bool(row["verified"]),
+                payment_date=(
+                    date.fromisoformat(str(row["payment_date"]))
+                    if row["payment_date"] is not None
+                    else None
+                ),
+            )
+            for row in rows
+        )
+
     def record_due_outcomes(
         self,
         session: date,
@@ -513,12 +551,18 @@ class SessionExecutor:
         *,
         preserve_existing_valid: bool = False,
         seen_outcome_ids: set[str] | None = None,
+        price_source: PriceSource | None = None,
+        current_actions: Iterable[CorporateAction] = (),
+        fetched_bars_cache: dict[tuple[str, date], MarketBar | None] | None = None,
+        fetched_errors_cache: dict[tuple[str, date], str] | None = None,
     ) -> int:
-        """Persist due outcomes from shared current bars and durable entry bars only."""
-        from .outcome_evidence import decode_actions, decode_bar
+        """Persist due diagnostic outcomes from marks, corporate_actions, raw_bars, and best-effort fetch."""
         written = 0
         forced_reasons = invalid_reasons or {}
         marks_cache: dict[date, dict[str, MarketBar]] = {}
+        bars_cache = fetched_bars_cache if fetched_bars_cache is not None else {}
+        errors_cache = fetched_errors_cache if fetched_errors_cache is not None else {}
+        extra_actions = tuple(current_actions)
         for signal, window in self.due_outcome_signals(session, epoch_id):
             outcome_id = self.outcome_calculator.outcome_id(signal, window)
             if seen_outcome_ids is not None:
@@ -534,40 +578,74 @@ class SessionExecutor:
                     continue
             entry_session = self.outcome_calculator.calendar.next_session(signal.reference_session)
             exit_session = self.outcome_calculator.calendar.held_session(entry_session, window)
+            allow_fetch = (
+                price_source is not None
+                and signal.epoch_id == epoch_id
+                and exit_session == session
+            )
             bars = dict(raw_bars)
+            fetch_reason = ""
             for price_session in (entry_session, exit_session):
-                evidence = self.metric_store.load_outcome_input(signal.ticker, price_session)
-                if evidence is not None:
-                    bars.pop((signal.ticker, price_session), None)
-                    bar = decode_bar(evidence.get("bar"))
-                    if bar is not None:
-                        bars[(signal.ticker, price_session)] = bar
-                elif (signal.ticker, price_session) not in bars:
-                    session_marks = marks_cache.get(price_session)
-                    if session_marks is None:
-                        session_marks = self.ledger.read_marks(price_session)
-                        marks_cache[price_session] = session_marks
-                    mark_bar = session_marks.get(signal.ticker)
-                    if mark_bar is not None:
-                        bars[(signal.ticker, price_session)] = mark_bar
-            actions: list[CorporateAction] = []
-            coverage_reason = ""
-            action_session = self.outcome_calculator.calendar.next_session(entry_session)
-            while action_session <= exit_session:
-                evidence = self.metric_store.load_outcome_input(signal.ticker, action_session)
-                if evidence is not None:
-                    if not evidence.get("actions") or evidence.get("action_error"):
-                        coverage_reason = f"missing_action_coverage:{signal.ticker}/{action_session}"
-                        break
-                    actions.extend(decode_actions(evidence["actions_data"]))
-                else:
-                    coverage_reason = f"missing_action_coverage:{signal.ticker}/{action_session}"
-                    break
-                action_session = self.outcome_calculator.calendar.next_session(action_session)
-            outcome = self.outcome_calculator.build(signal, window, bars, corporate_actions=tuple(actions))
-            forced_reason = forced_reasons.get(signal.ticker) or coverage_reason
+                key = (signal.ticker, price_session)
+                if key in bars:
+                    continue
+                session_marks = marks_cache.get(price_session)
+                if session_marks is None:
+                    session_marks = self.ledger.read_marks(price_session)
+                    marks_cache[price_session] = session_marks
+                mark_bar = session_marks.get(signal.ticker)
+                if mark_bar is not None:
+                    bars[key] = mark_bar
+                    continue
+                if allow_fetch:
+                    if key not in bars_cache:
+                        try:
+                            fetched = price_source.get_daily_bars(
+                                [signal.ticker],
+                                price_session,
+                                price_session,
+                                adjusted=False,
+                            )
+                            candidate = fetched.get(key)
+                            if (
+                                candidate is not None
+                                and candidate.fetched_at >= session_close(price_session)
+                            ):
+                                bars_cache[key] = candidate
+                            else:
+                                bars_cache[key] = None
+                        except Exception as exc:
+                            bars_cache[key] = None
+                            errors_cache[key] = f"unavailable_price:{type(exc).__name__}"
+                    cached_bar = bars_cache[key]
+                    if cached_bar is not None:
+                        bars[key] = cached_bar
+                    elif not fetch_reason and key in errors_cache:
+                        fetch_reason = errors_cache[key]
+            actions_by_id: dict[str, CorporateAction] = {
+                action.action_id: action
+                for action in self._persisted_corporate_actions(
+                    signal.ticker, entry_session, exit_session
+                )
+            }
+            for action in extra_actions:
+                if (
+                    action.ticker == signal.ticker
+                    and entry_session < action.session <= exit_session
+                ):
+                    actions_by_id.setdefault(action.action_id, action)
+            outcome = self.outcome_calculator.build(
+                signal, window, bars, corporate_actions=tuple(actions_by_id.values())
+            )
+            forced_reason = forced_reasons.get(signal.ticker) or fetch_reason
             if forced_reason and not outcome.invalid_reason.endswith(("entry_bar", "entry_price")):
-                outcome = replace(outcome, raw_return=None, signed_return=None, status="invalid", invalid_reason=forced_reason)
+                outcome = replace(
+                    outcome,
+                    raw_return=None,
+                    signed_return=None,
+                    status="invalid",
+                    invalid_reason=forced_reason,
+                )
             self.metric_store.upsert_outcome(outcome)
             written += 1
         return written
@@ -581,11 +659,13 @@ class SessionExecutor:
         preserve_existing: bool = True,
     ) -> int:
         """Recover due invalid outcomes without current-session market input."""
-        # An accounting gap does not erase healthy independently frozen outcome
-        # inputs. Legacy markers without that evidence retain explicit failure.
-        forced = {ticker: reason for ticker, reason in invalid_reasons.items()
-                  if self.metric_store.load_outcome_input(ticker, session) is None}
-        return self.record_due_outcomes(session, epoch_id, {}, forced, preserve_existing_valid=preserve_existing)
+        return self.record_due_outcomes(
+            session,
+            epoch_id,
+            {},
+            invalid_reasons,
+            preserve_existing_valid=preserve_existing,
+        )
 
     def validated_outcome_bars(
         self,

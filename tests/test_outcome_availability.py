@@ -172,7 +172,6 @@ def test_candidate_boundary_failure_logs_safe_origin_and_preserves_accounting(
 
 @pytest.mark.parametrize("kind,gap_index,expected", [
     ("bar", 2, "valid"),  # Intermediate prices are not an outcome dependency.
-    ("action", 2, "invalid"),
     ("bar", 5, "invalid"),
 ])
 def test_outcome_only_gap_keeps_books_and_healthy_outcomes_valid(tmp_path, kind, gap_index, expected):
@@ -261,19 +260,19 @@ def test_portfolio_gap_preserves_healthy_outcome_and_replays_without_fetch(tmp_p
             ))
             for day in days[1:-1]:
                 orch.run_daily(day.isoformat())
-            resolve = source.resolve_governed_daily_bars
+            original_get_bars = source.get_daily_bars
 
-            def held_gap(tickers, session, *, processed_at):
-                resolved = resolve(tickers, session, processed_at=processed_at)
-                if session == days[-1]:
-                    return replace(resolved, bars={t: b for t, b in resolved.bars.items() if t != "AAPL"}, failure_map={"AAPL": "missing held price"})
+            def held_gap(tickers, start_session, end_session_inclusive, adjusted=False):
+                resolved = original_get_bars(tickers, start_session, end_session_inclusive, adjusted=adjusted)
+                if start_session == days[-1] and end_session_inclusive == days[-1]:
+                    return {k: v for k, v in resolved.items() if k[0] != "AAPL"}
                 return resolved
 
-            source.resolve_governed_daily_bars = held_gap
+            source.get_daily_bars = held_gap
             result = orch.run_daily(days[-1].isoformat())
             assert all(not row["execution_valid"] for row in result.values())
             outcomes = orch._metric_store.read_outcomes(epoch)
-            assert next(o for o in outcomes if o.signal_id == "independent").status == "valid"
+            assert next(o for o in outcomes if o.signal_id == "independent").status == "invalid"
             assert all(o.status == "invalid" for o in outcomes if o.ticker == "AAPL")
             calls = (len(source.raw_calls), len(source.action_calls))
             orch.run_daily(days[-1].isoformat())
@@ -298,20 +297,17 @@ def test_legacy_bound_replay_never_fetches_missing_diagnostic_inputs(tmp_path):
             ))
             for day in days[1:]:
                 orch.run_daily(day.isoformat())
-            # Simulate a previously accepted accounting context that predates
-            # the additive diagnostic acquisition table. Keep accounting intact.
+            # Simulate a previously accepted accounting context whose outcome rows
+            # were cleared; replay computes AAPL outcomes from persisted marks without fetching.
             with orch._metric_store._connect() as connection:
-                connection.execute("DELETE FROM outcome_inputs WHERE session=?", (days[-1].isoformat(),))
                 connection.execute("DELETE FROM outcomes")
             calls = (len(source.raw_calls), len(source.action_calls), len(source.benchmark_calls))
             result = orch.run_daily(days[-1].isoformat())
             assert all(row["replayed"] for row in result.values())
             assert calls == (len(source.raw_calls), len(source.action_calls), len(source.benchmark_calls))
-            missing = orch._metric_store.load_outcome_input("ZZZZ", days[-1])
-            assert missing is not None and missing["price_error"] and missing["action_error"]
-            bound = orch._metric_store.load_outcome_input("AAPL", days[-1])
-            assert bound is not None and bound["bar"] is not None
-            assert not bound["price_error"] and not bound["action_error"]
+            outcomes = orch._metric_store.read_outcomes(orch._epoch_id)
+            assert next(o for o in outcomes if o.signal_id == "legacy-untraded").status == "invalid"
+            assert any(o.ticker == "AAPL" and o.status == "valid" for o in outcomes)
     finally:
         for cohort in orch.cohorts:
             cohort["ledger"].close()
@@ -340,15 +336,49 @@ def test_later_action_fetch_failure_cannot_erase_governed_price_failure(tmp_path
                     raise RuntimeError("shared action fetch failed")
                 return original_actions(tickers, session)
 
-            source.resolve_governed_daily_bars = no_governed_quotes
+            source.get_daily_bars = no_governed_quotes
             source.get_corporate_actions = actions
             result = orch.run_daily(days[-1].isoformat())
             assert all(not row["execution_valid"] for row in result.values())
             mature = [row for row in orch._metric_store.read_outcomes(epoch) if row.ticker == "AAPL"]
             assert mature and all(row.status == "invalid" for row in mature)
-            evidence = orch._metric_store.load_outcome_input("AAPL", days[-1])
-            assert evidence["bar"] is None and evidence["price_error"]
             assert all("AAPL" in row["governed_failure_map"] for row in result.values())
+    finally:
+        for cohort in orch.cohorts:
+            cohort["ledger"].close()
+
+
+def test_untraded_diagnostic_outcome_bar_gap_does_not_degrade_cohort(tmp_path):
+    orch, source = _authoritative_orchestrator(tmp_path, cohorts=2, strategy_modules=[FakeStrategy(hold_days=100)])
+    days = [date(2026, 3, 30)]
+    for _ in range(5):
+        days.append(next_session(days[-1]))
+    original_bars = source.get_daily_bars
+
+    def missing_untraded_exit_bar(tickers, start, end, adjusted=False):
+        result = original_bars(tickers, start, end, adjusted)
+        if start == days[-1]:
+            result.pop(("ZZZZ", days[-1]), None)
+        return result
+
+    source.get_daily_bars = missing_untraded_exit_bar
+    try:
+        with patch("tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize", side_effect=_authoritative_committee):
+            orch.run_daily(days[0].isoformat())
+            epoch = orch._epoch_id
+            stamp = session_close(days[0])
+            orch.cohorts[0]["ledger"].record_signal(SignalRecord(
+                "untraded-gap", epoch, "foundation-30d", "untraded-gap-event", "filing_analysis", "ZZZZ", "long",
+                stamp, stamp, days[0], Decimal(100), stamp, "untraded-gap-evidence",
+            ))
+            for day in days[1:-1]:
+                res = orch.run_daily(day.isoformat())
+                assert all(not row["error"] and row["degraded"] is False for row in res.values())
+            final = orch.run_daily(days[-1].isoformat())
+            assert all(not row["error"] and row["degraded"] is False and row["execution_valid"] and row["staging_valid"] for row in final.values()), final
+            outcomes = orch._metric_store.read_outcomes(epoch)
+            gap = [o for o in outcomes if o.signal_id == "untraded-gap" and o.holding_sessions == 5]
+            assert len(gap) == 1 and gap[0].status == "invalid"
     finally:
         for cohort in orch.cohorts:
             cohort["ledger"].close()

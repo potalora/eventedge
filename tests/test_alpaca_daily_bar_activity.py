@@ -53,10 +53,7 @@ def credentials(monkeypatch):
 
 
 def acquire(kind, symbol, row):
-    if kind == "batch":
-        document = {"bars": {symbol: [row]}, "next_page_token": None}
-    else:
-        document = {"symbol": symbol, "bars": [row], "next_page_token": None}
+    document = {"bars": {symbol: [row]}, "next_page_token": None}
     response = Response(document)
     source = AlpacaHistoricalSIPSource(get=lambda *args, **kwargs: response)
     with provider_budget("alpaca", time.monotonic() + 5, limits=()):

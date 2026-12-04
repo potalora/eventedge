@@ -405,64 +405,6 @@ class TestTwoPhaseEngine:
 # ---------------------------------------------------------------------------
 
 
-class TestSignalJournal:
-    """Tests for the signal journal (append-only JSONL log)."""
-
-    def test_log_and_read_signals(self):
-        from tradingagents.strategies.learning.signal_journal import (
-            JournalEntry,
-            SignalJournal,
-        )
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            journal = SignalJournal(tmpdir)
-
-            entries = [
-                JournalEntry(
-                    timestamp="2026-03-30",
-                    strategy="earnings_call",
-                    ticker="AAPL",
-                    direction="long",
-                    score=0.75,
-                    llm_conviction=0.8,
-                    regime="normal",
-                    traded=True,
-                    entry_price=175.0,
-                ),
-                JournalEntry(
-                    timestamp="2026-03-30",
-                    strategy="supply_chain",
-                    ticker="AAPL",
-                    direction="long",
-                    score=0.6,
-                    traded=False,
-                    entry_price=175.0,
-                ),
-                JournalEntry(
-                    timestamp="2026-03-30",
-                    strategy="filing_analysis",
-                    ticker="GOOGL",
-                    direction="short",
-                    score=0.5,
-                    traded=True,
-                    entry_price=140.0,
-                ),
-            ]
-            journal.log_signals(entries)
-
-            # Read all
-            all_entries = journal.get_entries()
-            assert len(all_entries) == 3
-
-            # Filter by strategy
-            earnings = journal.get_entries(strategy="earnings_call")
-            assert len(earnings) == 1
-            assert earnings[0]["ticker"] == "AAPL"
-
-            # Filter by ticker
-            aapl = journal.get_entries(ticker="AAPL")
-            assert len(aapl) == 2
-
 class TestLLMAnalyzerRegime:
     """Test regime context integration in LLM analyzer."""
 
@@ -508,34 +450,6 @@ class TestLLMAnalyzerPrompts:
 
         analyzer = LLMAnalyzer()
         assert analyzer.get_prompt("nonexistent") == ""
-
-
-class TestSignalJournalFailures:
-    def test_prompt_version_field_in_journal(self, tmp_path):
-        from tradingagents.strategies.learning.signal_journal import (
-            JournalEntry,
-            SignalJournal,
-        )
-
-        journal = SignalJournal(str(tmp_path))
-        entry = JournalEntry(
-            timestamp="2024-06-01",
-            strategy="test",
-            ticker="AAPL",
-            direction="long",
-            score=0.5,
-            prompt_version="abc123def456",
-        )
-        journal.log_signal(entry)
-
-        entries = journal.get_entries()
-        assert len(entries) == 1
-        assert entries[0]["prompt_version"] == "abc123def456"
-
-
-# ---------------------------------------------------------------------------
-# Execution bridge tests (no weight parameter)
-# ---------------------------------------------------------------------------
 
 
 class TestExecutionBridgeNoWeights:

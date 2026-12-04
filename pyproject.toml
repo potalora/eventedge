@@ -12,10 +12,7 @@ dependencies = [
     "exchange-calendars>=4.13.2,<5",
     "httpx>=0.27.0",
     "pandas>=2.3.0",
-    "plotly>=6.0.0",
     "python-dotenv>=1.0.0",
-    "requests>=2.32.4",
-    "streamlit>=1.45.0",
     "yfinance>=0.2.63",
 ]
 

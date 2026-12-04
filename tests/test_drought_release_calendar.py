@@ -8,6 +8,7 @@ Only external HTTP I/O and the acquisition clock are replaced.
 from copy import deepcopy
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from tradingagents.strategies.data_sources import drought_monitor_source as source_module
@@ -32,7 +33,7 @@ def weekly_source(monkeypatch):
     # select the last published weekly period, without treating missing as zero.
     rows = [dict(NATIVE_ROW, stateAbbreviation=state) for state in source_module.DEFAULT_AG_STATES]
     monkeypatch.setattr(source_module, 'provider_request',
-        lambda *args, **kwargs: SimpleNamespace(json=lambda: deepcopy(rows)))
+        lambda *args, **kwargs: httpx.Response(200, json=deepcopy(rows)))
     return source_module.DroughtMonitorSource()
 
 
@@ -90,7 +91,7 @@ def test_default_window_follows_published_week_with_eastern_release_boundary(mon
     row = dict(NATIVE_ROW, mapDate=observation + 'T00:00:00')
     def transport(*args, **kwargs):
         calls.append(kwargs['params'])
-        return SimpleNamespace(json=lambda: [deepcopy(row)])
+        return httpx.Response(200, json=[deepcopy(row)])
     monkeypatch.setattr(source_module, 'provider_request', transport)
     result = source_module.DroughtMonitorSource().fetch_drought_severity(['IA'], end=session)
     assert result['IA']['observation_date'] == observation
@@ -123,7 +124,7 @@ def test_current_vintage_cannot_authorize_observations_after_reference_session(w
     monkeypatch.setattr(source_module, 'acquisition_time', lambda: '2026-10-17T22:00:00+00:00')
     future = dict(NATIVE_ROW, mapDate='2026-10-20T00:00:00')
     monkeypatch.setattr(source_module, 'provider_request',
-        lambda *args, **kwargs: SimpleNamespace(json=lambda: [future]))
+        lambda *args, **kwargs: httpx.Response(200, json=[future]))
     from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
     with pytest.raises(SourceFetchError, match='requested states unavailable'):
         weekly_source.fetch_drought_severity(['IA'], end='2026-10-16', vintage_as_of='2026-10-17')

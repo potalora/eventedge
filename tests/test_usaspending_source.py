@@ -13,8 +13,9 @@ date-only ISO strings at the boundary.
 from __future__ import annotations
 
 from datetime import date, datetime
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
+import httpx
 import pytest
 
 
@@ -29,10 +30,7 @@ def source():
 
 def _api_response(rows):
     """Build a mocked spending_by_award response with raw API field names."""
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {"results": rows, "page_metadata":{"page":1,"hasNext":False}}
-    return mock_resp
+    return httpx.Response(200, json={"results": rows, "page_metadata": {"page": 1, "hasNext": False}})
 
 
 # Raw shapes observed from the live API (2026-08-06): naive datetime strings.
@@ -100,7 +98,7 @@ class TestNormalizeAwardDate:
 
 class TestSearchContractsNormalization:
     def test_naive_api_timestamps_normalized(self, source):
-        with patch("requests.post", return_value=_api_response([API_ROW])):
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _api_response([API_ROW])):
             results = source.search_contracts(min_amount=10_000_000, date_from="2026-07-01", date_to="2026-08-06")
 
         assert len(results) == 1
@@ -113,13 +111,13 @@ class TestSearchContractsNormalization:
     def test_missing_required_award_fields_fail_visibly(self, source):
         from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
         row = {"Award ID": "AWARD-2", "Recipient Name": "BOEING CO"}
-        with patch("requests.post", return_value=_api_response([row])):
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _api_response([row])):
             with pytest.raises(SourceFetchError, match="invalid_response"):
                 source.search_contracts()
         assert not source._cache
 
     def test_recent_large_contracts_normalized(self, source):
-        with patch("requests.post", return_value=_api_response([API_ROW])):
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _api_response([API_ROW])):
             results = source.get_recent_large_contracts(
                 min_amount=50_000_000, days_back=30, as_of="2026-08-06"
             )
@@ -144,7 +142,7 @@ class TestGovtContractsStagingRegression:
             canonical_observation_time,
         )
 
-        with patch("requests.post", return_value=_api_response([API_ROW])):
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _api_response([API_ROW])):
             contracts = source.get_recent_large_contracts(
                 min_amount=50_000_000, days_back=30, as_of="2026-08-06"
             )
@@ -207,27 +205,23 @@ def test_standalone_budget_and_detail_timeout_skip_resolved_ueis(source):
     detail_timeouts = []
     detail_urls = []
 
-    def fake_post(url, **kwargs):
-        deadline = current_provider_deadline("usaspending")
-        assert deadline is not None
-        observed_remaining.append(deadline - time.monotonic())
-        return _api_response([API_ROW, unresolved_row])
-
-    def fake_get(url, **kwargs):
+    def fake_request(method, url, **kwargs):
+        if method.upper() == "POST":
+            deadline = current_provider_deadline("usaspending")
+            assert deadline is not None
+            observed_remaining.append(deadline - time.monotonic())
+            return _api_response([API_ROW, unresolved_row])
         detail_urls.append(url)
         detail_timeouts.append(kwargs.get("timeout"))
-        resp = MagicMock()
-        resp.status_code = 200
-        resp.headers = {}
-        resp.iter_content.return_value = [
-            (
+        return httpx.Response(
+            200,
+            content=(
                 '{"generated_unique_award_id":"CONT_AWD_AWARD-UNRESOLVED_9700_NONE_NONE",'
                 '"id":456,"recipient":{"recipient_uei":"ZZZZ9999ZZZZ","parent_recipient_uei":"ZZZZ9999ZZZZ"}}'
-            ).encode()
-        ]
-        return resp
+            ).encode(),
+        )
 
-    with patch("requests.post", side_effect=fake_post), patch("requests.get", side_effect=fake_get):
+    with patch("tradingagents.strategies.http_client.httpx_request", side_effect=fake_request):
         results = source.search_contracts(date_from="2026-07-01", date_to="2026-08-06")
 
     assert len(results) == 2

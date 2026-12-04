@@ -114,9 +114,6 @@ class DailyRunState:
     fresh: list[dict[str, Any]] = field(default_factory=list)
     cohort_scopes: dict[str, tuple[str, ...]] = field(default_factory=dict)
     bundle: Any = None
-    outcome_inputs_captured: bool = False
-    outcome_price_failures: dict[str, str] = field(default_factory=dict)
-    outcome_action_failures: dict[str, str] = field(default_factory=dict)
     first_engine: Any = None
     shared_data: dict[str, Any] = field(default_factory=dict)
     horizon_signals: dict[str, tuple[list[dict], dict, list[Any]]] = field(default_factory=dict)
@@ -136,8 +133,6 @@ class DailyRunState:
     def critical_gap(
         self, session: date, processed_at: datetime, results: dict[str, Any], error: Exception, **kwargs: Any
     ) -> dict[str, Any]:
-        from .outcome_evidence import capture_outcome_inputs
-        capture_outcome_inputs(self)
         return self.finalize(
             self.owner._invalidate_epoch_for_market_data_gap(session, processed_at, results, error, **kwargs)
         )
@@ -244,16 +239,12 @@ def finalize_daily_results(state: DailyRunState, finalized: dict[str, Any]) -> d
             })
 
     apply_source_coverage(state, finalized)
-    from .outcome_evidence import outcome_coverage
     for cohort in getattr(state.owner, "cohorts", ()):
         if "executor" not in cohort or "ledger" not in cohort:
             continue
         result = finalized.get(cohort["config"].name)
         if not isinstance(result, dict) or state.epoch_id is None:
             continue
-        coverage = outcome_coverage(cohort["executor"], state.session)
-        result["outcome_coverage_valid"] = coverage["valid"]
-        result["outcome_evidence_failures"] = coverage["failures"]
         decision = cohort["ledger"].committee_decision(
             state.session,
             state.epoch_id,
@@ -265,8 +256,6 @@ def finalize_daily_results(state: DailyRunState, finalized: dict[str, Any]) -> d
             result["committee_decision_status"] = decision["status"]
             if decision["status"].get("degraded"):
                 result["degraded"] = True
-        if not coverage["valid"]:
-            result["degraded"] = True
     return finalized
 
 
@@ -485,15 +474,29 @@ def partition_daily_replay(state: DailyRunState) -> dict[str, Any] | None:
 
 
 def _record_due_outcomes(state: DailyRunState, cohorts: Iterable[dict[str, Any]]) -> dict[str, Any] | None:
-    from .outcome_evidence import capture_outcome_inputs
-    capture_outcome_inputs(state)
     seen_outcome_ids: set[str] = set()
+    fetched_bars_cache: dict[tuple[str, date], Any] = {}
+    fetched_errors_cache: dict[tuple[str, date], str] = {}
+    raw_bars = state.bundle.bars if state.bundle is not None else {}
+    current_actions = state.bundle.actions if state.bundle is not None else ()
+    replay_without_fetch = state.bundle is None and not state.fresh
+    price_source = None if replay_without_fetch else getattr(state.owner, "_price_source", None)
     for cohort in cohorts:
         executor = cohort["executor"]
         if not executor.due_outcome_signals(state.session, state.epoch_id):
             continue
         try:
-            executor.record_due_outcomes(state.session, state.epoch_id, {}, seen_outcome_ids=seen_outcome_ids)
+            executor.record_due_outcomes(
+                state.session,
+                state.epoch_id,
+                raw_bars,
+                preserve_existing_valid=replay_without_fetch,
+                seen_outcome_ids=seen_outcome_ids,
+                price_source=price_source,
+                current_actions=current_actions,
+                fetched_bars_cache=fetched_bars_cache,
+                fetched_errors_cache=fetched_errors_cache,
+            )
         except Exception as error:
             _log_boundary_failure("due_outcomes", state.session, error)
             raise
@@ -558,7 +561,6 @@ def run_governed_execution(state: DailyRunState) -> dict[str, Any] | None:
             state.processed_at = datetime.now(timezone.utc)
         except GovernedMarketDataError as error:
             _log_boundary_failure("governed_market_data", session, error)
-            state.outcome_price_failures.update(error.failure_map)
             assign_failures(state.results, state.fresh, "critical_market_data_gap")
             return state.critical_gap(
                 session, state.processed_at, state.results, error,
@@ -567,8 +569,6 @@ def run_governed_execution(state: DailyRunState) -> dict[str, Any] | None:
             )
         except SessionInputAcquisitionError as error:
             state.bundle = error.bundle
-            state.outcome_price_failures.update(error.bundle.governed_failure_map)
-            state.outcome_action_failures.update(error.action_failures)
             reason = "shared session input fetch failed"
             assign_failures(state.results, state.fresh, reason)
             return state.critical_gap(
@@ -598,9 +598,6 @@ def run_governed_execution(state: DailyRunState) -> dict[str, Any] | None:
         except Exception as error:
             _log_boundary_failure("shared_session_input", session, error)
             raise
-
-        from .outcome_evidence import capture_outcome_inputs
-        capture_outcome_inputs(state)
 
         preflight_gap_error: Exception | None = None
         corporate_errors = {}
@@ -1502,8 +1499,6 @@ def summarize_cohort_results(results: dict, trading_date: str | None = None) -> 
             label = (label + "; " if label else "") + "committee decision unavailable"
         if any(st.get("enrichment_failures") for st in committees):
             label = (label + "; " if label else "") + "optional enrichment incomplete"
-        if any(r.get("outcome_coverage_valid") is False for r in results.values() if isinstance(r, dict)):
-            label = (label + "; " if label else "") + "outcome evidence incomplete"
     outcome = (
         "failed" if n_failed
         else "degraded" if n_degraded

@@ -5,6 +5,7 @@ state-level data, etc. Free API key from fred.stlouisfed.org.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -15,8 +16,7 @@ import pandas as pd
 
 from .fetch_errors import SourceFetchError, source_fetch_error, source_text, source_date, source_number
 
-from .request_policy import provider_request, provider_timeout
-from tradingagents.strategies.http_client import http_get
+from .request_policy import provider_request, provider_timeout, read_bounded_response
 
 logger = logging.getLogger(__name__)
 
@@ -76,25 +76,6 @@ class FREDSource:
         return True
 
     @staticmethod
-    def _transport_get(url, **options):
-        """Bounded in-process httpx GET; query-string credentials never enter logs/errors."""
-        import requests
-        timeout = options["timeout"]
-        status_code, resp_headers, body = http_get(
-            url,
-            params=options.get("params", {}),
-            headers=options.get("headers"),
-            timeout=timeout,
-            provider="fred",
-        )
-        response = requests.Response()
-        response.status_code = status_code
-        response.headers.update(resp_headers)
-        response._content = body
-        response._content_consumed = True
-        return response
-
-    @staticmethod
     def _calendar_date(value):
         """FRED observation and real-time parameters are calendar days."""
         try:
@@ -103,27 +84,32 @@ class FREDSource:
             return False
 
     @staticmethod
-    def _validate_observation_response(response):
+    def _validate_observation_payload(status_code: int, headers: Any, body: bytes) -> dict[str, Any]:
         """Recognize the provider's branded maintenance page before success.
 
         Only this small, explicit HTML signature is transient. Arbitrary HTML,
         malformed JSON and missing observations remain invalid responses.
         Provider bodies and credential-bearing request URLs never enter errors.
         """
-        content_type = response.headers.get('Content-Type', '').split(';', 1)[0].strip().lower()
-        body = response.content
-        if content_type == 'text/html' and len(body) <= 128 * 1024:
-            html = body.decode('utf-8', errors='replace')
-            if (re.search(r'<title>\s*Site Maintenance\s*\|\s*St\.\s*Louis Fed\s*<', html, re.I)
-                    and re.search(r'we[\x27\u2019]ll\s+be\s+back\s+soon', html, re.I)):
-                raise SourceFetchError('FRED provider maintenance', reason_code='provider_maintenance',
-                                       http_status=response.status_code)
+        content_type = headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if content_type == "text/html" and len(body) <= 128 * 1024:
+            html = body.decode("utf-8", errors="replace")
+            if (
+                re.search(r"<title>\s*Site Maintenance\s*\|\s*St\.\s*Louis Fed\s*<", html, re.I)
+                and re.search(r"we[\x27\u2019]ll\s+be\s+back\s+soon", html, re.I)
+            ):
+                raise SourceFetchError(
+                    "FRED provider maintenance",
+                    reason_code="provider_maintenance",
+                    http_status=status_code,
+                )
         try:
-            payload = response.json()
+            payload = json.loads(body)
         except ValueError:
-            raise SourceFetchError('FRED observations invalid', reason_code='invalid_response') from None
-        if not isinstance(payload, dict) or not isinstance(payload.get('observations'), list):
-            raise SourceFetchError('FRED observations invalid', reason_code='invalid_response')
+            raise SourceFetchError("FRED observations invalid", reason_code="invalid_response") from None
+        if not isinstance(payload, dict) or not isinstance(payload.get("observations"), list):
+            raise SourceFetchError("FRED observations invalid", reason_code="invalid_response")
+        return payload
 
     def _get_observation_records(self, series_id, **params):
         """Exhaust declared pages under the existing shared provider deadline.
@@ -133,13 +119,35 @@ class FREDSource:
         """
         records, offset, total, seen = [], 0, None, set()
         for _ in range(1000):
-            response = provider_request("fred", "get", self._base_url, operation=series_id,
-                transport=self._transport_get,
-                response_validator=self._validate_observation_response,
-                params={"api_key": self._api_key, "series_id": series_id, "file_type": "json",
-                        **params, "offset": offset, "limit": 100000},
-                timeout=provider_timeout("fred"))
-            payload = response.json()
+            page_payload: list[dict[str, Any]] = []
+
+            def _validate(response) -> None:
+                body = read_bounded_response(response, provider="fred", max_bytes=16 * 1024 * 1024)
+                page_payload[:] = [
+                    self._validate_observation_payload(response.status_code, response.headers, body)
+                ]
+
+            response = provider_request(
+                "fred",
+                "GET",
+                self._base_url,
+                operation=series_id,
+                response_validator=_validate,
+                params={
+                    "api_key": self._api_key,
+                    "series_id": series_id,
+                    "file_type": "json",
+                    **params,
+                    "offset": offset,
+                    "limit": 100000,
+                },
+                timeout=provider_timeout("fred"),
+                stream=True,
+            )
+            try:
+                payload = page_payload[0]
+            finally:
+                response.close()
             if not isinstance(payload, dict) or not isinstance(payload.get("observations"), list):
                 raise SourceFetchError("FRED observations invalid", reason_code="invalid_response")
             observations = payload["observations"]

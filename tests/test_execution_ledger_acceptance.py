@@ -815,7 +815,7 @@ def test_execution_ledger_acceptance(case: str, tmp_path, monkeypatch) -> None:
             assert after == before == {
                 "fills": 1,
                 "lots": 1,
-                "cash_events": 3,
+                "cash_events": 2,
                 "marks": 1,
                 "account_snapshots": 1,
                 "benchmark_observations": 2,

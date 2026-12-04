@@ -244,15 +244,15 @@ def test_generation_config_validates_gemini4_clean_profile():
         "weather_ag",
         "commodity_macro",
     )
-    assert config.to_runtime_dict()["autoresearch"]["award_attribution_policy"] == "verified_listed_targets_v1"
+    assert "award_attribution_policy" not in config.to_runtime_dict()["autoresearch"]
 
 
-def test_gemini4_clean_applies_verified_listed_targets_policy():
+def test_gemini4_clean_applies_without_award_attribution_policy():
     from tradingagents.default_config import DEFAULT_CONFIG
 
     profile_path = REPO_ROOT / "config" / "profiles" / "gemini4-clean.json"
     applied = apply_generation_config(DEFAULT_CONFIG, profile_path)
-    assert applied["autoresearch"]["award_attribution_policy"] == "verified_listed_targets_v1"
+    assert "award_attribution_policy" not in applied["autoresearch"]
 
 
 def test_dead_cli_stubs_removed():

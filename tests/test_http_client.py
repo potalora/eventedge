@@ -121,7 +121,7 @@ def test_max_bytes_rejects_declared_content_length_without_reading_body():
     )
     with httpx.Client(transport=transport, follow_redirects=False) as client:
         with pytest.raises(SourceFetchError) as exc_info:
-            http_client.http_get(
+            http_client.stream_bounded_bytes(
                 "https://example.test/large",
                 max_bytes=512,
                 client=client,
@@ -158,7 +158,7 @@ def test_follow_redirects_disabled_on_shared_and_stream_get():
 
     transport = httpx.MockTransport(handler)
     with httpx.Client(transport=transport, follow_redirects=False) as client:
-        status, headers, body = http_client.http_get(
+        status, headers, body = http_client.stream_bounded_bytes(
             "https://example.test/start",
             client=client,
         )
@@ -168,7 +168,8 @@ def test_follow_redirects_disabled_on_shared_and_stream_get():
         assert seen_urls == ["https://example.test/start"]
 
         with pytest.raises(ValueError, match="redirects are disabled"):
-            http_client.httpx_stream_get(
+            http_client.httpx_request(
+                "GET",
                 "https://example.test/start",
                 allow_redirects=True,
                 client=client,
@@ -192,7 +193,7 @@ def test_strip_url_query_and_error_redaction():
     transport = httpx.MockTransport(failing_handler)
     with httpx.Client(transport=transport, follow_redirects=False) as client:
         with pytest.raises(SourceFetchError) as exc_info:
-            http_client.http_get(
+            http_client.stream_bounded_bytes(
                 "https://api.stlouisfed.org/fred/series",
                 params={"series_id": "VIXCLS", "api_key": "SUPER_SECRET_TOKEN"},
                 client=client,

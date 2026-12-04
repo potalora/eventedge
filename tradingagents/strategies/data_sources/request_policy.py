@@ -18,8 +18,6 @@ import threading
 import time
 from typing import Callable
 
-import requests
-
 from .fetch_errors import SourceFetchError, source_fetch_error
 
 PROVIDER_LIMITS = {
@@ -133,10 +131,10 @@ def read_bounded_response(response, *, provider: str | None = None, max_bytes: i
                           chunk_size: int = 65536, deadline: float | None = None) -> bytes:
     """Read streamed, decompressed bytes within the caller's active budget.
 
-    Supports both ``httpx.Response`` (``iter_bytes``) and ``requests.Response``
-    (``iter_content``). The caller owns ``response.close`` in a finally block.
-    Monotonic deadline checks surround every chunk so slow trickle streams never
-    bypass wall-clock bounds.
+    Uses ``httpx.Response.iter_bytes`` (with an ``iter_content`` duck-type
+    fallback for test fakes). The caller owns ``response.close`` in a finally
+    block. Monotonic deadline checks surround every chunk so slow trickle
+    streams never bypass wall-clock bounds.
     """
     if type(max_bytes) is not int or max_bytes < 0:
         raise ValueError("invalid response byte limit")
@@ -183,8 +181,7 @@ def read_bounded_response(response, *, provider: str | None = None, max_bytes: i
         _check_deadline()
         return result
     except Exception as error:
-        # requests wraps urllib3 body-read timeouts in ConnectionError or
-        # ChunkedEncodingError. Preserve a typed timeout in that bounded chain,
+        # Preserve a typed timeout anywhere in the bounded exception chain
         # without inspecting messages, URLs or provider bodies.
         failure = source_fetch_error("Provider response acquisition failed", error)
         current, seen = error, set()
@@ -327,10 +324,10 @@ def _run(provider, operation, attempt, *, before_attempt=None, return_statuses=(
 
 def provider_request(provider, method, url, *, operation=None, transport=None,
                      before_attempt=None, return_statuses=(), response_validator=None, **kwargs):
-    """Request with bounded retries, retaining requests.get/post monkeypatches.
+    """Request via shared httpx.Client with bounded retries and rate limits.
 
-    transport optionally supplies a session's bound get/post for providers with
-    required transport adapters. It has the same (url, **kwargs) protocol.
+    transport optionally supplies a custom (url, **kwargs) callable for tests
+    or provider-specific wrappers.
     before_attempt can reject a capped acquisition before any rate slot is
     reserved. It runs for every retry and must not acquire or count requests.
     return_statuses explicitly transfers selected non-retryable HTTP errors to
@@ -346,8 +343,15 @@ def provider_request(provider, method, url, *, operation=None, transport=None,
                    or status in _RETRY_STATUS for status in return_statuses)
             or len(set(return_statuses)) != len(return_statuses)):
         raise ValueError("invalid returned HTTP status policy")
-    method = method.lower()
-    request = transport or getattr(requests, method)
+    method_lower = method.lower()
+    method_upper = method.upper()
+    if transport is not None:
+        request = transport
+    else:
+        from tradingagents.strategies import http_client
+
+        def request(target_url, **opts):
+            return http_client.httpx_request(method_upper, target_url, **opts)
     def attempt(remaining):
         options = dict(kwargs)
         timeout = options.get("timeout", 15)
@@ -363,7 +367,7 @@ def provider_request(provider, method, url, *, operation=None, transport=None,
         options['before_attempt'] = before_attempt
     if response_validator is not None:
         options['response_validator'] = response_validator
-    return _run(provider, operation or method, attempt, **options)
+    return _run(provider, operation or method_lower, attempt, **options)
 
 
 def provider_call(provider, operation, callable, *, maximum_seconds=None):

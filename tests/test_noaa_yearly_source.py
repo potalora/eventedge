@@ -232,7 +232,6 @@ def test_worker_transport_timeout_surfaces_error_class_and_message(monkeypatch):
                     allow_redirects=False,
                     headers={"Accept-Encoding": "identity"},
                     timeout=(0.2, 0.2),
-                    max_bytes=1024,
                 )
         assert raised.value.reason_code == "timeout"
         diag = raised.value.partial_data.get("_diagnostics", {})

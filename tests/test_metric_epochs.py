@@ -258,7 +258,7 @@ def test_store_reopen_and_current_selection_are_deterministic(tmp_path) -> None:
         journal_mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
         from tradingagents.strategies.state.generation_db import ALL_TABLES
 
-        assert ALL_TABLES | {"outcome_inputs"} <= tables
+        assert ALL_TABLES <= tables
         assert "critical_gap_markers" not in tables
     assert journal_mode == "wal"
 

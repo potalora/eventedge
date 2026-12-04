@@ -1,7 +1,6 @@
-"""Cached data loading layer for the autoresearch dashboard.
+"""Data loading layer for the stdlib HTML dashboard exporter.
 
-Reads authoritative state from unified ``generation.sqlite3`` (with legacy
-read-only fallback for pre-gen_003 generations) using ``@st.cache_data``.
+Reads authoritative state from unified ``generation.sqlite3``.
 """
 
 from __future__ import annotations
@@ -12,15 +11,10 @@ import os
 from pathlib import Path
 from typing import Any
 
-import streamlit as st
-
 from tradingagents.strategies.state.generation_db import (
     GENERATION_DB_FILENAME,
     GenerationDB,
 )
-
-HORIZONS = ("30d", "3m", "6m", "1y")
-SIZES = ("5k", "10k", "50k", "100k")
 
 _BASE_DIR = Path(os.path.dirname(__file__)).parent.parent / "data" / "generations"
 
@@ -30,7 +24,7 @@ def _manifest_path() -> Path:
 
 
 def _open_metrics_service(gen_state_dir: str):
-    """Open authoritative read-only v2 ledgers for one cached dashboard read."""
+    """Open authoritative read-only ledgers for one dashboard read."""
     from tradingagents.strategies.metrics.service import MetricsService
     from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
 
@@ -76,12 +70,6 @@ def cohort_metric_books(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {**headline, **stress}
 
 
-# ------------------------------------------------------------------
-# Manifest / generation metadata
-# ------------------------------------------------------------------
-
-
-@st.cache_data(ttl=3600)
 def get_active_generations() -> list[dict[str, Any]]:
     """Return metadata for all active generations."""
     path = _manifest_path()
@@ -91,18 +79,6 @@ def get_active_generations() -> list[dict[str, Any]]:
     return [g for g in data.get("generations", []) if g.get("status") == "active"]
 
 
-# ------------------------------------------------------------------
-# Cohort comparison metrics
-# ------------------------------------------------------------------
-
-
-@st.cache_data(ttl=3600)
-def load_cohort_metrics(gen_id: str, gen_state_dir: str) -> dict[str, Any]:
-    """Compatibility projection of the authoritative generation report."""
-    return load_generation_metrics(gen_id, gen_state_dir)
-
-
-@st.cache_data(ttl=3600)
 def load_generation_metrics(gen_id: str, gen_state_dir: str) -> dict[str, Any]:
     """Load the one immutable metric-v2 report used by dashboard surfaces."""
     service, ledgers = _open_metrics_service(gen_state_dir)
@@ -143,33 +119,6 @@ def load_generation_metrics(gen_id: str, gen_state_dir: str) -> dict[str, Any]:
             ledger.close()
 
 
-@st.cache_data(ttl=3600)
-def load_cohort_heatmap(
-    gen_id: str, gen_state_dir: str, metric: str
-) -> dict[str, dict[str, float | None]]:
-    """Load horizon x size heatmap for a single metric."""
-    report = load_generation_metrics(gen_id, gen_state_dir)
-    books = cohort_metric_books(report)
-    result: dict[str, dict[str, float | None]] = {
-        horizon: {size: None for size in SIZES} for horizon in HORIZONS
-    }
-    for cohort_id, book in books.items():
-        parts = cohort_id.split("_")
-        if len(parts) != 4:
-            continue
-        horizon, size = parts[1], parts[3]
-        if horizon in result and size in result[horizon]:
-            value = book.get(metric)
-            result[horizon][size] = float(value) if value is not None else None
-    return result
-
-
-# ------------------------------------------------------------------
-# Regime history
-# ------------------------------------------------------------------
-
-
-@st.cache_data(ttl=3600)
 def load_regime_history(gen_id: str, gen_state_dir: str) -> list[dict[str, Any]]:
     """Load regime snapshots from ``generation.sqlite3`` (deduped by date)."""
     root = Path(gen_state_dir)

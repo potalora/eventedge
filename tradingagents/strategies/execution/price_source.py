@@ -98,39 +98,6 @@ class CandidateBarResolution:
     local_failures: Mapping[str, str] | None = None
 
 
-@dataclass(frozen=True)
-class GovernedDailyBarAttempt:
-    """The exact initial daily evidence retained for one governed ticker."""
-
-    ticker: str
-    session: date
-    source: str
-    fetched_at: datetime
-    raw_ohlc: Mapping[str, Decimal] | None
-    validation_error: str | None
-
-    def __post_init__(self) -> None:
-        if self.raw_ohlc is not None:
-            object.__setattr__(
-                self, "raw_ohlc", MappingProxyType(dict(self.raw_ohlc))
-            )
-
-
-@dataclass(frozen=True)
-class GovernedDailyBarResolution:
-    """Validated governed bars and normalized per-ticker failure evidence."""
-
-    bars: Mapping[str, MarketBar]
-    attempts: Mapping[str, GovernedDailyBarAttempt]
-    failure_map: Mapping[str, str]
-
-    def __post_init__(self) -> None:
-        for field in ("bars", "attempts", "failure_map"):
-            object.__setattr__(
-                self, field, MappingProxyType(dict(getattr(self, field)))
-            )
-
-
 class GovernedMarketDataError(RuntimeError):
     """Fail-closed governed market-data resolution error without raw provider details."""
 
@@ -163,19 +130,7 @@ def resolve_governed_bars(
     if as_of.tzinfo is None or as_of.utcoffset() is None:
         raise GovernedMarketDataError({t: f"invalid_clock {t}/{session}" for t in requested})
     try:
-        if hasattr(price_source, "resolve_governed_daily_bars"):
-            resolution = price_source.resolve_governed_daily_bars(
-                requested, session, processed_at=as_of
-            )
-            if resolution.failure_map or set(resolution.bars) != set(requested):
-                failures = dict(resolution.failure_map)
-                for ticker in requested:
-                    if ticker not in resolution.bars and ticker not in failures:
-                        failures[ticker] = f"missing {ticker}/{session}"
-                raise GovernedMarketDataError(failures)
-            raw_map = {(ticker, session): bar for ticker, bar in resolution.bars.items()}
-        else:
-            raw_map = price_source.get_daily_bars(requested, session, session, adjusted=False)
+        raw_map = price_source.get_daily_bars(requested, session, session, adjusted=False)
         validation_at = max(as_of, _utc_now())
         validate_required_bars(raw_map, set(requested), session, validation_at, max_age)
         return {ticker: raw_map[(ticker, session)] for ticker in requested}
@@ -220,15 +175,6 @@ class PriceSource(Protocol):
         processed_at: datetime,
         max_age: timedelta,
     ) -> CandidateBarResolution: ...
-
-    def resolve_governed_daily_bars(
-        self,
-        tickers: Collection[str],
-        session: date,
-        *,
-        processed_at: datetime,
-        max_age: timedelta = timedelta(hours=24),
-    ) -> GovernedDailyBarResolution: ...
 
 
 def validate_required_bars(
@@ -440,10 +386,10 @@ class YahooActionsBenchmarksSource:
 
     @staticmethod
     def _payment_terms_get(url: str, **options) -> dict:
-        from tradingagents.strategies.http_client import http_get
+        from tradingagents.strategies.http_client import stream_bounded_bytes
 
         try:
-            status_code, _, body = http_get(
+            status_code, _, body = stream_bounded_bytes(
                 url,
                 params=options.get("params"),
                 headers=options.get("headers"),
@@ -773,18 +719,51 @@ class AlpacaSIPPriceSource:
         if not is_session(start_session) or not is_session(end_session_inclusive):
             raise BarValidationError("daily range endpoints must be XNYS sessions")
         bars: dict[tuple[str, date], MarketBar] = {}
+        symbols = list(dict.fromkeys(tickers))
+        batch_fetch = getattr(self._sip_source, "fetch_daily_bars", None)
+        use_batch = len(symbols) > 1 and callable(batch_fetch)
         session = start_session
         while session <= end_session_inclusive:
             failures: dict[str, AlpacaBarFailure] = {}
-            for ticker in dict.fromkeys(tickers):
-                bar, failure, _ = self._fetch(
-                    ticker, session, self._now(), timedelta(hours=24)
-                )
-                if failure is not None:
-                    failures[ticker] = failure
-                else:
-                    assert bar is not None
-                    bars[(ticker, session)] = bar
+            for offset in range(0, len(symbols), MAX_BATCH_SYMBOLS):
+                chunk = symbols[offset : offset + MAX_BATCH_SYMBOLS]
+                batch_results = None
+                acquired_at = None
+                if use_batch:
+                    acquired_at = self._now()
+                    if acquired_at.tzinfo is None or acquired_at.utcoffset() is None:
+                        raise BarValidationError("now must return a timezone-aware datetime")
+                    try:
+                        batch_results = batch_fetch(chunk, session, now=acquired_at)
+                    except (TimeoutError, ConnectionError):
+                        batch_results = {
+                            ticker: AlpacaDailyBarResult(
+                                None, AlpacaBarFailure.TRANSPORT_ERROR, reason_code="transport_error"
+                            )
+                            for ticker in chunk
+                        }
+                    if not isinstance(batch_results, dict) or set(batch_results) != set(chunk):
+                        batch_results = {
+                            ticker: AlpacaDailyBarResult(
+                                None, AlpacaBarFailure.INVALID_RESPONSE, reason_code="invalid_response"
+                            )
+                            for ticker in chunk
+                        }
+                for ticker in chunk:
+                    supplied = batch_results.get(ticker) if batch_results is not None else None
+                    bar, failure, _ = self._fetch(
+                        ticker,
+                        session,
+                        acquired_at or self._now(),
+                        timedelta(hours=24),
+                        supplied_result=supplied,
+                        acquired_at=acquired_at,
+                    )
+                    if failure is not None:
+                        failures[ticker] = failure
+                    else:
+                        assert bar is not None
+                        bars[(ticker, session)] = bar
             if failures:
                 raise SIPPriceError(failures, session)
             if session == end_session_inclusive:
@@ -902,44 +881,6 @@ class AlpacaSIPPriceSource:
             frozenset(),
             frozenset(failures),
             local_failures,
-        )
-
-    def resolve_governed_daily_bars(
-        self,
-        tickers: Collection[str],
-        session: date,
-        *,
-        processed_at: datetime,
-        max_age: timedelta = timedelta(hours=24),
-    ) -> GovernedDailyBarResolution:
-        candidate = self.resolve_candidate_daily_bars(
-            list(tickers), session, processed_at, max_age
-        )
-        attempts = {
-            item.ticker: GovernedDailyBarAttempt(
-                item.ticker,
-                session,
-                item.source,
-                item.fetched_at,
-                dict(
-                    zip(
-                        ("open", "high", "low", "close"),
-                        (item.open, item.high, item.low, item.close),
-                    )
-                )
-                if item.validation_error is None
-                else None,
-                item.validation_error,
-            )
-            for item in candidate.attempts
-        }
-        return GovernedDailyBarResolution(
-            {ticker: bar for (ticker, _), bar in candidate.bars.items()},
-            attempts,
-            {
-                ticker: f"invalid {ticker}/{session}"
-                for ticker in candidate.quarantined_tickers
-            },
         )
 
     def get_corporate_actions(

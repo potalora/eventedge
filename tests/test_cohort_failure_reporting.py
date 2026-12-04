@@ -301,8 +301,6 @@ def test_invalid_metric_epoch_exit_lazily_hydrates_persisted_candidate_issue(
     assert result["staging_valid"] is False
     assert result["candidate_bar_quarantines"] == ["UI"]
     assert result["candidate_input_issues"] == [_issue_reference(issue, ["cohort-a"])]
-    assert result["outcome_coverage_valid"] is True
-    assert result["outcome_evidence_failures"] == {}
     if committee_status is None:
         assert "committee_decision_status" not in result
     else:

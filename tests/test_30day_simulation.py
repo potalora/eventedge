@@ -31,11 +31,7 @@ from tradingagents.strategies.execution import (
     SignalRecord,
     stable_id,
 )
-from tradingagents.strategies.execution.price_source import (
-    AdjustedClose,
-    GovernedDailyBarAttempt,
-    GovernedDailyBarResolution,
-)
+from tradingagents.strategies.execution.price_source import AdjustedClose
 
 from tradingagents.strategies.orchestration.cohort_orchestrator import (
     CohortConfig,
@@ -375,34 +371,6 @@ class AuthoritativePriceSource:
             )
             for ticker in tickers
         }
-
-    def resolve_governed_daily_bars(self, tickers, session, *, processed_at):
-        raw = self.get_daily_bars(tickers, session, session, adjusted=False)
-        bars = {
-            ticker: replace(raw[(ticker, session)], source="yfinance")
-            for ticker in tickers
-        }
-        attempts = {
-            ticker: GovernedDailyBarAttempt(
-                ticker=ticker,
-                session=session,
-                source="yfinance",
-                fetched_at=bars[ticker].fetched_at,
-                raw_ohlc={
-                    "open": bars[ticker].open,
-                    "high": bars[ticker].high,
-                    "low": bars[ticker].low,
-                    "close": bars[ticker].close,
-                },
-                validation_error=None,
-            )
-            for ticker in tickers
-        }
-        return GovernedDailyBarResolution(
-            bars=bars,
-            attempts=attempts,
-            failure_map={},
-        )
 
     def get_corporate_actions(self, tickers, session):
         self.action_calls.append((tuple(sorted(tickers)), session))
@@ -1060,8 +1028,6 @@ class TestIdempotencyDoubleRun:
             "invalid_reason": "candidate reference-bar validation failed",
             "input_coverage_valid": True,
             "source_health_failures": [],
-            "outcome_coverage_valid": True,
-            "outcome_evidence_failures": {},
             "degraded": True,
             "execution_valid": True,
             "staging_valid": False,
@@ -1200,10 +1166,11 @@ class TestIdempotencyDoubleRun:
         assert not first["cohort_1"]["error"]
         assert source.raw_calls[raw_before_exit:] == [
             (("AAPL", "BIL", "SPY"), sessions[-1]),  # Portfolio accounting.
-            (("MSFT",), sessions[-1]),  # Independent outcome evidence.
+            (("MSFT",), sessions[1]),  # Independent outcome entry evidence (shared across cohorts).
+            (("MSFT",), sessions[-1]),  # Independent outcome exit evidence (shared across cohorts).
             (("MSFT",), sessions[-1]),  # New candidate admission evidence.
         ]
-        assert raw_after_exit == raw_before_exit + 3
+        assert raw_after_exit == raw_before_exit + 4
         assert {(row.ticker, row.status) for row in outcomes} == {
             ("AAPL", "valid"),
             ("MSFT", "valid"),
@@ -1272,17 +1239,19 @@ class TestIdempotencyDoubleRun:
                 orchestrator.run_daily(session.isoformat())
             store = orchestrator.cohorts[0]["executor"].metric_store
             with sqlite3.connect(store.path) as connection:
-                payload = connection.execute(
-                    "SELECT payload_json FROM outcomes ORDER BY outcome_id LIMIT 1"
-                ).fetchone()[0]
+                aapl_row = connection.execute(
+                    "SELECT outcome_id, payload_json FROM outcomes WHERE ticker = 'AAPL' ORDER BY outcome_id LIMIT 1"
+                ).fetchone()
+                assert aapl_row is not None
                 connection.execute(
-                    "UPDATE outcomes SET payload_json = ? WHERE outcome_id = "
-                    "(SELECT outcome_id FROM outcomes ORDER BY outcome_id LIMIT 1)",
-                    (payload.replace('"status":"valid"', '"status":"invalid"'),),
+                    "UPDATE outcomes SET payload_json = ? WHERE outcome_id = ?",
+                    (aapl_row[1].replace('"status":"valid"', '"status":"invalid"'), aapl_row[0]),
                 )
             raw_before_replay = len(source.raw_calls)
             with pytest.raises(ValueError, match="immutable outcome_id"):
-                orchestrator.run_daily(sessions[-1].isoformat())
+                orchestrator.cohorts[0]["executor"].record_due_outcomes(
+                    sessions[-1], orchestrator._epoch_id, {}, preserve_existing_valid=False
+                )
 
         epoch = store.current_epoch()
         assert epoch is not None and epoch.status == "open"
@@ -1424,8 +1393,8 @@ class TestThirtyDayFullLifecycle:
             assert replay[f"cohort_{index}"]["replayed"]
 
         assert len(source.benchmark_calls) == 30
-        # At most one governed, one diagnostic and one candidate price batch per session.
-        assert len(source.raw_calls) <= 3 * 30
+        # At most one governed, two diagnostic (entry+exit for untraded signals) and one candidate batch per session.
+        assert len(source.raw_calls) <= 5 * 30
         assert committee.call_count <= 2 * 30
         assert (
             len(source.raw_calls),

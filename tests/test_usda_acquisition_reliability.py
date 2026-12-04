@@ -5,10 +5,10 @@ import hashlib
 import json
 import socket
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
+import httpx
 import pytest
-import requests
 
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.data_sources.registry import DataSourceRegistry
@@ -58,20 +58,12 @@ def test_usda_timeout_propagates_coverage_without_spurious_provider_error(monkey
     source = USDASource(api_key="test-key")
     service = _service_with_usda(source)
 
-    def fake_get(url, **kwargs):
+    def fake_get(method, url, **kwargs):
         if "quickstats.nass.usda.gov" in url:
-            raise requests.Timeout("quickstats stalled")
-        if "esmis.nal.usda.gov/concern/publications/" in url:
-            resp = MagicMock(status_code=200)
-            resp.text = '<a href="/sites/default/release-files/796160/prog4726.txt">txt</a>'
-            return resp
-        if "prog4726.txt" in url:
-            resp = MagicMock(status_code=200)
-            resp.text = "Crop Progress\n"
-            return resp
+            raise httpx.ReadTimeout("quickstats stalled")
         raise AssertionError(f"unexpected URL: {url}")
 
-    with patch("requests.get", side_effect=fake_get):
+    with patch("tradingagents.strategies.http_client.httpx_request", side_effect=fake_get):
         data = service.fetch_all_data("2026-10-01", "2026-11-27", needed_sources={"usda"})
 
     usda = data["usda"]
@@ -94,9 +86,7 @@ def test_usda_semantic_invalid_response_after_http_200_stays_invalid_response(mo
     source = USDASource(api_key="test-key")
     service = _service_with_usda(source)
 
-    bad_resp = MagicMock(status_code=200)
-    bad_resp.json.return_value = {"unexpected": "schema"}
-    with patch("requests.get", return_value=bad_resp):
+    with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: httpx.Response(200, json={"unexpected": "schema"})):
         data = service.fetch_all_data("2026-10-01", "2026-11-27", needed_sources={"usda"})
 
     usda = data["usda"]
@@ -140,24 +130,16 @@ def test_usda_nov27_skips_inactive_corn_and_soybeans_while_enforcing_active_wint
     )
     queried: list[tuple[str, str]] = []
 
-    def fake_get(url, **kwargs):
+    def fake_get(method, url, **kwargs):
         if "quickstats.nass.usda.gov" in url:
             params = kwargs["params"]
             queried.append((params["commodity_desc"], params["year"]))
-            raise requests.Timeout("quickstats stalled")
-        if "esmis.nal.usda.gov/concern/publications/" in url:
-            resp = MagicMock(status_code=200)
-            resp.text = '<a href="/sites/default/release-files/796160/prog4726.txt">txt</a>'
-            return resp
-        if "prog4726.txt" in url:
-            resp = MagicMock(status_code=200)
-            resp.text = "Crop Progress\n"
-            return resp
+            raise httpx.ReadTimeout("quickstats stalled")
         raise AssertionError(f"unexpected URL: {url}")
 
     source = USDASource(api_key="test-key")
     service = _service_with_usda(source)
-    with patch("requests.get", side_effect=fake_get):
+    with patch("tradingagents.strategies.http_client.httpx_request", side_effect=fake_get):
         data = service.fetch_all_data("2026-10-01", "2026-11-27", needed_sources={"usda"})
 
     # Only WHEAT (reporting year 2027) is queried (3 bounded attempts); CORN & SOYBEANS are never requested.
@@ -184,7 +166,7 @@ def test_usda_active_winter_wheat_success_stays_clean(monkeypatch):
     )
     queried: list[str] = []
 
-    def fake_get(url, **kwargs):
+    def fake_get(method, url, **kwargs):
         params = kwargs["params"]
         queried.append(params["commodity_desc"])
         assert params["commodity_desc"] == "WHEAT"
@@ -198,13 +180,11 @@ def test_usda_active_winter_wheat_success_stays_clean(monkeypatch):
                     {"commodity_desc": "WHEAT", "year": "2026", "class_desc": "WINTER",
                      "state_alpha": state, "week_ending": week, "unit_desc": "PCT EXCELLENT", "Value": "10"},
                 ])
-        resp = MagicMock(status_code=200)
-        resp.json.return_value = {"data": rows}
-        return resp
+        return httpx.Response(200, json={"data": rows})
 
     source = USDASource(api_key="test-key")
     service = _service_with_usda(source)
-    with patch("requests.get", side_effect=fake_get):
+    with patch("tradingagents.strategies.http_client.httpx_request", side_effect=fake_get):
         data = service.fetch_all_data("2025-10-01", "2025-11-28", needed_sources={"usda"})
 
     assert queried == ["WHEAT"]
@@ -227,7 +207,7 @@ def test_usda_all_off_season_skips_network_cleanly(monkeypatch):
     source = USDASource(api_key="test-key")
     service = _service_with_usda(source)
 
-    with patch("requests.get", side_effect=AssertionError("off-season USDA must not call QuickStats")):
+    with patch("tradingagents.strategies.http_client.httpx_request", side_effect=AssertionError("off-season USDA must not call QuickStats")):
         data = service.fetch_all_data("2025-10-01", "2025-12-01", needed_sources={"usda"})
 
     usda = data["usda"]

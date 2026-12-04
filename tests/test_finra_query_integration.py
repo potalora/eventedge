@@ -4,9 +4,10 @@ from datetime import datetime
 import json
 from types import SimpleNamespace as N
 
+import httpx
 import pytest
-import requests
 
+from tradingagents.strategies import http_client
 from tradingagents.strategies.data_sources import enrichment_source, finra_query
 from tradingagents.strategies.data_sources.finra_query import validated_acquisition
 from tradingagents.strategies.data_sources.request_policy import provider_budget
@@ -22,24 +23,21 @@ def row(symbol, **changes):
 def query(monkeypatch):
     state = N(rows=[row('AAPL'), row('MSFT')], calls=[], hook=None)
     monkeypatch.setattr(enrichment_source, 'acquisition_time', lambda: '2026-10-31T09:00:00+00:00')
-    class Session:
-        trust_env = True
-        def post(self, url, **kwargs):
-            state.calls.append(kwargs)
-            assert self.trust_env is False and kwargs['allow_redirects'] is False
-            if state.hook:
-                state.hook()
-            symbols = kwargs['json']['domainFilters'][0]['values']
-            rows = [r for r in state.rows if r['symbolCode'] in symbols]
-            content = json.dumps(rows).encode()
-            headers = requests.structures.CaseInsensitiveDict({'Content-Length': str(len(content)),
-                'Content-Type': 'application/json', 'Record-Total': str(len(rows)),
-                'Record-Offset': '0', 'Record-Limit': str(kwargs['json']['limit'])})
-            return N(status_code=200, headers=headers,
-                     iter_content=lambda **_: iter([content]), close=lambda: None)
-        def close(self):
-            pass
-    monkeypatch.setattr(finra_query.requests, 'Session', Session)
+    def post(method, url, **kwargs):
+        assert method.upper() == 'POST'
+        state.calls.append(kwargs)
+        assert http_client.get_http_client().trust_env is False and kwargs['allow_redirects'] is False
+        if state.hook:
+            state.hook()
+        symbols = kwargs['json']['domainFilters'][0]['values']
+        rows = [r for r in state.rows if r['symbolCode'] in symbols]
+        content = json.dumps(rows).encode()
+        headers = httpx.Headers({'Content-Length': str(len(content)),
+            'Content-Type': 'application/json', 'Record-Total': str(len(rows)),
+            'Record-Offset': '0', 'Record-Limit': str(kwargs['json']['limit'])})
+        return N(status_code=200, headers=headers,
+                 iter_content=lambda **_: iter([content]), close=lambda: None)
+    monkeypatch.setattr(finra_query, 'httpx_request', post)
     state.source = enrichment_source.EnrichmentSource()
     return state
 
@@ -83,7 +81,7 @@ def test_transient_query_retries_with_original_clock_and_separate_receipts(query
     clock = [0.0]
     def fail_once():
         if len(query.calls) == 1:
-            raise requests.Timeout('PRIVATE')
+            raise httpx.ReadTimeout('PRIVATE')
     query.hook = fail_once
     with provider_budget('enrichment', 10, clock=lambda: clock[0], sleep=lambda n: clock.__setitem__(0, clock[0]+n),
                          random_fn=lambda: 0, limits=(), max_attempts=5):
@@ -102,7 +100,7 @@ def test_expired_inherited_deadline_starts_no_request_and_caches_nothing(query):
 
 
 def test_query_timeout_does_not_fall_back_or_exceed_two_attempts(query):
-    query.hook = lambda: (_ for _ in ()).throw(requests.Timeout('PRIVATE'))
+    query.hook = lambda: (_ for _ in ()).throw(httpx.ReadTimeout('PRIVATE'))
     clock = [0.0]
     with provider_budget('enrichment', 10, clock=lambda: clock[0], sleep=lambda n: clock.__setitem__(0, clock[0]+n),
                          random_fn=lambda: 0, limits=(), max_attempts=5):

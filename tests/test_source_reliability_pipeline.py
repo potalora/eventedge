@@ -245,7 +245,7 @@ class TransportFixture:
                 for state in states if state in params["state_alpha"] for week in (1,0)
                 for unit,value in [("PCT GOOD","50"),("PCT EXCELLENT","20"),("PCT FAIR","20"),("PCT POOR","8"),("PCT VERY POOR","2")]]})
         if "usdmdataservices.unl.edu" in url:
-            assert params["statisticsType"] == 2
+            assert str(params["statisticsType"]) == "2"
             observation = self.session - timedelta(days=(self.session.weekday()-1)%7)
             from tradingagents.strategies.data_sources.drought_monitor_source import STATE_FIPS
             by_fips = {fips: state for state, fips in STATE_FIPS.items()}
@@ -352,7 +352,11 @@ def pipeline(monkeypatch, tmp_path):
     def handle_httpx(_self, request: httpx.Request) -> httpx.Response:
         raw_url = str(request.url)
         base_url = raw_url.split("?", 1)[0]
-        params = dict(request.url.params)
+        params = {
+            k: (vs if len(vs) > 1 else vs[0])
+            for k in request.url.params
+            if (vs := request.url.params.get_list(k))
+        }
         kwargs = {"params": params, "headers": dict(request.headers), "stream": True, "allow_redirects": False}
         if request.content:
             try:
@@ -387,7 +391,7 @@ def pipeline(monkeypatch, tmp_path):
         def now(cls, tz=None):
             return fixture.now.astimezone(tz) if tz else fixture.now.replace(tzinfo=None)
 
-    for name in ("cohort_orchestrator", "data_acquisition", "multi_strategy_engine", "session_executor", "daily_pipeline", "generation_manager", "outcome_evidence"):
+    for name in ("cohort_orchestrator", "data_acquisition", "multi_strategy_engine", "session_executor", "daily_pipeline", "generation_manager"):
         module = importlib.import_module("tradingagents.strategies.orchestration." + name)
         monkeypatch.setattr(module, "datetime", FixedDatetime)
     # Fresh acquisitions run against the fixture's current New York date.

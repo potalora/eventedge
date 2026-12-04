@@ -27,13 +27,10 @@ from tradingagents.strategies.orchestration.daily_pipeline import _issue_referen
 from tradingagents.strategies.orchestration.multi_strategy_engine import (
     MultiStrategyEngine,
 )
-from tradingagents.strategies.learning.signal_journal import SignalJournal
 from tradingagents.strategies.execution.models import MarketBar
 from tradingagents.strategies.execution.price_source import (
     CandidateBarAttempt,
     CandidateBarResolution,
-    GovernedDailyBarAttempt,
-    GovernedDailyBarResolution,
 )
 from tradingagents.strategies.metrics.models import OutcomeRecord, SignalMetricRecord
 from tradingagents.strategies.metrics.outcomes import (
@@ -135,11 +132,6 @@ def state_dir(tmp_path):
 @pytest.fixture
 def state(state_dir):
     return GenerationDB.for_state_dir(state_dir)
-
-
-@pytest.fixture
-def journal(state_dir):
-    return SignalJournal(state_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -428,39 +420,6 @@ class _CandidateRecoveryPriceSource:
 
     def get_corporate_actions(self, tickers, session):
         return self._governed.get_corporate_actions(tickers, session)
-
-    def resolve_governed_daily_bars(self, tickers, session, *, processed_at):
-        bars_by_key = self.get_daily_bars(tickers, session, session, adjusted=False)
-        bars = {
-            ticker: MarketBar(
-                **{
-                    **bars_by_key[(ticker, session)].__dict__,
-                    "source": "yfinance",
-                }
-            )
-            for ticker in tickers
-        }
-        attempts = {
-            ticker: GovernedDailyBarAttempt(
-                ticker=ticker,
-                session=session,
-                source="yfinance",
-                fetched_at=bars[ticker].fetched_at,
-                raw_ohlc={
-                    "open": bars[ticker].open,
-                    "high": bars[ticker].high,
-                    "low": bars[ticker].low,
-                    "close": bars[ticker].close,
-                },
-                validation_error=None,
-            )
-            for ticker in tickers
-        }
-        return GovernedDailyBarResolution(
-            bars=bars,
-            attempts=attempts,
-            failure_map={},
-        )
 
     def get_total_return_closes(self, symbols, start_session, end_session_inclusive):
         return self._governed.get_total_return_closes(
@@ -778,8 +737,7 @@ class TestCandidateBarLifecycle:
 
         assert all(
             item["error"] is True
-            and item["degraded"] is True
-            and item["outcome_coverage_valid"] is False
+            and item["degraded"] is False
             and item["execution_valid"] is False
             and item["staging_valid"] is False
             and item["candidate_bar_quarantines"] == []

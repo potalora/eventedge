@@ -28,17 +28,6 @@ from .models import (
 )
 
 
-_AUXILIARY_METRIC_DDL: tuple[str, ...] = (
-    """CREATE TABLE IF NOT EXISTS outcome_inputs (
-        input_id TEXT PRIMARY KEY,
-        ticker TEXT NOT NULL,
-        session TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        UNIQUE (ticker, session)
-    )""",
-)
-
-
 class MetricStore:
     """SQLite persistence for immutable, derived metrics-v2 records."""
 
@@ -60,9 +49,6 @@ class MetricStore:
         else:
             self.db = GenerationDB(Path(db_or_path), busy_timeout_ms=busy_timeout_ms)
         self.path = self.db.path
-        with self.db.transaction(immediate=True) as conn:
-            for stmt in _AUXILIARY_METRIC_DDL:
-                conn.execute(stmt)
 
     @classmethod
     def open_existing(
@@ -304,35 +290,6 @@ class MetricStore:
                     ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ),
             )
-
-    def save_outcome_input(self, ticker: str, session: date, record: dict) -> None:
-        identity = f"{ticker}/{session.isoformat()}"
-        payload = json.dumps(
-            record, sort_keys=True, separators=(",", ":"), default=str, allow_nan=False
-        )
-        with self.db.transaction(immediate=True) as conn:
-            self._insert_immutable(
-                conn,
-                table="outcome_inputs",
-                id_column="input_id",
-                record_id=identity,
-                payload=payload,
-                values=(identity, ticker, session.isoformat(), payload),
-                insert_sql="INSERT INTO outcome_inputs VALUES (?, ?, ?, ?)",
-            )
-
-    def load_outcome_input(self, ticker: str, session: date) -> dict | None:
-        with self.db.connect(readonly=True) as conn:
-            exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='outcome_inputs'"
-            ).fetchone()
-            if exists is None:
-                return None
-            row = conn.execute(
-                "SELECT payload_json FROM outcome_inputs WHERE ticker = ? AND session = ?",
-                (ticker, session.isoformat()),
-            ).fetchone()
-        return json.loads(row[0]) if row else None
 
     def outcome_ids(self) -> set[str]:
         with self.db.connect(readonly=True) as conn:

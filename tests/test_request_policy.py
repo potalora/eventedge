@@ -1,8 +1,9 @@
 from types import SimpleNamespace
 
+import httpx
 import pytest
-import requests
 
+from tradingagents.strategies import http_client
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 
 
@@ -27,7 +28,7 @@ def test_sdk_operation_cap_preserves_absolute_parent_clock_and_diagnostics(aggre
         def sdk():
             seen.append(p.current_provider_deadline("openbb"))
             clock.now = expected
-            raise requests.Timeout("PRIVATE")
+            raise httpx.ReadTimeout("PRIVATE")
         with pytest.raises(SourceFetchError):
             p.provider_call("openbb", "profile", sdk, maximum_seconds=60)
         assert p.current_provider_deadline("openbb") == aggregate
@@ -47,7 +48,7 @@ def test_sdk_operation_retries_do_not_restart_per_operation_clock():
         def sdk():
             seen.append(p.current_provider_deadline("openbb"))
             clock.now += 40
-            raise requests.Timeout()
+            raise httpx.ReadTimeout("timeout")
         with pytest.raises(SourceFetchError):
             p.provider_call("openbb", "profile", sdk, maximum_seconds=60)
     assert seen == [60, 60]
@@ -68,7 +69,7 @@ def test_recovers_transient_using_get_seam_and_safe_diagnostics(monkeypatch):
     clock = Clock()
     replies = iter([response(503), response()])
     seen = []
-    monkeypatch.setattr(requests, 'get', lambda url, **kw: seen.append(kw) or next(replies))
+    monkeypatch.setattr(http_client, 'httpx_request', lambda method, url, **kw: seen.append(kw) or next(replies))
     events = []
     with p.provider_budget('edgar', 10, clock=clock, sleep=clock.sleep, random_fn=lambda: 0, limits=(), diagnostics=events):
         assert p.provider_request('edgar', 'GET', 'https://secret.test?key=private').status_code == 200
@@ -83,7 +84,7 @@ def test_terminal_http_attempted_once(monkeypatch, status):
     p = policy()
     clock = Clock()
     calls = []
-    monkeypatch.setattr(requests, 'post', lambda *a, **kw: calls.append(kw) or response(status))
+    monkeypatch.setattr(http_client, 'httpx_request', lambda method, url, **kw: calls.append(kw) or response(status))
     with p.provider_budget('usaspending', 10, clock=clock, sleep=clock.sleep, limits=()):
         with pytest.raises(SourceFetchError) as exc:
             p.provider_request('usaspending', 'POST', 'https://secret.test')
@@ -97,7 +98,7 @@ def test_retry_after_and_provider_quota_share_deadline(monkeypatch):
     p = policy()
     clock = Clock()
     replies = iter([response(429, {'Retry-After':'4'}), response()])
-    monkeypatch.setattr(requests,'get',lambda *a,**kw: next(replies))
+    monkeypatch.setattr(http_client, 'httpx_request', lambda *a, **kw: next(replies))
     with p.provider_budget('fred',10,clock=clock,sleep=clock.sleep,random_fn=lambda:0,limits=((1,5),)):
         p.provider_request('fred','GET','https://test')
     assert sum(clock.waits) == 5
@@ -111,8 +112,8 @@ def test_exhausted_deadline_never_starts_late_retry(monkeypatch):
     def timeout(*a,**kw):
         calls.append(kw)
         clock.now += 2
-        raise requests.Timeout('https://private?token=secret')
-    monkeypatch.setattr(requests,'get',timeout)
+        raise httpx.ReadTimeout('https://private?token=secret')
+    monkeypatch.setattr(http_client, 'httpx_request', timeout)
     with p.provider_budget('test',2,clock=clock,sleep=clock.sleep,limits=()):
         with pytest.raises(SourceFetchError) as exc:
             p.provider_request('test','GET','https://private?token=secret')
@@ -132,7 +133,7 @@ def test_expiry_after_rate_admission_prevents_dispatch(monkeypatch, elapsed, kin
         clock.now = elapsed
 
     monkeypatch.setattr(p, '_slot', admitted_then_delayed)
-    monkeypatch.setattr(requests, 'get', lambda *a, **kw: calls.append(kw) or response())
+    monkeypatch.setattr(http_client, 'httpx_request', lambda *a, **kw: calls.append(kw) or response())
     with p.provider_budget('test', 1.0, clock=clock, sleep=clock.sleep,
                            limits=(), max_attempts=1, diagnostics=events):
         with pytest.raises(SourceFetchError) as caught:
@@ -155,7 +156,7 @@ def test_positive_budget_after_rate_admission_keeps_remaining_timeout(monkeypatc
         clock.now = .25
 
     monkeypatch.setattr(p, '_slot', admitted_then_delayed)
-    monkeypatch.setattr(requests, 'get', lambda *a, **kw: calls.append(kw) or response())
+    monkeypatch.setattr(http_client, 'httpx_request', lambda *a, **kw: calls.append(kw) or response())
     with p.provider_budget('test', 1.0, clock=clock, sleep=clock.sleep, limits=(), max_attempts=1):
         assert p.provider_request('test', 'GET', 'https://offline.test').status_code == 200
         assert p.current_provider_deadline('test') == 1.0
@@ -168,7 +169,7 @@ def test_sdk_retries_typed_transient_only_and_preserves_partial():
     count=[0]
     def sdk():
         count[0]+=1
-        if count[0]<3: raise requests.ConnectionError('secret')
+        if count[0]<3: raise httpx.ConnectError('secret')
         return []
     with p.provider_budget('fred',20,clock=clock,sleep=clock.sleep,random_fn=lambda:0,limits=()):
         assert p.provider_call('fred','series',sdk)==[]
@@ -180,10 +181,8 @@ def test_sdk_retries_typed_transient_only_and_preserves_partial():
     assert exc.value.partial_data=={'valid':[1]}
 
 
-@pytest.mark.parametrize('kind', ['httpx_timeout', 'httpx_status', 'urllib3_timeout'])
+@pytest.mark.parametrize('kind', ['httpx_timeout', 'httpx_status', 'httpx_transport'])
 def test_sdk_http_types_recover_without_message_matching(kind):
-    import httpx
-    from urllib3.exceptions import ReadTimeoutError
     p = policy()
     clock = Clock()
     if kind == 'httpx_timeout':
@@ -192,7 +191,7 @@ def test_sdk_http_types_recover_without_message_matching(kind):
         response = httpx.Response(503, request=httpx.Request('GET', 'https://private?token=secret'))
         error = httpx.HTTPStatusError('secret', request=response.request, response=response)
     else:
-        error = ReadTimeoutError(None, 'https://private?token=secret', 'secret')
+        error = httpx.TransportError('secret')
     calls = [0]
     def call():
         calls[0] += 1
@@ -209,7 +208,7 @@ def test_exhausted_error_responses_are_closed(monkeypatch):
     clock = Clock()
     closed = []
     replies = [SimpleNamespace(status_code=503, headers={}, close=lambda i=i: closed.append(i)) for i in range(3)]
-    monkeypatch.setattr(requests, 'get', lambda *a, **kw: replies.pop(0))
+    monkeypatch.setattr(http_client, 'httpx_request', lambda *a, **kw: replies.pop(0))
     with p.provider_budget('alpaca', 10, clock=clock, sleep=clock.sleep, limits=()):
         with pytest.raises(SourceFetchError):
             p.provider_request('alpaca', 'GET', 'https://offline.test')
@@ -223,7 +222,7 @@ def test_success_response_remains_caller_owned(monkeypatch):
     closed = []
     success = SimpleNamespace(status_code=200, headers={}, close=lambda: closed.append('success'))
     replies = iter([response(503), success])  # SDK-shaped failures may have no close method.
-    monkeypatch.setattr(requests, 'get', lambda *a, **kw: next(replies))
+    monkeypatch.setattr(http_client, 'httpx_request', lambda *a, **kw: next(replies))
     with p.provider_budget('alpaca', 10, clock=clock, sleep=clock.sleep, limits=()):
         assert p.provider_request('alpaca', 'GET', 'https://offline.test') is success
     assert not closed
@@ -249,7 +248,7 @@ def test_semantic_maintenance_recovers_inside_original_request_budget(monkeypatc
         assert p.current_provider_deadline('fred') == 5
         return next(replies)
 
-    monkeypatch.setattr(requests, 'get', get)
+    monkeypatch.setattr(http_client, 'httpx_request', get)
     with p.provider_budget('fred', 5, clock=clock, sleep=clock.sleep,
                            random_fn=lambda: 0, limits=(), diagnostics=events):
         assert p.provider_request('fred', 'GET', 'https://private?key=SECRET',
@@ -266,7 +265,7 @@ def test_persistent_semantic_maintenance_retains_real_status_and_attempts(monkey
     p, clock, closed, events = policy(), Clock(), [], []
     replies = [SimpleNamespace(status_code=200, headers={}, maintenance=True,
         close=lambda i=i: closed.append(i)) for i in range(3)]
-    monkeypatch.setattr(requests, 'get', lambda *args, **kwargs: replies.pop(0))
+    monkeypatch.setattr(http_client, 'httpx_request', lambda *args, **kwargs: replies.pop(0))
     with p.provider_budget('fred', 10, clock=clock, sleep=clock.sleep,
                            random_fn=lambda: 0, limits=(), diagnostics=events):
         with pytest.raises(SourceFetchError) as caught:
@@ -289,7 +288,7 @@ def test_maintenance_retry_and_later_operation_share_exhausted_deadline(monkeypa
         return SimpleNamespace(status_code=200, headers={'Retry-After': '1'},
             maintenance=True, close=lambda: closed.append(True))
 
-    monkeypatch.setattr(requests, 'get', get)
+    monkeypatch.setattr(http_client, 'httpx_request', get)
     with p.provider_budget('fred', 1, clock=clock, sleep=clock.sleep,
                            random_fn=lambda: 0, limits=(), diagnostics=events):
         with pytest.raises(SourceFetchError) as first:
@@ -308,7 +307,7 @@ def test_maintenance_retry_and_later_operation_share_exhausted_deadline(monkeypa
 
 def test_response_validation_cannot_accept_success_after_deadline(monkeypatch):
     p, clock, closed, events = policy(), Clock(), [], []
-    monkeypatch.setattr(requests, 'get', lambda *args, **kwargs:
+    monkeypatch.setattr(http_client, 'httpx_request', lambda *args, **kwargs:
         SimpleNamespace(status_code=200, headers={}, close=lambda: closed.append(True)))
 
     def late_validator(reply):
@@ -327,7 +326,7 @@ def test_response_validation_cannot_accept_success_after_deadline(monkeypatch):
 
 def test_ordinary_invalid_response_validation_is_not_retried(monkeypatch):
     p, clock, closed, events = policy(), Clock(), [], []
-    monkeypatch.setattr(requests, 'get', lambda *args, **kwargs:
+    monkeypatch.setattr(http_client, 'httpx_request', lambda *args, **kwargs:
         SimpleNamespace(status_code=200, headers={}, close=lambda: closed.append(True)))
 
     def invalid_validator(reply):
@@ -347,7 +346,7 @@ def test_ordinary_invalid_response_validation_is_not_retried(monkeypatch):
 def test_response_validator_does_not_override_http_status_policy(monkeypatch, status, returned):
     p, clock, validated = policy(), Clock(), []
     reply = response(status)
-    monkeypatch.setattr(requests, 'get', lambda *args, **kwargs: reply)
+    monkeypatch.setattr(http_client, 'httpx_request', lambda *args, **kwargs: reply)
     with p.provider_budget('fred', 10, clock=clock, sleep=clock.sleep, limits=()):
         if returned:
             assert p.provider_request('fred', 'GET', 'https://offline',
@@ -363,7 +362,7 @@ def test_response_validator_does_not_override_http_status_policy(monkeypatch, st
 @pytest.mark.parametrize('validator', [False, 'invalid', 1])
 def test_noncallable_response_validator_is_rejected_before_dispatch(monkeypatch, validator):
     dispatched = []
-    monkeypatch.setattr(requests, 'get', lambda *args, **kwargs: dispatched.append(True))
+    monkeypatch.setattr(http_client, 'httpx_request', lambda *args, **kwargs: dispatched.append(True))
     with pytest.raises(ValueError, match='response validator'):
         policy().provider_request('fred', 'GET', 'https://offline', response_validator=validator)
     assert dispatched == []

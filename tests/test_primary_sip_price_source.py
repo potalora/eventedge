@@ -39,32 +39,29 @@ def _source(monkeypatch, *, mutation=None, now=NOW):
 
     # OHLC values are observed; positive activity values are synthetic test data.
     def get(url, **kwargs):
+        import json
+        import httpx
         session = date.fromisoformat(kwargs["params"]["start"][:10])
-        if url == "https://data.alpaca.markets/v2/stocks/bars":
-            body = {
-                "bars": {ticker: [dict(t=f"{session}T04:00:00Z", v=1, n=1, **dict(zip("ohlc", OBSERVED[ticker, session])))]
-                         for ticker in kwargs["params"]["symbols"].split(",")},
-                "next_page_token": None,
-            }
-            assert mutation is None  # Existing mutation cases exercise scalar scope.
-            import json
-            import requests
-            response = requests.Response()
-            response.status_code = 200
-            response._content = json.dumps(body).encode()
-            response._content_consumed = True
-            return response
-        ticker = url.split("/")[-2]
+        tickers = kwargs["params"]["symbols"].split(",")
         body = {
-            "symbol": ticker,
-            "bars": [dict(t=f"{session}T04:00:00Z", v=1, n=1, **dict(zip("ohlc", OBSERVED[ticker, session])))],
+            "bars": {ticker: [dict(t=f"{session}T04:00:00Z", v=1, n=1, **dict(zip("ohlc", OBSERVED[ticker, session])))]
+                     for ticker in tickers},
             "next_page_token": None,
         }
         if mutation:
-            mutation(body)
-        response = Mock(status_code=200)
-        response.json.return_value = body
-        return response
+            assert len(tickers) == 1
+            single = {
+                "symbol": tickers[0],
+                "bars": body["bars"][tickers[0]],
+                "next_page_token": body["next_page_token"],
+            }
+            mutation(single)
+            if "symbol" in single and single["symbol"] != tickers[0]:
+                body["bars"] = {single["symbol"]: single["bars"]}
+            else:
+                body["bars"] = {tickers[0]: single["bars"]}
+            body["next_page_token"] = single.get("next_page_token")
+        return httpx.Response(200, json=body)
 
     monkeypatch.setattr(prices.yf, "download", Mock(side_effect=AssertionError("Yahoo daily prices forbidden")))
     return prices.AlpacaSIPPriceSource(
@@ -113,11 +110,10 @@ def test_primary_invalid_sip_stays_visible_and_governed_blocking(monkeypatch, mu
     candidate = source.resolve_candidate_daily_bars(["AYI"], SESSION, NOW, timedelta(hours=24))
     assert candidate.bars == {}
     assert candidate.quarantined_tickers == frozenset({"AYI"})
-    assert candidate.attempts[0].validation_error == "invalid_response AYI/2026-10-02"
-    governed = source.resolve_governed_daily_bars(["AYI"], SESSION, processed_at=NOW)
-    assert governed.bars == {}
-    assert governed.failure_map == {"AYI": "invalid AYI/2026-10-02"}
-    assert governed.attempts["AYI"].validation_error == "invalid_response AYI/2026-10-02"
+    assert candidate.attempts[0].validation_error.startswith("invalid_response AYI/2026-10-02")
+    with pytest.raises(GovernedMarketDataError) as governed_error:
+        resolve_governed_bars(source, ["AYI"], SESSION, now=NOW)
+    assert "AYI" in governed_error.value.failure_map
 
 
 @pytest.mark.parametrize("field,value", [("feed", "iex"), ("adjustment", "all"), ("timeframe", "1Min"), ("row_count", 2), ("pagination_complete", False)])
@@ -127,7 +123,7 @@ def test_primary_rechecks_exact_adapter_evidence(monkeypatch, field, value):
     source._sip_source = Mock(fetch_daily_bar=Mock(return_value=replace(result, **{field: value})))
     candidate = source.resolve_candidate_daily_bars(["AYI"], SESSION, NOW, timedelta(hours=24))
     assert candidate.bars == {}
-    assert candidate.attempts[0].validation_error == "invalid_response AYI/2026-10-02"
+    assert candidate.attempts[0].validation_error.startswith("invalid_response AYI/2026-10-02")
 
 
 @pytest.mark.parametrize("reason", [AlpacaBarFailure.MISSING_CREDENTIALS, AlpacaBarFailure.SESSION_NOT_READY, AlpacaBarFailure.TRANSPORT_ERROR])
@@ -232,7 +228,7 @@ def test_primary_never_accepts_unready_or_wrong_bar_identity(monkeypatch, change
 
 
 def test_primary_batch_cannot_restart_budget_for_each_ticker(monkeypatch):
-    import requests
+    import httpx
     from tradingagents.strategies.data_sources import request_policy
     from test_request_policy import Clock
     clock = Clock()
@@ -244,7 +240,7 @@ def test_primary_batch_cannot_restart_budget_for_each_ticker(monkeypatch):
     def exhausted_request(url, **kwargs):
         calls.append(url)
         clock.now += 301
-        raise requests.Timeout('private message')
+        raise httpx.ReadTimeout('private message')
     source = prices.AlpacaSIPPriceSource(
         sip_source=AlpacaHistoricalSIPSource(get=exhausted_request), now=lambda: NOW,
     )

@@ -1,10 +1,8 @@
 """Native recipient identity must survive source parsing and admission."""
 from unittest.mock import patch
-import io
-import json
 
+import httpx
 import pytest
-import requests
 
 from tradingagents.strategies.data_sources import usaspending_source as usa
 from tradingagents.strategies.data_sources.award_identity import resolve_award_issuer
@@ -12,11 +10,8 @@ from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
 
 
-class Response(requests.Response):
-    def __init__(self, body):
-        super().__init__()
-        self.status_code = 200
-        self.raw = io.BytesIO(json.dumps(body).encode())
+def Response(body):
+    return httpx.Response(200, json=body)
 
 
 def award(**changes):

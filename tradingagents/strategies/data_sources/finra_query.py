@@ -13,7 +13,7 @@ import math
 import re
 from types import SimpleNamespace
 
-import requests
+from tradingagents.strategies.http_client import httpx_request
 
 from .evidence import acquisition_time
 from .fetch_errors import SourceFetchError, source_fetch_error, source_number
@@ -196,7 +196,6 @@ def acquire(symbols, attempt, *, acquired_at, as_of=None):
     provider = _active_provider()
     attempt['query_started_at'] = provider_clock_time(provider)
     raw_rows = []
-    session = None
     try:
         if (type(symbols) is not list or not 1 <= len(symbols) <= MAX_SYMBOLS
                 or any(type(symbol) is not str or not _SYMBOL.fullmatch(symbol) for symbol in symbols)
@@ -218,8 +217,6 @@ def acquire(symbols, attempt, *, acquired_at, as_of=None):
             'current_complete': False}
         attempt['query_coverage'] = coverage
         provider_timeout(provider)
-        session = requests.Session()
-        session.trust_env = False
         values, errors = {}, {}
         for start in range(0, len(symbols), BATCH_SIZE):
             batch_symbols = symbols[start:start + BATCH_SIZE]
@@ -245,11 +242,17 @@ def acquire(symbols, attempt, *, acquired_at, as_of=None):
                 # not invoke provider_request: physical requests never retry here.
                 with provider_subbudget(provider, maximum_seconds=timeout,
                         absolute_deadline=deadline, max_attempts=1):
-                    response = session.post(ENDPOINT, json={'limit': request_limit,
-                        'compareFilters': [compare_filter],
-                        'domainFilters': [{'fieldName': 'symbolCode', 'values': batch_symbols}]},
+                    response = httpx_request(
+                        'POST',
+                        ENDPOINT,
+                        json={'limit': request_limit,
+                            'compareFilters': [compare_filter],
+                            'domainFilters': [{'fieldName': 'symbolCode', 'values': batch_symbols}]},
                         headers={'Accept': 'application/json', 'User-Agent': 'EventEdge-FINRA-query/1'},
-                        timeout=(timeout / 2, timeout / 2), allow_redirects=False, stream=True)
+                        timeout=(timeout / 2, timeout / 2),
+                        allow_redirects=False,
+                        stream=True,
+                    )
                     provider_timeout(provider)
                     status = response.status_code
                     if type(status) is not int or not 100 <= status <= 599:
@@ -370,7 +373,6 @@ def acquire(symbols, attempt, *, acquired_at, as_of=None):
         attempt['query_finished_at'] = provider_clock_time(provider)
         attempt['query_elapsed_seconds'] = attempt['query_finished_at'] - attempt['query_started_at']
         attempt['row_count'] = sum(batch['row_count'] for batch in attempt['batches'])
-        _close(session)
 
 
 def validated_acquisition(value):

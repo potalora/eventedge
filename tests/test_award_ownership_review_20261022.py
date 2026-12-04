@@ -5,7 +5,6 @@ from pathlib import Path
 
 import pytest
 
-from tradingagents.strategies.data_sources.award_attribution_policy import build_attribution_scope
 from tradingagents.strategies.data_sources.award_identity import resolve_award_issuer
 from tradingagents.strategies.data_sources.usaspending_source import USASpendingSource
 from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
@@ -47,13 +46,9 @@ def test_reviewed_private_recipients_have_proved_nonactionable_dispositions(uei)
 def test_oct21_population_retains_lydig_unknown_with_exact_reviewed_partition():
     doc = snapshot()
     original = deepcopy(doc)
-    scope = build_attribution_scope(doc['contracts'], doc['coverage'], session='2026-10-21')
-    assert scope['counts'] == {
-        'verified_listed_target': 10, 'verified_no_listed_target': 26, 'unresolved': 1,
-    }
-    assert scope['acquisition_complete'] is True and scope['attribution_complete'] is False
-    unknown = [r for r in scope['awards'] if r['status'] == 'unresolved']
-    assert [r['recipient_uei'] for r in unknown] == ['T9G9DELGRKX5']
+    dispositions = [(r['recipient_uei'], resolve_award_issuer(r)) for r in doc['contracts']]
+    unknown = [uei for uei, res in dispositions if res['status'] == 'unresolved']
+    assert unknown == ['T9G9DELGRKX5']
     coverage = USASpendingSource._identity_coverage(doc['contracts'])
     assert (coverage['verified'], coverage['verified_no_listed_target'], coverage['unresolved']) == (10, 26, 1)
     assert coverage['complete'] is False
