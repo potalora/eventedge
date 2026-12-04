@@ -2253,6 +2253,21 @@ class DailyRunner:
                 floor=floor,
                 expected_sessions=expected_sessions,
             )
+            yf_payload = (
+                state.shared_data.get("yfinance")
+                if isinstance(state.shared_data, Mapping)
+                else None
+            )
+            known_failed_core = (
+                {
+                    str(tk).strip().upper()
+                    for tk in (yf_payload.get("prices_failed_tickers") or ())
+                    if str(tk).strip()
+                }
+                if isinstance(yf_payload, Mapping)
+                and not _has_yfinance_price_outage(yf_payload)
+                else set()
+            )
             fetch_errors: dict[str, str] = {}
             for ticker in candidate_refetch:
                 price_cache.pop(ticker, None)
@@ -2262,7 +2277,10 @@ class DailyRunner:
                     )
                 except SourceFetchError as exc:
                     failed_ops = getattr(exc, "failed_operations", None) or {}
-                    if exc.reason_code == "invalid_response" and failed_ops.get(ticker) == "invalid_response":
+                    if exc.reason_code == "invalid_response" and (
+                        failed_ops.get(ticker) == "invalid_response"
+                        or ticker in known_failed_core
+                    ):
                         fetch_errors[ticker] = "invalid_response"
                     else:
                         raise
@@ -2278,10 +2296,11 @@ class DailyRunner:
             )
             to_quarantine = sorted(set(fetch_errors) | still_invalid)
             if to_quarantine:
-                yf_payload = state.shared_data.get("yfinance") if isinstance(state.shared_data, dict) else None
                 if _has_yfinance_price_outage(yf_payload):
                     raise RuntimeError("yahoo provider outage")
-                peer_candidates = sorted(set(price_cache) - set(to_quarantine))
+                peer_candidates = sorted(
+                    set(price_cache) - set(to_quarantine) - known_failed_core
+                )
                 has_healthy_peer = any(
                     not _invalid_volatility_tickers(
                         price_cache,

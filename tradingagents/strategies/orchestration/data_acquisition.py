@@ -624,6 +624,7 @@ class DataAcquisitionService:
             return {}
 
         core_tickers = list(YAHOO_RESEARCH_CORE_TICKERS)
+        core_ticker_set = set(core_tickers)
         result: dict[str, Any] = {}
         failures: list[str] = []
         failure_details: list[tuple[str, int | None, int]] = []
@@ -641,7 +642,9 @@ class DataAcquisitionService:
             failed_ops = getattr(error, "failed_operations", None) or {}
             if (
                 error.reason_code == "invalid_response"
+                and isinstance(failed_ops, Mapping)
                 and failed_ops
+                and set(failed_ops) < core_ticker_set
                 and all(reason == "invalid_response" for reason in failed_ops.values())
             ):
                 prices_failed_tickers = sorted(str(tk) for tk in failed_ops)
@@ -649,7 +652,7 @@ class DataAcquisitionService:
                 prices_outage = True
 
         prices = _extract_prices_by_ticker(prices_df, core_tickers)
-        if not prices:
+        if not (set(prices) - set(prices_failed_tickers)):
             prices_outage = True
 
         result["prices"] = prices
@@ -772,7 +775,7 @@ class DataAcquisitionService:
                 )
                 valid_articles = [a for a in (news or []) if isinstance(a, Mapping)]
                 valid_articles.sort(
-                    key=lambda a: str(a.get("published_at", a.get("datetime", ""))),
+                    key=lambda a: str(a.get("published_at") or a.get("datetime") or ""),
                     reverse=True,
                 )
                 selected_articles = valid_articles[:earnings_article_budget]

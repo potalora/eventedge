@@ -53,7 +53,8 @@ class PortfolioCommittee:
                     return max(0.0, min(1.0, val))
             except (TypeError, ValueError):
                 pass
-        la = (s.get("metadata") or {}).get("llm_analysis")
+        meta = s.get("metadata")
+        la = meta.get("llm_analysis") if isinstance(meta, Mapping) else None
         if isinstance(la, dict):
             raw = la.get("conviction")
             if raw is None:
@@ -232,6 +233,7 @@ class PortfolioCommittee:
             for s in signals
             if not s.get("journal_only")
             and not (s.get("metadata") or {}).get("non_actionable_reason")
+            and s.get("direction") in {"long", "short"}
         ]
         self.last_decision_status["eligible_count"] = len(eligible_signals)
         if not eligible_signals:
