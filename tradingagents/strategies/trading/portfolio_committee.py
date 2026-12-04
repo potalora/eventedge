@@ -617,6 +617,8 @@ class PortfolioCommittee:
                     and s.get("ticker") in blocked_short_tickers
                 )
             ]
+        if not filtered_signals:
+            return []
 
         prompt = self._build_prompt(
             filtered_signals,

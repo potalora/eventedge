@@ -126,13 +126,20 @@ class SupplyChainStrategy:
 
         candidates = []
         for article in news:
-            symbol = str(article.get("symbol", "")).strip().upper()
+            if not isinstance(article, dict):
+                continue
+            raw_symbol = article.get("symbol")
+            symbol = raw_symbol.strip().upper() if isinstance(raw_symbol, str) else ""
             if not symbol:
                 continue
             if allowed_universe is not None and symbol not in allowed_universe:
                 continue
-            headline = article.get("headline", "").lower()
-            summary = article.get("summary", "").lower()
+            raw_headline = article.get("headline")
+            raw_summary = article.get("summary")
+            headline_text = raw_headline if isinstance(raw_headline, str) else ""
+            summary_text = raw_summary if isinstance(raw_summary, str) else ""
+            headline = headline_text.lower()
+            summary = summary_text.lower()
 
             # Check for disruption keywords
             text = headline + " " + summary
@@ -141,9 +148,12 @@ class SupplyChainStrategy:
                 continue
 
             article_id = article.get("id") or article.get("article_id", "")
-            article_url = article.get("url", "")
+            raw_url = article.get("url")
+            article_url = raw_url if isinstance(raw_url, str) else ""
+            raw_source = article.get("source")
+            article_source = raw_source if isinstance(raw_source, str) else ""
             published = article.get("published_at") or article.get("datetime")
-            if isinstance(published, (int, float)):
+            if isinstance(published, (int, float)) and not isinstance(published, bool):
                 published = datetime.fromtimestamp(
                     published, tz=timezone.utc
                 ).isoformat()
@@ -152,7 +162,7 @@ class SupplyChainStrategy:
                     int(published), tz=timezone.utc
                 ).isoformat()
             if not (article_id or article_url) and not (
-                article.get("source") and article.get("headline") and published
+                article_source and headline_text and published
             ):
                 continue
 
@@ -167,12 +177,12 @@ class SupplyChainStrategy:
                     score=0.6,
                     raw_signal_score=0.6,
                     metadata={
-                        "headline": article.get("headline", ""),
+                        "headline": headline_text,
                         "article_id": article_id,
                         "url": article_url,
                         **({"published_at": published} if published else {}),
-                        "summary": article.get("summary", "")[:1000],
-                        "source": article.get("source", ""),
+                        "summary": summary_text[:1000],
+                        "source": article_source,
                         "affected_peers": peers[:10],
                         "needs_llm_analysis": True,
                         "analysis_type": "supply_chain",

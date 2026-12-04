@@ -110,8 +110,8 @@ def earnings_priority_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
     Never sorts alphabetically by symbol.
     """
     surprise = _eps_surprise_magnitude(item)
-    has_surprise = 0 if surprise is not None else 1
-    surprise_mag = -(surprise if surprise is not None else 0.0)
+    has_surprise = 0 if surprise is not None and surprise > 0.0 else 1
+    surprise_mag = -(surprise if surprise is not None and surprise > 0.0 else 0.0)
     liquidity = -_liquidity_metric(item)
     recency = -_recency_ordinal(item)
     symbol = str(item.get("symbol") or item.get("ticker") or "").strip().upper()
@@ -194,7 +194,7 @@ class EarningsCallStrategy:
                 if key in seen_fiscal_events:
                     continue
                 eps_a, eps_e = _eps_pair(entry)
-                if eps_a is None or eps_e is None or eps_e == 0.0:
+                if eps_a is None or eps_e is None or eps_e == 0.0 or eps_a == eps_e:
                     continue
                 seen_fiscal_events.add(key)
                 raw_events.append(dict(entry, symbol=sym))
@@ -218,6 +218,7 @@ class EarningsCallStrategy:
                 and eps_estimate is not None
                 and eps_estimate != 0.0
             )
+            has_nonzero_surprise = has_numeric_surprise and eps_actual != eps_estimate
             text = str(t.get("transcript_text") or "").strip()
             raw_news_count = t.get("news_count")
             news_count = (
@@ -260,16 +261,17 @@ class EarningsCallStrategy:
             if has_numeric_surprise:
                 assert eps_actual is not None and eps_estimate is not None
                 surprise = (eps_actual - eps_estimate) / abs(eps_estimate)
-                score = round(min(abs(surprise) * 7.0, 1.0), 3)
-                direction = "long" if surprise > 0 else "short"
                 metadata.update(
                     {
-                        "signal_tier": "backtestable",
                         "eps_actual": eps_actual,
                         "eps_estimate": eps_estimate,
                         "eps_surprise_pct": round(surprise * 100, 2),
                     }
                 )
+                if has_nonzero_surprise:
+                    score = round(min(abs(surprise) * 7.0, 1.0), 3)
+                    direction = "long" if surprise > 0 else "short"
+                    metadata["signal_tier"] = "backtestable"
             if text:
                 metadata.update(
                     {
@@ -277,12 +279,12 @@ class EarningsCallStrategy:
                         "text_source": t.get("text_source", "earnings_news"),
                         "needs_llm_analysis": True,
                         "evidence_mode": (
-                            "numeric_and_news" if has_numeric_surprise else "news_only"
+                            "numeric_and_news" if has_nonzero_surprise else "news_only"
                         ),
                     }
                 )
                 metadata.setdefault("signal_tier", "paper_only")
-            elif has_numeric_surprise:
+            elif has_nonzero_surprise:
                 metadata.update(
                     {
                         "needs_llm_analysis": False,
@@ -290,7 +292,7 @@ class EarningsCallStrategy:
                     }
                 )
 
-            if text or has_numeric_surprise:
+            if text or has_nonzero_surprise:
                 candidates.append(
                     Candidate(
                         ticker=symbol,
@@ -305,10 +307,11 @@ class EarningsCallStrategy:
         def _candidate_rank_key(candidate: Candidate) -> tuple[Any, ...]:
             meta = candidate.metadata
             surprise_pct = _finite_float(meta.get("eps_surprise_pct"))
-            has_surprise = 0 if surprise_pct is not None else 1
+            has_nonzero_surprise = surprise_pct is not None and surprise_pct != 0.0
+            has_surprise = 0 if has_nonzero_surprise else 1
             mag = -(
                 abs(surprise_pct) / 100.0
-                if surprise_pct is not None
+                if has_nonzero_surprise
                 else float(
                     candidate.raw_signal_score
                     if candidate.raw_signal_score is not None

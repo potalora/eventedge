@@ -461,12 +461,12 @@ class FinnhubSource:
                     continue
                 result.append(
                     {
-                        "headline": n.get("headline", ""),
-                        "summary": n.get("summary", ""),
-                        "source": n.get("source", ""),
+                        "headline": n["headline"] if isinstance(n.get("headline"), str) else "",
+                        "summary": n["summary"] if isinstance(n.get("summary"), str) else "",
+                        "source": n["source"] if isinstance(n.get("source"), str) else "",
                         "datetime": n.get("datetime", 0),
-                        "url": n.get("url", ""),
-                        "category": n.get("category", ""),
+                        "url": n["url"] if isinstance(n.get("url"), str) else "",
+                        "category": n["category"] if isinstance(n.get("category"), str) else "",
                         "observed_at": observed_at,
                         "published_at": published_at,
                     }

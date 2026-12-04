@@ -234,12 +234,14 @@ class CommodityMacroStrategy:
 
         finnhub = data.get("finnhub", {})
         if isinstance(finnhub, dict):
-            news = [*finnhub.get("news", []), *finnhub.get("disruption_news", [])]
-            if isinstance(news, list):
-                for item in news:
-                    headline = str(item.get("headline", "")).lower()
-                    if any(kw in headline for kw in relevant_keywords):
-                        return True
+            news = [*(finnhub.get("news") or []), *(finnhub.get("disruption_news") or [])]
+            for item in news:
+                if not isinstance(item, dict):
+                    continue
+                raw_headline = item.get("headline")
+                headline = raw_headline.lower() if isinstance(raw_headline, str) else ""
+                if any(kw in headline for kw in relevant_keywords):
+                    return True
 
         return False
 

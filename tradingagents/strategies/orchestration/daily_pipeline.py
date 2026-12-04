@@ -572,6 +572,22 @@ def _invalid_volatility_tickers(
     return invalid
 
 
+def _has_yfinance_price_outage(yf_payload: Any) -> bool:
+    """Return True when Yahoo price acquisition suffered a provider-level outage.
+
+    Separates genuine price-feed outages from Tier-2 ``^VIX``-only or isolated
+    per-ticker failures recorded in ``yfinance["error"]`` for strategy health.
+    Raw/mock payloads without a boolean ``prices_outage`` fail closed on
+    truthy ``error``.
+    """
+    if not isinstance(yf_payload, Mapping):
+        return False
+    prices_outage = yf_payload.get("prices_outage")
+    if isinstance(prices_outage, bool):
+        return prices_outage
+    return bool(yf_payload.get("error"))
+
+
 # ---------------------------------------------------------------------------
 # Lightweight CohortBook & Run State
 # ---------------------------------------------------------------------------
@@ -1979,8 +1995,6 @@ class DailyRunner:
         self, state: DailyRunState, candidate_only: set[str]
     ) -> set[str]:
         """On partial replay, reuse persisted reference_bar issues and raw marks without I/O."""
-        from tradingagents.strategies.execution.models import MarketBar
-
         unresolved = set(candidate_only)
         if not state.completed or state.epoch_id is None:
             return unresolved
@@ -2265,7 +2279,7 @@ class DailyRunner:
             to_quarantine = sorted(set(fetch_errors) | still_invalid)
             if to_quarantine:
                 yf_payload = state.shared_data.get("yfinance") if isinstance(state.shared_data, dict) else None
-                if isinstance(yf_payload, dict) and yf_payload.get("error"):
+                if _has_yfinance_price_outage(yf_payload):
                     raise RuntimeError("yahoo provider outage")
                 peer_candidates = sorted(set(price_cache) - set(to_quarantine))
                 has_healthy_peer = any(
@@ -2872,7 +2886,7 @@ class DailyRunner:
                 for scope in state.cohort_scopes.values()
                 for tk in scope
             )
-            if (isinstance(yf_payload, dict) and yf_payload.get("error")) or leaked_signal or leaked_scope:
+            if _has_yfinance_price_outage(yf_payload) or leaked_signal or leaked_scope:
                 return state.fail_candidates("unproven candidate exclusion", degraded=False)
 
         non_ipo_degraded = bool(state.candidate_issue_references) and not _short_history_only(

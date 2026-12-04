@@ -628,6 +628,8 @@ class DataAcquisitionService:
         failures: list[str] = []
         failure_details: list[tuple[str, int | None, int]] = []
 
+        prices_outage = False
+        prices_failed_tickers: list[str] = []
         logger.info("Fetching Yahoo research prices for %d live core tickers", len(core_tickers))
         try:
             prices_df = source.fetch_prices(core_tickers, start_date, end_date)
@@ -636,10 +638,24 @@ class DataAcquisitionService:
             failures.append(str(error))
             failure_details.append((error.reason_code, error.http_status, error.attempts))
             prices_df = error.partial_data.get("prices", pd.DataFrame())
+            failed_ops = getattr(error, "failed_operations", None) or {}
+            if (
+                error.reason_code == "invalid_response"
+                and failed_ops
+                and all(reason == "invalid_response" for reason in failed_ops.values())
+            ):
+                prices_failed_tickers = sorted(str(tk) for tk in failed_ops)
+            else:
+                prices_outage = True
 
         prices = _extract_prices_by_ticker(prices_df, core_tickers)
+        if not prices:
+            prices_outage = True
 
         result["prices"] = prices
+        result["prices_outage"] = prices_outage
+        if prices_failed_tickers:
+            result["prices_failed_tickers"] = prices_failed_tickers
         self.price_cache.update(prices)
 
         try:
@@ -763,7 +779,9 @@ class DataAcquisitionService:
 
             if selected_articles:
                 news_text = "\n".join(
-                    f"[{a.get('source', 'Unknown')}]: {a.get('headline', '')} — {a.get('summary', '')}"
+                    f"[{a.get('source') or 'Unknown'}]: "
+                    f"{a.get('headline') if isinstance(a.get('headline'), str) else ''} — "
+                    f"{a.get('summary') if isinstance(a.get('summary'), str) else ''}"
                     for a in selected_articles
                 )
                 pub_times = [

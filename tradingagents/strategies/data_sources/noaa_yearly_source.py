@@ -284,7 +284,9 @@ class NOAAYearlySource:
         except OSError:
             pass
 
-    def _download_station_csv(self, start: str, end: str, vintage: str) -> tuple[bytes, dict[str, Any]]:
+    def _download_station_csv(
+        self, start: str, end: str, vintage: str
+    ) -> tuple[bytes, dict[str, Any], tuple[str, str, bytes, str | None] | None]:
         roster_hash = hashlib.sha256(",".join(sorted(CORN_BELT_STATIONS)).encode("ascii")).hexdigest()[:12]
         cache_key = f"ghcnd_cornbelt_{start}_{end}_{roster_hash}"
         cached_raw, cached_etag = self._read_cache(cache_key, vintage)
@@ -300,7 +302,7 @@ class NOAAYearlySource:
                 "cache_hit": "daily",
             }
             self.regional_coverage.setdefault("files", []).append(evidence)
-            return cached_raw, evidence
+            return cached_raw, evidence, None
 
         provider_timeout("noaa")
         started = _now()
@@ -327,20 +329,19 @@ class NOAAYearlySource:
                 csv_path = self._cache_dir / f"{cache_key}.csv"
                 if csv_path.is_file():
                     raw = csv_path.read_bytes()
-                    self._write_cache(cache_key, vintage, raw, etag or cached_etag)
                     evidence = {
                         "kind": "station_daily_csv",
                         "bytes": len(raw),
                         "sha256": hashlib.sha256(raw).hexdigest(),
                         "acquired_at": _now(),
-                        "integrity_complete": True,
+                        "integrity_complete": False,
                         "official_url": url,
                         "cache_hit": "etag_304",
                         "acquisition_started_at": started,
                         "acquisition_completed_at": _now(),
                     }
                     self.regional_coverage.setdefault("files", []).append(evidence)
-                    return raw, evidence
+                    return raw, evidence, (cache_key, vintage, raw, etag or cached_etag)
                 raise _invalid("NOAA 304 cache miss")
 
             length = header_lookup.get("content-length")
@@ -359,7 +360,6 @@ class NOAAYearlySource:
             )
             if not raw or (length is not None and len(raw) != int(length)):
                 raise _invalid("NOAA response incomplete")
-            self._write_cache(cache_key, vintage, raw, etag)
             evidence = {
                 "kind": "station_daily_csv",
                 "bytes": len(raw),
@@ -372,7 +372,7 @@ class NOAAYearlySource:
                 "acquisition_completed_at": _now(),
             }
             self.regional_coverage.setdefault("files", []).append(evidence)
-            return raw, evidence
+            return raw, evidence, (cache_key, vintage, raw, etag)
         except SourceFetchError:
             raise
         except Exception as exc:
@@ -383,8 +383,10 @@ class NOAAYearlySource:
         finally:
             response.close()
 
-    def fetch_region_daily(self, start: str, end: str, *, vintage_as_of: str | None = None) -> dict[str, list[dict]]:
-        """Acquire Corn Belt primary-station daily CSV observations for [start, end]."""
+    def _fetch_region_daily(
+        self, start: str, end: str, *, vintage_as_of: str | None = None
+    ) -> tuple[dict[str, list[dict]], tuple[str, str, bytes, str | None] | None]:
+        """Acquire and validate Corn Belt daily CSV observations without committing disk cache."""
         vintage = current_vintage_date() if vintage_as_of is None else vintage_as_of
         self.regional_coverage = {
             "acquisition_path": "ncei_ghcnd_station_csv",
@@ -405,7 +407,7 @@ class NOAAYearlySource:
             if first > last or (last - first).days >= MAX_LOOKBACK_DAYS + MAX_OBSERVATION_LAG_DAYS:
                 raise _invalid("NOAA regional window invalid")
             with self._budget():
-                raw, evidence = self._download_station_csv(start, end, vintage)
+                raw, evidence, pending_cache = self._download_station_csv(start, end, vintage)
                 try:
                     decoded_text = raw.decode("utf-8", errors="strict")
                 except UnicodeDecodeError:
@@ -492,11 +494,18 @@ class NOAAYearlySource:
                         "trace_retained": trace_retained,
                     }
                 )
-                return regional
+                return regional, pending_cache
         except (TypeError, ValueError):
             raise self._failure(_invalid("NOAA regional window invalid")) from None
         except SourceFetchError as exc:
             raise self._failure(exc) from None
+
+    def fetch_region_daily(self, start: str, end: str, *, vintage_as_of: str | None = None) -> dict[str, list[dict]]:
+        """Acquire Corn Belt primary-station daily CSV observations for [start, end]."""
+        regional, pending_cache = self._fetch_region_daily(start, end, vintage_as_of=vintage_as_of)
+        if pending_cache is not None:
+            self._write_cache(*pending_cache)
+        return regional
 
     def fetch_ag_weather_summary(
         self,
@@ -534,8 +543,13 @@ class NOAAYearlySource:
                 }
             with self._budget():
                 fetch_start = end - timedelta(days=lookback_days - 1 + MAX_OBSERVATION_LAG_DAYS)
-                regional = self.fetch_region_daily(fetch_start.isoformat(), date, vintage_as_of=vintage)
-                return self._summary(regional, end, lookback_days, vintage)
+                regional, pending_cache = self._fetch_region_daily(
+                    fetch_start.isoformat(), date, vintage_as_of=vintage
+                )
+                summary = self._summary(regional, end, lookback_days, vintage)
+                if pending_cache is not None:
+                    self._write_cache(*pending_cache)
+                return summary
         except (TypeError, ValueError):
             raise self._failure(_invalid("NOAA observation window invalid")) from None
         except SourceFetchError as exc:
