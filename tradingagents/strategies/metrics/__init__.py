@@ -1,4 +1,4 @@
-from .calendar import XNYSCalendar
+from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
 from .epochs import EpochContext, EpochManager
 from .identity import deduplicate_signals, event_key, signal_id
 from .health import classify_strategy_run

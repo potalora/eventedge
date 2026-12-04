@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import hashlib
-import json
-import sqlite3
 from datetime import date, datetime, timezone
 from decimal import Decimal
+import sqlite3
 
 import pytest
 
@@ -13,7 +11,6 @@ from tradingagents.strategies.execution import (
     MarketBar,
     OrderIntent,
     SignalRecord,
-    stable_id,
 )
 from tradingagents.strategies.state.portfolio_ledger import (
     LedgerConflictError,
@@ -32,23 +29,6 @@ CAPTURED_AT = datetime(2026, 7, 31, 20, tzinfo=UTC)
 
 def _ledger(tmp_path) -> PortfolioLedger:
     return PortfolioLedger(tmp_path / "portfolio.db", COHORT, Decimal("5000"))
-
-
-def _bind_policy_context(
-    ledger: PortfolioLedger,
-    *,
-    session: date = FRIDAY,
-    epoch_id: str = "epoch-1",
-    policy_version: str = "portfolio_policy_v1",
-) -> dict[str, object]:
-    return ledger.bind_policy_session_context(
-        session,
-        epoch_id=epoch_id,
-        policy_version=policy_version,
-        policy_config={"max_positions": 5},
-        context={"cash": "5000", "positions": []},
-        bound_at=CAPTURED_AT,
-    )
 
 
 def _signal(
@@ -131,478 +111,55 @@ def _bar(session: date, close: Decimal) -> MarketBar:
     )
 
 
-def _record_signal_policy(
-    ledger: PortfolioLedger,
-    signal: SignalRecord,
-    *,
-    sector: str = "Technology",
-) -> dict[str, object]:
-    ledger.record_signal(signal)
-    binding = _bind_policy_context(
-        ledger, session=signal.reference_session, epoch_id=signal.epoch_id
-    )
-    return ledger.record_signal_policy_provenance(
-        signal.signal_id,
-        policy_version="portfolio_policy_v1",
-        event_key=signal.event_key,
-        source_event_keys=(f"source:{signal.event_key}",),
-        strategy_tags=(signal.strategy,),
-        risk_tags=(f"event:{signal.event_key}",),
-        sector=sector,
-        journal_only=False,
-        order_eligible=True,
-        decision="accepted",
-        reason_codes=("accepted",),
-        bound_context_digest=str(binding["context_digest"]),
-        captured_at=CAPTURED_AT,
-    )
-
-
-def _record_intent_policy(
-    ledger: PortfolioLedger,
-    intent: OrderIntent,
-    signal: SignalRecord,
-    *,
-    sector: str = "Technology",
-) -> dict[str, object]:
-    signal_policy = ledger.read_signal_policy_provenance(signal.signal_id)
-    assert signal_policy is not None
-    return ledger.record_intent_policy_provenance(
-        intent.intent_id,
-        signal_ids=intent.signal_ids,
-        policy_version="portfolio_policy_v1",
-        event_key=signal.event_key,
-        source_event_keys=(f"source:{signal.event_key}",),
-        strategy_tags=(signal.strategy,),
-        risk_tags=(f"event:{signal.event_key}",),
-        sector=sector,
-        journal_only=False,
-        order_eligible=True,
-        decision="accepted",
-        reason_codes=("accepted",),
-        bound_context_digest=str(signal_policy["bound_context_digest"]),
-        captured_at=CAPTURED_AT,
-    )
-
-
 def _stage_policy_entry(
     ledger: PortfolioLedger,
     *,
     signal: SignalRecord | None = None,
     intent: OrderIntent | None = None,
+    sector: str = "Technology",
 ) -> tuple[SignalRecord, OrderIntent]:
     signal = signal or _signal()
     intent = intent or _intent(signal_ids=(signal.signal_id,))
-    _record_signal_policy(ledger, signal)
-    ledger.stage_intent(intent)
-    _record_intent_policy(ledger, intent, signal)
+    ledger.record_signal(signal)
+    ledger.stage_intent(
+        intent,
+        meta={
+            "event_key": signal.event_key,
+            "source_event_keys": [f"source:{signal.event_key}"],
+            "strategy_tags": [signal.strategy],
+            "risk_tags": [f"event:{signal.event_key}"],
+            "sector": sector,
+        },
+    )
     return signal, intent
 
 
-def test_companion_provenance_is_insert_once_reopenable_and_normalized(tmp_path) -> None:
+def test_intent_meta_is_persisted_and_reopenable(tmp_path) -> None:
     path = tmp_path / "portfolio.db"
     ledger = _ledger(tmp_path)
-    signal = _signal()
-    intent = _intent()
     try:
-        signal_policy = _record_signal_policy(ledger, signal)
-        ledger.stage_intent(intent)
-        intent_policy = _record_intent_policy(ledger, intent, signal)
-
-        replay = ledger.record_intent_policy_provenance(
-            intent.intent_id,
-            signal_ids=intent.signal_ids,
-            policy_version="portfolio_policy_v1",
-            event_key=signal.event_key,
-            source_event_keys=("source:event-1", "source:event-1"),
-            strategy_tags=("litigation", "litigation"),
-            risk_tags=("event:event-1",),
-            sector="Technology",
-            journal_only=False,
-            order_eligible=True,
-            decision="accepted",
-            reason_codes=("accepted", "accepted"),
-            bound_context_digest=str(signal_policy["bound_context_digest"]),
-            captured_at=datetime(2026, 8, 1, 20, tzinfo=UTC),
-        )
-        assert replay == intent_policy
-        assert signal_policy["source_event_keys"] == ("source:event-1",)
-        assert intent_policy["strategy_tags"] == ("litigation",)
-        assert json.loads(str(intent_policy["payload_json"]))["signal_ids"] == [
-            "signal-1"
-        ]
+        _, intent = _stage_policy_entry(ledger)
+        meta = ledger.intent_meta(intent.intent_id)
+        assert meta["event_key"] == "event-1"
+        assert meta["source_event_keys"] == ["source:event-1"]
+        assert meta["strategy_tags"] == ["litigation"]
+        assert meta["sector"] == "Technology"
     finally:
         ledger.close()
 
-    reopened = PortfolioLedger.open_existing(path)
+    reopened = PortfolioLedger.open_existing(path, cohort_id=COHORT)
     try:
-        assert reopened.read_signal_policy_provenance("signal-1") == signal_policy
-        assert reopened.read_intent_policy_provenance("intent-1") == intent_policy
+        meta = reopened.intent_meta("intent-1")
+        assert meta["event_key"] == "event-1"
+        assert meta["sector"] == "Technology"
     finally:
         reopened.close()
 
 
-def test_companion_provenance_conflict_and_tamper_fail_closed(tmp_path) -> None:
-    ledger = _ledger(tmp_path)
-    signal, intent = _stage_policy_entry(ledger)
-    try:
-        signal_policy = ledger.read_signal_policy_provenance(signal.signal_id)
-        assert signal_policy is not None
-        with pytest.raises(LedgerConflictError, match="intent policy provenance"):
-            ledger.record_intent_policy_provenance(
-                intent.intent_id,
-                signal_ids=intent.signal_ids,
-                policy_version="portfolio_policy_v1",
-                event_key=signal.event_key,
-                source_event_keys=("source:event-1",),
-                strategy_tags=("changed-strategy",),
-                risk_tags=("event:event-1",),
-                sector="Technology",
-                journal_only=False,
-                order_eligible=True,
-                decision="accepted",
-                reason_codes=("accepted",),
-                bound_context_digest=str(signal_policy["bound_context_digest"]),
-                captured_at=CAPTURED_AT,
-            )
-
-        ledger.connection.execute(
-            "UPDATE policy_audit_records SET payload_json = ? "
-            "WHERE record_type = 'intent_policy_provenance' AND record_id = ?",
-            ('{"tampered":true}', intent.intent_id),
-        )
-        with pytest.raises(LedgerConflictError, match="tampered intent policy"):
-            ledger.read_intent_policy_provenance(intent.intent_id)
-    finally:
-        ledger.close()
-
-
-def test_noncanonical_companion_column_tamper_raises_ledger_conflict(tmp_path) -> None:
-    ledger = _ledger(tmp_path)
-    try:
-        _stage_policy_entry(ledger)
-        ledger.connection.execute(
-            "UPDATE policy_audit_records SET payload_json = '{' "
-            "WHERE record_type = 'intent_policy_provenance' AND record_id = 'intent-1'"
-        )
-
-        with pytest.raises(LedgerConflictError, match="malformed intent policy provenance"):
-            ledger.read_intent_policy_provenance("intent-1")
-    finally:
-        ledger.close()
-
-
-def test_bound_policy_context_is_canonical_and_idempotent(tmp_path) -> None:
-    ledger = _ledger(tmp_path)
-    try:
-        first = ledger.bind_policy_session_context(
-            MONDAY,
-            epoch_id="epoch-1",
-            policy_version="portfolio_policy_v1",
-            policy_config={"max_positions": 5, "limits": {"sector": 0.5}},
-            context={"cash": "5000", "positions": []},
-            bound_at=datetime(2026, 8, 3, 12, tzinfo=UTC),
-        )
-        replay = ledger.bind_policy_session_context(
-            MONDAY,
-            epoch_id="epoch-1",
-            policy_version="portfolio_policy_v1",
-            policy_config={"limits": {"sector": 0.5}, "max_positions": 5},
-            context={"positions": [], "cash": "5000"},
-            bound_at=datetime(2026, 8, 3, 13, tzinfo=UTC),
-        )
-        assert replay == first
-        assert replay["bound_at"] == datetime(2026, 8, 3, 12, tzinfo=UTC)
-        assert replay["policy_config_digest"]
-        assert replay["context_digest"]
-
-        with pytest.raises(LedgerConflictError, match="policy session context"):
-            ledger.bind_policy_session_context(
-                MONDAY,
-                epoch_id="epoch-1",
-                policy_version="portfolio_policy_v1",
-                policy_config={"max_positions": 6, "limits": {"sector": 0.5}},
-                context={"cash": "5000", "positions": []},
-                bound_at=datetime(2026, 8, 3, 13, tzinfo=UTC),
-            )
-    finally:
-        ledger.close()
-
-
-def test_staging_and_execution_policy_bindings_coexist_for_same_session(tmp_path) -> None:
-    ledger = _ledger(tmp_path)
-    try:
-        staging = _bind_policy_context(ledger, session=MONDAY)
-        execution = ledger.bind_policy_session_context(
-            MONDAY,
-            binding_kind="execution",
-            epoch_id="epoch-1",
-            policy_version="portfolio_policy_v1",
-            policy_config={"max_positions": 5},
-            context={"cash": "4900", "positions": ["AAPL"]},
-            bound_at=datetime(2026, 8, 3, 21, tzinfo=UTC),
-        )
-
-        assert staging["binding_kind"] == "staging"
-        assert execution["binding_kind"] == "execution"
-        assert staging["context_digest"] != execution["context_digest"]
-        assert ledger.read_policy_session_context(MONDAY) == staging
-        assert (
-            ledger.read_policy_session_context(
-                MONDAY, binding_kind="execution"
-            )
-            == execution
-        )
-        with pytest.raises(ValueError, match="binding_kind"):
-            ledger.read_policy_session_context(
-                MONDAY, binding_kind="unknown"
-            )
-    finally:
-        ledger.close()
-
-
-def test_candidate_policy_decision_is_one_tamper_evident_multi_signal_unit(
-    tmp_path,
-) -> None:
-    path = tmp_path / "portfolio.db"
-    ledger = _ledger(tmp_path)
-    first = _signal("signal-a", event_key="event-a")
-    second = _signal(
-        "signal-b", event_key="event-b", strategy="earnings_call"
-    )
-    try:
-        _record_signal_policy(ledger, first)
-        _record_signal_policy(ledger, second)
-        binding = ledger.read_policy_session_context(FRIDAY)
-        assert binding is not None
-        decision = ledger.record_policy_candidate_decision(
-            FRIDAY,
-            epoch_id="epoch-1",
-            policy_version="portfolio_policy_v1",
-            ticker="AAPL",
-            direction="long",
-            event_key="event-a",
-            signal_ids=(first.signal_id, second.signal_id),
-            requested_weight=0.25,
-            approved_weight=0.20,
-            decision="trimmed",
-            reason_codes=("max_sector",),
-            bound_context_digest=str(binding["context_digest"]),
-            captured_at=CAPTURED_AT,
-        )
-        assert decision["signal_ids"] == ("signal-a", "signal-b")
-        assert decision["decision"] == "trimmed"
-        assert len(ledger.read_policy_candidate_decisions()) == 1
-    finally:
-        ledger.close()
-
-    reopened = PortfolioLedger.open_existing(path)
-    try:
-        assert len(reopened.read_policy_candidate_decisions()) == 1
-    finally:
-        reopened.close()
-
-
-def test_staging_audit_manifest_is_atomic_idempotent_and_revalidates_on_reopen(
-    tmp_path,
-) -> None:
-    path = tmp_path / "portfolio.db"
-    ledger = _ledger(tmp_path)
-    first = _signal("signal-a", event_key="event-a")
-    second = _signal("signal-b", event_key="event-b")
-    try:
-        _record_signal_policy(ledger, first)
-        _record_signal_policy(ledger, second)
-        binding = ledger.read_policy_session_context(FRIDAY)
-        assert binding is not None
-        decision = ledger.record_policy_candidate_decision(
-            FRIDAY,
-            epoch_id="epoch-1",
-            policy_version="portfolio_policy_v1",
-            ticker="AAPL",
-            direction="long",
-            event_key=first.event_key,
-            signal_ids=(first.signal_id,),
-            requested_weight=0.20,
-            approved_weight=0.20,
-            decision="accepted",
-            reason_codes=("accepted",),
-            bound_context_digest=str(binding["context_digest"]),
-            captured_at=CAPTURED_AT,
-        )
-
-        def record_manifest() -> dict[str, object]:
-            return ledger.record_policy_staging_audit_manifest(
-                FRIDAY,
-                epoch_id="epoch-1",
-                policy_id="param-policy-1",
-                policy_version="portfolio_policy_v1",
-                bound_context_digest=str(binding["context_digest"]),
-                ingress_signal_ids=(first.signal_id, second.signal_id),
-                candidate_decision_ids=(str(decision["decision_id"]),),
-                committee_not_selected_ids=(second.signal_id,),
-                recorded_at=CAPTURED_AT,
-            )
-
-        ledger.complete_staging(
-            FRIDAY,
-            "epoch-1",
-            "param-policy-1",
-            CAPTURED_AT,
-            record_manifest,
-        )
-        stored = ledger.read_policy_staging_audit_manifests(epoch_id="epoch-1")
-        assert len(stored) == 1
-        assert record_manifest() == stored[0]
-    finally:
-        ledger.close()
-
-    reopened = PortfolioLedger.open_existing(path)
-    try:
-        assert len(reopened.read_policy_staging_audit_manifests()) == 1
-    finally:
-        reopened.close()
-
-
-def test_staging_audit_manifest_rejects_overlapping_candidate_contributors(
-    tmp_path,
-) -> None:
-    ledger = _ledger(tmp_path)
-    first = _signal("signal-a", event_key="event-a")
-    second = _signal("signal-b", event_key="event-b")
-    try:
-        _record_signal_policy(ledger, first)
-        _record_signal_policy(ledger, second)
-        binding = ledger.read_policy_session_context(FRIDAY)
-        assert binding is not None
-
-        def decision(signal_ids: tuple[str, ...]) -> dict[str, object]:
-            return ledger.record_policy_candidate_decision(
-                FRIDAY,
-                epoch_id="epoch-1",
-                policy_version="portfolio_policy_v1",
-                ticker="AAPL",
-                direction="long",
-                event_key=first.event_key,
-                signal_ids=signal_ids,
-                requested_weight=0.20,
-                approved_weight=0.20,
-                decision="accepted",
-                reason_codes=("accepted",),
-                bound_context_digest=str(binding["context_digest"]),
-                captured_at=CAPTURED_AT,
-            )
-
-        one = decision((first.signal_id,))
-        both = decision((first.signal_id, second.signal_id))
-        with pytest.raises(LedgerConflictError, match="contributors overlap"):
-            ledger.record_policy_staging_audit_manifest(
-                FRIDAY,
-                epoch_id="epoch-1",
-                policy_id="param-policy-1",
-                policy_version="portfolio_policy_v1",
-                bound_context_digest=str(binding["context_digest"]),
-                ingress_signal_ids=(first.signal_id, second.signal_id),
-                candidate_decision_ids=tuple(
-                    sorted((str(one["decision_id"]), str(both["decision_id"])))
-                ),
-                committee_not_selected_ids=(),
-                recorded_at=CAPTURED_AT,
-            )
-    finally:
-        ledger.close()
-
-
-def test_signal_policy_rejects_arbitrary_digest_without_bound_context(tmp_path) -> None:
-    ledger = _ledger(tmp_path)
-    signal = _signal()
-    try:
-        ledger.record_signal(signal)
-
-        with pytest.raises(LedgerConflictError, match="signal policy binding mismatch"):
-            ledger.record_signal_policy_provenance(
-                signal.signal_id,
-                policy_version="portfolio_policy_v1",
-                event_key=signal.event_key,
-                source_event_keys=("source:event-1",),
-                strategy_tags=(signal.strategy,),
-                risk_tags=("event:event-1",),
-                sector="Technology",
-                journal_only=False,
-                order_eligible=True,
-                decision="accepted",
-                reason_codes=("accepted",),
-                bound_context_digest="arbitrary-digest",
-                captured_at=CAPTURED_AT,
-            )
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize("mismatch", ["epoch", "version", "digest"])
-def test_signal_policy_rejects_mismatched_bound_context(tmp_path, mismatch: str) -> None:
-    ledger = _ledger(tmp_path)
-    signal = _signal()
-    try:
-        ledger.record_signal(signal)
-        binding = _bind_policy_context(
-            ledger,
-            epoch_id="epoch-2" if mismatch == "epoch" else signal.epoch_id,
-        )
-        policy_version = (
-            "portfolio_policy_v2"
-            if mismatch == "version"
-            else "portfolio_policy_v1"
-        )
-        bound_digest = (
-            "wrong-digest"
-            if mismatch == "digest"
-            else str(binding["context_digest"])
-        )
-
-        with pytest.raises(LedgerConflictError, match="signal policy binding mismatch"):
-            ledger.record_signal_policy_provenance(
-                signal.signal_id,
-                policy_version=policy_version,
-                event_key=signal.event_key,
-                source_event_keys=("source:event-1",),
-                strategy_tags=(signal.strategy,),
-                risk_tags=("event:event-1",),
-                sector="Technology",
-                journal_only=False,
-                order_eligible=True,
-                decision="accepted",
-                reason_codes=("accepted",),
-                bound_context_digest=bound_digest,
-                captured_at=CAPTURED_AT,
-            )
-    finally:
-        ledger.close()
-
-
-def test_policy_session_apis_reject_datetime_before_write_or_read(tmp_path) -> None:
+def test_policy_session_apis_reject_datetime_before_read(tmp_path) -> None:
     ledger = _ledger(tmp_path)
     wrong_type = datetime(2026, 7, 31, 20, tzinfo=UTC)
     try:
-        with pytest.raises(TypeError, match="session must be an exact date"):
-            ledger.bind_policy_session_context(
-                wrong_type,  # type: ignore[arg-type]
-                epoch_id="epoch-1",
-                policy_version="portfolio_policy_v1",
-                policy_config={"max_positions": 5},
-                context={"cash": "5000"},
-                bound_at=CAPTURED_AT,
-            )
-        assert (
-            ledger.connection.execute(
-                "SELECT COUNT(*) FROM policy_audit_records "
-                "WHERE record_type = 'policy_session_context'"
-            ).fetchone()[0]
-            == 0
-        )
-
-        with pytest.raises(TypeError, match="session must be an exact date"):
-            ledger.read_policy_session_context(wrong_type)  # type: ignore[arg-type]
         with pytest.raises(TypeError, match="session must be an exact date"):
             ledger.policy_open_lot_projection(wrong_type)  # type: ignore[arg-type]
     finally:
@@ -640,92 +197,29 @@ def test_pending_projection_includes_future_entries_and_supports_self_exclusion(
             Decimal("200"),
         ]
         assert projection[1]["eligible_session"] == TUESDAY
-        assert [row["intent_id"] for row in ledger.policy_pending_entry_projection(
-            exclude_intent_id="intent-1"
-        )] == ["intent-2"]
+        assert [
+            row["intent_id"]
+            for row in ledger.policy_pending_entry_projection(
+                exclude_intent_id="intent-1"
+            )
+        ] == ["intent-2"]
     finally:
         ledger.close()
 
 
-def test_pending_projection_rejects_missing_or_ambiguous_provenance(tmp_path) -> None:
+def test_pending_projection_rejects_ambiguous_signal_provenance(tmp_path) -> None:
     ledger = _ledger(tmp_path)
     try:
-        signal = _signal()
-        _record_signal_policy(ledger, signal)
-        intent = _intent()
-        ledger.stage_intent(intent)
-        with pytest.raises(LedgerConflictError, match="missing or ineligible pending entry provenance"):
-            ledger.policy_pending_entry_projection()
-
+        first = _signal()
         second = _signal(
             "signal-2", event_key="event-2", reference_close=Decimal("101")
         )
-        _record_signal_policy(ledger, second)
-        ambiguous = _intent(
-            "intent-2", signal_ids=(signal.signal_id, second.signal_id)
-        )
-        ledger.stage_intent(ambiguous)
-        signal_policy = ledger.read_signal_policy_provenance(signal.signal_id)
-        assert signal_policy is not None
-        ledger.record_intent_policy_provenance(
-            ambiguous.intent_id,
-            signal_ids=ambiguous.signal_ids,
-            policy_version="portfolio_policy_v1",
-            event_key="event-1",
-            source_event_keys=("source:event-1", "source:event-2"),
-            strategy_tags=("litigation",),
-            risk_tags=("event:event-1", "event:event-2"),
-            sector="Technology",
-            journal_only=False,
-            order_eligible=True,
-            decision="accepted",
-            reason_codes=("accepted",),
-            bound_context_digest=str(signal_policy["bound_context_digest"]),
-            captured_at=CAPTURED_AT,
-        )
+        ledger.record_signal(first)
+        ledger.record_signal(second)
+        ambiguous = _intent("intent-2", signal_ids=(first.signal_id, second.signal_id))
+        ledger.stage_intent(ambiguous, meta={"sector": "Technology"})
         with pytest.raises(LedgerConflictError, match="ambiguous signal provenance"):
-            ledger.policy_pending_entry_projection(exclude_intent_id="intent-1")
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize(
-    ("journal_only", "order_eligible"),
-    [(True, False), (False, False)],
-)
-def test_entry_intent_cannot_override_ineligible_signal_policy(
-    tmp_path, journal_only: bool, order_eligible: bool
-) -> None:
-    ledger = _ledger(tmp_path)
-    signal = _signal()
-    intent = _intent()
-    try:
-        ledger.record_signal(signal)
-        binding = _bind_policy_context(
-            ledger, session=signal.reference_session, epoch_id=signal.epoch_id
-        )
-        ledger.record_signal_policy_provenance(
-            signal.signal_id,
-            policy_version="portfolio_policy_v1",
-            event_key=signal.event_key,
-            source_event_keys=("source:event-1",),
-            strategy_tags=(signal.strategy,),
-            risk_tags=("event:event-1",),
-            sector="Technology",
-            journal_only=journal_only,
-            order_eligible=order_eligible,
-            decision="rejected",
-            reason_codes=("position_cap",),
-            bound_context_digest=str(binding["context_digest"]),
-            captured_at=CAPTURED_AT,
-        )
-        ledger.stage_intent(intent)
-
-        with pytest.raises(
-            LedgerConflictError,
-            match="ineligible signal policy provenance signal-1 for intent-1",
-        ):
-            _record_intent_policy(ledger, intent, signal)
+            ledger.policy_pending_entry_projection()
     finally:
         ledger.close()
 
@@ -757,7 +251,7 @@ def test_open_lot_projection_uses_fill_only_same_session_then_requires_raw_mark(
         ledger.close()
 
 
-def test_consumed_event_keys_require_filled_entry_and_verified_provenance(tmp_path) -> None:
+def test_consumed_event_keys_require_filled_entry_and_readonly_reopen(tmp_path) -> None:
     path = tmp_path / "portfolio.db"
     ledger = _ledger(tmp_path)
     try:
@@ -768,18 +262,11 @@ def test_consumed_event_keys_require_filled_entry_and_verified_provenance(tmp_pa
     finally:
         ledger.close()
 
-    reopened = PortfolioLedger.open_existing(path)
+    reopened = PortfolioLedger.open_existing(path, cohort_id=COHORT)
     try:
         assert reopened.consumed_event_keys() == frozenset({"event-1"})
         with pytest.raises(sqlite3.OperationalError, match="readonly"):
-            reopened.bind_policy_session_context(
-                TUESDAY,
-                epoch_id="epoch-1",
-                policy_version="portfolio_policy_v1",
-                policy_config={"max_positions": 5},
-                context={"cash": "3988"},
-                bound_at=datetime(2026, 8, 4, 12, tzinfo=UTC),
-            )
+            reopened.record_signal(_signal("signal-ro", event_key="event-ro"))
     finally:
         reopened.close()
 
@@ -789,30 +276,12 @@ def test_consumed_event_keys_include_every_filled_contributor_only(tmp_path) -> 
     try:
         first = _signal("signal-a", event_key="event-a")
         second = _signal("signal-b", event_key="event-b")
-        _record_signal_policy(ledger, first)
-        _record_signal_policy(ledger, second)
+        ledger.record_signal(first)
+        ledger.record_signal(second)
         filled = _intent(
             "intent-filled", signal_ids=(first.signal_id, second.signal_id)
         )
-        ledger.stage_intent(filled)
-        first_policy = ledger.read_signal_policy_provenance(first.signal_id)
-        assert first_policy is not None
-        ledger.record_intent_policy_provenance(
-            filled.intent_id,
-            signal_ids=filled.signal_ids,
-            policy_version="portfolio_policy_v1",
-            event_key="event-a",
-            source_event_keys=("source:event-a", "source:event-b"),
-            strategy_tags=("litigation",),
-            risk_tags=("event:event-a", "event:event-b"),
-            sector="Technology",
-            journal_only=False,
-            order_eligible=True,
-            decision="accepted",
-            reason_codes=("accepted",),
-            bound_context_digest=str(first_policy["bound_context_digest"]),
-            captured_at=CAPTURED_AT,
-        )
+        ledger.stage_intent(filled, meta={"event_key": "event-a", "sector": "Technology"})
 
         pending_signal = _signal("signal-pending", event_key="event-pending")
         pending = _intent("intent-pending", signal_ids=(pending_signal.signal_id,))
@@ -855,7 +324,5 @@ def test_policy_projections_are_hard_bounded_without_silent_truncation(tmp_path)
 
         with pytest.raises(LedgerConflictError, match="projection limit"):
             ledger.policy_pending_entry_projection(limit=2)
-        with pytest.raises(ValueError, match="between 1 and 256"):
-            ledger.policy_pending_entry_projection(limit=257)
     finally:
         ledger.close()

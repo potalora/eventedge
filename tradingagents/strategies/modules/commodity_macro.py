@@ -45,9 +45,7 @@ class CommodityMacroStrategy:
     data_sources = ["yfinance", "cftc", "fred", "finnhub"]
 
     def get_default_params(self, horizon: str = "30d") -> dict[str, Any]:
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            HORIZON_PARAMS,
-        )
+        from tradingagents.strategies.config import HORIZON_PARAMS
 
         hp = HORIZON_PARAMS.get(horizon, HORIZON_PARAMS["30d"])
         if not hp.get("commodity_eligible", False):

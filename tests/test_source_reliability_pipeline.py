@@ -8,6 +8,7 @@ forbidden, including for an accidentally unmocked provider or model client.
 """
 from collections import Counter
 from copy import deepcopy
+from dataclasses import replace
 from contextlib import redirect_stdout, redirect_stderr
 from io import StringIO
 import io
@@ -30,11 +31,12 @@ import yfinance
 
 from tradingagents.strategies import http_client
 
-from tradingagents.default_config import DEFAULT_CONFIG
-from tradingagents.strategies.orchestration.cohort_orchestrator import (
-    CohortOrchestrator, build_default_cohorts,
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+from tradingagents.strategies.config import build_default_cohorts
+from tradingagents.strategies.orchestration.daily_pipeline import (
+    DailyRunner,
+    count_degraded_cohorts,
 )
-from tradingagents.strategies.orchestration.daily_pipeline import summarize_cohort_results
 from tradingagents.strategies.orchestration.generation_manager import GenerationManager
 from tradingagents.strategies.orchestration.operational_report import (
     build_operational_report,
@@ -383,7 +385,16 @@ def pipeline(monkeypatch, tmp_path):
     from tradingagents.strategies.data_sources import request_policy
     monkeypatch.setattr(request_policy, "PROVIDER_LIMITS", {})
     monkeypatch.setattr(request_policy.time, "sleep", lambda _: None)
-    for key in ("ALPACA_API_KEY", "ALPACA_SECRET_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
+    for key in (
+        "ALPACA_API_KEY",
+        "ALPACA_SECRET_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "FINNHUB_API_KEY",
+        "FRED_API_KEY",
+        "USDA_NASS_API_KEY",
+    ):
         monkeypatch.setenv(key, "offline-dummy")
 
     class FixedDatetime(datetime):
@@ -391,7 +402,7 @@ def pipeline(monkeypatch, tmp_path):
         def now(cls, tz=None):
             return fixture.now.astimezone(tz) if tz else fixture.now.replace(tzinfo=None)
 
-    for name in ("cohort_orchestrator", "data_acquisition", "multi_strategy_engine", "session_executor", "daily_pipeline", "generation_manager"):
+    for name in ("data_acquisition", "session_executor", "daily_pipeline", "generation_manager"):
         module = importlib.import_module("tradingagents.strategies.orchestration." + name)
         monkeypatch.setattr(module, "datetime", FixedDatetime)
     # Fresh acquisitions run against the fixture's current New York date.
@@ -411,53 +422,69 @@ def pipeline(monkeypatch, tmp_path):
     from tradingagents.strategies.execution import price_source
     monkeypatch.setattr(price_source, "datetime", FixedDatetime)
     monkeypatch.setenv("EVENTEDGE_SOURCE_CACHE_DIR", str(tmp_path / "source_cache"))
-    config = deepcopy(DEFAULT_CONFIG)
-    config["autoresearch"]["state_dir"] = str(tmp_path / "data/generations" / GENERATION)
-    config["autoresearch"]["finnhub_reliability"]["rate_delay_s"] = 0
-    for key in ("finnhub_api_key", "fred_api_key", "usda_nass_api_key"):
-        config["autoresearch"][key] = "offline-dummy"
-    orchestrator = CohortOrchestrator(build_default_cohorts(config), config,
-                                     generation_id=GENERATION, generation_commit=COMMIT)
-    manifest_path = Path(config["autoresearch"]["state_dir"]).parent / "manifest.json"
+    state_dir = tmp_path / "data/generations" / GENERATION
+    config = replace(
+        DEFAULT_GENERATION_CONFIG,
+        finnhub_reliability=replace(DEFAULT_GENERATION_CONFIG.finnhub_reliability, rate_delay_s=0.0),
+    )
+    orchestrator = DailyRunner(
+        build_default_cohorts(use_llm=True),
+        config,
+        generation_id=GENERATION,
+        generation_commit=COMMIT,
+        state_dir=state_dir,
+    )
+    manifest_path = state_dir.parent / "manifest.json"
     manifest_path.write_text(json.dumps({"generations": [{"gen_id": GENERATION, "git_commit": COMMIT,
-        "state_dir": config["autoresearch"]["state_dir"], "worktree_path": "",
+        "state_dir": str(state_dir), "worktree_path": "",
         "status": "active", "git_branch": "fixture", "description": "offline provider contract",
         "created_at": "2026-10-05T20:00:00+00:00", "run_history": []}]}))
 
     fixture.manager = GenerationManager(str(tmp_path))
+    fixture._state_dir = state_dir
     fixture._completed_wires = {}
     yield fixture, orchestrator, config, tmp_path
-    for cohort in orchestrator.cohorts:
-        cohort["ledger"].close()
+    orchestrator.close()
 
 
 def _run_session_in_process(pipeline, session=SESSION):
     from tradingagents import cli
 
     fixture, orchestrator, config, repo = pipeline
-    state_dir = Path(config["autoresearch"]["state_dir"])
+    state_dir = fixture._state_dir
     sess = str(session)
-    if cli._session_already_complete(state_dir, sess) and sess in fixture._completed_wires:
+    if cli.session_already_complete(state_dir, sess) and sess in fixture._completed_wires:
         wire = fixture._completed_wires[sess]
     else:
         raw_wire = orchestrator.run_daily(sess)
         wire = json.loads(json.dumps(raw_wire, default=str))
-        if cli._session_already_complete(state_dir, sess):
+        if cli.session_already_complete(state_dir, sess):
             fixture._completed_wires[sess] = wire
-    summary = summarize_cohort_results(wire, sess)
+    report = build_operational_report(repo, GENERATION, sess, state_dir=state_dir)
+    write_operational_report(report, repo / "docs" / "reports")
+    degraded_count, _, _ = count_degraded_cohorts(wire)
+    outcome = (
+        "degraded"
+        if report["outcome"] == "clean" and degraded_count > 0
+        else report["outcome"]
+    )
+    quarantines = sorted({
+        q
+        for row in wire.values()
+        if isinstance(row, dict)
+        for q in (row.get("candidate_bar_quarantines") or ())
+    })
     result = {
         "date": sess,
         "action": "daily",
-        "outcome": summary.outcome,
-        "success": summary.outcome == "clean",
-        "execution_valid": summary.execution_valid,
-        "input_coverage_valid": summary.input_coverage_valid,
-        "source_health_failures": list(summary.source_health_failures),
-        "candidate_bar_quarantines": list(summary.candidate_bar_quarantines),
-        "candidate_input_issues": list(summary.candidate_input_issues),
+        "outcome": outcome,
+        "success": outcome == "clean",
+        "execution_valid": bool(report["accounting_valid"]),
+        "input_coverage_valid": bool(report["input_coverage_valid"]),
+        "source_health_failures": list(report["source_health_failures"]),
+        "candidate_bar_quarantines": quarantines,
+        "candidate_input_issues": list(report["candidate_input_issues"]),
     }
-    report = build_operational_report(repo, GENERATION, sess, state_dir=state_dir)
-    write_operational_report(report, repo / "docs" / "reports")
     return result, wire, report
 
 
@@ -477,11 +504,11 @@ def test_current_full_pipeline_has_20_healthy_records_and_16_valid_books(pipelin
     records = orchestrator._metric_store.read_strategy_health(session=SESSION)
     assert len(records) == 20
     assert all(row.status in {"signals", "legitimate_no_event"} for row in records), [(row.strategy, row.status, row.evidence) for row in records]
-    assert {row.strategy for row in records} == {strategy.name for strategy in orchestrator.cohorts[0]["engine"].paper_trade_strategies}
+    assert {row.strategy for row in records} == {strategy.name for strategy in orchestrator.strategies}
     assert fixture.model_calls["enrichment"] >= 1
     assert fixture.model_calls["committee"] == 4
-    assert sum(len(cohort["ledger"].pending_intents(date(2026, 10, 5))) for cohort in orchestrator.cohorts) >= 1
-    assert all(not cohort["ledger"].read_fills() for cohort in orchestrator.cohorts)
+    assert sum(len(cohort.ledger.pending_intents(date(2026, 10, 5))) for cohort in orchestrator.cohorts) >= 1
+    assert all(not cohort.ledger.read_fills() for cohort in orchestrator.cohorts)
     assert all(float(signal["reference_close"]) == 184 for row in wire.values() for signal in row["signals"] if signal["ticker"] == "NVDA")
     requests = [(url, params) for url, params in fixture.request_trace if "data.alpaca.markets" in url]
     assert requests and all(params["feed"] == "sip" and params["adjustment"] == "raw" and params["timeframe"] == "1Day" for _, params in requests)
@@ -490,9 +517,9 @@ def test_current_full_pipeline_has_20_healthy_records_and_16_valid_books(pipelin
                                         else [url.split("/")[-2]])}
     assert requested_symbols >= {"SPY", "BIL", "NVDA"}
     for cohort in orchestrator.cohorts:
-        marks = cohort["ledger"].read_marks(SESSION)
+        marks = cohort.ledger.read_marks(SESSION)
         assert marks and {bar.source for bar in marks.values()} == {"alpaca-sip-1d-raw"}
-        bms = cohort["ledger"].read_benchmark_observations(SESSION, SESSION)
+        bms = cohort.ledger.read_benchmark_observations(SESSION, SESSION)
         assert bms and {bm.return_basis for bm in bms} == {"paired_total_return_index_v2"}
 
 
@@ -554,7 +581,11 @@ def test_transport_faults_agree_across_health_accounting_wire_and_report(pipelin
         failed = [row for row in records if row.status == "data_failure"]
         assert len(failed) == 12
         assert {row.strategy for row in failed} == {"earnings_call", "supply_chain", "commodity_macro"}
-        assert all("finnhub" in row["sources"] and len(row["affected_cohorts"]) == 4 for row in result["source_health_failures"])
+        assert len(result["source_health_failures"]) == 12
+        assert all("finnhub" in row["sources"] for row in result["source_health_failures"])
+        assert {row["policy_id"] for row in result["source_health_failures"]} == {
+            "foundation-30d", "foundation-3m", "foundation-6m", "foundation-1y"
+        }
     elif fault == "usaspending_partial":
         assert result["outcome"] == "degraded"
         assert result["input_coverage_valid"] is False
@@ -574,20 +605,20 @@ def test_frozen_duplicate_and_next_session_fill_are_deterministic(pipeline):
     fixture, orchestrator, config, repo = pipeline
     run_campaign(pipeline)
     call_counts, model_counts = fixture.calls.copy(), fixture.model_calls.copy()
-    intent_ids = {cohort["config"].name: tuple(row.intent_id for row in cohort["ledger"].pending_intents(date(2026, 10, 5))) for cohort in orchestrator.cohorts}
+    intent_ids = {cohort.config.name: tuple(row.intent_id for row in cohort.ledger.pending_intents(date(2026, 10, 5))) for cohort in orchestrator.cohorts}
     fixture.block_all = True
     repeated, repeat_wire, _ = run_campaign(pipeline)
     assert repeated["outcome"] == "clean"
     assert fixture.calls == call_counts and fixture.model_calls == model_counts
     assert not fixture.blocked_calls
-    assert {cohort["config"].name: tuple(row.intent_id for row in cohort["ledger"].pending_intents(date(2026, 10, 5))) for cohort in orchestrator.cohorts} == intent_ids
+    assert {cohort.config.name: tuple(row.intent_id for row in cohort.ledger.pending_intents(date(2026, 10, 5))) for cohort in orchestrator.cohorts} == intent_ids
 
     fixture.block_all = False
     fixture.session = date(2026, 10, 5)
     fixture.now = datetime(2026, 10, 5, 22, tzinfo=timezone.utc)
     filled, fill_wire, _ = run_campaign(pipeline, fixture.session)
     assert filled["outcome"] == "clean"
-    fills = {cohort["config"].name: tuple(cohort["ledger"].read_fills()) for cohort in orchestrator.cohorts}
+    fills = {cohort.config.name: tuple(cohort.ledger.read_fills()) for cohort in orchestrator.cohorts}
     assert all(len(rows) == 1 for rows in fills.values())
     assert all(rows[0].session == fixture.session and rows[0].side == "buy" and rows[0].reference_price == 184 and rows[0].intent_id in intent_ids[name] for name, rows in fills.items())
     assert all(len(row["trades_opened"]) == 1 for row in fill_wire.values())
@@ -598,7 +629,7 @@ def test_frozen_duplicate_and_next_session_fill_are_deterministic(pipeline):
     assert again["outcome"] == "clean"
     assert fixture.calls == call_counts and fixture.model_calls == model_counts
     assert not fixture.blocked_calls
-    assert {cohort["config"].name: tuple(cohort["ledger"].read_fills()) for cohort in orchestrator.cohorts} == fills
+    assert {cohort.config.name: tuple(cohort.ledger.read_fills()) for cohort in orchestrator.cohorts} == fills
 
 
 def prepare_interrupted_staging(pipeline, *, committee_ordinal=5):
@@ -624,8 +655,8 @@ def prepare_interrupted_staging(pipeline, *, committee_ordinal=5):
         with patch.object(PortfolioLedger, "complete_staging", interrupt_staging):
             with pytest.raises(InterruptedWorker):
                 orchestrator.run_daily(str(fixture.session))
-    assert orchestrator.cohorts[0]["ledger"]._connection.execute("SELECT COUNT(*) FROM staging_runs WHERE session=?", (str(fixture.session),)).fetchone()[0] == committee_ordinal - 1
-    before = {cohort["config"].name: tuple(cohort["ledger"].read_fills()) for cohort in orchestrator.cohorts}
+    assert orchestrator.cohorts[0].ledger._connection.execute("SELECT COUNT(*) FROM staging_runs WHERE session=?", (str(fixture.session),)).fetchone()[0] == committee_ordinal - 1
+    before = {cohort.config.name: tuple(cohort.ledger.read_fills()) for cohort in orchestrator.cohorts}
     assert all(len(rows) == 1 for rows in before.values())
     fixture.interrupt_committee_at = None
     return before
@@ -636,5 +667,5 @@ def test_interrupted_staging_resumes_without_duplicate_fills(pipeline):
     before = prepare_interrupted_staging(pipeline)
     result, wire, _ = run_campaign(pipeline, fixture.session)
     assert result["outcome"] == "clean"
-    assert {cohort["config"].name: tuple(cohort["ledger"].read_fills()) for cohort in orchestrator.cohorts} == before
+    assert {cohort.config.name: tuple(cohort.ledger.read_fills()) for cohort in orchestrator.cohorts} == before
     assert all(row["execution_valid"] and row["staging_valid"] for row in wire.values())

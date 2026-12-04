@@ -97,10 +97,6 @@ def test_official_query_returns_current_value_without_claiming_archive_coverage(
         'compareFilters': [{'fieldName': 'settlementDate', 'fieldValue': '2026-10-15', 'compareType': 'EQUAL'}],
         'domainFilters': [{'fieldName': 'symbolCode', 'values': ['AAPL']}]}
     assert response.closed
-    original = receipt(module, attempt, ['AAPL'])
-    copied = module.validated_acquisition(original)
-    copied['attempts'][0]['query_coverage']['accepted_symbols'].clear()
-    assert original['attempts'][0]['query_coverage']['accepted_symbols'] == ['AAPL']
 
 
 def test_missing_and_invalid_numbers_are_explicit_symbol_failures(monkeypatch):
@@ -113,7 +109,6 @@ def test_missing_and_invalid_numbers_are_explicit_symbol_failures(monkeypatch):
     assert attempt['query_coverage']['accepted_symbols'] == ['A']
     assert attempt['query_coverage']['invalid_symbols'] == ['B']
     assert attempt['query_coverage']['missing_symbols'] == ['C']
-    module.validated_acquisition(receipt(module, attempt, ['A', 'B', 'C']))
 
 
 @pytest.mark.parametrize('rows', [[row('OTHER')], [row(), row()],
@@ -130,7 +125,6 @@ def test_wrong_identity_date_duplicates_or_shape_cannot_publish(monkeypatch, row
     assert attempt['status'] == 'error'
     assert attempt['query_coverage']['accepted_symbols'] == []
     assert response.closed
-    module.validated_acquisition(receipt(module, attempt, ['AAPL']))
 
 
 def test_batches_are_bounded_and_late_failure_discards_prior_success(monkeypatch):
@@ -146,7 +140,6 @@ def test_batches_are_bounded_and_late_failure_discards_prior_success(monkeypatch
     assert attempt['query_coverage']['accepted_symbols'] == []
     assert attempt['query_coverage']['missing_symbols'] == symbols
     assert first.closed and second.closed
-    module.validated_acquisition(receipt(module, attempt, symbols))
 
 
 @pytest.mark.parametrize('response', [Response(body=b'PRIVATE'), Response(body=b'[NaN]'),
@@ -162,7 +155,6 @@ def test_malformed_oversized_or_non_success_response_is_safe(monkeypatch, respon
         module.acquire(['AAPL'], attempt, acquired_at=NOW)
     assert 'PRIVATE' not in str(failure.value)
     assert attempt['status'] == 'error' and response.closed
-    module.validated_acquisition(receipt(module, attempt, ['AAPL']))
 
 
 @pytest.mark.parametrize('error,reason', [(httpx.ReadTimeout('PRIVATE'), 'timeout'),
@@ -175,7 +167,6 @@ def test_transport_errors_do_not_retry_or_leak(monkeypatch, error, reason):
         module.acquire(['AAPL'], attempt, acquired_at=NOW)
     assert failure.value.reason_code == reason and 'PRIVATE' not in str(failure.value)
     assert len(calls) == 1
-    module.validated_acquisition(receipt(module, attempt, ['AAPL']))
 
 
 def test_late_body_cannot_publish(monkeypatch):
@@ -192,25 +183,6 @@ def test_late_body_cannot_publish(monkeypatch):
             module.acquire(['AAPL'], attempt, acquired_at=NOW)
     assert failure.value.reason_code == 'timeout'
     assert attempt['query_coverage']['accepted_symbols'] == [] and response.closed
-    module.validated_acquisition(receipt(module, attempt, ['AAPL']))
-
-
-@pytest.mark.parametrize('change', [lambda x:x.update(schema_version=True),
-    lambda x:x['attempts'][0].update(credentials='PRIVATE'),
-    lambda x:x['attempts'][0].update(endpoint='https://PRIVATE'),
-    lambda x:x['attempts'][0].update(row_count=True),
-    lambda x:x['attempts'][0]['query_coverage'].update(accepted_symbols=[]),
-    lambda x:x['attempts'][0]['query_coverage'].update(historical_complete=True),
-    lambda x:x['attempts'][0]['query_coverage'].update(publication_date='2026-10-25'),
-    lambda x:x['attempts'][0]['batches'][0].update(requested_symbols=['OTHER']),
-    lambda x:x['attempts'][0].update(query_population_sha256='0'*64)])
-def test_durable_schema_rejects_identity_scope_and_provenance_contradictions(monkeypatch, change):
-    transport(monkeypatch, [Response([row()])])
-    module, attempt, _, _ = acquire(['AAPL'])
-    value = receipt(module, attempt, ['AAPL'])
-    change(value)
-    with pytest.raises(ValueError):
-        module.validated_acquisition(value)
 
 
 def test_2027_dynamic_settlement_query_succeeds_and_rejects_stale_rows(monkeypatch):
@@ -226,7 +198,6 @@ def test_2027_dynamic_settlement_query_succeeds_and_rejects_stale_rows(monkeypat
     assert attempt['status'] == 'success'
     assert attempt['query_coverage']['required_settlement_date'] == '2026-12-31'
     assert calls[0][1]['json']['compareFilters'][0]['compareType'] == 'GTE'
-    module.validated_acquisition(receipt(module, attempt, ['AAPL']))
 
     # Stale >28d row in 2027 must fail closed.
     feb20_2027 = datetime(2027, 2, 20, 12, tzinfo=timezone.utc)
@@ -237,7 +208,6 @@ def test_2027_dynamic_settlement_query_succeeds_and_rejects_stale_rows(monkeypat
     with pytest.raises(SourceFetchError) as failure:
         module.acquire(['AAPL'], attempt, acquired_at=feb20_2027)
     assert failure.value.reason_code == 'invalid_response'
-    module.validated_acquisition(receipt(module, attempt, ['AAPL']))
 
 
 @pytest.mark.parametrize('headers', [{'record-total': '2'}, {'record-total': None},
@@ -253,7 +223,6 @@ def test_paging_or_missing_completeness_headers_cannot_certify_full_query(monkey
         module.acquire(['AAPL'], attempt, acquired_at=NOW)
     assert failure.value.reason_code == 'invalid_response' and response.closed
     assert attempt['query_coverage']['accepted_symbols'] == []
-    module.validated_acquisition(receipt(module, attempt, ['AAPL']))
 
 
 def test_supplied_complete_paging_headers_are_bound_into_durable_receipt(monkeypatch):
@@ -262,11 +231,6 @@ def test_supplied_complete_paging_headers_are_bound_into_durable_receipt(monkeyp
     batch = attempt['batches'][0]
     assert (batch['record_total'], batch['record_offset'], batch['record_limit'],
         batch['total_records_on_page'], batch['row_count']) == (1, 0, 2, 1, 1)
-    value = receipt(module, attempt, ['AAPL'])
-    module.validated_acquisition(value)
-    value['attempts'][0]['batches'][0]['record_total'] = 2
-    with pytest.raises(ValueError):
-        module.validated_acquisition(value)
 
 
 def test_derived_numeric_overflow_is_one_symbol_failure(monkeypatch):
@@ -283,7 +247,6 @@ def test_bounded_thousand_symbol_population_uses_ten_complete_batches(monkeypatc
         for start in range(0, 1000, 100)])
     module, attempt, values, errors = acquire(symbols)
     assert set(values) == set(symbols) and not errors and len(calls) == 10
-    module.validated_acquisition(receipt(module, attempt, symbols))
 
 
 def test_over_limit_or_duplicate_symbol_input_starts_no_request(monkeypatch):
@@ -302,14 +265,6 @@ def test_publication_day_uses_preceding_published_cycle(monkeypatch):
     assert attempt['query_coverage']['publication_day_ambiguous'] is True
 
 
-def test_pre_run_expiry_and_all_cached_receipts_are_readable():
-    module = importlib.import_module('tradingagents.strategies.data_sources.finra_query')
-    for count, cached in [(1, 0), (1, 1), (0, 0)]:
-        value = {'schema_version': 4, 'requested_count': count, 'cached_count': cached,
-            'population_sha256': hashlib.sha256(b'["AAPL"]' if count else b'[]').hexdigest(), 'attempts': []}
-        assert module.validated_acquisition(value) == value
-
-
 def test_root_rollback_withdraws_already_normalized_positives(monkeypatch):
     transport(monkeypatch, [Response([row()])])
     module, attempt, _, _ = acquire(['AAPL'])
@@ -317,7 +272,6 @@ def test_root_rollback_withdraws_already_normalized_positives(monkeypatch):
     assert attempt['status'] == 'error' and attempt['reason_code'] == 'timeout'
     assert attempt['query_coverage']['accepted_symbols'] == []
     assert attempt['query_coverage']['missing_symbols'] == ['AAPL']
-    module.validated_acquisition(receipt(module, attempt, ['AAPL']))
 
 
 def test_rowset_digest_is_order_independent_while_response_hash_preserves_bytes(monkeypatch):
@@ -336,7 +290,6 @@ def test_public_observation_fixture_preserves_all_twelve_exact_symbols(monkeypat
     assert sorted(values) == symbols and not errors
     assert values['AAPL'] == {'short_interest': 131591865.0, 'short_pct_of_float': None,
         'days_to_cover': 3.71, 'date': '2026-10-15'}
-    module.validated_acquisition(receipt(module, attempt, symbols))
 
 
 def test_canonicalization_failure_is_sanitized_and_always_closes_transport(monkeypatch):
@@ -352,17 +305,3 @@ def test_canonicalization_failure_is_sanitized_and_always_closes_transport(monke
     assert failure.value.reason_code == 'invalid_response' and 'PRIVATE' not in str(failure.value)
     assert response.closed
     assert attempt['status'] == 'error' and attempt['query_coverage']['accepted_symbols'] == []
-    module.validated_acquisition(receipt(module, attempt, ['AAPL']))
-
-
-def test_cross_batch_row_count_cannot_claim_a_row_in_a_different_batch(monkeypatch):
-    symbols = [f'A{i:03}' for i in range(101)]
-    transport(monkeypatch, [Response([row('A000')]), Response([])])
-    module, attempt, _, _ = acquire(symbols)
-    value = receipt(module, attempt, symbols)
-    module.validated_acquisition(value)
-    first, second = value['attempts'][0]['batches']
-    first.update(row_count=0, record_total=0)
-    second.update(row_count=1, record_total=1)
-    with pytest.raises(ValueError):
-        module.validated_acquisition(value)

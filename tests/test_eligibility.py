@@ -1,7 +1,7 @@
 """Tests for PortfolioSizeProfile eligibility flags."""
 from __future__ import annotations
 
-from tradingagents.strategies.orchestration.cohort_orchestrator import (
+from tradingagents.strategies.config import (
     PortfolioSizeProfile,
     SIZE_PROFILES,
 )

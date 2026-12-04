@@ -244,7 +244,7 @@ def test_execution_ledger_acceptance(case: str, tmp_path, monkeypatch) -> None:
     def forbid_llm(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("execution acceptance must make zero LLM calls")
 
-    monkeypatch.setattr(PortfolioCommittee, "synthesize", forbid_llm)
+    monkeypatch.setattr(PortfolioCommittee, "synthesize_horizon", forbid_llm)
     ledger = PortfolioLedger(tmp_path / "portfolio.db", COHORT, Decimal("5000"))
     try:
         if case == "close_signal_never_fills_same_session":
@@ -427,10 +427,8 @@ def test_execution_ledger_acceptance(case: str, tmp_path, monkeypatch) -> None:
             state = ledger.account_state()
             assert state.cash == Decimal("5058.820")
             assert state.margin_used == Decimal("0.000")
-            accounting = ledger.connection.execute(
-                "SELECT realized_pnl, slippage_cost FROM accounting_state"
-            ).fetchone()
-            assert tuple(map(Decimal, accounting)) == (
+            summary = ledger._accounting_summary()
+            assert (summary["realized_pnl"], summary["slippage_cost"]) == (
                 Decimal("58.820"),
                 Decimal("1.1800"),
             )
@@ -592,11 +590,14 @@ def test_execution_ledger_acceptance(case: str, tmp_path, monkeypatch) -> None:
             assert ledger.connection.execute(
                 "SELECT COUNT(*) FROM financing_accruals"
             ).fetchone()[0] == 1
-            summary = ledger.connection.execute(
-                """SELECT slippage_cost, commission_cost, other_fees,
-                          borrow_cost, financing_cost FROM accounting_state"""
-            ).fetchone()
-            assert tuple(map(Decimal, summary)) == (
+            summary = ledger._accounting_summary()
+            assert (
+                summary["slippage_cost"],
+                summary["commission_cost"],
+                summary["other_fees"],
+                summary["borrow_cost"],
+                summary["financing_cost"],
+            ) == (
                 Decimal("6.5000"),
                 Decimal("2.0000"),
                 Decimal("0.5000"),
@@ -698,11 +699,7 @@ def test_execution_ledger_acceptance(case: str, tmp_path, monkeypatch) -> None:
                 MONDAY,
             )
             before = ledger.account_state()
-            realized_before = Decimal(
-                ledger.connection.execute(
-                    "SELECT realized_pnl FROM accounting_state"
-                ).fetchone()[0]
-            )
+            realized_before = ledger._accounting_summary()["realized_pnl"]
             assert realized_before == Decimal("9.790")
             source = _PriceSource({("NEW", MONDAY): _bar("NEW", MONDAY)})
             result = SessionExecutor(ledger, _config()).execute_open_and_mark(
@@ -715,11 +712,7 @@ def test_execution_ledger_acceptance(case: str, tmp_path, monkeypatch) -> None:
             assert not result.valid and result.snapshot is None
             assert "missing HELD/2026-08-03" in result.invalid_reason
             assert ledger.account_state() == before
-            assert Decimal(
-                ledger.connection.execute(
-                    "SELECT realized_pnl FROM accounting_state"
-                ).fetchone()[0]
-            ) == realized_before
+            assert ledger._accounting_summary()["realized_pnl"] == realized_before
             assert ledger.read_snapshots(MONDAY, MONDAY) == []
             assert ledger.read_fills(MONDAY, MONDAY) == []
             assert ledger.intent(due.intent_id).status == "cancelled"
@@ -973,11 +966,7 @@ def test_execution_ledger_acceptance(case: str, tmp_path, monkeypatch) -> None:
             assert ledger.connection.execute(
                 "SELECT COUNT(*) FROM lot_action_applications"
             ).fetchone()[0] == 2
-            assert Decimal(
-                ledger.connection.execute(
-                    "SELECT dividend_cash FROM accounting_state"
-                ).fetchone()[0]
-            ) == Decimal("0")
+            assert ledger._accounting_summary()["dividend_cash"] == Decimal("0")
             assert ledger.connection.execute(
                 "SELECT COUNT(*) FROM cash_events WHERE event_type='dividend'"
             ).fetchone()[0] == 0

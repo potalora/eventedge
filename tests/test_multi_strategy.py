@@ -149,99 +149,106 @@ class TestDataSourceRegistry:
 class TestMultiStrategyEngine:
     @pytest.fixture
     def engine(self, tmp_path):
-        from tradingagents.strategies.orchestration.multi_strategy_engine import (
-            MultiStrategyEngine,
-        )
+        from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
         from tradingagents.strategies.modules import get_paper_trade_strategies
+        from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 
-        config = {
-            "autoresearch": {
-                "state_dir": str(tmp_path / "state"),
-                "total_capital": 5000,
-            }
-        }
-
-        return MultiStrategyEngine(
-            config=config,
+        return DailyRunner(
+            [],
+            DEFAULT_GENERATION_CONFIG,
+            generation_id="gen_test",
+            generation_commit="test-commit",
+            state_dir=tmp_path / "state",
             strategies=get_paper_trade_strategies(),
         )
 
     def test_engine_has_paper_trade_strategies(self, engine):
-        assert len(engine.paper_trade_strategies) == 5
-        names = {s.name for s in engine.paper_trade_strategies}
-        assert "earnings_call" in names
-        assert "govt_contracts" in names
+        try:
+            assert len(engine.strategies) == 5
+            names = {s.name for s in engine.strategies}
+            assert "earnings_call" in names
+            assert "govt_contracts" in names
+        finally:
+            engine.close()
 
     def test_engine_build_regime_model(self, engine):
-        data = {
-            "yfinance": {
-                "vix": pd.DataFrame(
-                    {"Close": [20.0]}, index=pd.to_datetime(["2024-06-01"])
-                )
-            },
-            "fred": {},
-        }
-        regime = engine._build_regime_model(data)
-        assert "overall_regime" in regime
-        assert "vix_level" in regime
-        assert regime["vix_level"] == 20.0
+        from tradingagents.strategies.orchestration.daily_pipeline import (
+            _build_regime_model,
+        )
+
+        try:
+            data = {
+                "yfinance": {
+                    "vix": pd.DataFrame(
+                        {"Close": [20.0]}, index=pd.to_datetime(["2024-06-01"])
+                    )
+                },
+                "fred": {},
+            }
+            regime = _build_regime_model(data, engine.config)
+            assert "overall_regime" in regime
+            assert "vix_level" in regime
+            assert regime["vix_level"] == 20.0
+        finally:
+            engine.close()
 
     def test_finnhub_peer_batch_runs_once_and_sibling_news_survives(self, engine):
-        source = MagicMock()
-        source.new_workflow_deadline.return_value = 42.0
-        source.fetch_recent_earnings.return_value = []
-        source.fetch_company_news.side_effect = lambda symbol, _from, to, deadline: [
-            {
-                "headline": f"{symbol} supplier disruption",
-                "summary": "Factory delay",
-                "source": "wire",
-            }
-        ]
-        source.fetch_supply_chains.return_value = {}
-        engine.data_acquisition.registry = MagicMock()
-        engine.data_acquisition.registry.get.return_value = source
+        try:
+            source = MagicMock()
+            source.new_workflow_deadline.return_value = 42.0
+            source.fetch_recent_earnings.return_value = []
+            source.fetch_company_news.side_effect = lambda symbol, _from, to, deadline: [
+                {
+                    "headline": f"{symbol} supplier disruption",
+                    "summary": "Factory delay",
+                    "source": "wire",
+                }
+            ]
+            source.fetch_supply_chains.return_value = {}
+            engine.data_acquisition.registry = MagicMock()
+            engine.data_acquisition.registry.get.return_value = source
 
-        from tradingagents.strategies.modules.supply_chain import (
-            get_supply_chain_universe,
-        )
+            from tradingagents.strategies.modules.supply_chain import (
+                get_supply_chain_universe,
+            )
 
-        expected_universe = list(get_supply_chain_universe(engine.ar_config))
-        result = engine.data_acquisition.fetch_finnhub_data("2026-07-30")
+            expected_universe = list(get_supply_chain_universe(engine.data_acquisition.ar_config))
+            result = engine.data_acquisition.fetch_finnhub_data("2026-07-30")
 
-        source.fetch_supply_chains.assert_called_once_with(
-            expected_universe,
-            deadline=42.0,
-        )
-        assert all(
-            call.kwargs["deadline"] == 42.0
-            for call in source.fetch_company_news.call_args_list
-        )
-        assert len(result["disruption_news"]) == len(expected_universe)
-        assert "transcripts" not in result
-        assert "supply_chains" not in result
+            source.fetch_supply_chains.assert_called_once_with(
+                expected_universe,
+                deadline=42.0,
+            )
+            assert all(
+                call.kwargs["deadline"] == 42.0
+                for call in source.fetch_company_news.call_args_list
+            )
+            assert len(result["disruption_news"]) == len(expected_universe)
+            assert "transcripts" not in result
+            assert "supply_chains" not in result
+        finally:
+            engine.close()
 
 
 class TestPortfolioCommittee:
     def test_empty_signals_returns_empty(self):
+        from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
         from tradingagents.strategies.trading.portfolio_committee import (
             PortfolioCommittee,
         )
 
-        pc = PortfolioCommittee(
-            {"autoresearch": {"paper_trade": {"portfolio_committee_enabled": False}}}
-        )
-        result = pc.synthesize(signals=[])
+        pc = PortfolioCommittee(DEFAULT_GENERATION_CONFIG, enabled=False)
+        result = pc.synthesize_horizon(horizon="30d", signals=[], regime={})
         assert result == []
 
     def test_rule_based_aggregation(self):
         """Two strategies agreeing on same ticker should produce a recommendation."""
+        from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
         from tradingagents.strategies.trading.portfolio_committee import (
             PortfolioCommittee,
         )
 
-        pc = PortfolioCommittee(
-            {"autoresearch": {"paper_trade": {"portfolio_committee_enabled": False}}}
-        )
+        pc = PortfolioCommittee(DEFAULT_GENERATION_CONFIG, enabled=False)
         signals = [
             {
                 "ticker": "AAPL",
@@ -256,38 +263,32 @@ class TestPortfolioCommittee:
                 "strategy": "insider",
             },
         ]
-        result = pc.synthesize(
-            signals=signals,
-            strategy_confidence={"earnings": 0.7, "insider": 0.8},
-        )
+        result = pc.synthesize_horizon(horizon="30d", signals=signals, regime={})
         assert len(result) >= 1
         assert result[0].ticker == "AAPL"
         assert result[0].direction == "long"
         assert len(result[0].contributing_strategies) == 2
 
     def test_single_strategy_needs_material_event(self):
-        """Single strategy signal filtered unless weighted score >= 0.5 (material event)."""
+        """Single strategy signal filtered unless score >= 0.6."""
+        from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
         from tradingagents.strategies.trading.portfolio_committee import (
             PortfolioCommittee,
         )
 
-        pc = PortfolioCommittee(
-            {"autoresearch": {"paper_trade": {"portfolio_committee_enabled": False}}}
-        )
+        pc = PortfolioCommittee(DEFAULT_GENERATION_CONFIG, enabled=False)
 
-        # Weak event (score 0.5 * conf 0.5 = 0.25) -> filtered
         signals = [
             {
                 "ticker": "AAPL",
                 "direction": "long",
-                "score": 0.5,
+                "score": 0.4,
                 "strategy": "earnings",
             },
         ]
-        result = pc.synthesize(signals=signals, strategy_confidence={"earnings": 0.5})
+        result = pc.synthesize_horizon(horizon="30d", signals=signals, regime={})
         assert len(result) == 0
 
-        # Strong event (score 2.0 * conf 0.5 = 1.0) -> included
         signals = [
             {
                 "ticker": "AAPL",
@@ -296,59 +297,47 @@ class TestPortfolioCommittee:
                 "strategy": "earnings",
             },
         ]
-        result = pc.synthesize(signals=signals, strategy_confidence={"earnings": 0.5})
+        result = pc.synthesize_horizon(horizon="30d", signals=signals, regime={})
         assert len(result) >= 1
 
     def test_max_position_enforced(self):
-        """Position size should not exceed max_single_position_pct."""
+        """Rule-based committee returns zero_size (PortfolioPolicy owns sizing)."""
+        from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
         from tradingagents.strategies.trading.portfolio_committee import (
             PortfolioCommittee,
         )
 
-        pc = PortfolioCommittee(
-            {
-                "autoresearch": {
-                    "paper_trade": {
-                        "portfolio_committee_enabled": False,
-                        "max_single_position_pct": 0.05,
-                    }
-                }
-            }
-        )
+        pc = PortfolioCommittee(DEFAULT_GENERATION_CONFIG, enabled=False)
         signals = [
             {"ticker": "AAPL", "direction": "long", "score": 5.0, "strategy": "a"},
             {"ticker": "AAPL", "direction": "long", "score": 5.0, "strategy": "b"},
         ]
-        result = pc.synthesize(
-            signals=signals, strategy_confidence={"a": 1.0, "b": 1.0}
-        )
+        result = pc.synthesize_horizon(horizon="30d", signals=signals, regime={})
         if result:
-            assert result[0].position_size_pct <= 0.05
+            assert result[0].position_size_pct == 0.0
 
     def test_regime_misalignment_reduces_confidence(self):
-        """Crisis regime + long should get lower confidence than neutral."""
+        """Crisis regime + long should get lower confidence than normal."""
+        from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
         from tradingagents.strategies.trading.portfolio_committee import (
             PortfolioCommittee,
         )
 
-        pc = PortfolioCommittee(
-            {"autoresearch": {"paper_trade": {"portfolio_committee_enabled": False}}}
-        )
+        pc = PortfolioCommittee(DEFAULT_GENERATION_CONFIG, enabled=False)
         signals = [
-            {"ticker": "AAPL", "direction": "long", "score": 0.8, "strategy": "a"},
-            {"ticker": "AAPL", "direction": "long", "score": 0.8, "strategy": "b"},
+            {"ticker": "AAPL", "direction": "long", "score": 0.4, "strategy": "a"},
+            {"ticker": "AAPL", "direction": "long", "score": 0.4, "strategy": "b"},
         ]
-        conf = {"a": 0.8, "b": 0.8}
 
-        normal = pc.synthesize(
+        normal = pc.synthesize_horizon(
+            horizon="30d",
             signals=signals,
-            strategy_confidence=conf,
-            regime_context={"overall_regime": "normal"},
+            regime={"overall_regime": "normal"},
         )
-        crisis = pc.synthesize(
+        crisis = pc.synthesize_horizon(
+            horizon="30d",
             signals=signals,
-            strategy_confidence=conf,
-            regime_context={"overall_regime": "crisis"},
+            regime={"overall_regime": "crisis"},
         )
 
         if normal and crisis:
@@ -356,22 +345,18 @@ class TestPortfolioCommittee:
 
     def test_conflicting_directions_resolved(self):
         """When strategies disagree, majority weighted vote wins."""
+        from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
         from tradingagents.strategies.trading.portfolio_committee import (
             PortfolioCommittee,
         )
 
-        pc = PortfolioCommittee(
-            {"autoresearch": {"paper_trade": {"portfolio_committee_enabled": False}}}
-        )
+        pc = PortfolioCommittee(DEFAULT_GENERATION_CONFIG, enabled=False)
         signals = [
             {"ticker": "AAPL", "direction": "long", "score": 0.9, "strategy": "a"},
             {"ticker": "AAPL", "direction": "short", "score": 0.3, "strategy": "b"},
             {"ticker": "AAPL", "direction": "long", "score": 0.7, "strategy": "c"},
         ]
-        result = pc.synthesize(
-            signals=signals,
-            strategy_confidence={"a": 0.8, "b": 0.8, "c": 0.8},
-        )
+        result = pc.synthesize_horizon(horizon="30d", signals=signals, regime={})
         if result:
             assert result[0].direction == "long"  # 2 longs vs 1 short
 
@@ -385,11 +370,10 @@ class TestTwoPhaseEngine:
     """Integration tests for the two-phase architecture."""
 
     def test_dead_learning_methods_removed(self):
-        """Dead learning loop & adaptive confidence methods are deleted in gen_003."""
-        from tradingagents.strategies.orchestration.multi_strategy_engine import (
-            MultiStrategyEngine,
-        )
+        """Dead learning loop & adaptive confidence methods are deleted."""
+        from tradingagents.strategies.orchestration import daily_pipeline
 
+        assert not hasattr(daily_pipeline, "MultiStrategyEngine")
         for method_name in (
             "run_learning_loop",
             "_compute_strategy_confidence",
@@ -397,7 +381,7 @@ class TestTwoPhaseEngine:
             "_should_trigger_learning_loop",
             "set_cycle_tracker",
         ):
-            assert not hasattr(MultiStrategyEngine, method_name)
+            assert not hasattr(daily_pipeline.DailyRunner, method_name)
 
 
 # ---------------------------------------------------------------------------
@@ -469,6 +453,7 @@ class TestExecutionBridgeNoWeights:
             "marked_account",
             "decision_at",
             "eligible_session",
+            "meta",
         ]
         assert execute == [
             "self",
@@ -488,34 +473,29 @@ class TestExecutionBridgeNoWeights:
 
 
 class TestCohortOrchestrator:
-    """Test cohort orchestrator initialization and config."""
+    """Test DailyRunner initialization and cohort config."""
 
     def test_build_default_cohorts(self):
         """build_default_cohorts returns 16 cohorts (4 horizons x 4 sizes)."""
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            build_default_cohorts,
-        )
+        from tradingagents.strategies.config import build_default_cohorts
 
-        cohorts = build_default_cohorts({"autoresearch": {"state_dir": "data/state"}})
+        cohorts = build_default_cohorts("data/state")
         assert len(cohorts) == 16
         assert cohorts[0].name == "horizon_30d_size_5k"
 
     def test_separate_state_dirs(self):
         """Each cohort gets its own state directory."""
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            build_default_cohorts,
-        )
+        from tradingagents.strategies.config import build_default_cohorts
 
-        cohorts = build_default_cohorts({"autoresearch": {"state_dir": "data/state"}})
+        cohorts = build_default_cohorts("data/state")
         dirs = [c.state_dir for c in cohorts]
         assert len(dirs) == len(set(dirs))
 
     def test_orchestrator_creates_engines(self, tmp_path):
-        """Orchestrator creates one engine per cohort."""
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            CohortConfig,
-            CohortOrchestrator,
-        )
+        """DailyRunner creates one CohortBook per cohort."""
+        from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+        from tradingagents.strategies.config import CohortConfig
+        from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 
         configs = [
             CohortConfig(
@@ -533,16 +513,19 @@ class TestCohortOrchestrator:
                 use_llm=False,
             ),
         ]
-        orch = CohortOrchestrator(
+        orch = DailyRunner(
             configs,
-            {"autoresearch": {"state_dir": str(tmp_path)}},
+            DEFAULT_GENERATION_CONFIG,
             generation_id="gen_test",
             generation_commit="test-commit",
+            state_dir=tmp_path,
         )
-        assert len(orch.cohorts) == 2
-        assert orch.cohorts[0]["config"].name == "a"
-        assert orch.cohorts[1]["config"].name == "b"
-        orch.close()
+        try:
+            assert len(orch.cohorts) == 2
+            assert orch.cohorts[0].config.name == "a"
+            assert orch.cohorts[1].config.name == "b"
+        finally:
+            orch.close()
 
 
 

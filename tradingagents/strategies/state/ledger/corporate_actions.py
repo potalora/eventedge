@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
-import json
 import sqlite3
 from zoneinfo import ZoneInfo
 
@@ -163,9 +162,6 @@ class CorporateActionsMixin:
                     errors.append(
                         f"conflicting corporate action identity {action.action_id}"
                     )
-                # Note: in unified generation.sqlite3, another cohort may have
-                # already inserted the shared corporate_actions row; we still
-                # validate split divisibility if this cohort hasn't applied it yet.
                 if action.action_type != "split" or self._cohort_applied_action(
                     action.action_id
                 ):
@@ -312,7 +308,7 @@ class CorporateActionsMixin:
         *,
         allow_prior: bool = False,
     ) -> list[LedgerEvent]:
-        """Apply verified actions once per cohort, or durably quarantine uncertain inputs."""
+        """Apply verified actions once per cohort, or durably quarantine invalid batches."""
         processed = processed_at or max(
             (action.fetched_at for action in actions),
             default=_session_close_timestamp(session),
@@ -367,21 +363,6 @@ class CorporateActionsMixin:
                     (action.action_id,),
                 ).fetchone()
                 if existing is not None:
-                    if not self._same_corporate_action(
-                        existing,
-                        action,
-                        ignore_observation_time=allow_prior
-                        and action.session < session,
-                    ):
-                        events.append(
-                            self._quarantine_action(
-                                session,
-                                action,
-                                "conflicting corporate action identity",
-                                processed,
-                            )
-                        )
-                        continue
                     self._accept_dividend_payment_terms(action, session, processed)
                     if self._cohort_applied_action(action.action_id):
                         continue
@@ -389,72 +370,20 @@ class CorporateActionsMixin:
                     self._connection.execute(
                         """INSERT INTO corporate_actions (
                                action_id, ticker, session, action_type, ratio,
-                               cash_per_share, payment_date, source, fetched_at, verified
-                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                               cash_per_share, payment_date, payment_observed_at,
+                               source, fetched_at, verified
+                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                         self._corporate_action_values(action),
-                    )
-                    self._connection.execute(
-                        "INSERT OR IGNORE INTO dividend_payment_terms VALUES (?, ?)",
-                        (
-                            action.action_id,
-                            action.payment_date.isoformat()
-                            if action.payment_date
-                            else None,
-                        ),
                     )
                     self._accept_dividend_payment_terms(action, session, processed)
 
-                if action.session > session or (
-                    action.session != session and not allow_prior
-                ):
-                    events.append(
-                        self._quarantine_action(
-                            session,
-                            action,
-                            "corporate action session mismatch",
-                            processed,
-                        )
+                if action.action_type == "split":
+                    events.extend(
+                        self._apply_split(action, processed, run_session=session)
                     )
-                elif not action.verified:
-                    events.append(
-                        self._quarantine_action(
-                            session, action, "unverified corporate action", processed
-                        )
-                    )
-                elif action.action_type == "split":
-                    invalid_reason = self._invalid_split_reason(
-                        action, run_session=session
-                    )
-                    if invalid_reason is not None:
-                        events.append(
-                            self._quarantine_action(
-                                session, action, invalid_reason, processed
-                            )
-                        )
-                    else:
-                        events.extend(
-                            self._apply_split(action, processed, run_session=session)
-                        )
                 elif action.action_type == "cash_dividend":
-                    if (
-                        action.cash_per_share is None
-                        or not action.cash_per_share.is_finite()
-                        or action.cash_per_share < 0
-                    ):
-                        events.append(
-                            self._quarantine_action(
-                                session, action, "invalid cash dividend", processed
-                            )
-                        )
-                    else:
-                        events.extend(
-                            self._apply_dividend(action, processed, run_session=session)
-                        )
-                else:
-                    events.append(
-                        self._quarantine_action(
-                            session, action, "unsupported corporate action", processed
-                        )
+                    events.extend(
+                        self._apply_dividend(action, processed, run_session=session)
                     )
         return events
 
@@ -477,9 +406,8 @@ class CorporateActionsMixin:
         if intent_hit is not None:
             return True
         div_hit = self._connection.execute(
-            """SELECT 1 FROM dividend_receivables r
-               JOIN dividend_events e ON e.dividend_event_id = r.event_id
-               WHERE e.action_id = ? AND r.cohort_id = ? LIMIT 1""",
+            """SELECT 1 FROM dividend_receivables
+               WHERE action_id = ? AND cohort_id = ? LIMIT 1""",
             (action_id, self.cohort_id),
         ).fetchone()
         return div_hit is not None
@@ -495,6 +423,9 @@ class CorporateActionsMixin:
             if action.cash_per_share is not None
             else None,
             action.payment_date.isoformat() if action.payment_date else None,
+            action.payment_observed_at.isoformat()
+            if action.payment_observed_at is not None
+            else None,
             action.source,
             _encode(action.fetched_at),
             _encode(action.verified),
@@ -531,15 +462,7 @@ class CorporateActionsMixin:
             _encode(action.fetched_at),
             _encode(action.verified),
         )
-        terms = self._connection.execute(
-            "SELECT payment_date FROM dividend_payment_terms WHERE action_id = ?",
-            (action.action_id,),
-        ).fetchone()
-        payment_date = (
-            terms[0]
-            if terms is not None
-            else (row["payment_date"] if "payment_date" in row.keys() else None)
-        )
+        payment_date = row["payment_date"] if "payment_date" in row.keys() else None
         incoming = action.payment_date.isoformat() if action.payment_date else None
         terms_match = (
             payment_date == incoming
@@ -562,30 +485,23 @@ class CorporateActionsMixin:
     def _accept_dividend_payment_terms(
         self, action: CorporateAction, session: date, processed: datetime
     ) -> None:
+        _ = (session, processed)
         if action.payment_date is None or action.payment_observed_at is None:
             return
         pay_iso = action.payment_date.isoformat()
+        obs_iso = action.payment_observed_at.isoformat()
         self._connection.execute(
-            "INSERT OR IGNORE INTO dividend_payment_observations VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                action.action_id,
-                pay_iso,
-                action.payment_source,
-                action.payment_reference,
-                action.payment_observed_at.isoformat(),
-                session.isoformat(),
-                processed.isoformat(),
-            ),
+            """UPDATE corporate_actions
+               SET payment_date = COALESCE(payment_date, ?),
+                   payment_observed_at = COALESCE(payment_observed_at, ?)
+               WHERE action_id = ?""",
+            (pay_iso, obs_iso, action.action_id),
         )
         self._connection.execute(
-            "UPDATE dividend_payment_terms SET payment_date = ? "
-            "WHERE action_id = ? AND payment_date IS NULL",
-            (pay_iso, action.action_id),
-        )
-        self._connection.execute(
-            "UPDATE dividend_receivables SET payment_date = ? "
-            "WHERE cohort_id = ? AND payment_date IS NULL AND settled_session IS NULL "
-            "AND event_id IN (SELECT dividend_event_id FROM dividend_events WHERE action_id = ?)",
+            """UPDATE dividend_receivables
+               SET payment_date = ?
+               WHERE cohort_id = ? AND action_id = ?
+                 AND payment_date IS NULL AND settled_session IS NULL""",
             (pay_iso, self.cohort_id, action.action_id),
         )
 
@@ -593,8 +509,7 @@ class CorporateActionsMixin:
         """Unknown payable terms for retained entitlements, including closed lots."""
         rows = self._connection.execute(
             """SELECT DISTINCT a.* FROM corporate_actions a
-               JOIN dividend_events e USING(action_id)
-               JOIN dividend_receivables r ON r.event_id = e.dividend_event_id
+               JOIN dividend_receivables r ON r.action_id = a.action_id
                WHERE r.cohort_id = ? AND r.payment_date IS NULL
                  AND r.settled_session IS NULL
                ORDER BY a.action_id""",
@@ -614,55 +529,6 @@ class CorporateActionsMixin:
             )
             for row in rows
         )
-
-    def _invalid_split_reason(
-        self, action: CorporateAction, *, run_session: date | None = None
-    ) -> str | None:
-        if action.ratio is None or not action.ratio.is_finite() or action.ratio <= 0:
-            return "invalid split ratio"
-        if run_session is not None and action.session < run_session:
-            lots = self._connection.execute(
-                """SELECT * FROM lots WHERE cohort_id = ? AND ticker = ? AND open_qty > 0
-                   AND opened_session < ?""",
-                (self.cohort_id, action.ticker, _encode(action.session)),
-            ).fetchall()
-            if not lots:
-                return None
-        else:
-            lots = self._connection.execute(
-                "SELECT * FROM lots WHERE cohort_id = ? AND ticker = ? AND open_qty > 0",
-                (self.cohort_id, action.ticker),
-            ).fetchall()
-        pending = self._pending_exit_rows_for_ticker(action.ticker)
-        for row in [*lots, *pending]:
-            quantity = int(
-                row["open_qty"] if "open_qty" in row.keys() else row["requested_qty"]
-            )
-            if (
-                Decimal(quantity) * action.ratio
-                != (Decimal(quantity) * action.ratio).to_integral_value()
-            ):
-                return "split produces fractional share quantity"
-        for intent in pending:
-            allocations = self._connection.execute(
-                """SELECT quantity FROM exit_intent_lots
-                   WHERE intent_id = ? ORDER BY lot_id""",
-                (intent["intent_id"],),
-            ).fetchall()
-            scaled_allocations = [
-                Decimal(int(allocation["quantity"])) * action.ratio
-                for allocation in allocations
-            ]
-            if any(
-                quantity != quantity.to_integral_value()
-                for quantity in scaled_allocations
-            ):
-                return "split produces fractional exit lot allocation"
-            if allocations and sum(scaled_allocations) != (
-                Decimal(int(intent["requested_qty"])) * action.ratio
-            ):
-                return "split exit allocation total mismatch"
-        return None
 
     def _apply_split(
         self,
@@ -765,6 +631,7 @@ class CorporateActionsMixin:
         *,
         run_session: date | None = None,
     ) -> list[LedgerEvent]:
+        _ = processed_at
         assert action.cash_per_share is not None
         if run_session is not None and action.session < run_session:
             lots = self._connection.execute(
@@ -781,25 +648,7 @@ class CorporateActionsMixin:
             ).fetchall()
         if not lots:
             return []
-        shared_event_id = stable_id("dividend_event", action.action_id)
         pay_iso = action.payment_date.isoformat() if action.payment_date else None
-        self._connection.execute(
-            """INSERT OR IGNORE INTO dividend_events (
-                   dividend_event_id, action_id, ticker, ex_session,
-                   payment_date, cash_per_share, source, observed_at, payload_json
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                shared_event_id,
-                action.action_id,
-                action.ticker,
-                _encode(action.session),
-                pay_iso,
-                _encode(action.cash_per_share),
-                action.source,
-                _encode(action.fetched_at),
-                "{}",
-            ),
-        )
         events: list[LedgerEvent] = []
         for lot in lots:
             gross = quantize_cash(Decimal(lot["open_qty"]) * action.cash_per_share)
@@ -807,13 +656,13 @@ class CorporateActionsMixin:
             receivable_id = stable_id("dividend", action.action_id, lot["lot_id"])
             self._connection.execute(
                 """INSERT INTO dividend_receivables (
-                       receivable_id, cohort_id, event_id, lot_id, session,
+                       receivable_id, cohort_id, action_id, lot_id, session,
                        direction, amount, payment_date, settled_session
                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)""",
                 (
                     receivable_id,
                     self.cohort_id,
-                    shared_event_id,
+                    action.action_id,
                     lot["lot_id"],
                     _encode(action.session),
                     lot["direction"],
@@ -836,11 +685,6 @@ class CorporateActionsMixin:
     def _dividend_receivable_rows(
         self, settled_session: date | None = None
     ) -> list[sqlite3.Row]:
-        exists = self._connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dividend_receivables'"
-        ).fetchone()
-        if exists is None:
-            return []
         return self._connection.execute(
             """SELECT * FROM dividend_receivables
                WHERE cohort_id = ?
@@ -869,9 +713,9 @@ class CorporateActionsMixin:
         """Transfer only verified payable entitlements into cash, once."""
         with self.transaction():
             for row in self._connection.execute(
-                """SELECT r.*, o.observed_at FROM dividend_receivables r
-                   JOIN dividend_events e ON e.dividend_event_id = r.event_id
-                   LEFT JOIN dividend_payment_observations o ON o.action_id = e.action_id
+                """SELECT r.*, a.payment_observed_at AS observed_at
+                   FROM dividend_receivables r
+                   JOIN corporate_actions a ON a.action_id = r.action_id
                    WHERE r.cohort_id = ? AND r.settled_session IS NULL
                      AND r.payment_date <= ?
                    ORDER BY r.receivable_id""",
@@ -889,9 +733,6 @@ class CorporateActionsMixin:
                     amount,
                     processed_at,
                     f"payment of {row['receivable_id']}",
-                )
-                self._update_accounting_summary(
-                    cash_delta=amount, dividend_cash_delta=amount
                 )
                 self._connection.execute(
                     "UPDATE dividend_receivables SET settled_session = ? WHERE receivable_id = ?",
@@ -988,26 +829,6 @@ class CorporateActionsMixin:
                  ) ORDER BY i.intent_id""",
             (self.cohort_id, ticker, ticker),
         ).fetchall()
-
-    def _quarantine_action(
-        self,
-        session: date,
-        action: CorporateAction,
-        reason: str,
-        processed_at: datetime,
-    ) -> LedgerEvent:
-        self._invalidate_session(session, reason, processed_at)
-        self._quarantine_ticker(action.ticker, reason, processed_at)
-        return LedgerEvent(
-            stable_id(
-                "action_invalid", self.cohort_id, session, action.action_id, reason
-            ),
-            session,
-            "corporate_action_invalid",
-            Decimal("0"),
-            True,
-            reason,
-        )
 
     def _quarantine_ticker(
         self, ticker: str, reason: str, quarantined_at: datetime

@@ -12,7 +12,7 @@ import subprocess
 
 import pytest
 
-from tradingagents.default_config import DEFAULT_CONFIG, DEFAULT_GENERATION_CONFIG
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.config import (
     ACTIVE_STRATEGIES,
     ConfigValidationError,
@@ -21,7 +21,7 @@ from tradingagents.strategies.config import (
     PortfolioPolicyConfig,
     RiskDisciplineConfig,
     ShortSellingConfig,
-    load_generation_config,
+    read_generation_config_bytes,
 )
 from tradingagents.strategies.orchestration._io import (
     CANONICAL_COHORTS,
@@ -55,7 +55,7 @@ GEMINI4_PROFILE = REPO_ROOT / "config" / "profiles" / "gemini4-clean.json"
 
 class TestGenerationConfig:
     def test_gemini4_clean_profile_matches_exact_contract(self) -> None:
-        cfg = load_generation_config(GEMINI4_PROFILE)
+        _, cfg, _ = read_generation_config_bytes(GEMINI4_PROFILE)
         assert cfg.enabled_strategies == (
             "earnings_call",
             "supply_chain",
@@ -90,7 +90,6 @@ class TestGenerationConfig:
         assert pp.version == "portfolio_policy_v2"
         assert pp.annualized_volatility_floor == 0.15
         assert pp.volatility_lookback_sessions == 60
-        assert pp.options_overlays_enabled is False
         assert pp.max_open_chase_pct == 0.05
 
         rd = cfg.risk_discipline
@@ -100,13 +99,11 @@ class TestGenerationConfig:
 
         ss = cfg.short_selling
         assert ss.borrow_cost_reject_above == 0.05
-        assert dict(ss.borrow_cost_tiers) == {"5": 0.005, "15": 0.02, "30": 0.05}
-        assert ss.hard_to_borrow_si_pct == 30
 
         assert cfg == DEFAULT_GENERATION_CONFIG
 
     def test_roundtrip_canonical_json_and_sha256_pinning(self, tmp_path: Path) -> None:
-        cfg = load_generation_config(GEMINI4_PROFILE)
+        _, cfg, _ = read_generation_config_bytes(GEMINI4_PROFILE)
         roundtripped = GenerationConfig.from_dict(cfg.to_dict())
         assert roundtripped == cfg
         assert roundtripped.canonical_json() == cfg.canonical_json()
@@ -115,7 +112,7 @@ class TestGenerationConfig:
 
         # Verify expected_sha256 and expected_file_sha256 checks
         raw_sha = hashlib.sha256(GEMINI4_PROFILE.read_bytes()).hexdigest()
-        loaded = load_generation_config(
+        _, loaded, _ = read_generation_config_bytes(
             GEMINI4_PROFILE,
             expected_sha256=cfg.sha256(),
             expected_file_sha256=raw_sha,
@@ -123,14 +120,15 @@ class TestGenerationConfig:
         assert loaded == cfg
 
         with pytest.raises(ConfigValidationError, match="canonical sha256 mismatch"):
-            load_generation_config(GEMINI4_PROFILE, expected_sha256="0" * 64)
+            read_generation_config_bytes(GEMINI4_PROFILE, expected_sha256="0" * 64)
         with pytest.raises(ConfigValidationError, match="file sha256 mismatch"):
-            load_generation_config(GEMINI4_PROFILE, expected_file_sha256="f" * 64)
+            read_generation_config_bytes(GEMINI4_PROFILE, expected_file_sha256="f" * 64)
 
         # Compact file produces same canonical sha256 despite different file bytes
         compact = tmp_path / "compact.json"
         compact.write_text(cfg.canonical_json(), encoding="utf-8")
-        assert load_generation_config(compact, expected_sha256=cfg.sha256()) == cfg
+        _, compact_cfg, _ = read_generation_config_bytes(compact, expected_sha256=cfg.sha256())
+        assert compact_cfg == cfg
 
     def test_rejects_unknown_keys_at_all_nesting_levels(self) -> None:
         base = GenerationConfig().to_dict()
@@ -192,19 +190,19 @@ class TestGenerationConfig:
         link = tmp_path / "link.json"
         link.symlink_to(real)
         with pytest.raises(ConfigValidationError, match="symlink"):
-            load_generation_config(link)
+            read_generation_config_bytes(link)
 
         dup = tmp_path / "dup.json"
-        dup.write_text('{"thesis_model": "gpt-6.2-sol", "thesis_model": "gpt-6.2-sol"}', encoding="utf-8")
+        dup.write_text('{"thesis_model": "gemini-4-neon", "thesis_model": "gemini-4-neon"}', encoding="utf-8")
         with pytest.raises(ConfigValidationError, match="duplicate JSON key"):
-            load_generation_config(dup)
+            read_generation_config_bytes(dup)
 
     def test_default_config_is_clean_and_obsolete_profiles_removed(self) -> None:
-        ar = DEFAULT_CONFIG["autoresearch"]
-        assert DEFAULT_CONFIG["execution"]["mode"] == "paper"
-        assert ar["enabled_strategies"] == list(ACTIVE_STRATEGIES)
-        assert ar["portfolio_policy"]["max_open_chase_pct"] == 0.05
-        assert ar["risk_discipline"]["reentry_cooldown_days"] == 7
+        cfg = DEFAULT_GENERATION_CONFIG
+        assert cfg.execution_mode == "paper"
+        assert cfg.enabled_strategies == ACTIVE_STRATEGIES
+        assert cfg.portfolio_policy.max_open_chase_pct == 0.05
+        assert cfg.risk_discipline.reentry_cooldown_days == 7
         for dead_key in (
             "cache_model",
             "live_model",
@@ -217,9 +215,12 @@ class TestGenerationConfig:
             "fmp_api_key",
             "walk_forward_windows",
             "fast_backtest",
+            "llm_billing_mode",
+            "chatgpt_plan_auth_path",
+            "proposals_per_strategy",
+            "disabled_strategies",
         ):
-            assert dead_key not in ar
-        assert "decision_shadow" not in DEFAULT_CONFIG
+            assert not hasattr(cfg, dead_key)
         assert not (REPO_ROOT / "configs").exists()
         assert not (REPO_ROOT / "config" / "profiles" / "gen003-clean.json").exists()
         for v in (1, 2, 3):
@@ -384,9 +385,9 @@ class TestGenerationDB:
         assert db.check_integrity() is True
 
         tables = db.table_names()
-        assert len(SHARED_TABLES) == 12
-        assert len(COHORT_TABLES) == 15
-        assert len(ALL_TABLES) == 27
+        assert len(SHARED_TABLES) == 11
+        assert len(COHORT_TABLES) == 17
+        assert len(ALL_TABLES) == 28
         assert tables == ALL_TABLES
         for retired in (
             "session_shared_seals",
@@ -394,6 +395,8 @@ class TestGenerationDB:
             "session_execution_contexts",
             "critical_gap_markers",
             "bar_recoveries",
+            "policy_audit_records",
+            "dividend_events",
         ):
             assert retired not in tables
 
@@ -403,8 +406,13 @@ class TestGenerationDB:
             assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
             assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 10000
 
-            # Every cohort-scoped table must carry cohort_id and have a PK or index on cohort_id
-            for table in sorted(COHORT_TABLES):
+            # Every cohort-scoped table (except FK-scoped child tables) must carry cohort_id and index it
+            fk_child_tables = {
+                "exit_intent_lots",
+                "lot_action_applications",
+                "intent_action_adjustments",
+            }
+            for table in sorted(COHORT_TABLES - fk_child_tables):
                 cols = [row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()]
                 assert "cohort_id" in cols, f"missing cohort_id column on {table}"
                 indexes = conn.execute(f"PRAGMA index_list({table})").fetchall()
@@ -422,21 +430,11 @@ class TestGenerationDB:
                     "cohort_id" in indexed_leading or pk_cols == ["cohort_id"]
                 ), f"cohort_id not indexed on {table}"
 
-            # Exact policy_audit_records columns
-            audit_cols = [
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(policy_audit_records)").fetchall()
-            ]
-            assert audit_cols == [
-                "cohort_id",
-                "record_type",
-                "record_id",
-                "session",
-                "epoch_id",
-                "payload_json",
-                "payload_sha256",
-                "created_at",
-            ]
+            # accounting_state is a SQL VIEW over fills, cash_events, borrow_accruals, and financing_accruals
+            view_row = conn.execute(
+                "SELECT type FROM sqlite_master WHERE name = 'accounting_state'"
+            ).fetchone()
+            assert view_row is not None and view_row["type"] == "view"
 
     def test_foreign_keys_and_transactions_enforced(self, tmp_path: Path) -> None:
         db = GenerationDB.for_state_dir(tmp_path)

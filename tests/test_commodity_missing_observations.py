@@ -8,7 +8,7 @@ import pytest
 
 from test_source_reliability_pipeline import pipeline, run_campaign
 from tradingagents.strategies.modules.commodity_macro import CommodityMacroStrategy
-from tradingagents.strategies.orchestration.multi_strategy_engine import _canonical_signal_evidence
+from tradingagents.strategies.orchestration.daily_pipeline import _canonical_signal_evidence
 
 
 def source(missing):

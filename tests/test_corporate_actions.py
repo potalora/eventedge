@@ -205,26 +205,22 @@ def test_unverified_or_conflicting_action_durably_quarantines_without_mutating_l
         )
         assert (
             ledger.connection.execute(
-                "SELECT COUNT(*) FROM session_invalidations"
-            ).fetchone()[0]
-            == 1
-        )
-        assert (
-            ledger.connection.execute(
                 "SELECT COUNT(*) FROM ticker_quarantines"
             ).fetchone()[0]
             == 1
         )
+        assert ledger.session_is_valid(SESSION) is False
 
         ledger.apply_corporate_actions(
             SESSION, [_action("conflict", "split", ratio="2")]
         )
-        ledger.apply_corporate_actions(
+        conflict_events = ledger.apply_corporate_actions(
             SESSION, [_action("conflict", "split", ratio="3")]
         )
+        assert conflict_events[0].flagged is True
         assert (
             ledger.connection.execute(
-                "SELECT COUNT(*) FROM session_invalidations"
+                "SELECT COUNT(*) FROM ticker_quarantines"
             ).fetchone()[0]
             == 2
         )

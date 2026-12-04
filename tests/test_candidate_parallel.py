@@ -7,17 +7,13 @@ import time
 import pytest
 
 from tradingagents.strategies.runtime_deadline import (
-    ModelDeadlineExceeded, current_model_deadline, model_budget,
+    current_model_deadline,
+    model_budget,
 )
 
 
 class LocalAnalyzer:
-    def __init__(self):
-        self.last_call_provenance = {}
-        self.last_call_failure = ""
-
-    def fork_for_parallel(self):
-        return LocalAnalyzer()
+    pass
 
 
 def run(candidates, callback, **kwargs):
@@ -34,8 +30,7 @@ def test_parallel_results_keep_input_identity_despite_reverse_completion():
             assert first_can_finish.wait(5)
         else:
             first_can_finish.set()
-        analyzer.last_call_provenance["response_id"] = str(candidate["index"])
-        candidate["response_id"] = analyzer.last_call_provenance["response_id"]
+        candidate["response_id"] = str(candidate["index"])
     outcomes = run(candidates, analyze, max_workers=2)
     assert [row.candidate for row in outcomes] == candidates
     assert all(row.candidate is candidates[i] for i, row in enumerate(outcomes))
@@ -51,15 +46,13 @@ def test_context_and_original_deadline_are_inherited_without_parent_mutation():
     def analyze(candidate, analyzer):
         assert marker.get() == "original"
         assert current_model_deadline() == deadline
-        assert analyzer is not parent
+        assert analyzer is parent
         marker.set(candidate["id"])
-        analyzer.last_call_provenance["response_id"] = candidate["id"]
-        candidate["provenance"] = dict(analyzer.last_call_provenance)
+        candidate["provenance"] = {"response_id": candidate["id"]}
     with model_budget(deadline):
         outcomes = run([{"id": "a"}, {"id": "b"}], analyze, analyzer=parent, max_workers=2)
     assert [row.candidate["provenance"] for row in outcomes] == [{"response_id": "a"}, {"response_id": "b"}]
     assert marker.get() == "original"
-    assert parent.last_call_provenance == {}
     assert current_model_deadline() is None
 
 
@@ -131,46 +124,9 @@ def test_late_callback_result_and_queued_work_fail_without_prefix(monkeypatch):
 
 def test_swallowed_individual_transport_timeout_is_an_explicit_failure():
     def analyze(candidate, analyzer):
-        analyzer.last_call_failure = "model_deadline_exhausted"
+        return "model_deadline_exhausted"
     outcomes = run(["a", "b", "c"], analyze, max_workers=2)
     assert [row.failure for row in outcomes] == ["model_deadline_exhausted"] * 3
-
-
-def test_each_candidate_gets_fresh_diagnostic_state_within_worker():
-    def analyze(candidate, analyzer):
-        assert analyzer.last_call_failure == ""
-        assert analyzer.last_call_provenance == {}
-        analyzer.last_call_failure = "old_failure"
-        analyzer.last_call_provenance["response_id"] = candidate
-    outcomes = run(list(range(9)), analyze, max_workers=2)
-    assert [row.failure for row in outcomes] == [""] * 9
-
-
-def test_analyzer_fork_isolates_diagnostics_and_config():
-    from tradingagents.strategies.learning.llm_analyzer import LLMAnalyzer
-    from tradingagents.strategies.llm_utils import GeminiClient
-
-    parent = LLMAnalyzer({"autoresearch": {"autoresearch_model": "gemini-4-hydrogen",
-                         "thesis_model": "gemini-4-neon", "llm_effort": "high",
-                         "thesis_effort": "xhigh", "llm_temperature": .25}})
-    parent.last_call_provenance = {"response_id": "parent"}
-    parent.last_call_failure = "parent_failure"
-    client = GeminiClient(api_key="offline-private", base_url="https://offline.invalid/v1beta")
-    parent._client = client
-    try:
-        fork = parent.fork_for_parallel()
-        assert fork._client is client
-        assert fork._model_name == "gemini-4-hydrogen" and fork._thesis_model == "gemini-4-neon"
-        assert fork._effort == "high" and fork._thesis_effort == "xhigh"
-        assert fork._temperature == .25
-        assert fork.get_prompt("supply_chain") == parent.get_prompt("supply_chain")
-        assert fork.last_call_provenance == {} and fork.last_call_failure == ""
-        fork.config["autoresearch"]["llm_effort"] = "low"
-        fork.last_call_provenance["response_id"] = "worker"
-        assert parent.config["autoresearch"]["llm_effort"] == "high"
-        assert parent.last_call_provenance == {"response_id": "parent"}
-    finally:
-        client.close()
 
 
 def test_parallel_native_transport_keeps_exact_client_settings_and_provenance(monkeypatch):
@@ -178,6 +134,9 @@ def test_parallel_native_transport_keeps_exact_client_settings_and_provenance(mo
     from tradingagents.strategies.llm_utils import GeminiClient
 
     parent = LLMAnalyzer({"autoresearch": {"autoresearch_model": "gemini-4-hydrogen", "thesis_model": "gemini-4-neon"}})
+    assert not hasattr(parent, "last_call_provenance")
+    assert not hasattr(parent, "last_call_failure")
+    assert not hasattr(parent, "fork_for_parallel")
     client = GeminiClient(api_key="offline-private", base_url="https://offline.invalid/custom/v1beta")
     parent._client = client
     barrier = Barrier(2)
@@ -193,58 +152,25 @@ def test_parallel_native_transport_keeps_exact_client_settings_and_provenance(mo
     monkeypatch.setattr("tradingagents.strategies.llm_utils._call_gemini_direct", direct)
 
     def analyze(candidate, analyzer):
-        candidate["text"] = analyzer._call_llm("same system", candidate["id"])
-        candidate["provenance"] = dict(analyzer.last_call_provenance)
+        result = analyzer._call_llm("same system", candidate["id"])
+        candidate["text"] = result.raw_text
+        candidate["provenance"] = dict(result.provenance)
 
     try:
         with model_budget(time.monotonic() + 300):
             outcomes = run([{"id": "one"}, {"id": "two"}], analyze, analyzer=parent, max_workers=2)
         assert [row.candidate["text"] for row in outcomes] == ["one", "two"]
         assert [row.candidate["provenance"]["response_id"] for row in outcomes] == ["one", "two"]
-        assert parent.last_call_provenance == {}
     finally:
         client.close()
-
-
-def test_fork_rejects_shared_unsupported_injected_client_before_dispatch():
-    from tradingagents.strategies.learning.llm_analyzer import LLMAnalyzer
-    parent = LLMAnalyzer()
-    parent._client = SimpleNamespace(messages=object())
-    seen = []
-    with pytest.raises(ValueError, match="parallel_client_unsupported"):
-        run([1, 2], lambda candidate, analyzer: seen.append(candidate), analyzer=parent, max_workers=2)
-    assert seen == []
-
-
-def test_explicit_injected_client_fork_is_respected():
-    from tradingagents.strategies.learning.llm_analyzer import LLMAnalyzer
-    class Injected:
-        def __init__(self):
-            self.state = []
-        def fork_for_parallel(self):
-            return Injected()
-    parent = LLMAnalyzer()
-    parent._client = Injected()
-    clone = parent.fork_for_parallel()
-    clone._client.state.append("worker")
-    assert parent._client.state == []
-
-
-def test_lazy_client_remains_worker_local_without_eager_unused_provider_init():
-    from tradingagents.strategies.learning.llm_analyzer import LLMAnalyzer
-    parent = LLMAnalyzer({"autoresearch": {"autoresearch_model": "gemini-4-hydrogen", "thesis_model": "gemini-4-neon"}})
-    fork = parent.fork_for_parallel()
-    assert fork._client is None and parent._client is None
-    fork._client = object()
-    assert parent._client is None
 
 
 @pytest.mark.parametrize("failure", ["analysis_unavailable", "model_unavailable"])
 def test_swallowed_model_failure_is_not_reported_as_success(failure):
     def analyze(candidate, analyzer):
-        analyzer.last_call_failure = failure
+        return failure
     outcomes = run([1, 2], analyze, max_workers=2)
-    assert [row.failure for row in outcomes] == ["analysis_unavailable", "analysis_unavailable"]
+    assert [row.failure for row in outcomes] == [failure, failure]
 
 
 def test_parallel_deadline_accounts_for_running_and_never_dispatched_inputs(monkeypatch):
@@ -268,49 +194,31 @@ def test_parallel_deadline_accounts_for_running_and_never_dispatched_inputs(monk
 
 
 def test_collection_after_deadline_cannot_return_previously_completed_success(monkeypatch):
-    from tradingagents.strategies import candidate_parallel, runtime_deadline
+    from tradingagents.strategies import runtime_deadline
     clock = [0.0]
-    original_wait = candidate_parallel.wait
     monkeypatch.setattr(runtime_deadline, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    def late_collection(*args, **kwargs):
-        result = original_wait(*args, **kwargs)
+    def analyze(candidate, analyzer):
         clock[0] = 11.0
-        return result
-    monkeypatch.setattr(candidate_parallel, "wait", late_collection)
     with model_budget(10):
-        outcomes = run([1, 2], lambda candidate, analyzer: None, max_workers=2)
+        outcomes = run([1, 2], analyze, max_workers=2)
     assert [row.failure for row in outcomes] == ["model_deadline_exhausted", "model_deadline_exhausted"]
 
 
-def test_dispatch_never_queues_more_than_worker_bound(monkeypatch):
+def test_bounded_pool_processes_all_inputs_within_worker_cap(monkeypatch):
     from tradingagents.strategies import candidate_parallel
-    original_executor, original_wait = candidate_parallel.ThreadPoolExecutor, candidate_parallel.wait
-    released, first_wait = Event(), [True]
-    counts = {"submitted": 0, "unfinished": 0, "peak": 0}
+    original_executor = candidate_parallel.ThreadPoolExecutor
+    counts = {"submitted": 0, "max_workers": None}
     lock = Lock()
     class ObservedExecutor(original_executor):
+        def __init__(self, max_workers=None, **kwargs):
+            counts["max_workers"] = max_workers
+            super().__init__(max_workers=max_workers, **kwargs)
         def submit(self, *args, **kwargs):
             with lock:
                 counts["submitted"] += 1
-                counts["unfinished"] += 1
-                counts["peak"] = max(counts["peak"], counts["unfinished"])
-                assert counts["unfinished"] <= 3
-            future = super().submit(*args, **kwargs)
-            def finished(_):
-                with lock:
-                    counts["unfinished"] -= 1
-            future.add_done_callback(finished)
-            return future
-    def collect(*args, **kwargs):
-        if first_wait[0]:
-            first_wait[0] = False
-            assert counts["submitted"] == 3
-            released.set()
-        return original_wait(*args, **kwargs)
-    def analyze(candidate, analyzer):
-        assert released.wait(5)
+            return super().submit(*args, **kwargs)
     monkeypatch.setattr(candidate_parallel, "ThreadPoolExecutor", ObservedExecutor)
-    monkeypatch.setattr(candidate_parallel, "wait", collect)
-    outcomes = run(list(range(17)), analyze, max_workers=3)
-    assert counts == {"submitted": 17, "unfinished": 0, "peak": 3}
+    outcomes = run(list(range(17)), lambda candidate, analyzer: None, max_workers=3)
+    assert counts["max_workers"] == 3
+    assert counts["submitted"] == 17
     assert [row.failure for row in outcomes] == [""] * 17

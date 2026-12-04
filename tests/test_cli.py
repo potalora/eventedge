@@ -53,6 +53,7 @@ def _seed_complete_session(
     session: str,
     epoch_id: str = "epoch_001",
     equity: str = "10000.00",
+    degraded: bool = False,
 ) -> None:
     db = GenerationDB(state_dir / GENERATION_DB_FILENAME)
     with db.transaction(immediate=True) as conn:
@@ -64,11 +65,10 @@ def _seed_complete_session(
         )
         for cohort_id in CANONICAL_COHORTS:
             conn.execute(
-                """INSERT OR REPLACE INTO accounting_state
-                   (cohort_id, cash, realized_pnl, slippage_cost, commission_cost, other_fees,
-                    borrow_cost, financing_cost, dividend_cash, high_water_mark)
-                   VALUES (?, ?, '0.00', '0.00', '0.00', '0.00', '0.00', '0.00', '0.00', ?)""",
-                (cohort_id, equity, equity),
+                """INSERT OR IGNORE INTO cash_events
+                   (cash_event_id, cohort_id, session, event_type, amount, effective_at, detail)
+                   VALUES (?, ?, ?, 'opening', ?, '1970-01-01T00:00:00', 'opening cash')""",
+                (f"open:{cohort_id}", cohort_id, session, equity),
             )
             conn.execute(
                 """INSERT OR REPLACE INTO session_runs
@@ -93,6 +93,13 @@ def _seed_complete_session(
                            '0.00', ?, '0.00', '0.00', ?, '0.00', '0.00', '0.00',
                            '0.00', '0.00', '0.00', ?, ?, 1, '')""",
                 (f"snap:{cohort_id}:{session}", cohort_id, epoch_id, session, f"{session}T22:00:00+00:00", equity, equity, equity, equity, equity),
+            )
+        if degraded:
+            conn.execute(
+                """INSERT OR REPLACE INTO strategy_health
+                   (health_id, epoch_id, session, strategy, status, payload_json)
+                   VALUES ('health_001', ?, ?, 'weather_ag', 'unavailable', ?)""",
+                (epoch_id, session, json.dumps({"sources": ["noaa"]})),
             )
 
 
@@ -264,21 +271,32 @@ def test_run_executes_in_process_writes_report_and_emits_zero_stdout(
     closed: list[bool] = []
 
     class FakeOrchestrator:
-        def __init__(self, cohort_configs, config, *, generation_id, generation_commit):
+        def __init__(self, cohort_configs, config, *, generation_id, generation_commit, state_dir=None):
             assert generation_id == "gen_001"
-            assert config["autoresearch"]["blocked_tickers"] == ["GOOGL", "GOOG"]
+            assert tuple(config.blocked_tickers) == ("GOOGL", "GOOG")
             assert "BLOCKED_TICKERS" not in os.environ
             assert "FMP_API_KEY" not in os.environ
 
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            self.close()
+
         def run_daily(self, trading_date: str):
             calls.append(trading_date)
-            _seed_complete_session(state_dir, gen_id="gen_001", session=trading_date)
+            _seed_complete_session(
+                state_dir,
+                gen_id="gen_001",
+                session=trading_date,
+                degraded=(outcome == "degraded"),
+            )
             return _clean_cohort_results() if outcome == "clean" else _degraded_cohort_results(trading_date)
 
         def close(self) -> None:
             closed.append(True)
 
-    monkeypatch.setattr(cli, "CohortOrchestrator", FakeOrchestrator)
+    monkeypatch.setattr(cli, "DailyRunner", FakeOrchestrator)
 
     rc = cli.main(["run", "--repo-root", str(repo), "--date", session])
     captured = capsys.readouterr()
@@ -403,8 +421,14 @@ def test_run_commit_drift_fails_closed_unless_allowed(tmp_path: Path, monkeypatc
     state_dir = Path(gen.state_dir)
 
     class FakeOrchestrator:
-        def __init__(self, cohort_configs, config, *, generation_id, generation_commit):
+        def __init__(self, cohort_configs, config, *, generation_id, generation_commit, state_dir=None):
             pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            self.close()
 
         def run_daily(self, trading_date: str):
             _seed_complete_session(state_dir, gen_id="gen_001", session=trading_date)
@@ -413,7 +437,7 @@ def test_run_commit_drift_fails_closed_unless_allowed(tmp_path: Path, monkeypatc
         def close(self) -> None:
             pass
 
-    monkeypatch.setattr(cli, "CohortOrchestrator", FakeOrchestrator)
+    monkeypatch.setattr(cli, "DailyRunner", FakeOrchestrator)
     rc_allow = cli.main(["run", "--repo-root", str(repo), "--date", "2026-10-14", "--allow-commit-drift"])
     cap_allow = capsys.readouterr()
     assert rc_allow == 0, cap_allow.err
@@ -673,13 +697,19 @@ def test_run_closes_orchestrator_in_finally_even_on_exception(
         def __init__(self, *_args, **_kwargs) -> None:
             pass
 
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            self.close()
+
         def run_daily(self, _trading_date: str):
             raise RuntimeError("injected run_daily failure")
 
         def close(self) -> None:
             closed.append(True)
 
-    monkeypatch.setattr(cli, "CohortOrchestrator", FakeOrchestrator)
+    monkeypatch.setattr(cli, "DailyRunner", FakeOrchestrator)
 
     rc = cli.main(["run", "--repo-root", str(repo), "--date", "2026-10-14"])
     assert rc == 1

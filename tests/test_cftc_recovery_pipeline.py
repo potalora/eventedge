@@ -41,7 +41,7 @@ def test_cftc_failure_recovers_next_session_without_revising_accepted_evidence(p
     assert all(row.status in {'signals', 'legitimate_no_event'} for row in recovered)
 
     def ledgers():
-        return {cohort['config'].name: tuple(cohort['ledger']._connection.iterdump())
+        return {cohort.config.name: tuple(cohort.ledger._connection.iterdump())
                 for cohort in owner.cohorts}
 
     before_replay = ledgers()

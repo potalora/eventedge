@@ -60,13 +60,12 @@ def test_unproven_sip_failure_cannot_stage_or_accept(tmp_path, monkeypatch, case
                 assert results[name]['candidate_input_issues'] == [_issue_reference(issues[0], sorted(results))]
                 assert 'candidate_input_acceptance' not in results[name]
             for cohort in owner.cohorts:
-                assert not cohort['ledger']._connection.execute(
+                assert not cohort.ledger._connection.execute(
                     "SELECT 1 FROM schema_metadata WHERE metadata_key LIKE 'candidate_reference_health:%' "
                     "OR metadata_key LIKE 'candidate_containment:%'"
                 ).fetchone()
     finally:
-        for cohort in owner.cohorts:
-            cohort['ledger'].close()
+        owner.close()
 
 
 def test_sip_adapter_does_not_reclassify_implementation_defect():

@@ -221,7 +221,7 @@ def test_all_active_tier2_fetchers_emit_uniform_coverage_on_error(monkeypatch):
 
 def test_governed_refetch_evicts_stale_cached_frame_before_fetching(tmp_path, monkeypatch):
     """Tier-1 governed_refetch must evict stale/short cached frames before calling _fetch_missing_prices."""
-    from tradingagents.strategies.orchestration import daily_pipeline
+    from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
     from test_shared_policy_volatility_evidence import SESSION, _history, _run_staging_matrix
 
     full_open = _history(0.021)
@@ -234,19 +234,19 @@ def test_governed_refetch_evicts_stale_cached_frame_before_fetching(tmp_path, mo
         return full_open
 
     monkeypatch.setattr(source, "fetch_prices", fetch_prices)
-    original = daily_pipeline.run_candidate_volatility_validation
+    original = DailyRunner._run_candidate_volatility_validation
 
-    def validate(state):
-        service = state.first_engine.data_acquisition
+    def validate(self, state):
+        service = self.data_acquisition
         monkeypatch.setattr(service, "registry", SimpleNamespace(get=lambda _name: source))
         monkeypatch.setattr(
             service,
             "fetch_missing_prices",
             DataAcquisitionService.fetch_missing_prices.__get__(service),
         )
-        return original(state)
+        return original(self, state)
 
-    monkeypatch.setattr(daily_pipeline, "run_candidate_volatility_validation", validate)
+    monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", validate)
     staged: dict = {}
     orchestrator, results, _ = _run_staging_matrix(
         tmp_path,
@@ -266,8 +266,7 @@ def test_governed_refetch_evicts_stale_cached_frame_before_fetching(tmp_path, mo
         )
         assert not orchestrator._metric_store.read_candidate_input_issues(orchestrator._epoch_id, SESSION)
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 def test_isolated_invalid_response_records_invalid_data_reason_code(tmp_path, monkeypatch):
@@ -296,8 +295,7 @@ def test_isolated_invalid_response_records_invalid_data_reason_code(tmp_path, mo
         assert len(staged) == 16
         assert all(not row["error"] and row["degraded"] and not row["staging_valid"] for row in results.values())
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 def test_zero_broken_internal_imports_in_orchestration():

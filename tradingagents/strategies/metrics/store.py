@@ -19,7 +19,7 @@ from tradingagents.strategies.state.generation_db import (
     GenerationDB,
 )
 
-from .calendar import XNYSCalendar
+from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
 from .models import (
     CandidateInputIssue,
     MetricEpoch,

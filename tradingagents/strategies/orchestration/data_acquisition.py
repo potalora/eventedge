@@ -15,12 +15,9 @@ from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-import hashlib
-import json
 import logging
 import math
 import os
-from pathlib import Path
 import time
 from typing import Any
 
@@ -35,6 +32,8 @@ from tradingagents.strategies.data_sources.registry import (
     build_default_registry,
 )
 from tradingagents.strategies.data_sources.request_policy import provider_budget
+from tradingagents.strategies.modules.earnings_call import earnings_priority_key
+from tradingagents.strategies.modules.supply_chain import get_supply_chain_universe
 from tradingagents.strategies.orchestration._io import SOURCE_TAXONOMY
 from tradingagents.strategies.orchestration.trading_calendar import exchange_date
 
@@ -158,53 +157,6 @@ def _eps_surprise_magnitude(record: Mapping[str, Any]) -> float:
     return diff / denom
 
 
-def _liquidity_score(record: Mapping[str, Any]) -> float:
-    for key in (
-        "marketCap",
-        "market_cap",
-        "revenueActual",
-        "revenueEstimate",
-        "avgVolume",
-        "avg_volume",
-        "dollar_volume",
-    ):
-        val = _finite_float(record.get(key))
-        if val is not None and val > 0:
-            return val
-    return 0.0
-
-
-def earnings_priority_key(record: Mapping[str, Any]) -> tuple[Any, ...]:
-    """Rank Finnhub earnings candidates by EPS surprise magnitude and liquidity.
-
-    Never ranks alphabetically by symbol before surprise/liquidity so tickers
-    starting with 'A' cannot starve higher-impact names.
-    """
-    try:
-        from tradingagents.strategies.modules.earnings_call import (
-            earnings_priority_key as strategy_priority_key,
-        )
-
-        return strategy_priority_key(record)
-    except (ImportError, AttributeError):
-        pass
-
-    has_numeric = 0 if _has_valid_numeric_eps_surprise(record) else 1
-    surprise = _eps_surprise_magnitude(record)
-    liquidity = _liquidity_score(record)
-    try:
-        date_ord = -date.fromisoformat(str(record.get("date", ""))).toordinal()
-    except ValueError:
-        date_ord = 0
-    return (
-        has_numeric,
-        -round(surprise, 6),
-        -round(liquidity, 2),
-        date_ord,
-        str(record.get("symbol", "")).strip().upper(),
-    )
-
-
 def _fetch_timeout_s() -> float:
     raw = os.environ.get("AUTORESEARCH_FETCH_TIMEOUT_S", "900")
     try:
@@ -248,18 +200,27 @@ def _gather_with_timeout(
 
 
 def _resolve_supply_chain_universe(ar_config: Mapping[str, Any]) -> list[str]:
-    try:
-        from tradingagents.strategies.modules.supply_chain import (
-            get_supply_chain_universe,
-        )
+    return list(get_supply_chain_universe(dict(ar_config) if ar_config else None))
 
-        return list(get_supply_chain_universe(ar_config))
-    except (ImportError, AttributeError):
-        pass
-    configured = ar_config.get("supply_chain_universe")
-    if isinstance(configured, (list, tuple)) and configured:
-        return [str(s).strip().upper() for s in configured if str(s).strip()]
-    return list(DEFAULT_SUPPLY_CHAIN_TICKERS)
+
+def _extract_prices_by_ticker(
+    prices_df: pd.DataFrame, tickers: Sequence[str]
+) -> dict[str, pd.DataFrame]:
+    """Extract per-ticker OHLCV DataFrames from a single- or MultiIndex yfinance frame."""
+    prices: dict[str, pd.DataFrame] = {}
+    if prices_df.empty:
+        return prices
+    if isinstance(prices_df.columns, pd.MultiIndex):
+        for ticker in tickers:
+            try:
+                ticker_df = prices_df.xs(ticker, level=1, axis=1)
+                if not ticker_df.empty:
+                    prices[ticker] = ticker_df
+            except (KeyError, ValueError):
+                pass
+    elif len(tickers) == 1:
+        prices[tickers[0]] = prices_df
+    return prices
 
 
 def is_source_available(payload: Any) -> bool:
@@ -414,17 +375,12 @@ def evaluate_strategy_circuit_breaker(
 
 @dataclass
 class SessionDataStore:
-    """Single per-session in-memory data container (optional plain JSON dev-replay cache)."""
+    """Single per-session in-memory data container."""
 
     session: date | None = None
     sources: dict[str, Any] = field(default_factory=dict)
     prices: dict[tuple[str, date, date], pd.DataFrame] = field(default_factory=dict)
     bars: dict[tuple[str, date], Any] = field(default_factory=dict)
-    cache_dir: Path | None = None
-
-    def __post_init__(self) -> None:
-        if self.cache_dir is not None:
-            self.cache_dir = Path(self.cache_dir)
 
     def get_source(self, name: str) -> Any | None:
         return self.sources.get(name)
@@ -452,39 +408,9 @@ class SessionDataStore:
         self.prices.clear()
         self.bars.clear()
 
-    def _replay_path(self, name: str, session_key: str) -> Path | None:
-        if self.cache_dir is None:
-            return None
-        safe_name = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in name)
-        return self.cache_dir / f"{session_key}-{safe_name}.json"
-
-    def load_dev_replay(self, name: str, session_key: str) -> dict[str, Any] | None:
-        path = self._replay_path(name, session_key)
-        if path is None or not path.is_file():
-            return None
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-            return payload if isinstance(payload, dict) else None
-        except (OSError, ValueError):
-            return None
-
-    def save_dev_replay(self, name: str, session_key: str, payload: Any) -> None:
-        path = self._replay_path(name, session_key)
-        if path is None or not isinstance(payload, Mapping):
-            return
-        try:
-            # Strict JSON only (no default=str): skip payloads containing pandas
-            # DataFrames/Series (e.g. yfinance, fred) instead of stringifying them
-            # into corrupt replay text.
-            serialized = json.dumps(dict(payload), sort_keys=True, allow_nan=False)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(serialized, encoding="utf-8")
-        except (OSError, TypeError, ValueError):
-            pass
-
 
 def check_sources(
-    config: Mapping[str, Any] | Any,
+    config: Any,
     session: date | str | None = None,
     *,
     environ: Mapping[str, str] | None = None,
@@ -499,13 +425,16 @@ def check_sources(
         else (str(session) if session is not None else exchange_date().isoformat())
     )
     if isinstance(config, GenerationConfig):
-        ar_cfg = config.to_runtime_dict().get("autoresearch", {})
+        enabled = config.enabled_strategies
+        registry_cfg: Any = config
     elif isinstance(config, Mapping):
         ar_cfg = dict(config.get("autoresearch", config))
+        enabled = tuple(ar_cfg.get("enabled_strategies") or STRATEGY_REQUIRED_SOURCES.keys())
+        registry_cfg = ar_cfg
     else:
-        ar_cfg = {}
+        enabled = tuple(STRATEGY_REQUIRED_SOURCES.keys())
+        registry_cfg = {}
 
-    enabled = tuple(ar_cfg.get("enabled_strategies") or STRATEGY_REQUIRED_SOURCES.keys())
     required_tier2: set[str] = {"yfinance", "fred"}
     for strat in enabled:
         required_tier2.update(STRATEGY_REQUIRED_SOURCES.get(str(strat), ()))
@@ -517,7 +446,7 @@ def check_sources(
         "fred": bool(str(env.get("FRED_API_KEY", "")).strip()),
         "usda": bool(str(env.get("USDA_NASS_API_KEY", "")).strip()),
     }
-    registry = build_default_registry(ar_cfg)
+    registry = build_default_registry(registry_cfg)
     sources: dict[str, dict[str, Any]] = {}
     missing_required: list[str] = []
     if not credentials["gemini"]:
@@ -550,18 +479,23 @@ class DataAcquisitionService:
 
     def __init__(
         self,
-        config: Mapping[str, Any] | None = None,
+        config: Any = None,
         *,
         registry: DataSourceRegistry | None = None,
         session_store: SessionDataStore | None = None,
     ) -> None:
-        self.config: dict[str, Any] = dict(config or {})
-        self.ar_config: dict[str, Any] = dict(self.config.get("autoresearch", {}))
-        self.registry: DataSourceRegistry = registry or build_default_registry(self.ar_config)
-        cache_dir = self.ar_config.get("source_cache_dir") or os.environ.get("EVENTEDGE_SOURCE_CACHE_DIR")
-        self.session_store: SessionDataStore = session_store or SessionDataStore(
-            cache_dir=Path(cache_dir) if cache_dir else None
-        )
+        self.config = config
+        if isinstance(config, Mapping):
+            self.ar_config: dict[str, Any] = dict(config.get("autoresearch", config))
+            registry_cfg: Any = self.ar_config
+        elif config is not None and hasattr(config, "to_dict"):
+            self.ar_config = config.to_dict()
+            registry_cfg = config
+        else:
+            self.ar_config = {}
+            registry_cfg = {}
+        self.registry: DataSourceRegistry = registry or build_default_registry(registry_cfg)
+        self.session_store: SessionDataStore = session_store or SessionDataStore()
         self.price_cache: dict[str, pd.DataFrame] = {}
         self.last_source_status: dict[str, dict[str, Any]] = {}
 
@@ -620,17 +554,12 @@ class DataAcquisitionService:
             diagnostics: list[dict[str, Any]] = []
             try:
                 with provider_budget(name, deadline=effective_deadline, diagnostics=diagnostics):
-                    cached = self.session_store.load_dev_replay(name, end_date)
-                    if cached is not None:
-                        self.session_store.set_source(name, cached)
-                        return cached
                     payload = fetcher(*args)
                     if not isinstance(payload, dict):
                         payload = {"data": payload}
                     if diagnostics:
                         payload["_request_diagnostics"] = list(diagnostics)
                     self.session_store.set_source(name, payload)
-                    self.session_store.save_dev_replay(name, end_date, payload)
                     return payload
             except Exception as exc:
                 safe = source_fetch_error(f"{name} acquisition failed", exc)
@@ -751,16 +680,7 @@ class DataAcquisitionService:
                 raise
             logger.warning("Tier-2 missing-price fetch failed for %s: %s", missing, exc)
             return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
-        if not prices_df.empty and isinstance(prices_df.columns, pd.MultiIndex):
-            for ticker in missing:
-                try:
-                    tdf = prices_df.xs(ticker, level=1, axis=1)
-                    if not tdf.empty:
-                        self.price_cache[ticker] = tdf
-                except (KeyError, ValueError):
-                    pass
-        elif not prices_df.empty and len(missing) == 1:
-            self.price_cache[missing[0]] = prices_df
+        self.price_cache.update(_extract_prices_by_ticker(prices_df, missing))
         return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
 
     def fetch_yfinance_data(self, start_date: str, end_date: str) -> dict[str, Any]:
@@ -786,17 +706,7 @@ class DataAcquisitionService:
             failure_details.append((error.reason_code, error.http_status, error.attempts))
             prices_df = error.partial_data.get("prices", pd.DataFrame())
 
-        prices: dict[str, pd.DataFrame] = {}
-        if not prices_df.empty and isinstance(prices_df.columns, pd.MultiIndex):
-            for ticker in core_tickers:
-                try:
-                    ticker_df = prices_df.xs(ticker, level=1, axis=1)
-                    if not ticker_df.empty:
-                        prices[ticker] = ticker_df
-                except (KeyError, ValueError):
-                    pass
-        elif not prices_df.empty and len(core_tickers) == 1:
-            prices[core_tickers[0]] = prices_df
+        prices = _extract_prices_by_ticker(prices_df, core_tickers)
 
         result["prices"] = prices
         self.price_cache.update(prices)
@@ -1181,26 +1091,8 @@ class DataAcquisitionService:
                 crop_progress[commodity] = []
                 crop_coverage[commodity] = {
                     **scope,
-                    "classes": {
-                        crop_class: {
-                            "required_states": list(required),
-                            "active": False,
-                            "latest_by_state": {state: None for state in required},
-                            "missing_states": sorted(required),
-                            "stale_states": [],
-                            "missing_latest_states": [],
-                            "observation_date": None,
-                            "complete": True,
-                            "inactive_reason": "outside_declared_comparison_season",
-                        }
-                        for crop_class, required in scope["class_states"].items()
-                    },
                     "complete": True,
                     "off_season_skipped": True,
-                    "requested_states": sorted(
-                        {state for values in scope["class_states"].values() for state in values}
-                    ),
-                    "scope_mode": "declared_survey",
                     "requested_reporting_year": year,
                 }
                 continue

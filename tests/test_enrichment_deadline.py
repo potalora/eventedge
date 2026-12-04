@@ -18,7 +18,7 @@ def test_daily_enrichment_receives_original_absolute_model_deadline(pipeline, mo
         return {}
 
     monkeypatch.setattr(owner, "_screen_for_horizon", observed_screen)
-    monkeypatch.setattr(owner, "_fetch_openbb_enrichment", observed_enrichment)
+    monkeypatch.setattr(owner, "_fetch_enrichment", observed_enrichment)
     result = owner.run_daily(str(SESSION))
     assert len(result) == 16
     assert len(screening_deadlines) == 4

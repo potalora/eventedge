@@ -140,30 +140,44 @@ def test_model_provenance_marks_returned_alias_without_revision_unpinned():
 
 
 def test_expired_budget_skips_every_remaining_required_candidate_and_optional_fallback(tmp_path):
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
     from tradingagents.strategies.data_sources.registry import DataSourceRegistry
     from tradingagents.strategies.modules.base import Candidate
-    from tradingagents.strategies.orchestration.multi_strategy_engine import MultiStrategyEngine
+    from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
+    from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
     from tradingagents.strategies.runtime_deadline import model_budget
 
-    engine = MultiStrategyEngine(config={"autoresearch": {"state_dir": str(tmp_path)}}, registry=DataSourceRegistry())
     def unexpected(*args, **kwargs):
         pytest.fail("No model call may start after aggregate budget exhaustion")
-    engine._analyzer = SimpleNamespace(analyze_supply_chain=unexpected, analyze_commodity_macro=unexpected)
-    candidates = [Candidate(ticker="DAL", date="2026-10-09", direction="long", score=.7, metadata={"needs_llm_analysis": True, "analysis_type": kind, "headline": "Factory closes", "deterministic_evidence_complete": True}) for kind in ("supply_chain", "commodity_macro")]
-    with model_budget(time.monotonic() - 1):
-        enriched = engine._enrich_with_llm(candidates, "supply_chain")
-    assert len(enriched) == 2
-    assert all(c.journal_only for c in enriched)
-    assert all(c.metadata["analysis_failure_reason"] == "model_deadline_exhausted" for c in enriched)
+    engine = DailyRunner(
+        [],
+        DEFAULT_GENERATION_CONFIG,
+        generation_id="gen_test",
+        generation_commit="test-commit",
+        state_dir=tmp_path,
+        data_acquisition=DataAcquisitionService(DEFAULT_GENERATION_CONFIG, registry=DataSourceRegistry()),
+        analyzer=SimpleNamespace(analyze_supply_chain=unexpected, analyze_commodity_macro=unexpected),
+        strategies=[],
+    )
+    try:
+        candidates = [Candidate(ticker="DAL", date="2026-10-09", direction="long", score=.7, metadata={"needs_llm_analysis": True, "analysis_type": kind, "headline": "Factory closes", "deterministic_evidence_complete": True}) for kind in ("supply_chain", "commodity_macro")]
+        with model_budget(time.monotonic() - 1):
+            enriched = engine._enrich_with_llm(candidates, "supply_chain")
+        assert len(enriched) == 2
+        assert all(c.journal_only for c in enriched)
+        assert all(c.metadata["analysis_failure_reason"] == "model_deadline_exhausted" for c in enriched)
+    finally:
+        engine.close()
 
 
 def test_committee_deadline_holds_cash_without_rule_selection(monkeypatch):
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
     from tradingagents.strategies.runtime_deadline import model_budget
     from tradingagents.strategies.trading.portfolio_committee import PortfolioCommittee
-    committee = PortfolioCommittee({"autoresearch": {"autoresearch_model": "gpt-6-luna"}})
+    committee = PortfolioCommittee(DEFAULT_GENERATION_CONFIG)
     monkeypatch.setattr(committee, "_get_client", lambda: SimpleNamespace())
     with model_budget(time.monotonic() - 1):
-        recs = committee.synthesize([{"ticker": "DAL", "direction": "long", "score": 2.1, "strategy": "supply_chain"}])
+        recs = committee.synthesize_horizon("30d", [{"ticker": "DAL", "direction": "long", "score": 2.1, "strategy": "supply_chain"}])
     assert recs == []
     assert committee.last_decision_status["degraded"] is True
     assert committee.last_decision_status["reason"] == "model_deadline_exhausted"
@@ -185,36 +199,50 @@ def test_analyzer_selects_role_without_mutating_configured_models(monkeypatch):
 
 
 def test_deadline_invalidates_completed_prefix_of_candidate_sample(tmp_path, monkeypatch):
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
     from tradingagents.strategies.data_sources.registry import DataSourceRegistry
     from tradingagents.strategies.modules.base import Candidate
-    from tradingagents.strategies.orchestration.multi_strategy_engine import MultiStrategyEngine
+    from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
+    from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
     from tradingagents.strategies.runtime_deadline import model_budget
     now = [100.0]
     monkeypatch.setattr("tradingagents.strategies.runtime_deadline.time.monotonic", lambda: now[0])
-    engine = MultiStrategyEngine(config={"autoresearch": {"state_dir": str(tmp_path)}}, registry=DataSourceRegistry())
     calls = []
     def analyze(*args, **kwargs):
         calls.append(args)
         now[0] += 2
         return {"direction": "long", "conviction": .8, "rationale": "Retained disruption"}
-    engine._analyzer = SimpleNamespace(analyze_supply_chain=analyze)
-    candidates = [Candidate(ticker=ticker, date="2026-10-09", direction="long", score=.5,
-                  metadata={"needs_llm_analysis": True, "analysis_type": "supply_chain", "headline": "Plant closes"}) for ticker in ("DAL", "UAL")]
-    with model_budget(103):
-        result = engine._enrich_with_llm(candidates, "supply_chain")
-    assert len(calls) == 2
-    assert all(c.journal_only for c in result)
-    assert all(c.metadata["analysis_failure_reason"] == "model_deadline_exhausted" for c in result)
+    engine = DailyRunner(
+        [],
+        DEFAULT_GENERATION_CONFIG,
+        generation_id="gen_test",
+        generation_commit="test-commit",
+        state_dir=tmp_path,
+        data_acquisition=DataAcquisitionService(DEFAULT_GENERATION_CONFIG, registry=DataSourceRegistry()),
+        analyzer=SimpleNamespace(analyze_supply_chain=analyze),
+        strategies=[],
+    )
+    try:
+        candidates = [Candidate(ticker=ticker, date="2026-10-09", direction="long", score=.5,
+                      metadata={"needs_llm_analysis": True, "analysis_type": "supply_chain", "headline": "Plant closes"}) for ticker in ("DAL", "UAL")]
+        with model_budget(103):
+            result = engine._enrich_with_llm(candidates, "supply_chain")
+        assert len(calls) == 2
+        assert all(c.journal_only for c in result)
+        assert all(c.metadata["analysis_failure_reason"] == "model_deadline_exhausted" for c in result)
+    finally:
+        engine.close()
 
 
 def test_rate_limit_backoff_cannot_exceed_shared_deadline(monkeypatch):
-    from tradingagents.strategies.runtime_deadline import ModelDeadlineExceeded, ModelTransportError, model_budget
+    from tradingagents.strategies.llm_utils import GeminiClient, GeminiTransportError
+    from tradingagents.strategies.runtime_deadline import ModelDeadlineExceeded, model_budget
     from tradingagents.strategies.trading.portfolio_committee import PortfolioCommittee
     committee = PortfolioCommittee({})
-    monkeypatch.setattr(committee, "_get_client", lambda: SimpleNamespace())
+    monkeypatch.setattr(committee, "_get_client", lambda: GeminiClient(api_key="offline"))
     def reject(*args, **kwargs):
-        raise ModelTransportError("provider_error", 429)
-    monkeypatch.setattr("tradingagents.strategies.llm_utils.call_analysis_model", reject)
+        raise GeminiTransportError("rate_limit_exceeded", status_code=429)
+    monkeypatch.setattr("tradingagents.strategies.llm_utils._call_gemini_direct", reject)
     started = time.monotonic()
     with model_budget(started + .2), pytest.raises(ModelDeadlineExceeded):
         committee._call_llm(system="s", prompt="p")
@@ -284,19 +312,36 @@ def test_fred_rest_contract_preserves_vintage_and_missing_marker(monkeypatch):
 
 
 def test_standalone_screen_installs_one_aggregate_budget_for_all_strategies(tmp_path, monkeypatch):
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
     from tradingagents.strategies.data_sources.registry import DataSourceRegistry
-    from tradingagents.strategies.orchestration.multi_strategy_engine import MultiStrategyEngine
-    from tradingagents.strategies.runtime_deadline import current_model_deadline
-    engine = MultiStrategyEngine(config={"autoresearch": {"state_dir": str(tmp_path)}}, registry=DataSourceRegistry())
-    seen = []
-    def screen(*args):
-        seen.append(current_model_deadline())
-        return []
-    engine.paper_trade_strategies = [SimpleNamespace(name=name, data_sources=[], get_default_params=lambda **kwargs: {}, screen=screen) for name in ("supply_chain", "litigation")]
-    monkeypatch.setattr(engine, "_build_regime_model", lambda data: {})
-    engine.screen_and_enrich("2026-10-09", {}, epoch_id="fixture", policy_id="fixture")
-    assert seen[0] is not None and seen[0] == seen[1]
-    assert current_model_deadline() is None
+    from tradingagents.strategies.orchestration import daily_pipeline
+    from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
+    from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
+    from tradingagents.strategies.runtime_deadline import current_model_deadline, model_budget
+    engine = DailyRunner(
+        [],
+        DEFAULT_GENERATION_CONFIG,
+        generation_id="gen_test",
+        generation_commit="test-commit",
+        state_dir=tmp_path,
+        data_acquisition=DataAcquisitionService(DEFAULT_GENERATION_CONFIG, registry=DataSourceRegistry()),
+        strategies=[],
+    )
+    try:
+        engine._epoch_id = "fixture"
+        seen = []
+        def screen(*args):
+            seen.append(current_model_deadline())
+            return []
+        engine.strategies = [SimpleNamespace(name=name, data_sources=[], get_default_params=lambda **kwargs: {}, screen=screen) for name in ("supply_chain", "litigation")]
+        engine._active_strategy_names = frozenset({"supply_chain", "litigation"})
+        monkeypatch.setattr(daily_pipeline, "_build_regime_model", lambda *_a: {})
+        with model_budget(time.monotonic() + 60):
+            engine._screen_for_horizon({}, "2026-10-09", "30d")
+        assert seen[0] is not None and seen[0] == seen[1]
+        assert current_model_deadline() is None
+    finally:
+        engine.close()
 
 
 def test_native_fred_trickle_body_is_killed_by_wall_clock_deadline():
@@ -362,7 +407,7 @@ def test_native_sdk_retries_are_disabled_even_when_parent_client_enables_them():
     try:
         client = GeminiClient(api_key="offline", base_url=f"http://127.0.0.1:{server.server_port}/v1beta")
         with model_budget(time.monotonic()+5), pytest.raises(ModelTransportError) as exc:
-            call_analysis_model(client, model="gemini-4-hydrogen", system="s", prompt="p", max_tokens=10, temperature=0, effort="high")
+            call_analysis_model(client, model="gemini-4-hydrogen", system="s", prompt="p", max_tokens=10, temperature=0, effort="high", max_retries=1)
         assert calls == [1]
         assert exc.value.status_code == 429
         assert "private-provider-body" not in str(exc.value)
@@ -375,7 +420,7 @@ def test_native_sdk_retries_are_disabled_even_when_parent_client_enables_them():
 def test_timeout_coverage_propagates_to_full_horizon_and_committee_status():
     from datetime import date
     from tradingagents.strategies.metrics.models import StrategyHealthRecord
-    from tradingagents.strategies.orchestration.multi_strategy_engine import hold_incomplete_model_sample
+    from tradingagents.strategies.orchestration.daily_pipeline import hold_incomplete_model_sample
     from tradingagents.strategies.trading.portfolio_committee import PortfolioCommittee
     signals = [{"ticker":"DAL", "metadata":{"analysis_status":"validated"}},
                {"ticker":"UAL", "metadata":{"analysis_status":"failed","analysis_failure_reason":"model_deadline_exhausted"}}]
@@ -385,7 +430,7 @@ def test_timeout_coverage_propagates_to_full_horizon_and_committee_status():
     assert degraded[0].status == "data_failure"
     assert degraded[0].evidence["model_coverage"] == {"complete":False,"reason":"model_deadline_exhausted"}
     committee = PortfolioCommittee({})
-    assert committee.synthesize(held) == []
+    assert committee.synthesize_horizon("30d", held) == []
     assert committee.last_decision_status["status"] == "failed"
     assert committee.last_decision_status["reason"] == "model_deadline_exhausted"
 
@@ -398,54 +443,71 @@ def test_committee_failed_later_call_cannot_reuse_previous_response_identity(mon
         return []
     signal = {"ticker":"DAL", "direction":"long", "score":2.1,"strategy":"supply_chain"}
     monkeypatch.setattr(committee, "_llm_synthesize", first)
-    committee.synthesize([signal])
+    committee.synthesize_horizon("30d", [signal])
     monkeypatch.setattr(committee, "_llm_synthesize", lambda *a, **kw: None)
-    committee.synthesize([signal])
+    committee.synthesize_horizon("30d", [signal])
     assert committee.last_decision_status["model_provenance"]["returned_model"] is None
     assert committee.last_decision_status["model_provenance"]["response_id"] is None
 
 
 @pytest.mark.parametrize("filtered_kind", ["unresolved", "blocked"])
 def test_filtered_timeout_horizon_holds_earlier_and_retained_late_samples(tmp_path, monkeypatch, filtered_kind):
+    from dataclasses import replace
     from datetime import date, datetime, timezone
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+    from tradingagents.strategies.config import CohortConfig
     from tradingagents.strategies.data_sources.registry import DataSourceRegistry
     from tradingagents.strategies.metrics.models import StrategyHealthRecord
     from tradingagents.strategies.modules.base import Candidate
     from tradingagents.strategies.orchestration import daily_pipeline
-    from tradingagents.strategies.orchestration.multi_strategy_engine import MultiStrategyEngine
+    from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner, DailyRunState
+    from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
     from tradingagents.strategies.runtime_deadline import model_budget
     session = date(2026, 10, 9)
-    config = {"autoresearch":{"state_dir":str(tmp_path), "blocked_tickers":["BLOCKED"]}}
-    engine = MultiStrategyEngine(config=config, registry=DataSourceRegistry())
-    candidate = Candidate(ticker="" if filtered_kind == "unresolved" else "BLOCKED", date=str(session), direction="long", score=.5,
-                          metadata={"needs_llm_analysis":True,"analysis_type":"litigation","case_name":"Retained case"})
-    engine.paper_trade_strategies = [SimpleNamespace(name="litigation",data_sources=[],get_default_params=lambda **kw:{},screen=lambda *a:[candidate])]
-    monkeypatch.setattr(engine, "_build_regime_model", lambda _: {})
-    with model_budget(time.monotonic()-1):
-        failed = engine.screen_and_enrich(str(session), {}, epoch_id="epoch", policy_id="p30")
-    assert failed[0] == []
-    assert failed[2][0].evidence["model_coverage"]["complete"] is False
-    earlier = {"ticker":"DAL","strategy":"fixture_strategy","journal_only":False,"metadata":{"event_key":"earlier","analysis_status":"validated"}}
-    retained = {"ticker":"UAL","strategy":"fixture_strategy","journal_only":False,"metadata":{"event_key":"retained","analysis_status":"validated","retained_from_signal_id":"previous"}}
-    early_health = [StrategyHealthRecord("h14","epoch",session,"p14","fixture_strategy","signals",1,{})]
-    first_engine = SimpleNamespace(
-        data_acquisition=SimpleNamespace(price_cache={}),
-        _fetch_all_data=lambda *a: {},
-        pending_late_signals=lambda *a:[retained],
+    config = replace(DEFAULT_GENERATION_CONFIG, blocked_tickers=("BLOCKED",))
+    cohorts = [
+        CohortConfig(name="cohort_3m", state_dir=str(tmp_path / "cohort_3m"), horizon="3m", size_profile="5k", use_llm=False),
+        CohortConfig(name="cohort_30d", state_dir=str(tmp_path / "cohort_30d"), horizon="30d", size_profile="5k", use_llm=False),
+    ]
+    engine = DailyRunner(
+        cohorts,
+        config,
+        generation_id="gen_test",
+        generation_commit="test-commit",
+        state_dir=tmp_path,
+        data_acquisition=DataAcquisitionService(config, registry=DataSourceRegistry()),
+        price_source=SimpleNamespace(),
+        strategies=[],
     )
-    monkeypatch.setattr(engine,"pending_late_signals",lambda *a:[])
-    cohorts = [dict(config=SimpleNamespace(horizon=horizon,name="cohort_"+horizon),engine=which,
-                    executor=SimpleNamespace(validated_execution_reference_bars=lambda *a:{})) for horizon,which in (("14d",first_engine),("30d",engine))]
-    owner = SimpleNamespace(cohorts=cohorts,_base_config=config,
-        _screen_for_horizon=lambda data,dt,horizon:([earlier],{},early_health) if horizon=="14d" else failed)
-    state = daily_pipeline.DailyRunState(owner,str(session),session,datetime.now(timezone.utc),epoch_id="epoch",valid=cohorts)
-    persisted = []
-    monkeypatch.setattr(daily_pipeline,"_persist_screen_health",lambda state:persisted.extend(list(state.horizon_signals.values())))
-    assert daily_pipeline.run_horizon_screening(state) is None
-    assert state.model_coverage == {"complete":False,"reason":"model_deadline_exhausted"}
-    assert persisted
-    all_signals = [s for signals,_,_ in persisted for s in signals]
-    assert {s["ticker"] for s in all_signals} == {"DAL","UAL"}
-    assert all(s["journal_only"] for s in all_signals)
-    assert all(s["metadata"]["analysis_failure_reason"] == "model_deadline_exhausted" for s in all_signals)
-    assert all(row.status=="data_failure" for _,_,health in persisted for row in health)
+    try:
+        engine._epoch_id = "epoch"
+        candidate = Candidate(ticker="" if filtered_kind == "unresolved" else "BLOCKED", date=str(session), direction="long", score=.5,
+                              metadata={"needs_llm_analysis":True,"analysis_type":"litigation","case_name":"Retained case"})
+        engine.strategies = [SimpleNamespace(name="litigation",data_sources=[],get_default_params=lambda **kw:{},screen=lambda *a:[candidate])]
+        engine._active_strategy_names = frozenset({"litigation"})
+        monkeypatch.setattr(daily_pipeline, "_build_regime_model", lambda *_a: {})
+        with model_budget(time.monotonic()-1):
+            failed = engine._screen_for_horizon({}, str(session), "30d")
+        assert failed[0] == []
+        assert failed[2][0].evidence["model_coverage"]["complete"] is False
+        earlier = {"ticker":"DAL","strategy":"fixture_strategy","journal_only":False,"metadata":{"event_key":"earlier","analysis_status":"validated"}}
+        retained = {"ticker":"UAL","strategy":"fixture_strategy","journal_only":False,"metadata":{"event_key":"retained","analysis_status":"validated","retained_from_signal_id":"previous"}}
+        early_health = [StrategyHealthRecord("h3m","epoch",session,"p3m","fixture_strategy","signals",1,{})]
+        monkeypatch.setattr(engine.data_acquisition, "fetch_all_data", lambda *a, **kw: {})
+        monkeypatch.setattr(engine, "_screen_for_horizon", lambda data, dt, horizon: ([earlier], {}, early_health) if horizon == "3m" else failed)
+        monkeypatch.setattr(engine, "_pending_late_signals", lambda book, sess, eid: [retained] if book.config.horizon == "3m" else [])
+        persisted = []
+        monkeypatch.setattr(engine, "_persist_horizon_health", lambda health, sess, pol: persisted.append(health) or True)
+        for book in engine.cohorts:
+            book.executor.validated_execution_reference_bars = lambda *a: {}
+        state = DailyRunState(engine, str(session), session, datetime.now(timezone.utc), epoch_id="epoch", valid=list(engine.cohorts))
+        assert engine._run_horizon_screening(state) is None
+        assert state.model_coverage == {"complete":False,"reason":"model_deadline_exhausted"}
+        assert persisted
+        all_signals = [s for signals, _, _ in state.horizon_signals.values() for s in signals]
+        assert {s["ticker"] for s in all_signals} == {"DAL","UAL"}
+        assert all(s["journal_only"] for s in all_signals)
+        assert all(s["metadata"]["analysis_failure_reason"] == "model_deadline_exhausted" for s in all_signals)
+        assert all(row.status=="data_failure" for _, _, health in state.horizon_signals.values() for row in health)
+    finally:
+        engine.close()

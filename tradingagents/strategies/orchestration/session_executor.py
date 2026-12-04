@@ -2,16 +2,13 @@
 
 from __future__ import annotations
 
-import os
 import sqlite3
-import stat
-from importlib.metadata import version as package_version
-from dataclasses import asdict, dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
-from typing import Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.execution import (
@@ -23,12 +20,6 @@ from tradingagents.strategies.execution import (
     stable_id,
 )
 from tradingagents.strategies.execution.cost_model import PaperCostModel
-from tradingagents.strategies.execution.contracts import (
-    COST_MODEL_VERSION,
-    EXECUTION_CLOCK_VERSION,
-    POLICY_DOCUMENT_VERSION,
-    PRICING_VERSION,
-)
 from tradingagents.strategies.execution.price_source import (
     AdjustedClose,
     BarValidationError,
@@ -58,16 +49,12 @@ from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME
 from tradingagents.strategies.state.portfolio_ledger import (
     LedgerConflictError,
     PortfolioLedger,
-    SCHEMA_VERSION,
 )
 from tradingagents.strategies.trading.execution_bridge import ExecutionBridge
-from tradingagents.strategies.trading.risk_gate import RiskGateConfig
 from tradingagents.strategies.trading.portfolio_policy import (
     PortfolioPolicyConfig,
     PortfolioRiskContext,
     build_portfolio_risk_context,
-    portfolio_policy_config_document,
-    portfolio_risk_context_document,
 )
 from tradingagents.strategies.trading.portfolio_committee import TradeRecommendation
 
@@ -86,36 +73,10 @@ PHASES = (
 )
 
 _SIDE_PRIORITY = {"sell": 0, "cover": 0, "buy": 1, "short": 1}
-_POLICY_VOLATILITY_EVIDENCE_KEY = "portfolio_policy_volatility_evidence"
 
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def _canonical_json_value(value: object) -> object:
-    """Convert bounded execution configuration/state to deterministic JSON."""
-    if isinstance(value, dict):
-        return {
-            str(key): _canonical_json_value(item)
-            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
-        }
-    if isinstance(value, (list, tuple)):
-        return [_canonical_json_value(item) for item in value]
-    if isinstance(value, set):
-        return sorted(_canonical_json_value(item) for item in value)
-    if isinstance(value, Decimal):
-        return format(value, "f")
-    if isinstance(value, (datetime, date)):
-        return value.isoformat()
-    if value is None or isinstance(value, (str, int, bool)):
-        return value
-    if isinstance(value, float):
-        decimal_value = Decimal(str(value))
-        if not decimal_value.is_finite():
-            raise ValueError("execution context contains non-finite configuration")
-        return format(decimal_value, "f")
-    raise TypeError(f"unsupported execution-context value {type(value).__name__}")
 
 
 @dataclass(frozen=True)
@@ -212,7 +173,7 @@ class SessionExecutor:
     def __init__(
         self,
         ledger: PortfolioLedger,
-        config: dict,
+        config: Any,
         *,
         size_profile: object | None = None,
         metric_store: MetricStore | None = None,
@@ -222,23 +183,29 @@ class SessionExecutor:
         self.ledger = ledger
         self.config = config
         self.size_profile = size_profile
-        if config.get("execution", {}).get("mode", "paper") != "paper":
+        if isinstance(config, Mapping):
+            mode = config.get("execution", {}).get("mode", "paper")
+            ar_cfg = config.get("autoresearch", config)
+            policy_settings = ar_cfg.get("portfolio_policy") if isinstance(ar_cfg, Mapping) else None
+            ledger_cfg = ar_cfg.get("paper_ledger", {}) if isinstance(ar_cfg, Mapping) else {}
+            short_cfg = ar_cfg.get("short_selling", {}) if isinstance(ar_cfg, Mapping) else {}
+            state_dir_raw = ar_cfg.get("state_dir") if isinstance(ar_cfg, Mapping) else None
+        else:
+            mode = getattr(config, "execution_mode", "paper")
+            policy_settings = config.portfolio_policy
+            ledger_cfg = config.paper_ledger.to_dict()
+            short_cfg = config.short_selling.to_dict()
+            state_dir_raw = None
+
+        if mode != "paper":
             raise ValueError("EventEdge cohort execution must remain paper-only")
-        self.ar_config = config.get("autoresearch", {})
-        policy_settings = self.ar_config.get("portfolio_policy")
-        self.policy_enabled = size_profile is not None and isinstance(
-            policy_settings, dict
-        )
+        self.policy_enabled = size_profile is not None and policy_settings is not None
         self.portfolio_policy_config = (
-            PortfolioPolicyConfig.from_size_profile(
-                size_profile, policy_settings
-            )
+            PortfolioPolicyConfig.from_size_profile(size_profile, policy_settings)
             if self.policy_enabled
             else None
         )
-        self.ledger_config = self.ar_config.get("paper_ledger", {})
-        # Hand-built injected fixtures may omit the runtime source policy.
-        # Production configuration and the runtime factory select SIP only.
+        self.ledger_config = ledger_cfg
         self.pricing_version = self.ledger_config.get("pricing_version")
         if self.pricing_version not in {None, SIP_PRICING_VERSION}:
             raise ValueError("unsupported pricing_version")
@@ -251,12 +218,12 @@ class SessionExecutor:
             raise ValueError("benchmark_symbols must be unique and non-empty")
         self.cost_model = PaperCostModel(self.ledger_config)
         self.borrow_reject_above = PaperCostModel._configured_decimal(
-            self.ar_config.get("short_selling", {}),
+            short_cfg,
             "borrow_cost_reject_above",
             "0.05",
         )
         self.outcome_calculator = OutcomeCalculator()
-        state_dir = Path(self.ar_config.get("state_dir", self.ledger.path.parent))
+        state_dir = Path(state_dir_raw) if state_dir_raw else self.ledger.path.parent
         self.metric_store = metric_store or MetricStore(
             self.ledger.db
             if getattr(self.ledger, "db", None) is not None
@@ -265,157 +232,34 @@ class SessionExecutor:
         self._after_phase_mutation = after_phase_mutation or (lambda phase: None)
         self._after_phase_commit = after_phase_commit or (lambda phase: None)
 
-    def semantic_policy_document(self) -> dict[str, object]:
-        """Return canonical, secret-free, session-invariant execution semantics."""
-        config_inputs, _ = self._static_context_documents((), {})
-        return config_inputs
-
     def portfolio_policy_document(self) -> dict[str, object] | None:
-        """Return the normalized profile-bound policy or ``None`` for legacy callers."""
+        """Return the normalized profile-bound policy or ``None`` if disabled."""
         if self.portfolio_policy_config is None:
             return None
         return {
-            field.name: getattr(self.portfolio_policy_config, field.name)
-            for field in fields(self.portfolio_policy_config)
+            f.name: getattr(self.portfolio_policy_config, f.name)
+            for f in fields(self.portfolio_policy_config)
         }
-
-    @staticmethod
-    def _positive_volatility(value: object, label: str) -> Decimal:
-        if isinstance(value, bool):
-            raise LedgerConflictError(f"invalid volatility evidence for {label}")
-        try:
-            normalized = Decimal(str(value))
-        except (InvalidOperation, TypeError, ValueError) as error:
-            raise LedgerConflictError(
-                f"invalid volatility evidence for {label}"
-            ) from error
-        if not normalized.is_finite() or normalized <= 0:
-            raise LedgerConflictError(f"invalid volatility evidence for {label}")
-        return normalized
-
-    def _validated_staging_volatility(
-        self,
-        context: Mapping[str, object],
-        *,
-        required_tickers: set[str],
-    ) -> dict[str, Decimal]:
-        raw = context.get("annualized_volatility")
-        if not isinstance(raw, Mapping):
-            raise LedgerConflictError("missing annualized volatility evidence")
-        values: dict[str, Decimal] = {}
-        for raw_ticker, raw_value in raw.items():
-            ticker = str(raw_ticker).strip().upper()
-            if not ticker or ticker in values:
-                raise LedgerConflictError("conflicting annualized volatility evidence")
-            values[ticker] = self._positive_volatility(raw_value, ticker)
-        missing = sorted(required_tickers - set(values))
-        if missing:
-            raise LedgerConflictError(
-                f"missing annualized volatility evidence for {missing}"
-            )
-        for collection_name in ("positions", "pending_positions"):
-            collection = context.get(collection_name)
-            if not isinstance(collection, list):
-                raise LedgerConflictError(
-                    f"missing serialized position volatility evidence: {collection_name}"
-                )
-            for item in collection:
-                if not isinstance(item, Mapping):
-                    raise LedgerConflictError(
-                        f"invalid serialized position volatility evidence: {collection_name}"
-                    )
-                ticker = str(item.get("ticker", "")).strip().upper()
-                serialized = self._positive_volatility(
-                    item.get("annualized_volatility"), ticker or collection_name
-                )
-                if ticker not in values or values[ticker] != serialized:
-                    raise LedgerConflictError(
-                        f"conflicting serialized volatility evidence for {ticker}"
-                    )
-        return values
-
-    @staticmethod
-    def _volatility_evidence_document(
-        values: Mapping[str, Decimal],
-        sources: Mapping[tuple[date, str], set[str]],
-    ) -> dict[str, object]:
-        return {
-            "annualized_volatility": {
-                ticker: format(value, "f") for ticker, value in sorted(values.items())
-            },
-            "source_bindings": [
-                {
-                    "reference_session": reference_session.isoformat(),
-                    "context_digest": context_digest,
-                    "candidate_tickers": sorted(
-                        sources[(reference_session, context_digest)]
-                    ),
-                }
-                for reference_session, context_digest in sorted(sources)
-            ],
-        }
-
-    def _staging_volatility_epoch_matches(self, binding, reference_session, epoch_id):
-        """Return True when the persisted staging binding matches the active epoch."""
-        _ = reference_session
-        return binding["epoch_id"] == epoch_id
 
     def _resolve_staged_volatility_evidence(
         self, session: date, epoch_id: str
-    ) -> tuple[dict[str, object], dict[str, float]]:
+    ) -> dict[str, float]:
+        """Read staged annualized volatility directly from due ``order_intents.meta_json``."""
+        _ = epoch_id
         if self.portfolio_policy_config is None:
-            return {}, {}
-        due = tuple(
-            intent
-            for intent in self.ledger.pending_intents(session)
-            if intent.side in {"buy", "short"}
-        )
-        combined: dict[str, Decimal] = {}
-        sources: dict[tuple[date, str], set[str]] = {}
-        for intent in due:
-            provenance = self.ledger.read_intent_policy_provenance(intent.intent_id)
-            if provenance is None:
-                raise LedgerConflictError(
-                    f"missing intent policy provenance {intent.intent_id}"
-                )
-            signals = self.ledger.signals_for_intent(intent.intent_id)
-            tickers = {signal.ticker.strip().upper() for signal in signals}
-            sessions = {signal.reference_session for signal in signals}
-            signal_epochs = {signal.epoch_id for signal in signals}
-            if not signals or len(tickers) != 1 or len(sessions) != 1:
-                raise LedgerConflictError(
-                    f"ambiguous volatility provenance for {intent.intent_id}"
-                )
-            ticker = next(iter(tickers))
-            reference_session = next(iter(sessions))
-            binding = self.ledger.read_policy_session_context(
-                reference_session, binding_kind="staging"
-            )
-            if (
-                binding is None
-                or signal_epochs != {binding['epoch_id']}
-                or (binding['epoch_id'] != epoch_id and
-                    {signal.policy_id for signal in signals} != {self.ledger_config.get('policy_id')})
-                or not self._staging_volatility_epoch_matches(binding, reference_session, epoch_id)
-                or binding["policy_version"] != self.portfolio_policy_config.version
-                or binding["context_digest"] != provenance["bound_context_digest"]
-            ):
-                raise LedgerConflictError(
-                    f"staging volatility binding mismatch for {intent.intent_id}"
-                )
-            values = self._validated_staging_volatility(
-                binding["context"], required_tickers={ticker}
-            )
-            for name, value in values.items():
-                if name in combined and combined[name] != value:
-                    raise LedgerConflictError(
-                        f"conflicting annualized volatility evidence for {name}"
-                    )
-                combined[name] = value
-            source_key = (reference_session, str(binding["context_digest"]))
-            sources.setdefault(source_key, set()).add(ticker)
-        document = self._volatility_evidence_document(combined, sources)
-        return document, {ticker: float(value) for ticker, value in combined.items()}
+            return {}
+        combined: dict[str, float] = {}
+        for intent in self.ledger.pending_intents(session):
+            if intent.side not in {"buy", "short"}:
+                continue
+            meta = self.ledger.intent_meta(intent.intent_id)
+            raw_vol = meta.get("annualized_volatility")
+            if isinstance(raw_vol, Mapping):
+                for raw_ticker, val in raw_vol.items():
+                    ticker = str(raw_ticker).strip().upper()
+                    if ticker:
+                        combined[ticker] = float(val)
+        return combined
 
     def ensure_metric_epoch(self, context: EpochContext, session: date) -> MetricEpoch:
         epoch = EpochManager(self.metric_store).ensure_epoch(context, session)
@@ -941,7 +785,7 @@ class SessionExecutor:
 
         annualized_volatility_evidence: dict[str, float] = {}
         if self.portfolio_policy_config is not None:
-            _, annualized_volatility_evidence = self._resolve_staged_volatility_evidence(
+            annualized_volatility_evidence = self._resolve_staged_volatility_evidence(
                 session, epoch_id
             )
 
@@ -1128,67 +972,6 @@ class SessionExecutor:
 
         return SessionExecutionResult(session, True, snapshot, "", tuple(completed))
 
-    def _static_context_documents(
-        self,
-        required: tuple[str, ...],
-        borrow_rates: dict[str, Decimal | None],
-    ) -> tuple[dict[str, object], dict[str, object]]:
-        """Canonical config and borrow inputs available without market I/O."""
-        borrow_inputs: dict[str, object] = {
-            ticker: (
-                format(borrow_rates[ticker], "f")
-                if borrow_rates.get(ticker) is not None
-                else None
-            )
-            for ticker in required
-        }
-        cost_model = {
-            name: format(getattr(self.cost_model, name), "f")
-            for name in PaperCostModel.DEFAULTS
-        }
-        semantic_inputs: dict[str, object] = {
-            "policy_document_version": POLICY_DOCUMENT_VERSION,
-            "execution": {
-                "mode": self.config.get("execution", {}).get("mode", "paper"),
-                "price_rules": ["next_session_open", "resting_stop"],
-            },
-            "schema_version": SCHEMA_VERSION,
-            "pricing_contract": PRICING_VERSION,
-            "execution_clock_contract": EXECUTION_CLOCK_VERSION,
-            "cost_model_contract": COST_MODEL_VERSION,
-            "calendar": {
-                "name": "XNYS",
-                "provider": "exchange-calendars",
-                "provider_version": package_version("exchange-calendars"),
-            },
-            "bar_max_age_hours": self.ledger_config.get("bar_max_age_hours", 24),
-            "benchmark_symbols": list(self.benchmark_symbols),
-            "cost_model": cost_model,
-            "risk_gate": asdict(RiskGateConfig.from_dict(self.config)),
-            "risk_discipline": {"reentry_cooldown_days": int(self.ar_config.get("risk_discipline", {}).get("reentry_cooldown_days", 0))},
-            "carrying_cost_clock": "prior-accepted-close-calendar-days;new-positions-accrue-next-session",
-            "corporate_action_terms": "split-before-post-split-per-share-dividend",
-            "daily_loss_basis": "net-realized-plus-known-charges/pre-entry-opening-equity",
-            "signal_return_basis": "next_open_total_shareholder_return_gross_v2",
-            "benchmark_return_basis": "paired_total_return_index_v2",
-            "short_selling": {
-                "borrow_cost_reject_above": format(self.borrow_reject_above, "f"),
-            },
-        }
-        policy_document = self.portfolio_policy_document()
-        if self.pricing_version == SIP_PRICING_VERSION:
-            # Bind current provider and benchmark semantics against same-session
-            # source-policy substitution.
-            semantic_inputs["price_source_policy"] = self.pricing_version
-            semantic_inputs["benchmark_price_source_policy"] = (
-                "yfinance-adjacent-same-vintage-index-v2"
-            )
-        if policy_document is not None:
-            semantic_inputs["portfolio_policy"] = policy_document
-        config_inputs = _canonical_json_value(semantic_inputs)
-        assert isinstance(config_inputs, dict)
-        return config_inputs, borrow_inputs
-
     def _execute_entry_intents(
         self,
         session: date,
@@ -1201,7 +984,8 @@ class SessionExecutor:
         market_validated_at: datetime,
         annualized_volatility_evidence: Mapping[str, float],
     ) -> None:
-        """Bind one post-exit baseline, then validate every entry against it."""
+        """Build one post-exit baseline, then validate every due entry against it."""
+        _ = epoch_id
         portfolio_context = None
         if self.portfolio_policy_config is not None:
             account = self.ledger.account_state(opening_prices)
@@ -1240,17 +1024,6 @@ class SessionExecutor:
                 consumed_event_keys=self.ledger.consumed_event_keys(),
                 config=self.portfolio_policy_config,
                 sectors=sectors,
-            )
-            self.ledger.bind_policy_session_context(
-                session,
-                binding_kind="execution",
-                epoch_id=epoch_id,
-                policy_version=self.portfolio_policy_config.version,
-                policy_config=portfolio_policy_config_document(
-                    self.portfolio_policy_config
-                ),
-                context=portfolio_risk_context_document(portfolio_context),
-                bound_at=processed_at,
             )
         self._execute_intents(
             session,
@@ -1383,19 +1156,11 @@ class SessionExecutor:
                     raise LedgerConflictError(
                         f"missing execution policy context for {intent.intent_id}"
                     )
-                provenance = self.ledger.read_intent_policy_provenance(intent.intent_id)
-                if provenance is None:
-                    raise LedgerConflictError(
-                        f"missing intent policy provenance {intent.intent_id}"
-                    )
-                if (
-                    self.portfolio_policy_config is None
-                    or provenance["policy_version"]
-                    != self.portfolio_policy_config.version
-                ):
-                    raise LedgerConflictError(
-                        f"intent policy version mismatch for {intent.intent_id}"
-                    )
+                meta = self.ledger.intent_meta(intent.intent_id)
+                default_strategies = tuple(sorted({s.strategy for s in signals}))
+                strategy_tags = tuple(
+                    str(v) for v in (meta.get("strategy_tags") or default_strategies)
+                )
                 direction = "short" if intent.side == "short" else "long"
                 intent_context = self._current_intent_policy_context(
                     session,
@@ -1419,13 +1184,15 @@ class SessionExecutor:
                     direction=direction,
                     position_size_pct=(proposed_value / intent_context.portfolio_value),
                     confidence=0.0,
-                    rationale="rehydrated immutable intent provenance",
-                    contributing_strategies=list(provenance["strategy_tags"]),
-                    event_key=str(provenance["event_key"]),
-                    source_event_keys=tuple(provenance["source_event_keys"]),
-                    strategy_tags=tuple(provenance["strategy_tags"]),
-                    risk_tags=tuple(provenance["risk_tags"]),
-                    journal_only=bool(provenance["journal_only"]),
+                    rationale="rehydrated intent metadata",
+                    contributing_strategies=list(strategy_tags),
+                    event_key=str(meta.get("event_key") or signals[0].event_key),
+                    source_event_keys=tuple(
+                        str(v) for v in (meta.get("source_event_keys") or ())
+                    ),
+                    strategy_tags=strategy_tags,
+                    risk_tags=tuple(str(v) for v in (meta.get("risk_tags") or ())),
+                    journal_only=False,
                 )
             bridge.execute_due_intent(
                 intent,
@@ -1449,9 +1216,6 @@ class SessionExecutor:
                         }
                         for position in self.ledger.open_exit_positions()
                     ],
-                    "earnings_dates": {},
-                    "short_interest": {},
-                    "policy_enabled": self.policy_enabled,
                     "recommendation": recommendation,
                     "portfolio_context": intent_context,
                 },
@@ -1554,10 +1318,9 @@ class SessionExecutor:
         payment_ids = {
             str(row[0])
             for row in self.ledger.connection.execute(
-                """SELECT DISTINCT e.action_id
-                   FROM dividend_events e
-                   JOIN dividend_receivables r ON r.event_id = e.dividend_event_id
-                   WHERE r.cohort_id = ? AND r.settled_session IS NULL""",
+                """SELECT DISTINCT action_id
+                   FROM dividend_receivables
+                   WHERE cohort_id = ? AND settled_session IS NULL""",
                 (self.ledger.cohort_id,),
             )
         }

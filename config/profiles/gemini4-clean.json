@@ -67,11 +67,9 @@
   "portfolio_policy": {
     "annualized_volatility_floor": 0.15,
     "max_open_chase_pct": 0.05,
-    "options_overlays_enabled": false,
     "version": "portfolio_policy_v2",
     "volatility_lookback_sessions": 60
   },
-  "proposals_per_strategy": 3,
   "risk_discipline": {
     "reentry_cooldown_days": 7,
     "regime_vix_stressed": 25.0,
@@ -88,13 +86,7 @@
     "per_strategy_max": 3
   },
   "short_selling": {
-    "borrow_cost_reject_above": 0.05,
-    "borrow_cost_tiers": {
-      "15": 0.02,
-      "30": 0.05,
-      "5": 0.005
-    },
-    "hard_to_borrow_si_pct": 30
+    "borrow_cost_reject_above": 0.05
   },
   "thesis_effort": "high",
   "thesis_model": "gemini-4-neon",

@@ -193,9 +193,7 @@ class GovtContractsStrategy:
     data_sources = ["yfinance", "usaspending"]
 
     def get_default_params(self, horizon: str = "30d") -> dict[str, Any]:
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            HORIZON_PARAMS,
-        )
+        from tradingagents.strategies.config import HORIZON_PARAMS
 
         hp = HORIZON_PARAMS.get(horizon, HORIZON_PARAMS["30d"])
         return {

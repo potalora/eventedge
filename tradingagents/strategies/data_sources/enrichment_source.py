@@ -203,8 +203,6 @@ class EnrichmentSource:
                 ):
                     successes, errors = provider_call("enrichment", "equity_short_interest_batch", run)
                     provider_timeout("enrichment")
-                    finra_query.validated_acquisition(acquisition)
-                    provider_timeout("enrichment")
             except Exception as exc:
                 error = source_fetch_error("FINRA public query acquisition failed", exc)
                 if acquisition["attempts"]:
@@ -220,7 +218,7 @@ class EnrichmentSource:
         return {
             "short_interest": {s: values[s] for s in symbols if s in values},
             "errors": {s: errors[s] for s in symbols if s in errors},
-            "acquisition": finra_query.validated_acquisition(acquisition),
+            "acquisition": acquisition,
         }
 
     def fetch_fama_french(self, model: str = "3") -> dict[str, Any]:

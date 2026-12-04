@@ -101,13 +101,12 @@ class SessionLifecycleMixin:
         *,
         conn: sqlite3.Connection | None = None,
     ) -> None:
-        """Persist invalidation and terminalize stranded next-open intents."""
+        """Persist invalidation in ``session_runs`` and cancel due next-open intents."""
         _require_timezone_aware(processed_at, "processed_at")
         if not reason:
             raise ValueError("session invalidation reason is required")
 
         def _apply() -> None:
-            self._invalidate_session(session, reason, processed_at)
             run_id = stable_id("session_run", self.cohort_id, session)
             existing = self._connection.execute(
                 "SELECT * FROM session_runs WHERE session_run_id = ?", (run_id,)
@@ -186,27 +185,34 @@ class SessionLifecycleMixin:
     def _invalidate_session(
         self, session: date, reason: str, invalidated_at: datetime
     ) -> None:
-        self._connection.execute(
-            "INSERT OR IGNORE INTO session_invalidations VALUES (?, ?, ?, ?, ?)",
-            (
-                stable_id("session_invalid", self.cohort_id, session, reason),
-                self.cohort_id,
-                _encode(session),
-                reason,
-                _encode(invalidated_at),
-            ),
-        )
+        run_id = stable_id("session_run", self.cohort_id, session)
+        existing = self._connection.execute(
+            "SELECT valid, invalid_reason FROM session_runs WHERE session_run_id = ?",
+            (run_id,),
+        ).fetchone()
+        if existing is None:
+            self._connection.execute(
+                "INSERT INTO session_runs VALUES (?, ?, ?, 0, ?, ?, ?)",
+                (
+                    run_id,
+                    self.cohort_id,
+                    _encode(session),
+                    reason,
+                    _encode(invalidated_at),
+                    _encode(invalidated_at),
+                ),
+            )
 
     def _session_invalid_reason(
         self, session: date, ticker: str | None = None
     ) -> str | None:
         row = self._connection.execute(
-            """SELECT reason FROM session_invalidations
-               WHERE cohort_id = ? AND session = ? ORDER BY invalidation_id LIMIT 1""",
+            """SELECT invalid_reason FROM session_runs
+               WHERE cohort_id = ? AND session = ? AND valid = 0 LIMIT 1""",
             (self.cohort_id, _encode(session)),
         ).fetchone()
         if row is not None:
-            return row["reason"]
+            return str(row["invalid_reason"]) or "session invalid"
         if ticker is not None:
             row = self._connection.execute(
                 """SELECT reason FROM ticker_quarantines

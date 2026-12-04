@@ -1,8 +1,8 @@
-"""Accounting book: signals, intents, FIFO fills, accruals, marks, and snapshots."""
+"""Accounting book: signals, intents, FIFO fills, accruals, marks, snapshots, and projections."""
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import hashlib
 import json
@@ -34,6 +34,7 @@ from tradingagents.strategies.orchestration.trading_calendar import previous_ses
 from .connection import (
     LedgerConflictError,
     MissingMarkError,
+    _canonical_json,
     _date,
     _datetime,
     _decimal,
@@ -62,8 +63,49 @@ def _unpack_signal_context(
     return (parsed if isinstance(parsed, dict) else {}), {}
 
 
+def _decode_intent_meta(raw_json: object) -> dict[str, object]:
+    if not isinstance(raw_json, str) or not raw_json.strip():
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
 class LedgerBookMixin:
     """Signals, order intents, FIFO fills, accruals, marks, benchmarks, snapshots."""
+
+    # ------------------------------------------------------------------
+    # Generic Idempotent Row Persistence
+    # ------------------------------------------------------------------
+
+    def _insert_row_idempotent(
+        self,
+        table: str,
+        id_column: str,
+        values: Mapping[str, object],
+        *,
+        compare_columns: tuple[str, ...] | None = None,
+    ) -> bool:
+        """Insert one row by primary key; raise LedgerConflictError if payload differs."""
+        encoded = {key: _encode(value) for key, value in values.items()}
+        identity = encoded[id_column]
+        existing = self._connection.execute(
+            f"SELECT * FROM {table} WHERE {id_column} = ?", (identity,)
+        ).fetchone()
+        if existing is not None:
+            cols = compare_columns or tuple(encoded)
+            if any(existing[col] != encoded[col] for col in cols):
+                raise LedgerConflictError(f"conflicting {table} identity {identity}")
+            return False
+        cols_sql = ", ".join(encoded)
+        marks_sql = ", ".join("?" for _ in encoded)
+        self._connection.execute(
+            f"INSERT INTO {table} ({cols_sql}) VALUES ({marks_sql})",
+            tuple(encoded.values()),
+        )
+        return True
 
     # ------------------------------------------------------------------
     # Signals & Committee Decisions
@@ -102,11 +144,7 @@ class LedgerBookMixin:
         queued_at: datetime,
         candidate_context: dict[str, object] | None = None,
     ) -> None:
-        """Atomically persist a signal and its immutable context/journal payload.
-
-        Stored directly in ``signals`` and ``signal_candidate_contexts`` inside
-        ``generation.sqlite3`` (no outbox table or per-cohort ``.jsonl`` mirror).
-        """
+        """Atomically persist a signal and its immutable context/journal payload."""
         _require_timezone_aware(queued_at, "queued_at")
         envelope = {
             _CONTEXT_ENVELOPE_MARKER: True,
@@ -256,9 +294,15 @@ class LedgerBookMixin:
     # Order Intents & Open Positions
     # ------------------------------------------------------------------
 
-    def stage_intent(self, intent: OrderIntent) -> None:
+    def stage_intent(
+        self,
+        intent: OrderIntent,
+        *,
+        meta: Mapping[str, object] | None = None,
+    ) -> None:
         if intent.cohort_id != self.cohort_id:
             raise ValueError("intent cohort_id does not match ledger cohort_id")
+        meta_json = _canonical_json(dict(meta)) if meta else "{}"
         with self.transaction():
             if not intent.signal_ids:
                 raise ValueError("intent must reference at least one signal")
@@ -308,6 +352,9 @@ class LedgerBookMixin:
                     "status": intent.status,
                     "stop_price": intent.stop_price,
                     "external_order_id": intent.external_order_id,
+                    "terminal_at": None,
+                    "terminal_reason": "",
+                    "meta_json": meta_json,
                 },
             )
             if not inserted:
@@ -330,6 +377,16 @@ class LedgerBookMixin:
                        VALUES (?, ?, ?, ?)""",
                     (self.cohort_id, intent.intent_id, signal_id, signal_order),
                 )
+
+    def intent_meta(self, intent_id: str) -> dict[str, object]:
+        """Return compact policy metadata persisted on an order intent."""
+        row = self._connection.execute(
+            "SELECT * FROM order_intents WHERE intent_id = ? AND cohort_id = ?",
+            (intent_id, self.cohort_id),
+        ).fetchone()
+        if row is None or "meta_json" not in row.keys():
+            return {}
+        return _decode_intent_meta(row["meta_json"])
 
     def stage_exit_intent(
         self, intent: OrderIntent, lot_quantities: tuple[tuple[str, int], ...]
@@ -450,15 +507,9 @@ class LedgerBookMixin:
             if row is None:
                 raise ValueError(f"unknown order intent {intent_id}")
             if row["status"] == status:
-                transition = self._connection.execute(
-                    """SELECT occurred_at, reason FROM order_status_transitions
-                       WHERE intent_id = ? AND status = ?""",
-                    (intent_id, status),
-                ).fetchone()
                 if (
-                    transition is None
-                    or transition["occurred_at"] != _encode(occurred_at)
-                    or transition["reason"] != reason
+                    row["terminal_at"] != _encode(occurred_at)
+                    or row["terminal_reason"] != reason
                 ):
                     replay_label = (
                         "rejection" if status == "rejected" else "cancellation"
@@ -472,20 +523,10 @@ class LedgerBookMixin:
                     f"cannot {status} terminal intent {intent_id}/{row['status']}"
                 )
             self._connection.execute(
-                "UPDATE order_intents SET status = ? WHERE intent_id = ?",
-                (status, intent_id),
-            )
-            self._connection.execute(
-                """INSERT INTO order_status_transitions
-                   (transition_id, intent_id, status, occurred_at, reason)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (
-                    stable_id("order_status", intent_id, status, reason),
-                    intent_id,
-                    status,
-                    _encode(occurred_at),
-                    reason,
-                ),
+                """UPDATE order_intents
+                   SET status = ?, terminal_at = ?, terminal_reason = ?
+                   WHERE intent_id = ?""",
+                (status, _encode(occurred_at), reason, intent_id),
             )
             updated = self._connection.execute(
                 "SELECT * FROM order_intents WHERE intent_id = ?", (intent_id,)
@@ -596,7 +637,206 @@ class LedgerBookMixin:
         return [self._intent_from_row(row) for row in rows]
 
     # ------------------------------------------------------------------
-    # Read Queries & Trade Projections
+    # Policy Projections & Consumed Event Keys (Direct SQL JOINs)
+    # ------------------------------------------------------------------
+
+    def consumed_event_keys(self, *, limit: int = 4096) -> frozenset[str]:
+        """Return event identities consumed by authoritative filled entry intents."""
+        rows = self._connection.execute(
+            """SELECT DISTINCT s.event_key
+               FROM order_intents i
+               JOIN intent_signals isg ON isg.intent_id = i.intent_id
+               JOIN signals s ON s.signal_id = isg.signal_id
+               WHERE i.cohort_id = ? AND i.status = 'filled'
+                 AND i.side IN ('buy', 'short')
+               ORDER BY s.event_key LIMIT ?""",
+            (self.cohort_id, int(limit) + 1),
+        ).fetchall()
+        if len(rows) > limit:
+            raise LedgerConflictError(
+                f"consumed-event projection limit {limit} exceeded; refusing truncation"
+            )
+        return frozenset(str(row["event_key"]) for row in rows if row["event_key"])
+
+    def policy_pending_entry_projection(
+        self, exclude_intent_id: str | None = None, *, limit: int = 256
+    ) -> tuple[dict[str, object], ...]:
+        """Return outstanding entry intents with metadata from ``order_intents.meta_json``."""
+        clauses = ["cohort_id = ?", "status = 'pending'", "side IN ('buy', 'short')"]
+        values: list[object] = [self.cohort_id]
+        if exclude_intent_id is not None:
+            clauses.append("intent_id != ?")
+            values.append(str(exclude_intent_id))
+        rows = self._connection.execute(
+            "SELECT * FROM order_intents WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY eligible_session, created_at, intent_id LIMIT ?",
+            (*values, int(limit) + 1),
+        ).fetchall()
+        if len(rows) > limit:
+            raise LedgerConflictError(
+                f"pending policy projection limit {limit} exceeded; refusing truncation"
+            )
+        projection: list[dict[str, object]] = []
+        for row in rows:
+            intent = self._intent_from_row(row)
+            signals = self.signals_by_ids(intent.signal_ids)
+            tickers = {s.ticker for s in signals}
+            ref_closes = {s.reference_close for s in signals}
+            if (
+                len(signals) != len(intent.signal_ids)
+                or len(tickers) != 1
+                or len(ref_closes) != 1
+            ):
+                raise LedgerConflictError(
+                    f"ambiguous signal provenance for pending intent {intent.intent_id}"
+                )
+            ref_close = next(iter(ref_closes))
+            if not ref_close.is_finite() or ref_close <= 0:
+                raise LedgerConflictError(
+                    f"pending intent {intent.intent_id} has invalid reference_close"
+                )
+            meta = (
+                _decode_intent_meta(row["meta_json"])
+                if "meta_json" in row.keys()
+                else {}
+            )
+            default_strategies = tuple(sorted({s.strategy for s in signals}))
+            projection.append(
+                {
+                    "intent_id": intent.intent_id,
+                    "ticker": next(iter(tickers)),
+                    "direction": "long" if intent.side == "buy" else "short",
+                    "quantity": intent.requested_qty,
+                    "reference_close": ref_close,
+                    "marked_value": Decimal(intent.requested_qty) * ref_close,
+                    "eligible_session": intent.eligible_session,
+                    "event_key": str(meta.get("event_key") or signals[0].event_key),
+                    "source_event_keys": tuple(
+                        str(v) for v in (meta.get("source_event_keys") or ())
+                    ),
+                    "strategy_tags": tuple(
+                        str(v)
+                        for v in (meta.get("strategy_tags") or default_strategies)
+                    ),
+                    "risk_tags": tuple(
+                        str(v) for v in (meta.get("risk_tags") or ())
+                    ),
+                    "sector": str(meta.get("sector") or "Unknown"),
+                }
+            )
+        return tuple(projection)
+
+    def policy_open_lot_projection(
+        self,
+        session: date,
+        *,
+        limit: int = 256,
+        prices: Mapping[str, Decimal] | None = None,
+    ) -> tuple[dict[str, object], ...]:
+        """Return marked open lots using persisted raw marks or supplied opening prices."""
+        if type(session) is not date:
+            raise TypeError("session must be an exact date")
+        mark_cmp = (
+            "<"
+            if prices is None
+            and self.in_session_execution(session)
+            and not self.session_completed(session)
+            else "<="
+        )
+        rows = self._connection.execute(
+            f"""SELECT l.*, f.intent_id,
+                       f.reference_price AS opening_reference_price,
+                       m.close AS mark_close, m.session AS mark_session,
+                       m.source AS mark_source
+                FROM lots l
+                JOIN fills f ON f.fill_id = l.fill_id
+                LEFT JOIN marks m ON m.mark_id = (
+                    SELECT candidate.mark_id FROM marks candidate
+                    WHERE candidate.ticker = l.ticker
+                      AND candidate.adjusted = 0
+                      AND candidate.session >= l.opened_session
+                      AND candidate.session {mark_cmp} ?
+                    ORDER BY candidate.session DESC, candidate.mark_id DESC
+                    LIMIT 1
+                )
+                WHERE l.cohort_id = ? AND l.open_qty > 0
+                ORDER BY l.ticker, l.direction, l.opened_session, l.lot_id
+                LIMIT ?""",
+            (_encode(session), self.cohort_id, int(limit) + 1),
+        ).fetchall()
+        if len(rows) > limit:
+            raise LedgerConflictError(
+                f"open-lot policy projection limit {limit} exceeded; refusing truncation"
+            )
+        projection: list[dict[str, object]] = []
+        for row in rows:
+            opened_session = _date(row["opened_session"])
+            if opened_session > session:
+                raise LedgerConflictError(
+                    f"open lot {row['lot_id']} is from future session"
+                )
+            intent_id = str(row["intent_id"])
+            meta = self.intent_meta(intent_id)
+            signals = self.signals_for_intent(intent_id)
+            default_strategies = tuple(sorted({s.strategy for s in signals}))
+            default_event_key = signals[0].event_key if signals else ""
+            if prices is not None:
+                mark = prices.get(str(row["ticker"]))
+                if not isinstance(mark, Decimal):
+                    raise MissingMarkError(
+                        f"missing exact opening mark for {row['ticker']}"
+                    )
+                mark_session, mark_source = session, "bound_session_open"
+            elif row["mark_close"] is None:
+                if opened_session != session:
+                    raise MissingMarkError(
+                        f"missing persisted raw mark for {row['ticker']}/{session}"
+                    )
+                mark = _decimal(row["opening_reference_price"])
+                mark_session, mark_source = session, "opening_reference"
+            else:
+                mark = _decimal(row["mark_close"])
+                mark_session = _date(row["mark_session"])
+                mark_source = str(row["mark_source"])
+            qty = int(row["open_qty"])
+            if not mark.is_finite() or mark <= 0:
+                raise MissingMarkError(
+                    f"invalid persisted raw mark for {row['ticker']}/{session}"
+                )
+            if qty <= 0:
+                raise LedgerConflictError(
+                    f"invalid open quantity for lot {row['lot_id']}"
+                )
+            projection.append(
+                {
+                    "lot_id": str(row["lot_id"]),
+                    "intent_id": intent_id,
+                    "ticker": str(row["ticker"]),
+                    "direction": str(row["direction"]),
+                    "quantity": qty,
+                    "marked_value": Decimal(qty) * mark,
+                    "mark": mark,
+                    "mark_session": mark_session,
+                    "mark_source": mark_source,
+                    "event_key": str(meta.get("event_key") or default_event_key),
+                    "source_event_keys": tuple(
+                        str(v) for v in (meta.get("source_event_keys") or ())
+                    ),
+                    "strategy_tags": tuple(
+                        str(v)
+                        for v in (meta.get("strategy_tags") or default_strategies)
+                    ),
+                    "risk_tags": tuple(
+                        str(v) for v in (meta.get("risk_tags") or ())
+                    ),
+                    "sector": str(meta.get("sector") or "Unknown"),
+                }
+            )
+        return tuple(projection)
+
+    # ------------------------------------------------------------------
+    # Read Queries
     # ------------------------------------------------------------------
 
     def read_snapshots(
@@ -643,7 +883,7 @@ class LedgerBookMixin:
         policy_id: str | None = None,
         end_session: date | None = None,
     ) -> set[str]:
-        """Return signal_ids owned by this cohort (isolated across unified DB cohorts)."""
+        """Return signal_ids owned by this cohort (isolated via horizon-unique policy_id)."""
         clauses = ["1 = 1"]
         values: list[object] = []
         if epoch_id is not None:
@@ -657,48 +897,12 @@ class LedgerBookMixin:
             values.append(_encode(end_session))
         filter_sql = " AND ".join(clauses)
 
-        has_policy_audit = (
-            self._connection.execute(
-                "SELECT 1 FROM policy_audit_records WHERE cohort_id = ? LIMIT 1",
-                (self.cohort_id,),
-            ).fetchone()
-            is not None
-            or self._connection.execute(
-                "SELECT 1 FROM policy_audit_records LIMIT 1"
-            ).fetchone()
-            is not None
-        )
-        if has_policy_audit:
-            rows = self._connection.execute(
-                f"""SELECT s.signal_id FROM signals s
-                    WHERE ({filter_sql})
-                      AND (
-                        s.signal_id IN (
-                            SELECT record_id FROM policy_audit_records
-                            WHERE cohort_id = ? AND record_type = 'signal_policy_provenance'
-                        )
-                        OR s.signal_id IN (
-                            SELECT signal_id FROM intent_signals
-                            WHERE cohort_id = ?
-                        )
-                      )""",
-                (*values, self.cohort_id, self.cohort_id),
-            ).fetchall()
-            return {str(row["signal_id"]) for row in rows}
-
         cohort_count = int(
             self._connection.execute(
                 "SELECT COUNT(*) FROM accounting_state"
             ).fetchone()[0]
         )
-        if cohort_count <= 1:
-            rows = self._connection.execute(
-                f"SELECT s.signal_id FROM signals s WHERE {filter_sql}",
-                values,
-            ).fetchall()
-            return {str(row["signal_id"]) for row in rows}
-
-        if policy_id is not None:
+        if cohort_count <= 1 or policy_id is not None:
             rows = self._connection.execute(
                 f"SELECT s.signal_id FROM signals s WHERE {filter_sql}",
                 values,
@@ -750,30 +954,6 @@ class LedgerBookMixin:
             values,
         ).fetchall()
         return [self._signal_from_row(row) for row in rows]
-
-    def read_policy_staging_signals(
-        self, session: date, epoch_id: str, policy_id: str
-    ) -> list[SignalRecord]:
-        """Read the validated exact inputs of one cohort's accepted staging.
-
-        Historical manifests without explicit membership retain the generation-
-        wide projection; do not infer newer proof from today's companions.
-        """
-        matching = [
-            manifest
-            for manifest in self.read_policy_staging_audit_manifests(epoch_id=epoch_id)
-            if manifest["session"] == session and manifest["policy_id"] == policy_id
-        ]
-        if len(matching) != 1:
-            raise LedgerConflictError("missing policy staging audit manifest on replay")
-        manifest = matching[0]
-        if "input_signal_ids" in manifest:
-            expected_ids = manifest["input_signal_ids"]
-            records = list(self.signals_by_ids(expected_ids))
-            if len(records) != len(expected_ids):
-                raise LedgerConflictError("missing signal for policy staging audit manifest")
-            return records
-        return self.read_signals(session, session, epoch_id=epoch_id, policy_id=policy_id)
 
     def signals_by_ids(self, signal_ids: tuple[str, ...]) -> tuple[SignalRecord, ...]:
         if not signal_ids:
@@ -845,7 +1025,7 @@ class LedgerBookMixin:
         with self.transaction():
             lots = self._open_lots_for_direction("short")
             tickers = sorted({lot["ticker"] for lot in lots})
-            marks = self._validate_accrual_marks(
+            marks = self._validate_session_bars(
                 session, close_marks, tickers, validated_at or valuation_at
             )
             events: list[LedgerEvent] = []
@@ -904,7 +1084,11 @@ class LedgerBookMixin:
                                    JOIN corporate_actions ca ON ca.action_id = a.action_id
                                    WHERE a.lot_id = ? AND ca.action_type = 'split'
                                      AND ca.session > ? AND ca.session <= ?""",
-                                (lot["lot_id"], prior_session.isoformat(), session.isoformat()),
+                                (
+                                    lot["lot_id"],
+                                    prior_session.isoformat(),
+                                    session.isoformat(),
+                                ),
                             ):
                                 lot_qty /= _decimal(split["ratio"])
                             carried_quantity += lot_qty
@@ -921,52 +1105,28 @@ class LedgerBookMixin:
                     if flagged
                     else "short borrow ACT/365",
                 )
-                existing = self._connection.execute(
-                    "SELECT * FROM borrow_accruals WHERE accrual_id = ?", (accrual_id,)
-                ).fetchone()
-                expected = (
-                    accrual_id,
-                    self.cohort_id,
-                    None,
-                    _encode(session),
-                    _encode(amount),
-                    _encode(annual_rate),
-                    _encode(flagged),
+                inserted = self._insert_row_idempotent(
+                    "borrow_accruals",
+                    "accrual_id",
+                    {
+                        "accrual_id": accrual_id,
+                        "cohort_id": self.cohort_id,
+                        "lot_id": None,
+                        "session": session,
+                        "amount": amount,
+                        "annual_rate": annual_rate,
+                        "flagged": flagged,
+                    },
                 )
-                if existing is not None:
-                    columns = (
-                        "accrual_id",
-                        "cohort_id",
-                        "lot_id",
-                        "session",
-                        "amount",
-                        "annual_rate",
-                        "flagged",
+                if inserted:
+                    self._insert_named_cash_event(
+                        stable_id("cash", self.cohort_id, "borrow", accrual_id),
+                        session,
+                        "borrow",
+                        -amount,
+                        marks[ticker].fetched_at,
+                        f"borrow {ticker} {accrual_id}",
                     )
-                    if any(
-                        existing[column] != value
-                        for column, value in zip(columns, expected)
-                    ):
-                        raise LedgerConflictError(
-                            f"conflicting borrow accrual {accrual_id}"
-                        )
-                    events.append(event)
-                    continue
-                self._connection.execute(
-                    "INSERT INTO borrow_accruals VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    expected,
-                )
-                self._insert_named_cash_event(
-                    stable_id("cash", self.cohort_id, "borrow", accrual_id),
-                    session,
-                    "borrow",
-                    -amount,
-                    marks[ticker].fetched_at,
-                    f"borrow {ticker} {accrual_id}",
-                )
-                self._update_accounting_summary(
-                    cash_delta=-amount, borrow_cost_delta=amount
-                )
                 events.append(event)
         if not events:
             return LedgerEvent(
@@ -1088,9 +1248,6 @@ class LedgerBookMixin:
                 effective_at,
                 f"financing {accrual_id}",
             )
-            self._update_accounting_summary(
-                cash_delta=-amount, financing_cost_delta=amount
-            )
             return event
 
     # ------------------------------------------------------------------
@@ -1128,8 +1285,23 @@ class LedgerBookMixin:
                     f"conflicting order_intents identity {intent.intent_id}"
                 )
             self._validate_fill(stored_intent, fill)
+            fill_row = {
+                "fill_id": fill.fill_id,
+                "cohort_id": self.cohort_id,
+                "intent_id": fill.intent_id,
+                "side": fill.side,
+                "session": fill.session,
+                "effective_at": fill.effective_at,
+                "processed_at": fill.processed_at,
+                "reference_price": fill.reference_price,
+                "fill_price": fill.fill_price,
+                "quantity": fill.quantity,
+                "slippage": fill.slippage,
+                "commission": fill.commission,
+                "other_fees": fill.other_fees,
+            }
             if existing_fill is not None:
-                self._require_identical_fill(existing_fill, fill)
+                self._insert_row_idempotent("fills", "fill_id", fill_row)
                 stored_status = self._connection.execute(
                     "SELECT status FROM order_intents WHERE intent_id = ?",
                     (fill.intent_id,),
@@ -1158,38 +1330,19 @@ class LedgerBookMixin:
                         "conflicting fills for intent/session "
                         f"{stored_intent.intent_id}/{fill.session}"
                     )
-                self._insert_fill(fill)
-                realized_pnl = Decimal("0")
+                self._insert_row_idempotent("fills", "fill_id", fill_row)
                 if stored_intent.side in {"buy", "short"}:
                     self._insert_open_lot(stored_intent, fill, ticker)
                 else:
-                    realized_pnl = self._close_lots(stored_intent, fill, ticker)
+                    self._close_lots(stored_intent, fill, ticker)
                 cash_delta = self._cash_delta(stored_intent.side, fill)
                 self._insert_cash_event(fill, cash_delta)
-                self._update_accounting_summary(
-                    cash_delta=cash_delta,
-                    realized_pnl_delta=realized_pnl,
-                    slippage_cost_delta=fill.slippage,
-                    commission_cost_delta=fill.commission,
-                    other_fees_delta=fill.other_fees,
-                )
                 self._connection.execute(
-                    "UPDATE order_intents SET status = 'filled' WHERE intent_id = ?",
-                    (stored_intent.intent_id,),
-                )
-                self._connection.execute(
-                    """INSERT INTO order_status_transitions
-                       (transition_id, intent_id, status, occurred_at, reason)
-                       VALUES (?, ?, ?, ?, ?)""",
-                    (
-                        stable_id(
-                            "order_status", stored_intent.intent_id, fill.fill_id
-                        ),
-                        stored_intent.intent_id,
-                        "filled",
-                        _encode(fill.processed_at),
-                        "authoritative fill applied",
-                    ),
+                    """UPDATE order_intents
+                       SET status = 'filled', terminal_at = ?,
+                           terminal_reason = 'authoritative fill applied'
+                       WHERE intent_id = ?""",
+                    (_encode(fill.processed_at), stored_intent.intent_id),
                 )
         return self.account_state()
 
@@ -1210,9 +1363,6 @@ class LedgerBookMixin:
             raise ValueError("fill side does not match order intent")
         if fill.quantity <= 0:
             raise ValueError("fill quantity must be positive")
-        # Support T+1 open trimming for next-session-open entry intents
-        # (0 < fill.quantity <= intent.requested_qty); exits & resting stops
-        # still require exact quantity match.
         if intent.price_rule == "next_session_open" and intent.side in {"buy", "short"}:
             if fill.quantity > intent.requested_qty:
                 raise ValueError("fill quantity does not match requested quantity")
@@ -1267,12 +1417,6 @@ class LedgerBookMixin:
             stored.price_rule,
             stored.stop_price,
             stored.external_order_id,
-        )
-
-    def _insert_fill(self, fill: Fill) -> None:
-        self._connection.execute(
-            "INSERT INTO fills VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            self._fill_values(fill),
         )
 
     def _insert_open_lot(self, intent: OrderIntent, fill: Fill, ticker: str) -> None:
@@ -1500,31 +1644,41 @@ class LedgerBookMixin:
         ):
             raise ValueError("invalid benchmark observation")
         _require_timezone_aware(observation.observed_at, "observed_at")
+        row_values = {
+            "observation_id": observation.observation_id,
+            "epoch_id": observation.epoch_id,
+            "session": observation.session,
+            "symbol": observation.symbol,
+            "close": observation.close,
+            "return_basis": observation.return_basis,
+            "source": observation.source,
+            "observed_at": observation.observed_at,
+            "valid": observation.valid,
+            "invalid_reason": observation.invalid_reason,
+        }
+        compare_cols = (
+            "epoch_id",
+            "session",
+            "symbol",
+            "close",
+            "return_basis",
+            "source",
+            "observed_at",
+            "valid",
+            "invalid_reason",
+        )
         with self.transaction():
-            values = self._benchmark_values(observation)
             existing_by_id = self._connection.execute(
                 "SELECT * FROM benchmark_observations WHERE observation_id = ?",
                 (observation.observation_id,),
             ).fetchone()
-            compare_columns = (
-                "epoch_id",
-                "session",
-                "symbol",
-                "close",
-                "return_basis",
-                "source",
-                "observed_at",
-                "valid",
-                "invalid_reason",
-            )
             if existing_by_id is not None:
-                if any(
-                    existing_by_id[col] != val
-                    for col, val in zip(compare_columns, values[1:])
-                ):
-                    raise LedgerConflictError(
-                        f"conflicting benchmark identity {observation.observation_id}"
-                    )
+                self._insert_row_idempotent(
+                    "benchmark_observations",
+                    "observation_id",
+                    row_values,
+                    compare_columns=compare_cols,
+                )
                 return
             occupied = self._connection.execute(
                 """SELECT * FROM benchmark_observations
@@ -1536,19 +1690,14 @@ class LedgerBookMixin:
                 ),
             ).fetchone()
             if occupied is not None:
-                # Shared across cohorts in unified generation.sqlite3: identical
-                # economic observation is idempotent; conflicting data fails closed.
-                if any(
-                    occupied[col] != val
-                    for col, val in zip(compare_columns, values[1:])
-                ):
+                encoded = {k: _encode(v) for k, v in row_values.items()}
+                if any(occupied[col] != encoded[col] for col in compare_cols):
                     raise LedgerConflictError(
                         f"conflicting benchmark session {observation.symbol}/{observation.session}"
                     )
                 return
-            self._connection.execute(
-                "INSERT INTO benchmark_observations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                values,
+            self._insert_row_idempotent(
+                "benchmark_observations", "observation_id", row_values
             )
 
     def session_realized_net(self, session: date) -> Decimal:
@@ -1600,35 +1749,18 @@ class LedgerBookMixin:
                 action.action_id,
             ),
         )
-        has_dividend_receivables = (
-            self._connection.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dividend_receivables'"
-            ).fetchone()
-            is not None
-        )
-        applied_rows = (
-            self._connection.execute(
-                """SELECT a.action_id AS action_id, a.lot_id AS lot_id
-                   FROM lot_action_applications a
-                   JOIN lots l ON l.lot_id = a.lot_id
-                   WHERE l.cohort_id = ? AND l.open_qty > 0
-                   UNION
-                   SELECT e.action_id AS action_id, r.lot_id AS lot_id
-                   FROM dividend_receivables r
-                   JOIN dividend_events e ON e.dividend_event_id = r.event_id
-                   JOIN lots l ON l.lot_id = r.lot_id
-                   WHERE r.cohort_id = ? AND l.open_qty > 0""",
-                (self.cohort_id, self.cohort_id),
-            ).fetchall()
-            if has_dividend_receivables
-            else self._connection.execute(
-                """SELECT a.action_id AS action_id, a.lot_id AS lot_id
-                   FROM lot_action_applications a
-                   JOIN lots l ON l.lot_id = a.lot_id
-                   WHERE l.cohort_id = ? AND l.open_qty > 0""",
-                (self.cohort_id,),
-            ).fetchall()
-        )
+        applied_rows = self._connection.execute(
+            """SELECT a.action_id AS action_id, a.lot_id AS lot_id
+               FROM lot_action_applications a
+               JOIN lots l ON l.lot_id = a.lot_id
+               WHERE l.cohort_id = ? AND l.open_qty > 0
+               UNION
+               SELECT r.action_id AS action_id, r.lot_id AS lot_id
+               FROM dividend_receivables r
+               JOIN lots l ON l.lot_id = r.lot_id
+               WHERE r.cohort_id = ? AND l.open_qty > 0""",
+            (self.cohort_id, self.cohort_id),
+        ).fetchall()
         applied = {(str(row["action_id"]), str(row["lot_id"])) for row in applied_rows}
         for lot in self.open_exit_positions():
             quantity = Decimal(int(lot["quantity"]))
@@ -1712,9 +1844,8 @@ class LedgerBookMixin:
                     _decimal(lot["margin_reserved"]),
                     value * self._cost_model.margin_requirement,
                 )
-        net_equity = (
-            summary["cash"] + long_value - short_liability + self.dividend_receivable()
-        )
+        div_recv = self.dividend_receivable()
+        net_equity = summary["cash"] + long_value - short_liability + div_recv
         return AccountState(
             self.cohort_id,
             summary["cash"],
@@ -1724,7 +1855,7 @@ class LedgerBookMixin:
             summary["cash"] - margin_used + self.dividend_payable_reserve(),
             net_equity,
             max(summary["high_water_mark"], net_equity),
-            self.dividend_receivable(),
+            div_recv,
         )
 
     def _open_lots_for_direction(self, direction: str) -> list[sqlite3.Row]:
@@ -1736,28 +1867,38 @@ class LedgerBookMixin:
             (self.cohort_id, direction),
         ).fetchall()
 
-    def _validate_accrual_marks(
+    def _validate_session_bars(
         self,
         session: date,
         close_marks: dict[str, MarketBar],
         tickers: list[str],
         valuation_at: datetime,
+        *,
+        max_fetch_age: timedelta | None = None,
     ) -> dict[str, MarketBar]:
         if not tickers:
             return {}
         validated: dict[str, MarketBar] = {}
         for ticker in tickers:
             bar = close_marks.get(ticker)
-            if bar is None or bar.ticker != ticker or bar.session != session:
+            if bar is None:
                 raise MissingMarkError(f"missing mark for {ticker}/{session}")
+            if bar.ticker != ticker or bar.session != session:
+                raise MissingMarkError(f"untrusted mark for {ticker}/{session}")
             _require_timezone_aware(bar.fetched_at, "bar.fetched_at")
             validated[ticker] = bar
         try:
+            kwargs = (
+                {"max_fetch_age": max_fetch_age}
+                if max_fetch_age is not None
+                else {}
+            )
             validate_required_bars(
                 {(ticker, session): bar for ticker, bar in validated.items()},
                 set(tickers),
                 session,
                 valuation_at,
+                **kwargs,
             )
         except BarValidationError as error:
             raise MissingMarkError(str(error)) from error
@@ -1796,78 +1937,22 @@ class LedgerBookMixin:
             tuple(params),
         ).fetchall()
 
-    def _validate_marks(
-        self,
-        session: date,
-        close_marks: dict[str, MarketBar],
-        open_lots: list[sqlite3.Row],
-        valuation_at: datetime,
-        *,
-        max_fetch_age: timedelta | None = None,
-    ) -> dict[str, MarketBar]:
-        required_tickers = sorted({lot["ticker"] for lot in open_lots})
-        validated: dict[str, MarketBar] = {}
-        for ticker in required_tickers:
-            bar = close_marks.get(ticker)
-            if bar is None:
-                raise MissingMarkError(f"missing mark for {ticker}/{session}")
-            if bar.ticker != ticker or bar.session != session:
-                raise MissingMarkError(f"untrusted mark for {ticker}/{session}")
-            _require_timezone_aware(bar.fetched_at, "bar.fetched_at")
-            validated[ticker] = bar
-        try:
-            kwargs = (
-                {"max_fetch_age": max_fetch_age}
-                if max_fetch_age is not None
-                else {}
-            )
-            validate_required_bars(
-                {(ticker, session): bar for ticker, bar in validated.items()},
-                set(required_tickers),
-                session,
-                valuation_at,
-                **kwargs,
-            )
-        except BarValidationError as error:
-            raise MissingMarkError(str(error)) from error
-        return validated
-
     def _insert_mark(self, ticker: str, bar: MarketBar) -> None:
         mark_id = stable_id("mark", ticker, bar.session)
-        values = (
-            mark_id,
-            ticker,
-            _encode(bar.session),
-            _encode(bar.open),
-            _encode(bar.high),
-            _encode(bar.low),
-            _encode(bar.close),
-            bar.source,
-            _encode(bar.fetched_at),
-            0,
-        )
         existing = self._connection.execute(
             "SELECT * FROM marks WHERE ticker = ? AND session = ?",
             (ticker, _encode(bar.session)),
         ).fetchone()
         if existing is not None:
-            columns = (
-                "ticker",
-                "session",
-                "close",
-                "source",
-                "observed_at",
-                "adjusted",
-            )
-            expected = (
-                ticker,
-                _encode(bar.session),
-                _encode(bar.close),
-                bar.source,
-                _encode(bar.fetched_at),
-                0,
-            )
-            if any(existing[col] != val for col, val in zip(columns, expected)):
+            expected = {
+                "ticker": ticker,
+                "session": _encode(bar.session),
+                "close": _encode(bar.close),
+                "source": bar.source,
+                "observed_at": _encode(bar.fetched_at),
+                "adjusted": 0,
+            }
+            if any(existing[col] != val for col, val in expected.items()):
                 raise LedgerConflictError(f"conflicting marks identity {mark_id}")
             return
         self._connection.execute(
@@ -1875,7 +1960,18 @@ class LedgerBookMixin:
                    mark_id, ticker, session, open, high, low, close,
                    source, observed_at, adjusted
                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            values,
+            (
+                mark_id,
+                ticker,
+                _encode(bar.session),
+                _encode(bar.open),
+                _encode(bar.high),
+                _encode(bar.low),
+                _encode(bar.close),
+                bar.source,
+                _encode(bar.fetched_at),
+                0,
+            ),
         )
 
     def _record_marks(
@@ -1888,38 +1984,24 @@ class LedgerBookMixin:
         max_fetch_age: timedelta | None = None,
     ) -> None:
         open_lots = self._open_lots()
-        marks_by_ticker = self._validate_marks(
+        required_tickers = sorted({lot["ticker"] for lot in open_lots})
+        marks_by_ticker = self._validate_session_bars(
             session,
             close_marks,
-            open_lots,
+            required_tickers,
             valuation_at,
             max_fetch_age=max_fetch_age,
         )
         if persist_all and close_marks:
             extra_tickers = sorted(set(close_marks) - set(marks_by_ticker))
             if extra_tickers:
-                extra_bars: dict[str, MarketBar] = {}
-                for ticker in extra_tickers:
-                    bar = close_marks[ticker]
-                    if bar.ticker != ticker or bar.session != session:
-                        raise MissingMarkError(f"untrusted mark for {ticker}/{session}")
-                    _require_timezone_aware(bar.fetched_at, "bar.fetched_at")
-                    extra_bars[ticker] = bar
-                try:
-                    kwargs = (
-                        {"max_fetch_age": max_fetch_age}
-                        if max_fetch_age is not None
-                        else {}
-                    )
-                    validate_required_bars(
-                        {(ticker, session): bar for ticker, bar in extra_bars.items()},
-                        set(extra_tickers),
-                        session,
-                        valuation_at,
-                        **kwargs,
-                    )
-                except BarValidationError as error:
-                    raise MissingMarkError(str(error)) from error
+                extra_bars = self._validate_session_bars(
+                    session,
+                    close_marks,
+                    extra_tickers,
+                    valuation_at,
+                    max_fetch_age=max_fetch_age,
+                )
                 marks_by_ticker = {**marks_by_ticker, **extra_bars}
         for ticker, bar in sorted(marks_by_ticker.items()):
             self._insert_mark(ticker, bar)
@@ -1965,12 +2047,40 @@ class LedgerBookMixin:
             valid=invalid_reason is None,
             invalid_reason=invalid_reason or "",
         )
+        snapshot_row = {
+            "snapshot_id": snapshot.snapshot_id,
+            "cohort_id": snapshot.cohort_id,
+            "epoch_id": snapshot.epoch_id,
+            "session": snapshot.session,
+            "valuation_at": snapshot.valuation_at,
+            "cash": snapshot.cash,
+            "long_market_value": snapshot.long_market_value,
+            "short_liability": snapshot.short_liability,
+            "gross_exposure": snapshot.gross_exposure,
+            "net_exposure": snapshot.net_exposure,
+            "margin_used": snapshot.margin_used,
+            "buying_power": snapshot.buying_power,
+            "realized_pnl": snapshot.realized_pnl,
+            "unrealized_pnl": snapshot.unrealized_pnl,
+            "gross_equity": snapshot.gross_equity,
+            "slippage_cost": snapshot.slippage_cost,
+            "commission_cost": snapshot.commission_cost,
+            "other_fees": snapshot.other_fees,
+            "borrow_cost": snapshot.borrow_cost,
+            "financing_cost": snapshot.financing_cost,
+            "dividend_cash": snapshot.dividend_cash,
+            "net_equity": snapshot.net_equity,
+            "high_water_mark": snapshot.high_water_mark,
+            "valid": snapshot.valid,
+            "invalid_reason": snapshot.invalid_reason,
+            "dividend_receivable": snapshot.dividend_receivable,
+        }
         existing = self._connection.execute(
             "SELECT * FROM account_snapshots WHERE snapshot_id = ?",
             (snapshot.snapshot_id,),
         ).fetchone()
         if existing is not None:
-            self._require_identical_snapshot(existing, snapshot)
+            self._insert_row_idempotent("account_snapshots", "snapshot_id", snapshot_row)
             return snapshot
         occupied = self._connection.execute(
             "SELECT snapshot_id FROM account_snapshots WHERE cohort_id = ? AND session = ?",
@@ -1980,22 +2090,7 @@ class LedgerBookMixin:
             raise LedgerConflictError(
                 f"conflicting account_snapshots session {self.cohort_id}/{session}"
             )
-        self._connection.execute(
-            """INSERT INTO account_snapshots (
-                   snapshot_id, cohort_id, epoch_id, session, valuation_at,
-                   cash, long_market_value, short_liability, gross_exposure,
-                   net_exposure, margin_used, buying_power, realized_pnl,
-                   unrealized_pnl, gross_equity, slippage_cost, commission_cost,
-                   other_fees, borrow_cost, financing_cost, dividend_cash,
-                   net_equity, high_water_mark, valid, invalid_reason,
-                   dividend_receivable
-               ) VALUES (
-                   ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-               )""",
-            self._snapshot_values(snapshot),
-        )
-        if snapshot.valid:
-            self._update_accounting_summary(high_water_mark=snapshot.high_water_mark)
+        self._insert_row_idempotent("account_snapshots", "snapshot_id", snapshot_row)
         return snapshot
 
     def _build_snapshot(
@@ -2040,7 +2135,10 @@ class LedgerBookMixin:
             + summary["financing_cost"]
         )
         gross_equity = net_equity + cumulative_costs
-        assert net_equity == summary["cash"] + long_market_value - short_liability + div_recv
+        assert (
+            net_equity
+            == summary["cash"] + long_market_value - short_liability + div_recv
+        )
         assert gross_equity - cumulative_costs == net_equity
         return AccountSnapshot(
             stable_id("snapshot", self.cohort_id, epoch_id, session),
@@ -2072,208 +2170,86 @@ class LedgerBookMixin:
         )
 
     def _accounting_summary(self) -> dict[str, Decimal]:
-        row = self._connection.execute(
-            "SELECT * FROM accounting_state WHERE cohort_id = ?", (self.cohort_id,)
-        ).fetchone()
-        if row is None:
+        """Compute exact Python ``Decimal`` accounting totals directly from source rows."""
+        cash_rows = self._connection.execute(
+            "SELECT event_type, amount FROM cash_events WHERE cohort_id = ?",
+            (self.cohort_id,),
+        ).fetchall()
+        opening_amounts = [
+            _decimal(r["amount"]) for r in cash_rows if r["event_type"] == "opening"
+        ]
+        if not opening_amounts:
             raise LedgerConflictError(
                 f"missing accounting summary for {self.cohort_id}"
             )
-        return {
-            column: _decimal(row[column])
-            for column in (
-                "cash",
-                "realized_pnl",
-                "slippage_cost",
-                "commission_cost",
-                "other_fees",
-                "borrow_cost",
-                "financing_cost",
-                "dividend_cash",
-                "high_water_mark",
-            )
-        }
-
-    def _update_accounting_summary(
-        self,
-        *,
-        cash_delta: Decimal = Decimal("0"),
-        realized_pnl_delta: Decimal = Decimal("0"),
-        slippage_cost_delta: Decimal = Decimal("0"),
-        commission_cost_delta: Decimal = Decimal("0"),
-        other_fees_delta: Decimal = Decimal("0"),
-        borrow_cost_delta: Decimal = Decimal("0"),
-        financing_cost_delta: Decimal = Decimal("0"),
-        dividend_cash_delta: Decimal = Decimal("0"),
-        high_water_mark: Decimal | None = None,
-    ) -> None:
-        deltas = {
-            "cash": cash_delta,
-            "realized_pnl": realized_pnl_delta,
-            "slippage_cost": slippage_cost_delta,
-            "commission_cost": commission_cost_delta,
-            "other_fees": other_fees_delta,
-            "borrow_cost": borrow_cost_delta,
-            "financing_cost": financing_cost_delta,
-            "dividend_cash": dividend_cash_delta,
-        }
-        if any(not isinstance(value, Decimal) for value in deltas.values()):
-            raise TypeError("accounting summary deltas must be Decimal")
-        if high_water_mark is not None and not isinstance(high_water_mark, Decimal):
-            raise TypeError("high_water_mark must be Decimal")
-        summary = self._accounting_summary()
-        next_hwm = max(
-            summary["high_water_mark"],
-            high_water_mark
-            if high_water_mark is not None
-            else summary["high_water_mark"],
+        opening_cash = opening_amounts[0]
+        cash = sum((_decimal(r["amount"]) for r in cash_rows), Decimal("0"))
+        dividend_cash = sum(
+            (_decimal(r["amount"]) for r in cash_rows if r["event_type"] == "dividend"),
+            Decimal("0"),
         )
-        self._connection.execute(
-            """UPDATE accounting_state SET cash = ?, realized_pnl = ?,
-               slippage_cost = ?, commission_cost = ?, other_fees = ?,
-               borrow_cost = ?, financing_cost = ?, dividend_cash = ?,
-               high_water_mark = ? WHERE cohort_id = ?""",
+        realized_pnl = sum(
             (
-                _encode(summary["cash"] + deltas["cash"]),
-                _encode(summary["realized_pnl"] + deltas["realized_pnl"]),
-                _encode(summary["slippage_cost"] + deltas["slippage_cost"]),
-                _encode(summary["commission_cost"] + deltas["commission_cost"]),
-                _encode(summary["other_fees"] + deltas["other_fees"]),
-                _encode(summary["borrow_cost"] + deltas["borrow_cost"]),
-                _encode(summary["financing_cost"] + deltas["financing_cost"]),
-                _encode(summary["dividend_cash"] + deltas["dividend_cash"]),
-                _encode(next_hwm),
-                self.cohort_id,
+                _decimal(r["realized_pnl"])
+                for r in self._connection.execute(
+                    "SELECT realized_pnl FROM lot_closures WHERE cohort_id = ?",
+                    (self.cohort_id,),
+                )
             ),
+            Decimal("0"),
         )
+        fill_rows = self._connection.execute(
+            "SELECT slippage, commission, other_fees FROM fills WHERE cohort_id = ?",
+            (self.cohort_id,),
+        ).fetchall()
+        slippage_cost = sum((_decimal(r["slippage"]) for r in fill_rows), Decimal("0"))
+        commission_cost = sum(
+            (_decimal(r["commission"]) for r in fill_rows), Decimal("0")
+        )
+        other_fees = sum((_decimal(r["other_fees"]) for r in fill_rows), Decimal("0"))
+        borrow_cost = sum(
+            (
+                _decimal(r["amount"])
+                for r in self._connection.execute(
+                    "SELECT amount FROM borrow_accruals WHERE cohort_id = ?",
+                    (self.cohort_id,),
+                )
+            ),
+            Decimal("0"),
+        )
+        financing_cost = sum(
+            (
+                _decimal(r["amount"])
+                for r in self._connection.execute(
+                    "SELECT amount FROM financing_accruals WHERE cohort_id = ?",
+                    (self.cohort_id,),
+                )
+            ),
+            Decimal("0"),
+        )
+        hwm_rows = self._connection.execute(
+            "SELECT high_water_mark FROM account_snapshots WHERE cohort_id = ? AND valid = 1",
+            (self.cohort_id,),
+        ).fetchall()
+        high_water_mark = max(
+            (_decimal(r["high_water_mark"]) for r in hwm_rows),
+            default=opening_cash,
+        )
+        return {
+            "cash": cash,
+            "realized_pnl": realized_pnl,
+            "slippage_cost": slippage_cost,
+            "commission_cost": commission_cost,
+            "other_fees": other_fees,
+            "borrow_cost": borrow_cost,
+            "financing_cost": financing_cost,
+            "dividend_cash": dividend_cash,
+            "high_water_mark": max(high_water_mark, opening_cash),
+        }
 
     # ------------------------------------------------------------------
-    # Row Encoders / Decoders
+    # Row Decoders
     # ------------------------------------------------------------------
-
-    def _fill_values(self, fill: Fill) -> tuple[object, ...]:
-        return (
-            fill.fill_id,
-            self.cohort_id,
-            fill.intent_id,
-            fill.side,
-            _encode(fill.session),
-            _encode(fill.effective_at),
-            _encode(fill.processed_at),
-            _encode(fill.reference_price),
-            _encode(fill.fill_price),
-            fill.quantity,
-            _encode(fill.slippage),
-            _encode(fill.commission),
-            _encode(fill.other_fees),
-        )
-
-    def _require_identical_fill(self, row: sqlite3.Row, fill: Fill) -> None:
-        columns = (
-            "fill_id",
-            "cohort_id",
-            "intent_id",
-            "side",
-            "session",
-            "effective_at",
-            "processed_at",
-            "reference_price",
-            "fill_price",
-            "quantity",
-            "slippage",
-            "commission",
-            "other_fees",
-        )
-        if any(
-            row[column] != value
-            for column, value in zip(columns, self._fill_values(fill))
-        ):
-            raise LedgerConflictError(f"conflicting fills identity {fill.fill_id}")
-
-    def _require_identical_snapshot(
-        self, row: sqlite3.Row, snapshot: AccountSnapshot
-    ) -> None:
-        columns = (
-            "snapshot_id",
-            "cohort_id",
-            "epoch_id",
-            "session",
-            "valuation_at",
-            "cash",
-            "long_market_value",
-            "short_liability",
-            "gross_exposure",
-            "net_exposure",
-            "margin_used",
-            "buying_power",
-            "realized_pnl",
-            "unrealized_pnl",
-            "gross_equity",
-            "slippage_cost",
-            "commission_cost",
-            "other_fees",
-            "borrow_cost",
-            "financing_cost",
-            "dividend_cash",
-            "net_equity",
-            "high_water_mark",
-            "valid",
-            "invalid_reason",
-            "dividend_receivable",
-        )
-        if any(
-            row[column] != value
-            for column, value in zip(columns, self._snapshot_values(snapshot))
-        ):
-            raise LedgerConflictError(
-                f"conflicting account_snapshots identity {snapshot.snapshot_id}"
-            )
-
-    @staticmethod
-    def _snapshot_values(snapshot: AccountSnapshot) -> tuple[object, ...]:
-        return (
-            snapshot.snapshot_id,
-            snapshot.cohort_id,
-            snapshot.epoch_id,
-            _encode(snapshot.session),
-            _encode(snapshot.valuation_at),
-            _encode(snapshot.cash),
-            _encode(snapshot.long_market_value),
-            _encode(snapshot.short_liability),
-            _encode(snapshot.gross_exposure),
-            _encode(snapshot.net_exposure),
-            _encode(snapshot.margin_used),
-            _encode(snapshot.buying_power),
-            _encode(snapshot.realized_pnl),
-            _encode(snapshot.unrealized_pnl),
-            _encode(snapshot.gross_equity),
-            _encode(snapshot.slippage_cost),
-            _encode(snapshot.commission_cost),
-            _encode(snapshot.other_fees),
-            _encode(snapshot.borrow_cost),
-            _encode(snapshot.financing_cost),
-            _encode(snapshot.dividend_cash),
-            _encode(snapshot.net_equity),
-            _encode(snapshot.high_water_mark),
-            _encode(snapshot.valid),
-            snapshot.invalid_reason,
-            _encode(snapshot.dividend_receivable),
-        )
-
-    @staticmethod
-    def _benchmark_values(observation: BenchmarkObservation) -> tuple[object, ...]:
-        return (
-            observation.observation_id,
-            observation.epoch_id,
-            _encode(observation.session),
-            observation.symbol,
-            _encode(observation.close),
-            observation.return_basis,
-            observation.source,
-            _encode(observation.observed_at),
-            _encode(observation.valid),
-            observation.invalid_reason,
-        )
 
     def _session_filters(
         self,

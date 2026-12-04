@@ -1,9 +1,9 @@
-"""Unified single-SQLite-per-generation database schema and accessor.
+"""Unified single-SQLite-per-generation database schema (v3) and accessor.
 
-Replaces the 17-database-per-generation layout (16 per-cohort ``portfolio.db``
-files + 1 ``metrics_v2.sqlite3``) with a single WAL-mode ``generation.sqlite3``
-separating shared once-per-session tables from cohort-scoped tables indexed by
-``cohort_id``.
+Stores all shared once-per-session tables and cohort-scoped tables in a single
+WAL-mode ``generation.sqlite3`` (28 tables + 1 read-only ``accounting_state``
+VIEW). Read-only mode remains backward-compatible with historical v2
+(``gen_001..gen_007``) generation databases.
 """
 
 from __future__ import annotations
@@ -18,17 +18,65 @@ import sqlite3
 import threading
 from typing import Any, Iterator, Mapping
 
-from tradingagents.strategies.orchestration._io import open_sqlite, snapshot_sqlite
+from tradingagents.strategies.execution.ids import sha256_canonical
+from tradingagents.strategies.orchestration._io import (
+    connect_sqlite,
+    open_sqlite,
+    snapshot_sqlite,
+)
 
 logger = logging.getLogger(__name__)
 
 
 GENERATION_DB_FILENAME: str = "generation.sqlite3"
-SCHEMA_VERSION: int = 2
-SCHEMA_NAME: str = "eventedge_generation_db_v2"
+SCHEMA_VERSION: int = 3
+SCHEMA_NAME: str = "eventedge_generation_db_v3"
+SUPPORTED_READONLY_SCHEMA_VERSIONS: frozenset[int] = frozenset({2, 3})
 DEFAULT_BUSY_TIMEOUT_MS: int = 10000
 
 SHARED_TABLES: frozenset[str] = frozenset(
+    {
+        "schema_metadata",
+        "metric_epochs",
+        "signals",
+        "signal_candidate_contexts",
+        "marks",
+        "corporate_actions",
+        "benchmark_observations",
+        "strategy_health",
+        "regime_snapshots",
+        "outcomes",
+        "candidate_input_issues",
+    }
+)
+
+COHORT_TABLES: frozenset[str] = frozenset(
+    {
+        "session_runs",
+        "committee_decisions",
+        "order_intents",
+        "intent_signals",
+        "fills",
+        "lots",
+        "lot_closures",
+        "cash_events",
+        "borrow_accruals",
+        "financing_accruals",
+        "dividend_receivables",
+        "account_snapshots",
+        "staging_runs",
+        "exit_intent_lots",
+        "lot_action_applications",
+        "intent_action_adjustments",
+        "ticker_quarantines",
+    }
+)
+
+V3_TABLES: frozenset[str] = SHARED_TABLES | COHORT_TABLES
+V3_VIEWS: frozenset[str] = frozenset({"accounting_state"})
+ALL_TABLES: frozenset[str] = V3_TABLES
+
+V2_TABLES: frozenset[str] = frozenset(
     {
         "schema_metadata",
         "metric_epochs",
@@ -42,11 +90,6 @@ SHARED_TABLES: frozenset[str] = frozenset(
         "regime_snapshots",
         "outcomes",
         "candidate_input_issues",
-    }
-)
-
-COHORT_TABLES: frozenset[str] = frozenset(
-    {
         "accounting_state",
         "session_runs",
         "committee_decisions",
@@ -65,13 +108,10 @@ COHORT_TABLES: frozenset[str] = frozenset(
     }
 )
 
-ALL_TABLES: frozenset[str] = SHARED_TABLES | COHORT_TABLES
-
-# Canonical DDL: shared tables first, then cohort-scoped tables in FK order,
-# followed by explicit covering/lookup indexes.
+# Canonical v3 DDL: 11 shared tables + 17 cohort/ledger tables + 1 VIEW + indexes.
 DDL_STATEMENTS: tuple[str, ...] = (
     # ------------------------------------------------------------------
-    # Shared tables (14) — written once per session across all cohorts
+    # Shared tables (11) — written once per session across all cohorts
     # ------------------------------------------------------------------
     """CREATE TABLE IF NOT EXISTS schema_metadata (
         metadata_key TEXT PRIMARY KEY,
@@ -128,20 +168,10 @@ DDL_STATEMENTS: tuple[str, ...] = (
         ratio TEXT,
         cash_per_share TEXT,
         payment_date TEXT,
+        payment_observed_at TEXT,
         source TEXT NOT NULL,
         fetched_at TEXT NOT NULL,
         verified INTEGER NOT NULL CHECK(verified IN (0, 1))
-    )""",
-    """CREATE TABLE IF NOT EXISTS dividend_events (
-        dividend_event_id TEXT PRIMARY KEY,
-        action_id TEXT UNIQUE REFERENCES corporate_actions(action_id),
-        ticker TEXT NOT NULL,
-        ex_session TEXT NOT NULL,
-        payment_date TEXT,
-        cash_per_share TEXT NOT NULL,
-        source TEXT NOT NULL,
-        observed_at TEXT NOT NULL,
-        payload_json TEXT NOT NULL DEFAULT '{}'
     )""",
     """CREATE TABLE IF NOT EXISTS benchmark_observations (
         observation_id TEXT PRIMARY KEY,
@@ -195,20 +225,8 @@ DDL_STATEMENTS: tuple[str, ...] = (
         UNIQUE(epoch_id, session, dependency_kind, ticker)
     )""",
     # ------------------------------------------------------------------
-    # Cohort-scoped tables (15) — partitioned & indexed by cohort_id
+    # Cohort-scoped & ledger-engine tables (17)
     # ------------------------------------------------------------------
-    """CREATE TABLE IF NOT EXISTS accounting_state (
-        cohort_id TEXT PRIMARY KEY,
-        cash TEXT NOT NULL,
-        realized_pnl TEXT NOT NULL,
-        slippage_cost TEXT NOT NULL,
-        commission_cost TEXT NOT NULL,
-        other_fees TEXT NOT NULL,
-        borrow_cost TEXT NOT NULL,
-        financing_cost TEXT NOT NULL,
-        dividend_cash TEXT NOT NULL,
-        high_water_mark TEXT NOT NULL
-    )""",
     """CREATE TABLE IF NOT EXISTS session_runs (
         session_run_id TEXT PRIMARY KEY,
         cohort_id TEXT NOT NULL,
@@ -237,9 +255,12 @@ DDL_STATEMENTS: tuple[str, ...] = (
         created_at TEXT NOT NULL,
         eligible_session TEXT NOT NULL,
         price_rule TEXT NOT NULL,
-        status TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('pending','filled','rejected','cancelled','expired')),
         stop_price TEXT,
-        external_order_id TEXT
+        external_order_id TEXT,
+        terminal_at TEXT,
+        terminal_reason TEXT NOT NULL DEFAULT '',
+        meta_json TEXT NOT NULL DEFAULT '{}'
     )""",
     """CREATE TABLE IF NOT EXISTS intent_signals (
         cohort_id TEXT NOT NULL,
@@ -314,14 +335,14 @@ DDL_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS dividend_receivables (
         receivable_id TEXT PRIMARY KEY,
         cohort_id TEXT NOT NULL,
-        event_id TEXT NOT NULL REFERENCES dividend_events(dividend_event_id),
+        action_id TEXT NOT NULL REFERENCES corporate_actions(action_id),
         lot_id TEXT REFERENCES lots(lot_id),
         session TEXT NOT NULL,
         direction TEXT NOT NULL,
         amount TEXT NOT NULL,
         payment_date TEXT,
         settled_session TEXT,
-        UNIQUE(cohort_id, event_id, lot_id)
+        UNIQUE(cohort_id, action_id, lot_id)
     )""",
     """CREATE TABLE IF NOT EXISTS account_snapshots (
         snapshot_id TEXT PRIMARY KEY,
@@ -362,17 +383,49 @@ DDL_STATEMENTS: tuple[str, ...] = (
         post_state_digest TEXT NOT NULL,
         UNIQUE(cohort_id, session, epoch_id, policy_id)
     )""",
-    """CREATE TABLE IF NOT EXISTS policy_audit_records (
-        cohort_id TEXT NOT NULL,
-        record_type TEXT NOT NULL,
-        record_id TEXT NOT NULL,
-        session TEXT NOT NULL,
-        epoch_id TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        payload_sha256 TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY(cohort_id, record_type, record_id)
+    """CREATE TABLE IF NOT EXISTS exit_intent_lots (
+        intent_id TEXT NOT NULL REFERENCES order_intents(intent_id),
+        lot_id TEXT NOT NULL REFERENCES lots(lot_id),
+        quantity INTEGER NOT NULL,
+        PRIMARY KEY(intent_id, lot_id),
+        UNIQUE(lot_id, intent_id)
     )""",
+    """CREATE TABLE IF NOT EXISTS lot_action_applications (
+        application_id TEXT PRIMARY KEY,
+        action_id TEXT NOT NULL REFERENCES corporate_actions(action_id),
+        lot_id TEXT NOT NULL REFERENCES lots(lot_id),
+        applied_at TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        UNIQUE(action_id, lot_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS intent_action_adjustments (
+        adjustment_id TEXT PRIMARY KEY,
+        action_id TEXT NOT NULL REFERENCES corporate_actions(action_id),
+        intent_id TEXT NOT NULL REFERENCES order_intents(intent_id),
+        adjustment_sequence INTEGER NOT NULL,
+        original_qty INTEGER NOT NULL,
+        adjusted_qty INTEGER NOT NULL,
+        original_stop_price TEXT,
+        adjusted_stop_price TEXT,
+        applied_at TEXT NOT NULL,
+        UNIQUE(action_id, intent_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS ticker_quarantines (
+        quarantine_id TEXT PRIMARY KEY,
+        cohort_id TEXT NOT NULL,
+        ticker TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        quarantined_at TEXT NOT NULL,
+        UNIQUE(cohort_id, ticker, reason)
+    )""",
+    # ------------------------------------------------------------------
+    # Read-only compatibility VIEW for cohort discovery (exact Decimal
+    # totals are computed in Python by PortfolioLedger._accounting_summary)
+    # ------------------------------------------------------------------
+    """CREATE VIEW IF NOT EXISTS accounting_state AS
+        SELECT DISTINCT cohort_id
+        FROM cash_events
+        WHERE event_type = 'opening'""",
     # ------------------------------------------------------------------
     # Indexes — shared tables
     # ------------------------------------------------------------------
@@ -382,8 +435,6 @@ DDL_STATEMENTS: tuple[str, ...] = (
         ON signals(epoch_id, policy_id, reference_session)""",
     """CREATE INDEX IF NOT EXISTS ix_corporate_actions_ticker_session
         ON corporate_actions(ticker, session)""",
-    """CREATE INDEX IF NOT EXISTS ix_dividend_events_ticker_ex
-        ON dividend_events(ticker, ex_session)""",
     """CREATE INDEX IF NOT EXISTS ix_strategy_health_epoch_session
         ON strategy_health(epoch_id, session, strategy)""",
     """CREATE INDEX IF NOT EXISTS ix_regime_snapshots_epoch
@@ -393,7 +444,7 @@ DDL_STATEMENTS: tuple[str, ...] = (
     """CREATE INDEX IF NOT EXISTS ix_candidate_input_issues_epoch_session
         ON candidate_input_issues(epoch_id, session)""",
     # ------------------------------------------------------------------
-    # Indexes — cohort-scoped tables (every table indexed by cohort_id)
+    # Indexes — cohort-scoped tables
     # ------------------------------------------------------------------
     """CREATE INDEX IF NOT EXISTS ix_session_runs_cohort_session
         ON session_runs(cohort_id, session)""",
@@ -423,8 +474,6 @@ DDL_STATEMENTS: tuple[str, ...] = (
         ON account_snapshots(cohort_id, session)""",
     """CREATE INDEX IF NOT EXISTS ix_staging_runs_cohort_session
         ON staging_runs(cohort_id, session)""",
-    """CREATE INDEX IF NOT EXISTS ix_policy_audit_cohort_type_session
-        ON policy_audit_records(cohort_id, record_type, session, epoch_id)""",
 )
 
 
@@ -432,27 +481,12 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _canonical_json_and_sha256(payload: Mapping[str, Any]) -> tuple[str, str]:
-    if not isinstance(payload, Mapping):
-        raise TypeError("payload must be a mapping")
-    encoded = json.dumps(
-        dict(payload),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-        default=str,
-    )
-    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-    return encoded, digest
-
-
 class GenerationDB:
     """Unified single-SQLite-per-generation database handle.
 
-    Every connection is opened through ``orchestration._io.open_sqlite`` with
-    ``contextlib.closing()``, WAL mode, ``PRAGMA busy_timeout=10000``,
-    ``PRAGMA foreign_keys=ON``, and ``PRAGMA synchronous=FULL``.
+    Every connection is opened through ``orchestration._io`` with WAL mode,
+    ``PRAGMA busy_timeout=10000``, ``PRAGMA foreign_keys=ON``, and
+    ``PRAGMA synchronous=FULL``.
     """
 
     def __init__(
@@ -475,8 +509,17 @@ class GenerationDB:
                 raise ValueError("shared_connection=True requires readonly=False")
             if not self.path.is_file():
                 raise FileNotFoundError(self.path)
-            present = self.table_names()
-            missing = ALL_TABLES - present
+            version = self.schema_version()
+            if version not in SUPPORTED_READONLY_SCHEMA_VERSIONS:
+                raise ValueError(
+                    f"unsupported generation database schema_version: {version}"
+                )
+            present_tables = self.table_names()
+            present_relations = present_tables | self.view_names()
+            expected_tables = V2_TABLES if version == 2 else V3_TABLES
+            missing = (expected_tables - {"accounting_state"}) - present_tables
+            if "accounting_state" not in present_relations:
+                missing = missing | {"accounting_state"}
             if missing:
                 raise ValueError(
                     f"generation database schema incomplete; missing tables: {sorted(missing)}"
@@ -485,31 +528,18 @@ class GenerationDB:
             if self.immutable:
                 raise ValueError("immutable=True requires readonly=True")
             if shared_connection:
-                self._shared_connection = self._open_shared_connection()
+                self._shared_connection = connect_sqlite(
+                    self.path,
+                    readonly=False,
+                    busy_timeout_ms=self.busy_timeout_ms,
+                    isolation_level=None,
+                )
                 self._shared_conn_thread_id = threading.get_ident()
             try:
                 self.initialize()
             except BaseException:
                 self.close()
                 raise
-
-    def _open_shared_connection(self) -> sqlite3.Connection:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(
-            str(self.path),
-            isolation_level=None,
-            timeout=self.busy_timeout_ms / 1000.0,
-        )
-        try:
-            conn.row_factory = sqlite3.Row
-            conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
-            conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=FULL")
-        except BaseException:
-            conn.close()
-            raise
-        return conn
 
     @property
     def shared_connection(self) -> sqlite3.Connection | None:
@@ -561,7 +591,7 @@ class GenerationDB:
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         immutable: bool = False,
     ) -> GenerationDB:
-        """Open an existing generation database in strict read-only mode."""
+        """Open an existing v2 or v3 generation database in strict read-only mode."""
         return cls(
             path,
             readonly=True,
@@ -630,11 +660,24 @@ class GenerationDB:
                     conn.execute("COMMIT")
 
     def initialize(self) -> None:
-        """Idempotently create all 28 tables, indexes, and schema_metadata rows."""
+        """Idempotently create all 28 v3 tables, 1 view, indexes, and schema_metadata."""
         if self.readonly:
             raise PermissionError("cannot initialize readonly GenerationDB")
         created_at = _utc_now_iso()
         with self.transaction(immediate=True) as conn:
+            meta_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_metadata'"
+            ).fetchone()
+            if meta_exists is not None:
+                row = conn.execute(
+                    "SELECT metadata_value FROM schema_metadata WHERE metadata_key = 'schema_version'"
+                ).fetchone()
+                if row is not None and int(row["metadata_value"]) != SCHEMA_VERSION:
+                    raise ValueError(
+                        f"cannot open schema v{row['metadata_value']} generation database "
+                        f"for write (expected schema v{SCHEMA_VERSION}); "
+                        "use open_readonly() for historical generations"
+                    )
             for statement in DDL_STATEMENTS:
                 conn.execute(statement)
             conn.execute(
@@ -653,6 +696,11 @@ class GenerationDB:
     def schema_version(self) -> int:
         """Return integer schema_version stored in schema_metadata."""
         with self.connect(readonly=True) as conn:
+            meta_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_metadata'"
+            ).fetchone()
+            if meta_exists is None:
+                raise ValueError("schema_metadata table missing")
             row = conn.execute(
                 "SELECT metadata_value FROM schema_metadata WHERE metadata_key = 'schema_version'"
             ).fetchone()
@@ -665,6 +713,14 @@ class GenerationDB:
         with self.connect(readonly=True) as conn:
             rows = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+            return frozenset(row["name"] for row in rows)
+
+    def view_names(self) -> frozenset[str]:
+        """Return all user view names present in the database."""
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'view' AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
             return frozenset(row["name"] for row in rows)
 
@@ -742,11 +798,9 @@ class GenerationDB:
             "vix_close", snapshot.get("vix_level", snapshot.get("vix"))
         )
         vix_close = None if raw_vix is None else str(raw_vix)
-        captured_at = str(
-            snapshot.get("timestamp") or _utc_now_iso()
-        )
+        captured_at = str(snapshot.get("timestamp") or _utc_now_iso())
         comparable_payload = {k: v for k, v in snapshot.items() if k != "timestamp"}
-        payload_json, payload_sha256 = _canonical_json_and_sha256(comparable_payload)
+        payload_json, payload_sha256 = sha256_canonical(comparable_payload)
 
         with self.transaction(immediate=True) as conn:
             existing = conn.execute(
@@ -822,9 +876,13 @@ __all__ = [
     "GENERATION_DB_FILENAME",
     "SCHEMA_VERSION",
     "SCHEMA_NAME",
+    "SUPPORTED_READONLY_SCHEMA_VERSIONS",
     "DEFAULT_BUSY_TIMEOUT_MS",
     "SHARED_TABLES",
     "COHORT_TABLES",
+    "V2_TABLES",
+    "V3_TABLES",
+    "V3_VIEWS",
     "ALL_TABLES",
     "DDL_STATEMENTS",
     "GenerationDB",

@@ -328,13 +328,13 @@ def _normalized(source, value, session, apis, expected_projected=None):
         detail['condition_observations'] = sum(counts)
         apis.add('USDASource.validated_condition_observations')
     elif source == 'cftc':
-        from tradingagents.strategies.orchestration.multi_strategy_engine import _metadata_timestamp
+        from tradingagents.strategies.orchestration.daily_pipeline import _metadata_timestamp
         for row in value.values():
             if isinstance(row, dict) and 'available_at' in row:
                 returned = _metadata_timestamp(row, 'available_at', allow_date_only=False)
                 if returned != datetime.fromisoformat(row['available_at']):
                     raise AcceptanceError('cftc_available_at_consumer_changed')
-        apis.add('multi_strategy_engine._metadata_timestamp')
+        apis.add('daily_pipeline._metadata_timestamp')
     return detail
 
 

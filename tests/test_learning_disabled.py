@@ -18,21 +18,21 @@ def test_cli_rejects_learning_flag(tmp_path) -> None:
 
 
 def test_engine_does_not_expose_legacy_learning_controls() -> None:
-    from tradingagents.strategies.orchestration.multi_strategy_engine import (
-        MultiStrategyEngine,
-    )
+    from tradingagents.strategies.orchestration import daily_pipeline
+    from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
     import inspect
 
-    assert "adaptive_confidence" not in inspect.signature(MultiStrategyEngine.__init__).parameters
-    assert not hasattr(MultiStrategyEngine, "run_learning_loop")
+    assert not hasattr(daily_pipeline, "MultiStrategyEngine")
+    assert "adaptive_confidence" not in inspect.signature(DailyRunner.__init__).parameters
+    assert not hasattr(DailyRunner, "run_learning_loop")
 
 
 def test_cohort_orchestrator_has_no_production_learning_path() -> None:
-    from tradingagents.strategies.orchestration.cohort_orchestrator import (
-        CohortOrchestrator,
-    )
+    from tradingagents.strategies.orchestration import daily_pipeline
+    from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 
-    assert not hasattr(CohortOrchestrator, "run_learning")
+    assert not hasattr(daily_pipeline, "CohortOrchestrator")
+    assert not hasattr(DailyRunner, "run_learning")
 
 
 def test_metrics_package_has_no_learning_import() -> None:

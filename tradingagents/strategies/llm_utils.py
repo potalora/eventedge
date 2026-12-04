@@ -22,6 +22,7 @@ from .runtime_deadline import (
     ModelDeadlineExceeded,
     ModelTransportError,
     extract_error_metadata,
+    model_backoff,
     model_timeout,
 )
 
@@ -326,6 +327,9 @@ def _call_gemini_direct(
     return text
 
 
+_RETRYABLE_GEMINI_STATUSES = frozenset({429, 503, 529})
+
+
 def call_analysis_model(
     client: Any,
     *,
@@ -339,48 +343,66 @@ def call_analysis_model(
     response_observer=None,
     max_call_seconds: float | None = None,
     http_client: Any = None,
+    max_retries: int = 5,
 ) -> str:
-    """Call Gemini 4 in-process via shared httpx.Client under the active model deadline."""
+    """Call Gemini 4 in-process via shared httpx.Client under the active model deadline.
+
+    Centralizes exponential backoff retry for transient 429/503/529 responses.
+    """
     if max_call_seconds is not None:
         if type(max_call_seconds) not in (int, float) or max_call_seconds != 120:
             raise ValueError("invalid_model_call_cap")
+    if type(max_retries) is not int or max_retries < 1:
+        raise ValueError("max_retries must be a positive int")
     model_provider(model)
     _gemini_thinking_level(model, effort)
     if not isinstance(client, GeminiClient):
         raise ValueError(f"Model {model!r} requires GeminiClient, got {type(client).__name__!r}")
-    timeout = model_timeout() if max_call_seconds is None else model_timeout(max_call_seconds)
-    if provenance is not None:
-        provenance.clear()
-        provenance.update(
-            configured_model=model,
-            returned_model=None,
-            returned_revision=None,
-            identity_status="unpinned",
-            response_id=None,
-            reasoning_effort=effort,
-            billing_mode="api",
-        )
-    try:
-        text = _call_gemini_direct(
-            client,
-            model=model,
-            system=system,
-            prompt=prompt,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            effort=effort,
-            provenance=provenance,
-            timeout=timeout,
-            http_client=http_client,
-        )
-    except (TimeoutError, httpx.TimeoutException):
-        raise ModelDeadlineExceeded("model_deadline_exhausted") from None
-    except GeminiTransportError as exc:
-        status = exc.status_code if isinstance(exc.status_code, int) else None
-        raise ModelTransportError("provider_error", status, error_metadata=extract_error_metadata(exc)) from None
-    except httpx.HTTPError:
-        raise ModelTransportError("provider_error", None, error_metadata={"error_code": "provider_error"}) from None
-    if response_observer is not None:
-        response_observer(text)
-    model_timeout()
-    return text
+
+    for attempt in range(max_retries):
+        timeout = model_timeout() if max_call_seconds is None else model_timeout(max_call_seconds)
+        if provenance is not None:
+            provenance.clear()
+            provenance.update(
+                configured_model=model,
+                returned_model=None,
+                returned_revision=None,
+                identity_status="unpinned",
+                response_id=None,
+                reasoning_effort=effort,
+                billing_mode="api",
+            )
+        try:
+            text = _call_gemini_direct(
+                client,
+                model=model,
+                system=system,
+                prompt=prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                effort=effort,
+                provenance=provenance,
+                timeout=timeout,
+                http_client=http_client,
+            )
+            if response_observer is not None:
+                response_observer(text)
+            model_timeout()
+            return text
+        except ModelDeadlineExceeded:
+            raise
+        except (TimeoutError, httpx.TimeoutException):
+            raise ModelDeadlineExceeded("model_deadline_exhausted") from None
+        except GeminiTransportError as exc:
+            status = exc.status_code if isinstance(exc.status_code, int) else None
+            if status in _RETRYABLE_GEMINI_STATUSES and attempt + 1 < max_retries:
+                model_backoff(2.0 * (2 ** attempt))
+                continue
+            raise ModelTransportError(
+                "provider_error", status, error_metadata=extract_error_metadata(exc)
+            ) from None
+        except httpx.HTTPError:
+            raise ModelTransportError(
+                "provider_error", None, error_metadata={"error_code": "provider_error"}
+            ) from None
+    raise ModelTransportError("provider_error", None, error_metadata={"error_code": "provider_error"})

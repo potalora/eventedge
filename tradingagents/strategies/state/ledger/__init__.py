@@ -8,7 +8,6 @@ from .connection import (
     MissingMarkError,
 )
 from .corporate_actions import CorporateActionsMixin
-from .policy_audit import PolicyAuditMixin
 from .session_lifecycle import SessionLifecycleMixin
 
 __all__ = [
@@ -18,6 +17,5 @@ __all__ = [
     "MissingMarkError",
     "LedgerBookMixin",
     "CorporateActionsMixin",
-    "PolicyAuditMixin",
     "SessionLifecycleMixin",
 ]

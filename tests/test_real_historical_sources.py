@@ -167,8 +167,8 @@ def test_native_crop_consumer_cannot_replace_real_conditions_with_empty_results(
 
 
 def test_cftc_available_at_consumer_cannot_silently_erase_retained_timestamp(monkeypatch):
-    from tradingagents.strategies.orchestration import multi_strategy_engine
-    monkeypatch.setattr(multi_strategy_engine, '_metadata_timestamp', lambda *args, **kwargs: None)
+    from tradingagents.strategies.orchestration import daily_pipeline
+    monkeypatch.setattr(daily_pipeline, '_metadata_timestamp', lambda *args, **kwargs: None)
     report = run_acceptance(MANIFEST, PUBLIC)
     assert report['public_scope_passed'] is False
 

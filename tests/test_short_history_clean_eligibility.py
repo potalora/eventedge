@@ -18,14 +18,20 @@ from test_operational_report import (
     _insert,
     native_evidence,  # noqa: F401
 )
-from test_shared_policy_volatility_evidence import SESSION as STAGE_SESSION, _history, _run_staging_matrix
+from test_shared_policy_volatility_evidence import (
+    SESSION as STAGE_SESSION,
+    _history,
+    _observed_intent_volatility,
+    _run_staging_matrix,
+)
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.metrics.models import CandidateInputIssue
-from tradingagents.strategies.orchestration import daily_pipeline
 from tradingagents.strategies.orchestration.daily_pipeline import (
+    DailyRunner,
     _issue_reference,
     _short_history_only,
-    summarize_cohort_results,
+    count_degraded_cohorts,
+    count_failed_cohorts,
 )
 from tradingagents.strategies.orchestration.operational_report import (
     build_operational_report,
@@ -126,13 +132,9 @@ def test_short_history_candidates_stay_clean_across_16_books_and_replay(
             and row["candidate_input_issues"] == expected_refs
             for row in results.values()
         )
-        summary = summarize_cohort_results(results, STAGE_SESSION.isoformat())
-        assert summary.outcome == "clean"
-        assert summary.degraded == ()
-        assert summary.failed == ()
-        assert summary.execution_valid is True
-        assert summary.input_coverage_valid is True
-        assert [row["ticker"] for row in summary.candidate_input_issues] == sorted(short_tickers)
+        failed_count, total_cohorts, _ = count_failed_cohorts(results)
+        degraded_count, _, _ = count_degraded_cohorts(results)
+        assert (failed_count, degraded_count, total_cohorts) == (0, 0, 16)
 
         assert all(
             row == {"signals": ("NCL",), "reference_bars": ("NCL",)}
@@ -142,15 +144,8 @@ def test_short_history_candidates_stay_clean_across_16_books_and_replay(
 
         excluded = set(short_tickers)
         for cohort in orchestrator.cohorts:
-            ledger = cohort["ledger"]
-            binding = ledger.read_policy_session_context(STAGE_SESSION)
-            assert set(binding["context"]["annualized_volatility"]) == {"OPEN", "PENDING", "NCL"}
-            assert not any(
-                row["ticker"] in excluded
-                for row in ledger.read_policy_candidate_decisions(
-                    STAGE_SESSION, STAGE_SESSION, epoch_id=orchestrator._epoch_id
-                )
-            )
+            ledger = cohort.ledger
+            assert set(_observed_intent_volatility(cohort)) == {"OPEN", "PENDING", "NCL"}
             assert not any(
                 signal.ticker in excluded
                 for signal in ledger.read_signals(
@@ -177,7 +172,7 @@ def test_short_history_candidates_stay_clean_across_16_books_and_replay(
 
         # Replay remains clean without fresh provider calls even if cache later becomes full.
         for ticker in short_tickers:
-            orchestrator.cohorts[0]["engine"].data_acquisition.price_cache[ticker] = _history(0.031)
+            orchestrator.data_acquisition.price_cache[ticker] = _history(0.031)
         calls_before = list(calls)
         replay = orchestrator.run_daily(STAGE_SESSION.isoformat())
         assert calls == calls_before
@@ -188,10 +183,10 @@ def test_short_history_candidates_stay_clean_across_16_books_and_replay(
             and row["candidate_input_issues"] == expected_refs
             for row in replay.values()
         )
-        assert summarize_cohort_results(replay, STAGE_SESSION.isoformat()).outcome == "clean"
+        assert count_failed_cohorts(replay)[0] == 0
+        assert count_degraded_cohorts(replay)[0] == 0
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 @pytest.mark.parametrize("fault", ["missing_data", "mid_series_gap", "stale_data", "provider_error"])
@@ -207,10 +202,10 @@ def test_mixed_short_history_and_genuine_fault_fails_closed(tmp_path, monkeypatc
         fault_frame = base_zkh.iloc[:0]
 
     if fault == "provider_error":
-        original_validate = daily_pipeline.run_candidate_volatility_validation
+        original_validate = DailyRunner._run_candidate_volatility_validation
 
-        def validate_with_zkh_error(state):
-            service = state.first_engine.data_acquisition
+        def validate_with_zkh_error(self, state):
+            service = self.data_acquisition
             original_fetch = service.fetch_missing_prices
 
             def fetch_with_error(tickers, start, end, *, strict=False):
@@ -223,10 +218,10 @@ def test_mixed_short_history_and_genuine_fault_fails_closed(tmp_path, monkeypatc
                 return original_fetch(tickers, start, end, strict=strict)
 
             monkeypatch.setattr(service, "fetch_missing_prices", fetch_with_error)
-            return original_validate(state)
+            return original_validate(self, state)
 
         monkeypatch.setattr(
-            daily_pipeline, "run_candidate_volatility_validation", validate_with_zkh_error
+            DailyRunner, "_run_candidate_volatility_validation", validate_with_zkh_error
         )
 
     staged = {}
@@ -262,17 +257,15 @@ def test_mixed_short_history_and_genuine_fault_fails_closed(tmp_path, monkeypatc
             not row["error"] and row["degraded"] is True and row["staging_valid"] is False
             for row in results.values()
         )
-        summary = summarize_cohort_results(results, STAGE_SESSION.isoformat())
-        assert summary.outcome == "degraded"
-        assert len(summary.degraded) == 16
+        assert count_failed_cohorts(results)[0] == 0
+        assert count_degraded_cohorts(results)[0] == 16
         assert orchestrator.generation_db.load_latest_regime()["staging_valid"] is False
         assert all(
             "UI" not in row["signals"] and "ZKH" not in row["signals"]
             for row in staged.values()
         )
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 def _make_short_history_issue(
@@ -372,10 +365,9 @@ def test_errored_cohort_with_short_history_skips_still_aggregates():
         }
         for name in REPORT_COHORTS
     }
-    summary = summarize_cohort_results(results, REPORT_SESSION)
-    assert summary.outcome == "failed"
-    assert len(summary.failed) == 16
-    assert summary.degraded == ()
-    assert list(summary.candidate_input_issues) == [ref]
+    failed_count, total_cohorts, failed_names = count_failed_cohorts(results)
+    degraded_count, _, _ = count_degraded_cohorts(results)
+    assert (failed_count, degraded_count, total_cohorts) == (16, 0, 16)
+    assert len(failed_names) == 16
 
 

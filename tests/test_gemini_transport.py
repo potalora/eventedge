@@ -513,6 +513,7 @@ def test_gemini_transport_worker_429_preserves_retry_after_and_no_secret():
                 max_tokens=256,
                 temperature=0.0,
                 effort="high",
+                max_retries=1,
             )
         assert caught.value.status_code == 429
         assert caught.value.error_metadata == {
@@ -584,6 +585,8 @@ def test_gemini_response_memo_scope_and_analyzer_reuse():
 
 
 def test_analyzer_gemini_fork_and_role_routing(monkeypatch):
+    from tradingagents.strategies.learning.llm_analyzer import AnalysisResult
+
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyAnalyzerKey12345678")
     parent = LLMAnalyzer({
         "autoresearch": {
@@ -593,17 +596,18 @@ def test_analyzer_gemini_fork_and_role_routing(monkeypatch):
     })
     client = parent._get_client()
     assert isinstance(client, GeminiClient)
-    fork = parent.fork_for_parallel()
-    assert fork._client is client
-    assert fork.last_call_provenance is not parent.last_call_provenance
+    assert not hasattr(parent, "fork_for_parallel")
+    assert not hasattr(parent, "last_call_provenance")
 
     seen_clients = []
     monkeypatch.setattr(
         "tradingagents.strategies.llm_utils.call_analysis_model",
         lambda c, **kw: (seen_clients.append((type(c).__name__, kw["model"])), "{}")[1],
     )
-    assert parent._call_llm("sys", "u", role="bounded") == "{}"
-    assert parent._call_llm("sys", "u", role="thesis") == "{}"
+    bounded = parent._call_llm("sys", "u", role="bounded")
+    thesis = parent._call_llm("sys", "u", role="thesis")
+    assert isinstance(bounded, AnalysisResult) and bounded.raw_text == "{}"
+    assert isinstance(thesis, AnalysisResult) and thesis.raw_text == "{}"
     assert seen_clients == [("GeminiClient", "gemini-4-hydrogen"), ("GeminiClient", "gemini-4-neon")]
 
 
@@ -611,7 +615,6 @@ def test_portfolio_committee_retries_on_503_for_gemini(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyCommitteeKey1234567")
     committee = PortfolioCommittee({
         "autoresearch": {
-            "llm_billing_mode": "api",
             "paper_trade": {"portfolio_committee_model": "gemini-4-neon"},
         }
     })
@@ -621,11 +624,11 @@ def test_portfolio_committee_retries_on_503_for_gemini(monkeypatch):
     def flaky(client, **kwargs):
         attempts.append(kwargs["model"])
         if len(attempts) == 1:
-            raise ModelTransportError("provider_error", 503, error_metadata={"error_code": "provider_error"})
+            raise GeminiTransportError("provider_error", status_code=503)
         return "[]"
 
-    monkeypatch.setattr("tradingagents.strategies.llm_utils.call_analysis_model", flaky)
-    monkeypatch.setattr("tradingagents.strategies.runtime_deadline.model_backoff", lambda delay: None)
+    monkeypatch.setattr("tradingagents.strategies.llm_utils._call_gemini_direct", flaky)
+    monkeypatch.setattr("tradingagents.strategies.llm_utils.model_backoff", lambda delay: None)
     assert committee._call_llm(system="sys", prompt="prompt") == "[]"
     assert attempts == ["gemini-4-neon", "gemini-4-neon"]
 

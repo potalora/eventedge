@@ -32,7 +32,6 @@ REQUIRED_TABLES = {
     "signals",
     "order_intents",
     "intent_signals",
-    "order_status_transitions",
     "fills",
     "lots",
     "lot_closures",
@@ -41,12 +40,10 @@ REQUIRED_TABLES = {
     "cash_events",
     "borrow_accruals",
     "financing_accruals",
-    "dividend_events",
     "dividend_receivables",
     "marks",
     "account_snapshots",
     "benchmark_observations",
-    "policy_audit_records",
 }
 
 
@@ -362,7 +359,10 @@ def test_constructor_closes_connection_when_initialization_fails(monkeypatch, tm
         raise RuntimeError("initialization failure")
 
     monkeypatch.setattr(
-        ledger_connection, "_open_ledger_connection", lambda *_args, **_kwargs: connection
+        ledger_connection, "connect_sqlite", lambda *_args, **_kwargs: connection
+    )
+    monkeypatch.setattr(
+        ledger_connection, "_read_schema_version", lambda *_args, **_kwargs: 3
     )
     monkeypatch.setattr(PortfolioLedger, "_initialize_cohort", fail_initialize)
 
@@ -565,15 +565,9 @@ def test_fill_replay_after_restart_is_a_true_noop_and_divergence_conflicts(tmp_p
                 "fills",
                 "lots",
                 "cash_events",
-                "order_status_transitions",
             )
         }
-        first_summary = tuple(
-            ledger.connection.execute(
-                """SELECT cash, realized_pnl, slippage_cost, commission_cost,
-                   other_fees, high_water_mark FROM accounting_state"""
-            ).fetchone()
-        )
+        first_summary = ledger._accounting_summary()
     finally:
         ledger.close()
 
@@ -586,15 +580,7 @@ def test_fill_replay_after_restart_is_a_true_noop_and_divergence_conflicts(tmp_p
             ).fetchone()[0]
             for table in first_counts
         } == first_counts
-        assert (
-            tuple(
-                reopened.connection.execute(
-                    """SELECT cash, realized_pnl, slippage_cost, commission_cost,
-                   other_fees, high_water_mark FROM accounting_state"""
-                ).fetchone()
-            )
-            == first_summary
-        )
+        assert reopened._accounting_summary() == first_summary
         with pytest.raises(LedgerConflictError, match="fills identity fill-1"):
             reopened.apply_fill(
                 intent, Fill(**{**fill.__dict__, "fill_price": Decimal("100.11")})

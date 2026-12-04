@@ -42,6 +42,6 @@ def test_analyzer_call_uses_temperature_zero_by_default():
     analyzer = LLMAnalyzer(config={"autoresearch": {"autoresearch_model": "gemini-4-hydrogen-preview"}})
     with patch.object(LLMAnalyzer, "_get_client", return_value=MagicMock()):
         with patch("tradingagents.strategies.llm_utils.call_analysis_model", return_value="ok") as mock_call:
-            analyzer._call_llm("sys", "user")
+            result = analyzer._call_llm("sys", "user")
     assert mock_call.call_args.kwargs["temperature"] == 0.0
-    assert analyzer.last_research_request["temperature"] == 0.0
+    assert result.research_request["temperature"] == 0.0

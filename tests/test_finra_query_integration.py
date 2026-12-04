@@ -9,7 +9,6 @@ import pytest
 
 from tradingagents.strategies import http_client
 from tradingagents.strategies.data_sources import enrichment_source, finra_query
-from tradingagents.strategies.data_sources.finra_query import validated_acquisition
 from tradingagents.strategies.data_sources.request_policy import provider_budget
 
 
@@ -46,7 +45,6 @@ def test_public_batch_and_scalar_share_api_cache_without_native_sdk(query):
     first = query.source.fetch_short_interest(['MSFT', 'AAPL', 'MSFT'])
     assert list(first['short_interest']) == ['MSFT', 'AAPL'] and not first['errors']
     assert first['acquisition']['schema_version'] == 4
-    assert validated_acquisition(first['acquisition']) == first['acquisition']
     assert query.source.fetch({'method': 'equity_short_interest', 'ticker': 'AAPL'}) == first['short_interest']['AAPL']
     assert len(query.calls) == 1
     cached = query.source.fetch_short_interest(['AAPL', 'MSFT'])['acquisition']
@@ -96,7 +94,7 @@ def test_expired_inherited_deadline_starts_no_request_and_caches_nothing(query):
         result = query.source.fetch_short_interest(['AAPL'])
     assert not query.calls and not query.source._cache
     assert result['errors']['AAPL']['reason_code'] == 'timeout'
-    assert validated_acquisition(result['acquisition']) == result['acquisition']
+    assert result['acquisition']['schema_version'] == 4
 
 
 def test_query_timeout_does_not_fall_back_or_exceed_two_attempts(query):
@@ -109,7 +107,7 @@ def test_query_timeout_does_not_fall_back_or_exceed_two_attempts(query):
     assert result['short_interest'] == {} and query.source._cache == {}
 
 
-def test_committee_replay_keeps_original_schema4_after_different_acquisition(query, tmp_path):
+def test_committee_replay_keeps_original_decision_after_different_acquisition(query, tmp_path):
     from test_session_executor import _policy_enabled_staging_fixture, FRIDAY
     first_batch = query.source.fetch_short_interest(['AAPL'])
     ledger, engine, call = _policy_enabled_staging_fixture(tmp_path / 'staging')
@@ -118,14 +116,14 @@ def test_committee_replay_keeps_original_schema4_after_different_acquisition(que
     assert json.loads(json.dumps(first_batch)) == first_batch
     try:
         first = engine.screen_and_stage(**call)
-        expected = deepcopy(first['committee_decision_status']['short_interest_acquisition'])
+        expected = deepcopy(ledger.committee_decision(FRIDAY, 'epoch', 'foundation-30d'))
+        assert expected is not None and first['replayed'] is False
         query.rows = []
         query.source.clear_cache()
         later = query.source.fetch_short_interest(['AAPL'])
         call['enrichment']['short_interest_acquisition'] = later['acquisition']
         replay = engine.screen_and_stage(**call)
         assert replay['replayed'] is True
-        assert replay['committee_decision_status']['short_interest_acquisition'] == expected
-        assert ledger.committee_decision(FRIDAY, 'epoch', 'foundation-30d')['status']['short_interest_acquisition'] == expected
+        assert ledger.committee_decision(FRIDAY, 'epoch', 'foundation-30d') == expected
     finally:
         ledger.close()

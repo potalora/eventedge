@@ -4,7 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from tradingagents.strategies.orchestration.multi_strategy_engine import MultiStrategyEngine
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 
 
 DEFAULT_PQC = ['CRWD', 'PANW', 'ZS', 'FTNT', 'IBM', 'CSCO', 'MSFT', 'IONQ', 'RGTI', 'COIN']
@@ -42,11 +43,11 @@ class Provider:
 
 def engine(source, **settings):
     from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
-    result = object.__new__(MultiStrategyEngine)
+    result = object.__new__(DailyRunner)
     result.registry = SimpleNamespace(get=lambda name: source if name == 'finnhub' else None)
-    result.config = {'autoresearch': {'finnhub_acquisition': settings}}
-    result.ar_config = result.config['autoresearch']
-    result.data_acquisition = DataAcquisitionService(result.config, registry=result.registry)
+    result.config = DEFAULT_GENERATION_CONFIG
+    result._disabled_strategies = {}
+    result.data_acquisition = DataAcquisitionService({'autoresearch': {'finnhub_acquisition': settings}}, registry=result.registry)
     return result
 
 
@@ -109,13 +110,13 @@ def test_acquisition_coverage_reaches_native_strategy_health():
     from tradingagents.strategies.modules.earnings_call import EarningsCallStrategy
     instance = engine(Provider())
     payload = instance.data_acquisition.fetch_finnhub_data('2026-10-09')
-    instance.paper_trade_strategies = [EarningsCallStrategy()]
-    instance._on_event = lambda *args, **kwargs: None
-    instance._build_regime_model = lambda data: {}
+    instance.strategies = [EarningsCallStrategy()]
+    instance._active_strategy_names = frozenset({'earnings_call'})
+    instance._epoch_id = 'epoch'
+    instance._policy_id_for_horizon = lambda horizon: f'foundation-{horizon}'
     instance._analyzer = SimpleNamespace(analyze_earnings_call=lambda *args, **kwargs: {
         'direction': 'long', 'conviction': .8, 'rationale': 'retained guidance evidence'})
-    _signals, _regime, health = instance.screen_and_enrich('2026-10-09', {'finnhub': payload},
-        epoch_id='epoch', policy_id='policy')
+    _signals, _regime, health = instance._screen_for_horizon({'finnhub': payload}, '2026-10-09', '30d')
     coverage = health[0].evidence['source_coverage']['finnhub']
     assert coverage['earnings_discovered'] == 13
     assert coverage['earnings_news_queried'] == 10

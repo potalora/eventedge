@@ -10,15 +10,16 @@ from decimal import Decimal
 import pandas as pd
 import pytest
 
-from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+from tradingagents.strategies.config import build_default_cohorts
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
-from tradingagents.strategies.execution.contracts import POLICY_DOCUMENT_VERSION
 from tradingagents.strategies.execution.models import AccountSnapshot, MarketBar
-from tradingagents.strategies.orchestration.cohort_orchestrator import (
-    CohortOrchestrator,
-    build_default_cohorts,
+from tradingagents.strategies.orchestration.daily_pipeline import (
+    DailyRunner,
+    _issue_reference,
+    count_degraded_cohorts,
+    count_failed_cohorts,
 )
-from tradingagents.strategies.orchestration.daily_pipeline import _issue_reference
 from tradingagents.strategies.orchestration.session_executor import SessionInputBundle
 from tradingagents.strategies.orchestration.trading_calendar import previous_session
 from tradingagents.strategies.trading.portfolio_policy import annualized_volatility
@@ -131,26 +132,23 @@ def _run_staging_matrix(
     fail_stage_once_name: str | None = None,
     price_source=None,
 ):
-    config = deepcopy(DEFAULT_CONFIG)
-    config["autoresearch"]["state_dir"] = str(tmp_path)
-    config["autoresearch"]["paper_trade"]["portfolio_committee_enabled"] = False
-    orchestrator = CohortOrchestrator(
-        build_default_cohorts(config),
+    config = DEFAULT_GENERATION_CONFIG
+    runner = DailyRunner(
+        build_default_cohorts(tmp_path, use_llm=False),
         config,
         generation_id="gen-volatility-fixture",
         generation_commit="fixture-commit",
+        state_dir=tmp_path,
         price_source=price_source if price_source is not None else object(),
     )
     if fail_stage_once_name == "__first__":
-        fail_stage_once_name = orchestrator.cohorts[0]["config"].name
-
-    first_engine = orchestrator.cohorts[0]["engine"]
+        fail_stage_once_name = runner.cohorts[0].config.name
 
     def fetch_shared_data(_start: str, _end: str, **_kwargs: object) -> dict:
-        first_engine.data_acquisition.price_cache.update(histories)
+        runner.data_acquisition.price_cache.update(histories)
         return {"yfinance": {"prices": histories}}
 
-    monkeypatch.setattr(first_engine, "_fetch_all_data", fetch_shared_data)
+    monkeypatch.setattr(runner.data_acquisition, "fetch_all_data", fetch_shared_data)
     missing_fetch_calls: list[tuple[tuple[str, ...], str, str]] = []
 
     def fetch_missing_prices(tickers: list[str], start: str, end: str, *, strict=False) -> None:
@@ -158,13 +156,13 @@ def _run_staging_matrix(
         if fetch_error is not None and not mutate_before_fetch_error:
             raise fetch_error
         available = refetch_histories or histories
-        first_engine.data_acquisition.price_cache.update(
+        runner.data_acquisition.price_cache.update(
             {ticker: available[ticker] for ticker in tickers if ticker in available}
         )
         if fetch_error is not None:
             raise fetch_error
 
-    monkeypatch.setattr(first_engine.data_acquisition, "fetch_missing_prices", fetch_missing_prices)
+    monkeypatch.setattr(runner.data_acquisition, "fetch_missing_prices", fetch_missing_prices)
     signals = [
         {
             "ticker": ticker,
@@ -185,24 +183,36 @@ def _run_staging_matrix(
     from tradingagents.strategies.metrics.health import classify_strategy_run
 
     def screen_fixture(_data, trading_date, horizon):
-        health = [classify_strategy_run(
-            epoch_id=orchestrator._epoch_id, session=date.fromisoformat(trading_date),
-            policy_id=orchestrator._policy_id_for_horizon(horizon), strategy=strategy,
-            data_sources=(), candidates=[], provider_errors={}, exception=None,
-        ) for strategy in sorted(orchestrator._active_strategy_names)]
         health = [
-            replace(record, status="disabled_by_policy", evidence={
-                "reason": orchestrator._disabled_strategies[record.strategy]
-            }) if record.strategy in orchestrator._disabled_strategies else record
+            classify_strategy_run(
+                epoch_id=runner._epoch_id,
+                session=date.fromisoformat(trading_date),
+                policy_id=runner._policy_id_for_horizon(horizon),
+                strategy=strategy,
+                data_sources=(),
+                candidates=[],
+                provider_errors={},
+                exception=None,
+            )
+            for strategy in sorted(runner._active_strategy_names)
+        ]
+        health = [
+            replace(
+                record,
+                status="disabled_by_policy",
+                evidence={"reason": runner._disabled_strategies[record.strategy]},
+            )
+            if record.strategy in runner._disabled_strategies
+            else record
             for record in health
         ]
         selected = signals if signal_horizons is None or horizon in signal_horizons else []
         return deepcopy(selected), {}, health
 
-    monkeypatch.setattr(orchestrator, "_screen_for_horizon", screen_fixture)
+    monkeypatch.setattr(runner, "_screen_for_horizon", screen_fixture)
     monkeypatch.setattr(
-        orchestrator,
-        "_fetch_openbb_enrichment",
+        runner,
+        "_fetch_enrichment",
         lambda _signals: {
             "profiles": {
                 ticker: {"sector": "Industrials"}
@@ -234,10 +244,16 @@ def _run_staging_matrix(
             ticker: reference_bar(ticker) for ticker in tickers
         },
     )
+    monkeypatch.setattr(
+        "tradingagents.strategies.orchestration.daily_pipeline.ensure_reference_bars",
+        lambda _source, tickers, *_args, **_kwargs: {
+            ticker: reference_bar(ticker) for ticker in tickers
+        },
+    )
 
-    for cohort in orchestrator.cohorts:
-        ledger = cohort["ledger"]
-        name = cohort["config"].name
+    runner._observed_volatility = {}
+    for book in runner.cohorts:
+        ledger = book.ledger
         monkeypatch.setattr(ledger, "session_completed", lambda *_args: True)
         monkeypatch.setattr(
             ledger,
@@ -247,7 +263,7 @@ def _run_staging_matrix(
             ],
         )
         monkeypatch.setattr(
-            cohort["executor"],
+            book.executor,
             "validated_execution_reference_bars",
             lambda *_args, **_kwargs: {
                 ticker: reference_bar(ticker)
@@ -266,30 +282,52 @@ def _run_staging_matrix(
                 _position(ticker, pending=True) for ticker in pending_tickers
             ),
         )
-        if stage_observations is not None or name == fail_stage_once_name:
-            original_stage = cohort["engine"].screen_and_stage
 
-            def capture_stage(
-                *args, _original=original_stage, _name=name, _failed=[False], **kwargs
-            ):
-                if stage_observations is not None:
-                    stage_observations[_name] = {
-                        "signals": tuple(
-                            signal["ticker"] for signal in kwargs["shared_signals"]
-                        ),
-                        "reference_bars": tuple(
-                            sorted(kwargs["data"]["_execution_reference_bars"])
-                        ),
-                    }
-                if _name == fail_stage_once_name and not _failed[0]:
-                    _failed[0] = True
-                    raise RuntimeError("fixture staging interruption")
-                return _original(*args, **kwargs)
+    original_stage = runner._stage_cohort
+    failed_once = [False]
 
-            monkeypatch.setattr(cohort["engine"], "screen_and_stage", capture_stage)
+    def capture_stage(
+        book,
+        state,
+        shared_signals,
+        shared_regime,
+        enrichment,
+        reference_bars,
+        horizon_recommendations,
+        horizon_decision_status,
+    ):
+        name = book.config.name
+        runner._observed_volatility[name] = dict(state.shared_volatility_evidence or {})
+        if stage_observations is not None:
+            stage_observations[name] = {
+                "signals": tuple(signal["ticker"] for signal in shared_signals),
+                "reference_bars": tuple(sorted(reference_bars)),
+            }
+        if name == fail_stage_once_name and not failed_once[0]:
+            failed_once[0] = True
+            raise RuntimeError("fixture staging interruption")
+        return original_stage(
+            book,
+            state,
+            shared_signals,
+            shared_regime,
+            enrichment,
+            reference_bars,
+            horizon_recommendations,
+            horizon_decision_status,
+        )
 
-    results = orchestrator.run_daily(SESSION.isoformat())
-    return orchestrator, results, missing_fetch_calls
+    monkeypatch.setattr(runner, "_stage_cohort", capture_stage)
+
+    results = runner.run_daily(SESSION.isoformat())
+    return runner, results, missing_fetch_calls
+
+
+def _observed_intent_volatility(book) -> dict[str, float]:
+    intents = book.ledger.pending_intents(date(2026, 8, 3))
+    assert intents, f"expected staged intent for {book.config.name}"
+    meta = book.ledger.intent_meta(intents[0].intent_id)
+    return dict(meta["annualized_volatility"])
 
 
 def test_all_16_cohorts_bind_the_same_shared_60_session_volatility(
@@ -313,15 +351,12 @@ def test_all_16_cohorts_bind_the_same_shared_60_session_volatility(
         assert len(results) == 16
         assert all(not result["error"] for result in results.values())
         for cohort in orchestrator.cohorts:
-            binding = cohort["ledger"].read_policy_session_context(SESSION)
-            assert binding is not None
-            observed = binding["context"]["annualized_volatility"]
-            cohort_name = cohort["config"].name
+            cohort_name = cohort.config.name
+            observed = _observed_intent_volatility(cohort)
             assert set(observed) == set(TICKERS), cohort_name
             assert observed == pytest.approx(expected), cohort_name
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 def test_missing_required_measured_volatility_fails_closed(
@@ -345,17 +380,12 @@ def test_missing_required_measured_volatility_fails_closed(
             for result in results.values()
         )
         assert all(
-            cohort["ledger"].read_policy_session_context(SESSION) is None
+            not cohort.ledger.staging_completed(SESSION, orchestrator._epoch_id, cohort.policy_id)
             for cohort in orchestrator.cohorts
         )
         assert orchestrator.generation_db.load_latest_regime() is None
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
-
-
-def test_shared_measured_volatility_rotates_policy_document_version() -> None:
-    assert POLICY_DOCUMENT_VERSION == "execution-policy-v4"
+        orchestrator.close()
 
 
 def test_insufficient_cached_history_is_refetched_once_for_all_cohorts(
@@ -397,14 +427,9 @@ def test_insufficient_cached_history_is_refetched_once_for_all_cohorts(
         assert len(results) == 16
         assert all(not result["error"] for result in results.values())
         for cohort in orchestrator.cohorts:
-            binding = cohort["ledger"].read_policy_session_context(SESSION)
-            assert binding is not None
-            assert binding["context"]["annualized_volatility"] == pytest.approx(
-                expected
-            )
+            assert _observed_intent_volatility(cohort) == pytest.approx(expected)
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 @pytest.mark.parametrize(
@@ -438,9 +463,7 @@ def test_invalid_cached_session_sequence_is_refetched_once_for_all_cohorts(
         assert len(results) == 16
         assert all(not result["error"] for result in results.values())
         for cohort in orchestrator.cohorts:
-            binding = cohort["ledger"].read_policy_session_context(SESSION)
-            assert binding is not None
-            observed = binding["context"]["annualized_volatility"]
+            observed = _observed_intent_volatility(cohort)
             assert observed["PENDING"] == pytest.approx(
                 annualized_volatility(
                     full_pending_history,
@@ -449,8 +472,7 @@ def test_invalid_cached_session_sequence_is_refetched_once_for_all_cohorts(
                 )
             )
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 @pytest.mark.parametrize("history_length", (1, 12, 60))
@@ -478,20 +500,15 @@ def test_isolated_short_history_candidate_is_skipped_in_all_books_without_invali
         assert all(not row["error"] and row["execution_valid"] and row["staging_valid"]
                    and not row["degraded"] and row["candidate_input_issues"] == [expected_ref]
                    for row in results.values())
-        from tradingagents.strategies.orchestration.daily_pipeline import summarize_cohort_results
-
-        summary = summarize_cohort_results(results, SESSION.isoformat())
-        assert summary.outcome == "clean"
-        assert summary.execution_valid is True
+        failed_count, total_cohorts, _ = count_failed_cohorts(results)
+        degraded_count, _, _ = count_degraded_cohorts(results)
+        assert (failed_count, degraded_count, total_cohorts) == (0, 0, 16)
         assert all(row == {"signals": ("NCL",), "reference_bars": ("NCL",)}
                    for row in staged.values())
         assert orchestrator.generation_db.load_latest_regime()["staging_valid"]
         for cohort in orchestrator.cohorts:
-            ledger = cohort["ledger"]
-            binding = ledger.read_policy_session_context(SESSION)
-            assert set(binding["context"]["annualized_volatility"]) == {"OPEN", "PENDING", "NCL"}
-            assert not any(row["ticker"] == "UI" for row in ledger.read_policy_candidate_decisions(
-                SESSION, SESSION, epoch_id=orchestrator._epoch_id))
+            ledger = cohort.ledger
+            assert set(_observed_intent_volatility(cohort)) == {"OPEN", "PENDING", "NCL"}
             assert not any(signal.ticker == "UI" for signal in ledger.read_signals(
                 SESSION, SESSION, epoch_id=orchestrator._epoch_id))
             assert ledger._connection.execute(
@@ -504,7 +521,7 @@ def test_isolated_short_history_candidate_is_skipped_in_all_books_without_invali
             ).fetchone()[0] == 0
             assert ledger._connection.execute("SELECT COUNT(*) FROM fills").fetchone()[0] == 0
         # Equal replay uses the durable skip, not a newly sufficient provider cache.
-        orchestrator.cohorts[0]["engine"].data_acquisition.price_cache["UI"] = _history(0.031)
+        orchestrator.data_acquisition.price_cache["UI"] = _history(0.031)
         before = list(calls)
         replay = orchestrator.run_daily(SESSION.isoformat())
         assert calls == before
@@ -512,8 +529,7 @@ def test_isolated_short_history_candidate_is_skipped_in_all_books_without_invali
                    and row["candidate_input_issues"] == [expected_ref]
                    for row in replay.values())
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 @pytest.mark.parametrize('kind', ['empty', 'stale', 'gap', 'duplicate', 'out_of_order', 'zero', 'nan', 'future'])
@@ -556,8 +572,7 @@ def test_short_history_with_another_issue_is_not_isolated(tmp_path, monkeypatch,
                    and row['degraded'] is not other_short for row in results.values())
         assert orchestrator.generation_db.load_latest_regime()['staging_valid'] is other_short
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort['ledger'].close()
+        orchestrator.close()
 
 
 def test_candidate_only_invalid_volatility_is_persisted_filtered_and_not_fabricated(
@@ -615,22 +630,12 @@ def test_candidate_only_invalid_volatility_is_persisted_filtered_and_not_fabrica
         assert regime["candidate_bar_quarantines"] == []
         assert "candidate_input_issues" not in regime
         for cohort in orchestrator.cohorts:
-            ledger = cohort["ledger"]
-            binding = ledger.read_policy_session_context(SESSION)
-            assert binding is not None
-            assert set(binding["context"]["annualized_volatility"]) == {
+            ledger = cohort.ledger
+            assert set(_observed_intent_volatility(cohort)) == {
                 "OPEN",
                 "PENDING",
                 "NCL",
             }
-            assert not {
-                decision["ticker"]
-                for decision in ledger.read_policy_candidate_decisions(
-                    SESSION,
-                    SESSION,
-                    epoch_id=orchestrator._epoch_id,
-                )
-            } & {"UI", "ZKH"}
             assert not {
                 signal.ticker
                 for signal in ledger.read_signals(
@@ -662,8 +667,7 @@ def test_candidate_only_invalid_volatility_is_persisted_filtered_and_not_fabrica
             if outcome.exit_session == SESSION
         } & {"UI", "ZKH"}
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 @pytest.mark.parametrize("governed_kind", ("open", "pending", "p0"))
@@ -700,12 +704,13 @@ def test_candidate_governed_overlap_with_invalid_volatility_remains_strict(
             orchestrator._epoch_id, SESSION
         ) == ()
         assert all(
-            cohort["ledger"].read_policy_session_context(SESSION) is None
+            not cohort.ledger.staging_completed(
+                SESSION, orchestrator._epoch_id, cohort.policy_id
+            )
             for cohort in orchestrator.cohorts
         )
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 def test_candidate_volatility_provider_exception_is_sanitized_into_issue(
@@ -737,8 +742,7 @@ def test_candidate_volatility_provider_exception_is_sanitized_into_issue(
         assert secret not in caplog.text
         assert secret not in issues[0].detail
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 def test_candidate_provider_error_quarantines_even_after_valid_cache_mutation(
@@ -786,8 +790,7 @@ def test_candidate_provider_error_quarantines_even_after_valid_cache_mutation(
         assert secret not in caplog.text
         assert secret not in issues[0].detail
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 def test_governed_provider_error_fails_closed_after_valid_cache_mutation(
@@ -825,13 +828,13 @@ def test_governed_provider_error_fails_closed_after_valid_cache_mutation(
             orchestrator._epoch_id, SESSION
         ) == ()
         for cohort in orchestrator.cohorts:
-            ledger = cohort["ledger"]
-            assert ledger.read_policy_session_context(SESSION) is None
-            assert ledger.read_policy_candidate_decisions(
-                SESSION,
-                SESSION,
-                epoch_id=orchestrator._epoch_id,
-            ) == ()
+            ledger = cohort.ledger
+            assert not ledger.staging_completed(
+                SESSION, orchestrator._epoch_id, cohort.policy_id
+            )
+            assert ledger.committee_decision(
+                SESSION, orchestrator._epoch_id, cohort.policy_id
+            ) is None
             assert ledger._connection.execute(
                 "SELECT COUNT(*) FROM order_intents"
             ).fetchone()[0] == 0
@@ -853,8 +856,7 @@ def test_governed_provider_error_fails_closed_after_valid_cache_mutation(
         assert secret not in json.dumps(results, sort_keys=True, default=str)
         assert secret not in caplog.text
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 def test_equal_volatility_issue_replay_filters_without_candidate_refetch(
@@ -893,8 +895,7 @@ def test_equal_volatility_issue_replay_filters_without_candidate_refetch(
             for result in replay.values()
         )
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 def test_fresh_process_replays_durable_volatility_issue_without_candidate_cache(
@@ -935,11 +936,9 @@ def test_fresh_process_replays_durable_volatility_issue_without_candidate_cache(
             for result in replay.values()
         )
     finally:
-        for cohort in first_orchestrator.cohorts:
-            cohort["ledger"].close()
+        first_orchestrator.close()
         if second_orchestrator is not None:
-            for cohort in second_orchestrator.cohorts:
-                cohort["ledger"].close()
+            second_orchestrator.close()
 
 
 def test_candidate_volatility_retry_recovers_one_ticker_and_isolates_another(
@@ -985,8 +984,7 @@ def test_candidate_volatility_retry_recovers_one_ticker_and_isolates_another(
             for result in results.values()
         )
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 @pytest.mark.parametrize(
@@ -1025,5 +1023,4 @@ def test_candidate_volatility_issue_preserves_exact_session_evidence(
         assert issue is not None
         assert issue.reason_code == reason_code
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()

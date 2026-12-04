@@ -5,7 +5,7 @@ import pytest
 
 
 def series(count=40):
-    from tradingagents.strategies.metrics.calendar import XNYSCalendar
+    from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
     calendar = XNYSCalendar()
     day = date(2026, 8, 3)
     history, spy, bil = [], [], []

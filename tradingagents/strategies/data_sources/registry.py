@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Mapping, Protocol, runtime_checkable
 
 logger = logging.getLogger(__name__)
 
@@ -56,43 +56,57 @@ class DataSourceRegistry:
         return available
 
 
-def build_default_registry(config: dict[str, Any] | None = None) -> DataSourceRegistry:
+def build_default_registry(config: Any = None) -> DataSourceRegistry:
     """Create a registry pre-loaded with all default data sources.
 
-    Args:
-        config: Optional config dict (autoresearch section).
-
-    Returns:
-        A DataSourceRegistry with available sources registered.
+    Accepts either typed ``GenerationConfig`` or a plain mapping.
     """
-    config = config or {}
-    if ('noaa_delivery_policy' in config
-            and config['noaa_delivery_policy'] != 'ghcnd_yearly_v1'):
-        raise ValueError('invalid_noaa_delivery_policy')
+    finnhub_api_key = None
+    fred_api_key = None
+    usda_api_key = None
+    finnhub_reliability: Any = None
+    if isinstance(config, Mapping):
+        if (
+            "noaa_delivery_policy" in config
+            and config["noaa_delivery_policy"] != "ghcnd_yearly_v1"
+        ):
+            raise ValueError("invalid_noaa_delivery_policy")
+        finnhub_api_key = config.get("finnhub_api_key")
+        fred_api_key = config.get("fred_api_key")
+        usda_api_key = config.get("usda_nass_api_key")
+        finnhub_reliability = config.get("finnhub_reliability")
+    elif config is not None and hasattr(config, "finnhub_reliability"):
+        finnhub_reliability = config.finnhub_reliability.to_dict()
 
     from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
-    from tradingagents.strategies.data_sources.usaspending_source import USASpendingSource
+    from tradingagents.strategies.data_sources.usaspending_source import (
+        USASpendingSource,
+    )
     from tradingagents.strategies.data_sources.fred_source import FREDSource
     from tradingagents.strategies.data_sources.finnhub_source import FinnhubSource
-    from tradingagents.strategies.data_sources.noaa_yearly_source import NOAAYearlySource
+    from tradingagents.strategies.data_sources.noaa_yearly_source import (
+        NOAAYearlySource,
+    )
     from tradingagents.strategies.data_sources.usda_source import USDASource
-    from tradingagents.strategies.data_sources.drought_monitor_source import DroughtMonitorSource
+    from tradingagents.strategies.data_sources.drought_monitor_source import (
+        DroughtMonitorSource,
+    )
     from tradingagents.strategies.data_sources.cftc_source import CFTCSource
     from tradingagents.strategies.data_sources.enrichment_source import EnrichmentSource
 
     registry = DataSourceRegistry()
-
     registry.register(YFinanceSource())
-    registry.register(FinnhubSource(
-        api_key=config.get("finnhub_api_key"),
-        reliability_config=config.get("finnhub_reliability"),
-    ))
+    registry.register(
+        FinnhubSource(
+            api_key=finnhub_api_key,
+            reliability_config=finnhub_reliability,
+        )
+    )
     registry.register(USASpendingSource())
     registry.register(NOAAYearlySource())
-    registry.register(USDASource(api_key=config.get("usda_nass_api_key")))
+    registry.register(USDASource(api_key=usda_api_key))
     registry.register(DroughtMonitorSource())
     registry.register(CFTCSource())
-    registry.register(FREDSource(api_key=config.get("fred_api_key")))
+    registry.register(FREDSource(api_key=fred_api_key))
     registry.register(EnrichmentSource())
-
     return registry

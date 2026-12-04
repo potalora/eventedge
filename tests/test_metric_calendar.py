@@ -2,7 +2,7 @@ from datetime import UTC, date, datetime
 
 import pytest
 
-from tradingagents.strategies.metrics.calendar import XNYSCalendar
+from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
 
 
 def test_next_session_skips_mlk_holiday() -> None:

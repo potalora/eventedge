@@ -4,12 +4,12 @@ from decimal import Decimal
 
 import pytest
 
-from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.execution.models import BenchmarkObservation
-from tradingagents.strategies.metrics.calendar import XNYSCalendar
 from tradingagents.strategies.metrics.models import METRIC_SCHEMA_VERSION, MetricEpoch
 from tradingagents.strategies.metrics.research import research_diagnostics
 from tradingagents.strategies.metrics.service import MetricsService
+from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
 from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
 
 
@@ -39,7 +39,7 @@ def supplied_series(count=41):
 
 
 def test_default_fixed_benchmarks_include_us_total_market_and_global_equities():
-    assert DEFAULT_CONFIG["autoresearch"]["paper_ledger"]["benchmark_symbols"] == list(SYMBOLS)
+    assert DEFAULT_GENERATION_CONFIG.paper_ledger.benchmark_symbols == SYMBOLS
 
 
 def test_secondary_cagr_comparisons_use_zero_hurdle_and_no_acceptance_decision():
@@ -178,9 +178,7 @@ def test_executor_requires_every_configured_etf_pair_before_acceptance(tmp_path,
     session = date(2026, 8, 3)
     processed = datetime(2026, 8, 3, 22, tzinfo=UTC)
     ledger = PortfolioLedger(tmp_path / "executor.db", "etf-executor", Decimal("100000"))
-    config = {"autoresearch": {"paper_ledger": {
-        "benchmark_symbols": DEFAULT_CONFIG["autoresearch"]["paper_ledger"]["benchmark_symbols"],
-    }}}
+    config = DEFAULT_GENERATION_CONFIG
     benchmarks = {(symbol, session): AdjustedClose(
         symbol=symbol, session=session, close=Decimal("100"), source="fixture-adjusted",
         fetched_at=processed, previous_session=previous_session(session), previous_close=Decimal("99"),

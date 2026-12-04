@@ -361,9 +361,9 @@ class TestLLMAnalyzerIntegration:
         assert "ag_weather" in _DEFAULT_PROMPTS
 
     def test_analyze_ag_weather_returns_dict(self):
-        from tradingagents.strategies.learning.llm_analyzer import LLMAnalyzer
+        from tradingagents.strategies.learning.llm_analyzer import AnalysisResult, LLMAnalyzer
         analyzer = LLMAnalyzer()
-        mock_response = '{"direction": "long", "score": 0.7, "reasoning": "Drought conditions severe"}'
+        mock_response = AnalysisResult(payload={"direction": "long", "score": 0.7, "reasoning": "Drought conditions severe"})
         with patch.object(analyzer, "_call_llm", return_value=mock_response):
             result = analyzer.analyze_ag_weather(
                 ticker="DBA",
@@ -376,8 +376,8 @@ class TestLLMAnalyzerIntegration:
                 trailing_return=0.03,
                 hold_days=21,
             )
-        assert result["direction"] == "long"
-        assert result["score"] == 0.7
+        assert result.payload["direction"] == "long"
+        assert result.payload["score"] == 0.7
 
 
 # ---------------------------------------------------------------------------

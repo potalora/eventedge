@@ -138,7 +138,7 @@ def test_caught_up_split_then_dividend_replay_immutable(tmp_path):
     assert r.valid, r.invalid_reason
     assert r.snapshot.net_equity==10000 and r.snapshot.dividend_receivable==20
     assert l.connection.execute('SELECT open_qty FROM lots').fetchone()[0]==20
-    assert l.connection.execute('SELECT COUNT(*) FROM dividend_events').fetchone()[0]==1
+    assert l.connection.execute('SELECT COUNT(*) FROM dividend_receivables').fetchone()[0]==1
     l.close()
 
 
@@ -204,11 +204,11 @@ def _native_gap(skip, action_kind='split'):
             orig_actions(tickers,s)
             return [CorporateAction('real-gap-split','AAPL',s,'split',D(2),None,'fixture',datetime.now(timezone.utc),True)] if action_kind=='split' and s==days[1] and 'AAPL' in tickers else []
         source.get_corporate_actions=actions
-        with patch('tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize',return_value=[]):
-            l=orch.cohorts[0]['ledger']
+        with patch('tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon',return_value=[]):
+            l=orch.cohorts[0].ledger
             # Seed a legitimate pre-first-session position; actual orchestration owns every subsequent phase.
             ref=previous_session(days[0]); stamp=session_close(ref)
-            sig=SignalRecord('seed','epoch','policy','seed-event','filing_analysis','AAPL','long',stamp,stamp,ref,D(100),stamp,'seed')
+            sig=SignalRecord('seed','epoch',orch.cohorts[0].policy_id,'seed-event','filing_analysis','AAPL','long',stamp,stamp,ref,D(100),stamp,'seed')
             l.record_signal(sig)
             order=OrderIntent('seed-intent',('seed',),l.cohort_id,'buy',10,stamp,days[0],'next_session_open','pending',None,None)
             l.stage_intent(order)
@@ -234,12 +234,12 @@ def test_legacy_ledger_remains_readable_without_schema_writes(tmp_path):
     path=tmp_path/'p.db'
     ledger=PortfolioLedger(path,'cohort',D(10000));seed(ledger);ledger.close()
     connection=sqlite3.connect(path)
-    connection.execute('DROP TABLE dividend_receivables')
-    connection.execute('DROP TABLE dividend_payment_terms')
-    connection.execute('ALTER TABLE account_snapshots DROP COLUMN dividend_receivable')
+    connection.execute("UPDATE schema_metadata SET metadata_value = '2' WHERE metadata_key = 'schema_version'")
+    connection.execute("CREATE TABLE IF NOT EXISTS policy_audit_records (audit_id TEXT PRIMARY KEY)")
+    connection.execute("CREATE TABLE IF NOT EXISTS dividend_events (event_id TEXT PRIMARY KEY)")
     connection.commit();connection.close()
     before=path.read_bytes()
-    ledger=PortfolioLedger.open_existing(path)
+    ledger=PortfolioLedger.open_existing(path, immutable=True)
     assert ledger.read_snapshots(FRI,FRI)[0].dividend_receivable==0
     assert ledger.account_state().dividend_receivable==0
     assert ledger.dividend_receivable()==0

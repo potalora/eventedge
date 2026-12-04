@@ -5,7 +5,7 @@ from datetime import date
 import hashlib
 import json
 
-from .calendar import XNYSCalendar
+from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
 from .models import METRIC_SCHEMA_VERSION, MetricEpoch
 from .store import MetricStore
 

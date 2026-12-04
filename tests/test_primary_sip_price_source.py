@@ -185,17 +185,20 @@ def test_total_return_benchmark_dependency_is_explicit_and_not_raw_sip(monkeypat
     assert "total_return_adjusted_benchmarks" in source.yahoo_dependencies
 
 
-def test_epoch_context_accepts_current_primary_source_contract(tmp_path):
-    from test_metric_epoch_runtime import _context, _policy
-    ledger, config, _, executor_type = _executor_fixture(tmp_path)
-    try:
-        document = executor_type(ledger, config).semantic_policy_document()
-        context = _context(cohort_policies=(_policy(execution_policy=document),))
-        assert context.pricing_version == "raw-alpaca-sip-v1"
-        changed = _context(cohort_policies=(_policy(execution_policy={**document, "benchmark_price_source_policy": "declared-adjusted-v2"}),))
-        assert changed.config_hash != context.config_hash
-    finally:
-        ledger.close()
+def test_epoch_context_accepts_current_primary_source_contract():
+    from dataclasses import replace
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+    from test_metric_epoch_runtime import _context
+
+    context = _context(DEFAULT_GENERATION_CONFIG)
+    assert context.pricing_version == "raw-alpaca-sip-v1"
+    changed_cfg = replace(
+        DEFAULT_GENERATION_CONFIG,
+        paper_ledger=replace(
+            DEFAULT_GENERATION_CONFIG.paper_ledger, pricing_version="declared-adjusted-v2"
+        ),
+    )
+    assert _context(changed_cfg).config_hash != context.config_hash
 
 
 def test_primary_success_is_reused_but_failed_request_is_not_cached(monkeypatch):

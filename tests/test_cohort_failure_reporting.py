@@ -9,27 +9,21 @@ report was noticed.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from dataclasses import replace
+from datetime import date
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+from tradingagents.strategies.config import build_default_cohorts
 from tradingagents.strategies.metrics.models import CandidateInputIssue
-from tradingagents.strategies.orchestration.cohort_orchestrator import (
-    CohortOrchestrator,
-    aggregate_candidate_input_issues,
-    build_default_cohorts,
+from tradingagents.strategies.orchestration.daily_pipeline import (
+    DailyRunner,
+    _issue_reference,
     count_degraded_cohorts,
     count_failed_cohorts,
 )
-from tradingagents.strategies.orchestration.daily_pipeline import (
-    _issue_reference,
-    summarize_cohort_results,
-)
-
-
-# --- count_failed_cohorts (pure) ---
 
 
 def test_count_failed_cohorts_all_errored():
@@ -94,142 +88,16 @@ def test_count_degraded_cohorts_is_distinct_from_execution_failures():
     assert count_degraded_cohorts(results) == (1, 2, ["candidate_quarantined"])
 
 
-def _candidate_issue_reference(
-    *,
-    affected_cohorts,
-    epoch_start_session="2026-08-10",
-    session="2026-08-10",
-):
-    return {
-        "issue_id": "candidate_input_issue_" + "a" * 32,
-        "epoch_id": f"gen_001-{epoch_start_session}-" + "b" * 16,
-        "session": session,
-        "dependency_kind": "reference_bar",
-        "reason_code": "provider_error",
-        "ticker": "UI",
-        "affected_cohorts": affected_cohorts,
-    }
-
-
-def _candidate_issue_carrier(*references):
-    return {
-        "degraded": True,
-        "staging_valid": False,
-        "candidate_input_issues": list(references),
-    }
-
-
-def test_candidate_issue_reporting_deduplicates_sixteen_identical_references():
-    cohorts = [f"cohort-{index:02d}" for index in range(16)]
-    reference = _candidate_issue_reference(affected_cohorts=cohorts)
-    results = {
-        cohort: _candidate_issue_carrier(dict(reference)) for cohort in cohorts
-    }
-
-    assert aggregate_candidate_input_issues(results) == [reference]
-
-
-def test_candidate_issue_reporting_accepts_later_session_in_same_epoch():
-    reference = _candidate_issue_reference(
-        affected_cohorts=["cohort-a"],
-        epoch_start_session="2026-08-24",
-        session="2026-08-26",
-    )
-
-    assert aggregate_candidate_input_issues(
-        {"cohort-a": _candidate_issue_carrier(reference)},
-        trading_date="2026-08-26",
-    ) == [reference]
-
-
 @pytest.mark.parametrize(
-    "mutate",
+    ("policy_id", "expected_policy_id", "committee_status"),
     (
-        lambda reference: {**reference, "dependency_kind": "secret_provider"},
-        lambda reference: {**reference, "reason_code": "retry_exhausted"},
-        lambda reference: {k: v for k, v in reference.items() if k != "ticker"},
-    ),
-)
-def test_candidate_issue_reporting_rejects_malformed_dependency_reason_or_shape(mutate):
-    reference = _candidate_issue_reference(affected_cohorts=["cohort-a"])
-    malformed = mutate(reference)
-    with pytest.raises(ValueError, match="candidate input issue"):
-        aggregate_candidate_input_issues({"cohort-a": _candidate_issue_carrier(malformed)})
-
-
-@pytest.mark.parametrize("session", ("2026-08-09", "2026-08-11"))
-def test_candidate_issue_reporting_rejects_wrong_run_session(session):
-    reference = {
-        **_candidate_issue_reference(affected_cohorts=["cohort-a"]),
-        "session": session,
-    }
-    with pytest.raises(ValueError, match="candidate input issue session mismatch"):
-        aggregate_candidate_input_issues(
-            {"cohort-a": _candidate_issue_carrier(reference)},
-            trading_date="2026-08-10",
-        )
-
-
-def test_candidate_issue_reporting_uses_canonical_store_order():
-    zkh = {
-        **_candidate_issue_reference(affected_cohorts=["cohort-a"]),
-        "issue_id": "candidate_input_issue_" + "1" * 32,
-        "ticker": "ZKH",
-    }
-    ui = {
-        **_candidate_issue_reference(affected_cohorts=["cohort-a"]),
-        "issue_id": "candidate_input_issue_" + "f" * 32,
-        "ticker": "UI",
-    }
-    assert aggregate_candidate_input_issues(
-        {"cohort-a": _candidate_issue_carrier(zkh, ui)}
-    ) == [ui, zkh]
-
-
-def test_candidate_issue_reporting_rejects_oversized_global_collection():
-    results = {
-        f"cohort-{index:03d}": {
-            "degraded": True,
-            "staging_valid": False,
-            "candidate_input_issues": [
-                {
-                    **_candidate_issue_reference(
-                        affected_cohorts=[f"cohort-{index:03d}"]
-                    ),
-                    "issue_id": f"candidate_input_issue_{index:032x}",
-                }
-            ]
-        }
-        for index in range(257)
-    }
-
-    with pytest.raises(ValueError, match="candidate input issue reference"):
-        aggregate_candidate_input_issues(results)
-
-
-def test_candidate_issue_reporting_omits_clean_and_governed_only_runs():
-    assert aggregate_candidate_input_issues(
-        {
-            "clean": {"degraded": False},
-            "governed": {"governed_bar_recoveries": []},
-        }
-    ) == []
-
-
-@pytest.mark.parametrize(
-    ("ar_config", "expected_policy_id", "committee_status"),
-    (
-        ({}, "foundation-30d", None),
-        ({"paper_ledger": {}}, "foundation-30d", {"degraded": False}),
-        (
-            {"paper_ledger": {"policy_id": "custom-30d"}},
-            "custom-30d",
-            {"degraded": True},
-        ),
+        (None, "foundation-30d", None),
+        ("custom", "custom:30d", {"degraded": False}),
+        ("custom:30d", "custom:30d", {"degraded": True}),
     ),
 )
 def test_invalid_metric_epoch_exit_lazily_hydrates_persisted_candidate_issue(
-    ar_config, expected_policy_id, committee_status
+    policy_id, expected_policy_id, committee_status
 ):
     session = date(2026, 8, 10)
     issue = CandidateInputIssue(
@@ -246,13 +114,12 @@ def test_invalid_metric_epoch_exit_lazily_hydrates_persisted_candidate_issue(
         def pending_critical_gap(self):
             return None
 
-        def read_session_candidate_bar_recoveries(self, epoch_id, exact_session):
-            assert (epoch_id, exact_session) == (issue.epoch_id, session)
-            return []
-
         def read_session_candidate_input_issues(self, epoch_id, exact_session):
             assert (epoch_id, exact_session) == (issue.epoch_id, session)
             return [issue]
+
+        def read_strategy_health(self, epoch_id, *, session, limit=1000):
+            return ()
 
     class Executor:
         def outcome_dependency_plan(self, exact_session):
@@ -268,8 +135,8 @@ def test_invalid_metric_epoch_exit_lazily_hydrates_persisted_candidate_issue(
             )
 
     class Ledger:
-        def committee_decision(self, exact_session, epoch_id, policy_id):
-            assert (exact_session, epoch_id, policy_id) == (
+        def committee_decision(self, exact_session, epoch_id, pid):
+            assert (exact_session, epoch_id, pid) == (
                 session, issue.epoch_id, expected_policy_id
             )
             return None if committee_status is None else {"status": committee_status}
@@ -278,18 +145,30 @@ def test_invalid_metric_epoch_exit_lazily_hydrates_persisted_candidate_issue(
             assert exact_session == session
             return "metric epoch conflict"
 
-    orchestrator = CohortOrchestrator.__new__(CohortOrchestrator)
-    orchestrator._base_config = {}
+        def session_failed(self, exact_session):
+            return None
+
+    orchestrator = DailyRunner.__new__(DailyRunner)
+    orchestrator.config = (
+        replace(
+            DEFAULT_GENERATION_CONFIG,
+            paper_ledger=replace(
+                DEFAULT_GENERATION_CONFIG.paper_ledger, policy_id=policy_id
+            ),
+        )
+        if policy_id is not None
+        else DEFAULT_GENERATION_CONFIG
+    )
     orchestrator._metric_store = Store()
     orchestrator._metric_epoch_context = object()
     orchestrator._epoch_id = None
     orchestrator.cohorts = [
-        {
-            "config": SimpleNamespace(name="cohort-a", horizon="30d"),
-            "engine": SimpleNamespace(ar_config=ar_config),
-            "executor": Executor(),
-            "ledger": Ledger(),
-        }
+        SimpleNamespace(
+            config=SimpleNamespace(name="cohort-a", horizon="30d"),
+            policy_id=expected_policy_id,
+            executor=Executor(),
+            ledger=Ledger(),
+        )
     ]
 
     result = orchestrator.run_daily(session.isoformat())["cohort-a"]
@@ -308,20 +187,18 @@ def test_invalid_metric_epoch_exit_lazily_hydrates_persisted_candidate_issue(
 
 
 def test_orchestrator_reset_refuses_before_deleting_ledger_state():
-    orchestrator = CohortOrchestrator.__new__(CohortOrchestrator)
-    state = Mock()
-    orchestrator.cohorts = [{"state": state}]
+    orchestrator = DailyRunner.__new__(DailyRunner)
+    orchestrator.cohorts = []
+    orchestrator.generation_db = None
 
     with pytest.raises(
         RuntimeError, match="reset is disabled for ledger-backed generation state"
     ):
         orchestrator.reset()
 
-    state.reset.assert_not_called()
 
-
-def test_summarize_cohort_results_marks_failed_and_degraded_accurately():
-    cohorts = tuple(c.name for c in build_default_cohorts({}))
+def test_count_failed_and_degraded_distinguish_clean_failed_degraded():
+    cohorts = tuple(c.name for c in build_default_cohorts(use_llm=True))
     clean = {
         name: {
             "error": False,
@@ -333,17 +210,14 @@ def test_summarize_cohort_results_marks_failed_and_degraded_accurately():
         }
         for name in cohorts
     }
-    assert summarize_cohort_results(clean, "2026-08-10").outcome == "clean"
+    assert count_failed_cohorts(clean) == (0, 16, [])
+    assert count_degraded_cohorts(clean) == (0, 16, [])
 
     all_failed = {name: {"error": True} for name in cohorts}
-    s_all = summarize_cohort_results(all_failed, "2026-08-10")
-    assert s_all.outcome == "failed"
-    assert len(s_all.failed) == 16
+    assert count_failed_cohorts(all_failed)[0] == 16
 
     partial_failed = {**clean, cohorts[0]: {"error": True}}
-    s_part = summarize_cohort_results(partial_failed, "2026-08-10")
-    assert s_part.outcome == "failed"
-    assert s_part.failed == (cohorts[0],)
+    assert count_failed_cohorts(partial_failed) == (1, 16, [cohorts[0]])
 
     degraded = {
         **clean,
@@ -354,10 +228,8 @@ def test_summarize_cohort_results_marks_failed_and_degraded_accurately():
             "candidate_bar_quarantines": ["ALX"],
         },
     }
-    s_deg = summarize_cohort_results(degraded, "2026-08-10")
-    assert s_deg.outcome == "degraded"
-    assert s_deg.execution_valid is True
-    assert s_deg.candidate_bar_quarantines == ("ALX",)
+    assert count_failed_cohorts(degraded) == (0, 16, [])
+    assert count_degraded_cohorts(degraded) == (1, 16, [cohorts[0]])
 
     mixed = {
         **clean,
@@ -369,8 +241,5 @@ def test_summarize_cohort_results_marks_failed_and_degraded_accurately():
             "candidate_bar_quarantines": ["ALX"],
         },
     }
-    s_mix = summarize_cohort_results(mixed, "2026-08-10")
-    assert s_mix.outcome == "failed"
-    assert s_mix.execution_valid is False
-    assert s_mix.candidate_bar_quarantines == ("ALX",)
-
+    assert count_failed_cohorts(mixed) == (1, 16, [cohorts[0]])
+    assert count_degraded_cohorts(mixed) == (1, 16, [cohorts[1]])

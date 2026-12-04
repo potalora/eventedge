@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from contextlib import contextmanager
-from copy import deepcopy
 from datetime import date, datetime, timezone
 import fcntl
 import json
@@ -20,21 +19,15 @@ from typing import Any, Iterator
 
 from dotenv import dotenv_values
 
-from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.config import (
     ConfigValidationError,
-    apply_generation_config,
+    GenerationConfig,
+    build_default_cohorts,
     missing_gemini_credentials,
     read_generation_config_bytes,
 )
-from tradingagents.strategies.orchestration._io import CANONICAL_COHORTS
-from tradingagents.strategies.orchestration.cohort_orchestrator import (
-    CohortOrchestrator,
-    build_default_cohorts,
-)
-from tradingagents.strategies.orchestration.daily_pipeline import (
-    summarize_cohort_results,
-)
+from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.data_acquisition import check_sources
 from tradingagents.strategies.orchestration.generation_manager import (
     CircuitBreakerError,
@@ -44,6 +37,9 @@ from tradingagents.strategies.orchestration.generation_manager import (
 )
 from tradingagents.strategies.orchestration.operational_report import (
     build_operational_report,
+    history_entry_from_report,
+    read_generation_session_status,
+    session_already_complete,
     write_operational_report,
 )
 from tradingagents.strategies.orchestration.trading_calendar import (
@@ -52,10 +48,7 @@ from tradingagents.strategies.orchestration.trading_calendar import (
     latest_completed_session,
     session_close,
 )
-from tradingagents.strategies.state.generation_db import (
-    GENERATION_DB_FILENAME,
-    GenerationDB,
-)
+from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME
 from tradingagents.sys_limits import raise_fd_limit
 
 logger = logging.getLogger("tradingagents.cli")
@@ -182,50 +175,16 @@ def _resolve_config_file(repo_root: Path, raw_path: str) -> Path:
     return path if path.is_absolute() else (repo_root / path)
 
 
-def _session_already_complete(state_dir: Path, trading_date: str) -> bool:
-    """Return True iff all 16 cohorts have valid ``session_runs`` and ``staging_runs`` for ``trading_date``."""
-    db_path = state_dir / GENERATION_DB_FILENAME
-    if not db_path.is_file():
-        return False
-    expected = set(CANONICAL_COHORTS)
-    db = GenerationDB.open_readonly(db_path)
-    with db.connect(readonly=True) as conn:
-        valid_runs = {
-            str(r["cohort_id"])
-            for r in conn.execute(
-                "SELECT cohort_id FROM session_runs WHERE session = ? AND valid = 1",
-                (trading_date,),
-            ).fetchall()
-        }
-        staged_runs = {
-            str(r["cohort_id"])
-            for r in conn.execute(
-                "SELECT DISTINCT cohort_id FROM staging_runs WHERE session = ?",
-                (trading_date,),
-            ).fetchall()
-        }
-    return expected <= valid_runs and expected <= staged_runs
-
-
-def _build_runtime_config(repo_root: Path, gen: GenerationInfo) -> dict[str, Any]:
-    """Load frozen ``generation-config.json`` (or defaults) and bind generation state & secret keys."""
-    state_dir = _resolve_state_dir(repo_root, gen)
+def _load_runtime_config(repo_root: Path, gen: GenerationInfo) -> GenerationConfig:
+    """Load typed ``GenerationConfig`` from frozen ``generation-config.json`` (or defaults)."""
     if gen.config_file:
-        config = apply_generation_config(
-            DEFAULT_CONFIG,
+        _, cfg, file_sha = read_generation_config_bytes(
             _resolve_config_file(repo_root, gen.config_file),
-            gen.config_sha256,
-            allow_legacy_keys=True,
+            expected_file_sha256=gen.config_sha256,
+            allow_legacy_keys=False,
         )
-    else:
-        config = deepcopy(dict(DEFAULT_CONFIG))
-    config["autoresearch"] = dict(config.get("autoresearch", {}))
-    config["autoresearch"]["state_dir"] = str(state_dir)
-    for key in ("finnhub_api_key", "fred_api_key", "usda_nass_api_key"):
-        val = os.environ.get(key.upper(), "").strip()
-        if val:
-            config["autoresearch"][key] = val
-    return config
+        return cfg.bind_config_file_sha(file_sha)
+    return DEFAULT_GENERATION_CONFIG
 
 
 def _resolve_run_session(explicit_date: str | None, *, now: datetime | None = None) -> str | None:
@@ -276,7 +235,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
         any_failed = False
 
         for gen in targets:
-            if head_commit is not None and gen.git_commit and head_commit != gen.git_commit and not args.allow_commit_drift:
+            if (
+                head_commit is not None
+                and gen.git_commit
+                and head_commit != gen.git_commit
+                and not args.allow_commit_drift
+            ):
                 print(
                     f"error: commit drift for {gen.gen_id}: HEAD={head_commit[:12]} "
                     f"!= pinned {gen.git_commit[:12]} (pass --allow-commit-drift to override)",
@@ -285,7 +249,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 return 1
 
             state_dir = _resolve_state_dir(repo_root, gen)
-            config = _build_runtime_config(repo_root, gen)
+            config = _load_runtime_config(repo_root, gen)
             if not args.no_llm and missing_gemini_credentials(config):
                 print(
                     f"error: missing GEMINI_API_KEY / GOOGLE_API_KEY for {gen.gen_id}",
@@ -293,61 +257,50 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 )
                 return 1
 
-            if _session_already_complete(state_dir, trading_date):
-                logger.info("Session %s already complete (16/16) for %s; skipping", trading_date, gen.gen_id)
+            if session_already_complete(state_dir, trading_date):
+                logger.info(
+                    "Session %s already complete (16/16) for %s; skipping",
+                    trading_date,
+                    gen.gen_id,
+                )
                 report_json = reports_dir / f"{trading_date}-{gen.gen_id}-operational-report.json"
                 if not report_json.is_file():
-                    rep = build_operational_report(repo_root, gen.gen_id, trading_date, state_dir=state_dir)
+                    rep = build_operational_report(
+                        repo_root, gen.gen_id, trading_date, state_dir=state_dir
+                    )
                     write_operational_report(rep, reports_dir)
                 continue
 
-            cohort_configs = build_default_cohorts(config)
-            if args.no_llm:
-                for cc in cohort_configs:
-                    cc.use_llm = False
-
+            cohort_configs = build_default_cohorts(state_dir, use_llm=not args.no_llm)
             started = time.monotonic()
-            orchestrator = CohortOrchestrator(
+            with DailyRunner(
                 cohort_configs,
                 config,
                 generation_id=gen.gen_id,
                 generation_commit=gen.git_commit or (head_commit or "unknown"),
-            )
-            try:
-                cohort_results = orchestrator.run_daily(trading_date)
-            finally:
-                orchestrator.close()
+                state_dir=state_dir,
+            ) as runner:
+                runner.run_daily(trading_date)
             elapsed_s = round(time.monotonic() - started, 2)
 
-            summary = summarize_cohort_results(cohort_results, trading_date)
-            history_entry: dict[str, Any] = {
-                "date": trading_date,
-                "action": "daily",
-                "outcome": summary.outcome,
-                "success": summary.outcome == "clean",
-                "execution_valid": summary.execution_valid,
-                "input_coverage_valid": summary.input_coverage_valid,
-                "elapsed_s": elapsed_s,
-            }
-            if summary.outcome == "degraded":
-                history_entry["degraded"] = True
-            if summary.source_health_failures:
-                history_entry["source_health_failures"] = list(summary.source_health_failures)
-            if summary.candidate_input_issues:
-                history_entry["candidate_input_issues"] = list(summary.candidate_input_issues)
-            if summary.failed:
-                history_entry["error"] = f"{len(summary.failed)}/{summary.total} cohorts failed: {', '.join(summary.failed)}"
-
-            mgr.record_run_history(gen.gen_id, history_entry)
-
-            rep = build_operational_report(repo_root, gen.gen_id, trading_date, state_dir=state_dir)
+            rep = build_operational_report(
+                repo_root, gen.gen_id, trading_date, state_dir=state_dir
+            )
             write_operational_report(rep, reports_dir)
 
-            if summary.outcome == "failed":
+            history_entry = history_entry_from_report(rep, elapsed_s=elapsed_s)
+            mgr.record_run_history(gen.gen_id, history_entry)
+
+            if rep["outcome"] == "failed":
                 any_failed = True
+                failed = [
+                    name
+                    for name, row in rep["cohorts"].items()
+                    if not row.get("accounting_valid")
+                ]
                 print(
                     f"error: {gen.gen_id} session {trading_date} failed "
-                    f"({len(summary.failed)}/{summary.total} cohorts failed)",
+                    f"({len(failed)}/{len(rep['cohorts'])} cohorts failed)",
                     file=sys.stderr,
                 )
 
@@ -360,7 +313,7 @@ def _cmd_start(args: argparse.Namespace) -> int:
     _load_secret_dotenv(repo_root)
 
     with _repo_lock(repo_root):
-        _, cfg, _ = read_generation_config_bytes(args.config_file)
+        _, cfg, _ = read_generation_config_bytes(args.config_file, allow_legacy_keys=False)
         if missing_gemini_credentials(cfg):
             print("error: missing GEMINI_API_KEY / GOOGLE_API_KEY", file=sys.stderr)
             return 1
@@ -388,106 +341,24 @@ def _cmd_retire(args: argparse.Namespace) -> int:
         return 0
 
 
-def _generation_status_payload(repo_root: Path, gen: GenerationInfo, *, sessions_limit: int) -> dict[str, Any]:
+def _generation_status_payload(
+    repo_root: Path, gen: GenerationInfo, *, sessions_limit: int
+) -> dict[str, Any]:
     """Build deterministic status payload with ZERO volatile timestamps."""
     state_dir = _resolve_state_dir(repo_root, gen)
     db_path = state_dir / GENERATION_DB_FILENAME
-    payload: dict[str, Any] = {
+    session_status = read_generation_session_status(
+        db_path, gen.gen_id, sessions_limit=sessions_limit
+    )
+    return {
         "gen_id": gen.gen_id,
         "status": gen.status,
         "git_commit": gen.git_commit,
         "git_branch": gen.git_branch,
         "description": gen.description,
         "config_sha256": gen.config_sha256,
-        "epoch_id": None,
-        "epoch_status": None,
-        "total_sessions": 0,
-        "consecutive_valid_sessions": 0,
-        "latest_session": None,
-        "recent_sessions": [],
+        **session_status,
     }
-    if not db_path.is_file():
-        return payload
-
-    db = GenerationDB.open_readonly(db_path)
-    with db.connect(readonly=True) as conn:
-        epoch = conn.execute(
-            """SELECT epoch_id, status FROM metric_epochs
-               WHERE generation_id = ?
-               ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, start_session DESC, epoch_id DESC
-               LIMIT 1""",
-            (gen.gen_id,),
-        ).fetchone()
-        if epoch is not None:
-            payload["epoch_id"] = str(epoch["epoch_id"])
-            payload["epoch_status"] = str(epoch["status"])
-
-        run_rows = conn.execute(
-            """SELECT session,
-                      SUM(CASE WHEN valid = 1 THEN 1 ELSE 0 END) AS valid_cohorts,
-                      SUM(CASE WHEN valid = 0 THEN 1 ELSE 0 END) AS failed_cohorts
-               FROM session_runs
-               GROUP BY session
-               ORDER BY session DESC"""
-        ).fetchall()
-        staged_map = {
-            str(r["session"]): int(r["n"])
-            for r in conn.execute(
-                "SELECT session, COUNT(DISTINCT cohort_id) AS n FROM staging_runs GROUP BY session"
-            ).fetchall()
-        }
-        fills_map = {
-            str(r["session"]): int(r["n"])
-            for r in conn.execute(
-                "SELECT session, COUNT(*) AS n FROM fills GROUP BY session"
-            ).fetchall()
-        }
-        snap_valid_map = {
-            str(r["session"]): int(r["n"])
-            for r in conn.execute(
-                "SELECT session, COUNT(*) AS n FROM account_snapshots WHERE valid = 1 GROUP BY session"
-            ).fetchall()
-        }
-
-    total_cohorts = len(CANONICAL_COHORTS)
-    payload["total_sessions"] = len(run_rows)
-    if run_rows:
-        payload["latest_session"] = str(run_rows[0]["session"])
-
-    consecutive = 0
-    for r in run_rows:
-        sess = str(r["session"])
-        if (
-            int(r["valid_cohorts"]) == total_cohorts
-            and int(r["failed_cohorts"]) == 0
-            and staged_map.get(sess, 0) == total_cohorts
-            and snap_valid_map.get(sess, 0) == total_cohorts
-        ):
-            consecutive += 1
-        else:
-            break
-    payload["consecutive_valid_sessions"] = consecutive
-
-    recent = []
-    for r in run_rows[: max(0, sessions_limit)]:
-        sess = str(r["session"])
-        v = int(r["valid_cohorts"])
-        f = int(r["failed_cohorts"])
-        st = staged_map.get(sess, 0)
-        sn = snap_valid_map.get(sess, 0)
-        recent.append(
-            {
-                "session": sess,
-                "valid_cohorts": v,
-                "failed_cohorts": f,
-                "staged_cohorts": st,
-                "valid_snapshots": sn,
-                "fills": fills_map.get(sess, 0),
-                "complete": v == total_cohorts and f == 0 and st == total_cohorts and sn == total_cohorts,
-            }
-        )
-    payload["recent_sessions"] = recent
-    return payload
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -534,7 +405,9 @@ def _cmd_report(args: argparse.Namespace) -> int:
             print("error: no active generations in manifest", file=sys.stderr)
             return 1
 
-    output_dir = Path(args.output_dir).resolve() if args.output_dir else (repo_root / "docs" / "reports")
+    output_dir = (
+        Path(args.output_dir).resolve() if args.output_dir else (repo_root / "docs" / "reports")
+    )
     for gen in targets:
         state_dir = _resolve_state_dir(repo_root, gen)
         session = args.date
@@ -553,7 +426,7 @@ def _cmd_check_sources(args: argparse.Namespace) -> int:
     if args.config_file:
         _, cfg, _ = read_generation_config_bytes(args.config_file, allow_legacy_keys=True)
     else:
-        cfg = DEFAULT_CONFIG
+        cfg = DEFAULT_GENERATION_CONFIG
         mgr = GenerationManager(repo_root)
         active = mgr.active_generations()
         if active and active[0].config_file:
@@ -576,8 +449,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Run daily cohorts in-process and write operational report")
     p_run.add_argument("--repo-root", default=".", help="Repository root path")
     p_run.add_argument("--date", default=None, help="Explicit XNYS session date (YYYY-MM-DD)")
-    p_run.add_argument("--gen", default=None, help="Specific generation ID (default: active generations)")
-    p_run.add_argument("--allow-commit-drift", action="store_true", help="Allow running when HEAD != gen.git_commit")
+    p_run.add_argument(
+        "--gen", default=None, help="Specific generation ID (default: active generations)"
+    )
+    p_run.add_argument(
+        "--allow-commit-drift",
+        action="store_true",
+        help="Allow running when HEAD != gen.git_commit",
+    )
     p_run.add_argument("--no-llm", action="store_true", help="Disable LLM calls for cohorts")
     p_run.add_argument("--verbose", action="store_true", help="Emit INFO logs to stderr")
     p_run.set_defaults(func=_cmd_run)
@@ -586,11 +465,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("description", help="Human-readable generation description")
     p_start.add_argument("--config-file", required=True, help="Path to GenerationConfig JSON profile")
     p_start.add_argument("--repo-root", default=".", help="Repository root path")
-    p_start.add_argument("--force-circuit-breaker", action="store_true", help="Override 2-gen churn circuit breaker")
+    p_start.add_argument(
+        "--force-circuit-breaker",
+        action="store_true",
+        help="Override 2-gen churn circuit breaker",
+    )
     p_start.add_argument("--verbose", action="store_true")
     p_start.set_defaults(func=_cmd_start)
 
-    p_retire = sub.add_parser("retire", help="Retire a generation while preserving its SQLite database")
+    p_retire = sub.add_parser(
+        "retire", help="Retire a generation while preserving its SQLite database"
+    )
     p_retire.add_argument("gen_id", help="Generation ID to retire (e.g. gen_007)")
     p_retire.add_argument("--repo-root", default=".", help="Repository root path")
     p_retire.add_argument("--reason", default=None, help="Optional retirement reason")
@@ -600,23 +485,35 @@ def _build_parser() -> argparse.ArgumentParser:
     p_status = sub.add_parser("status", help="Inspect read-only generation status from SQLite")
     p_status.add_argument("--repo-root", default=".", help="Repository root path")
     p_status.add_argument("--gen", default=None, help="Filter to one generation ID")
-    p_status.add_argument("--sessions", type=int, default=5, help="Recent sessions to include (default: 5)")
-    p_status.add_argument("--json", action="store_true", help="Emit deterministic JSON (zero volatile timestamps)")
+    p_status.add_argument(
+        "--sessions", type=int, default=5, help="Recent sessions to include (default: 5)"
+    )
+    p_status.add_argument(
+        "--json", action="store_true", help="Emit deterministic JSON (zero volatile timestamps)"
+    )
     p_status.add_argument("--verbose", action="store_true")
     p_status.set_defaults(func=_cmd_status)
 
     p_report = sub.add_parser("report", help="Re-render operational report directly from SQLite")
     p_report.add_argument("--repo-root", default=".", help="Repository root path")
     p_report.add_argument("--date", default=None, help="Session date (YYYY-MM-DD)")
-    p_report.add_argument("--gen", default=None, help="Generation ID (default: active generations)")
-    p_report.add_argument("--output-dir", default=None, help="Output directory (default: <repo>/docs/reports)")
+    p_report.add_argument(
+        "--gen", default=None, help="Generation ID (default: active generations)"
+    )
+    p_report.add_argument(
+        "--output-dir", default=None, help="Output directory (default: <repo>/docs/reports)"
+    )
     p_report.add_argument("--verbose", action="store_true")
     p_report.set_defaults(func=_cmd_report)
 
-    p_check = sub.add_parser("check-sources", help="Check credentials and Tier-2 source health (read-only)")
+    p_check = sub.add_parser(
+        "check-sources", help="Check credentials and Tier-2 source health (read-only)"
+    )
     p_check.add_argument("--repo-root", default=".", help="Repository root path")
     p_check.add_argument("--date", default=None, help="Session date (YYYY-MM-DD)")
-    p_check.add_argument("--config-file", default=None, help="Optional GenerationConfig JSON profile")
+    p_check.add_argument(
+        "--config-file", default=None, help="Optional GenerationConfig JSON profile"
+    )
     p_check.add_argument("--verbose", action="store_true")
     p_check.set_defaults(func=_cmd_check_sources)
 
@@ -628,7 +525,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (RepoLockBusyError, CircuitBreakerError, GenerationManifestError, ConfigValidationError, ValueError) as exc:
+    except (
+        RepoLockBusyError,
+        CircuitBreakerError,
+        GenerationManifestError,
+        ConfigValidationError,
+        ValueError,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except Exception as exc:

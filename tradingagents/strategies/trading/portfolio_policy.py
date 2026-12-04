@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass, fields, replace
 from datetime import date, datetime
+from decimal import Decimal
 from math import isfinite, sqrt
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
@@ -20,9 +21,6 @@ if TYPE_CHECKING:
     from tradingagents.strategies.trading.portfolio_committee import (
         TradeRecommendation,
     )
-
-
-_PORTFOLIO_POLICY_FACTORY_TOKEN = object()
 
 
 def _immutable_mapping(values: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -81,7 +79,7 @@ class PolicyPosition:
         object.__setattr__(self, "risk_tags", tuple(self.risk_tags))
 
 
-@dataclass(frozen=True, init=False)
+@dataclass(frozen=True)
 class PortfolioPolicyConfig:
     """Versioned policy settings for one explicitly selected cohort profile."""
 
@@ -103,40 +101,20 @@ class PortfolioPolicyConfig:
     annualized_volatility_floor: float
     max_open_chase_pct: float
 
-    def __init__(
-        self,
-        *,
-        _factory_token: object | None = None,
-        **values: Any,
-    ) -> None:
-        """Reject arbitrary configuration outside the profile-bound factory."""
-        if _factory_token is not _PORTFOLIO_POLICY_FACTORY_TOKEN:
-            raise TypeError(
-                "PortfolioPolicyConfig must be created with "
-                "PortfolioPolicyConfig.from_size_profile()"
-            )
-
-        expected_fields = {field.name for field in fields(type(self))}
-        supplied_fields = set(values)
-        if supplied_fields != expected_fields:
-            missing = expected_fields - supplied_fields
-            unexpected = supplied_fields - expected_fields
-            raise TypeError(
-                "PortfolioPolicyConfig factory received invalid fields: "
-                f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
-            )
-        for name, value in values.items():
-            object.__setattr__(self, name, value)
-
     @classmethod
     def from_size_profile(
         cls,
         profile: Any,
-        policy_settings: Mapping[str, Any],
+        policy_settings: Any,
     ) -> "PortfolioPolicyConfig":
         """Build a config from a cohort profile without cross-size fallbacks."""
+        settings = (
+            policy_settings.to_dict()
+            if hasattr(policy_settings, "to_dict")
+            else policy_settings
+        )
         try:
-            max_open_chase_pct = float(policy_settings.get("max_open_chase_pct", 0.05))
+            max_open_chase_pct = float(settings.get("max_open_chase_pct", 0.05))
             if not isfinite(max_open_chase_pct) or not (0.0 < max_open_chase_pct <= 0.50):
                 raise ValueError("max_open_chase_pct must be in (0, 0.50]")
             short_eligible = bool(
@@ -147,9 +125,8 @@ class PortfolioPolicyConfig:
                 )
             )
             return cls(
-                _factory_token=_PORTFOLIO_POLICY_FACTORY_TOKEN,
                 profile_name=str(profile.name),
-                version=str(policy_settings["version"]),
+                version=str(settings["version"]),
                 max_positions=int(profile.max_positions),
                 max_position_pct=float(profile.max_position_pct),
                 max_sector_exposure_pct=float(profile.sector_concentration_cap),
@@ -167,10 +144,10 @@ class PortfolioPolicyConfig:
                 cash_reserve_pct=float(profile.cash_reserve_pct),
                 margin_cash_buffer_pct=float(profile.margin_cash_buffer_pct),
                 volatility_lookback_sessions=int(
-                    policy_settings["volatility_lookback_sessions"]
+                    settings["volatility_lookback_sessions"]
                 ),
                 annualized_volatility_floor=float(
-                    policy_settings["annualized_volatility_floor"]
+                    settings["annualized_volatility_floor"]
                 ),
                 max_open_chase_pct=max_open_chase_pct,
             )
@@ -659,9 +636,10 @@ class PortfolioPolicy:
         self,
         recommendation: "TradeRecommendation",
         context: PortfolioRiskContext,
-    ) -> tuple[float, str]:
-        """Return (max_allowed_weight, binding_reason) for a recommendation."""
-        return self._max_allowed_weight(recommendation, context)
+    ) -> tuple[Decimal, bool]:
+        """Return ``(max_allowed_weight, is_hard_rejection)`` for a recommendation."""
+        allowed, reason = self._max_allowed_weight(recommendation, context)
+        return Decimal(str(allowed)), self.is_hard_rejection(reason)
 
     def _max_allowed_weight(
         self,

@@ -62,6 +62,160 @@ def _select_epoch_id(conn: sqlite3.Connection, generation: str, session: str) ->
     return None if fallback is None else str(fallback["epoch_id"])
 
 
+def read_generation_session_status(
+    db_path: str | Path,
+    generation_id: str,
+    *,
+    sessions_limit: int = 5,
+) -> dict[str, Any]:
+    """Read deterministic generation status & recent sessions via one read-only SQL pass."""
+    result: dict[str, Any] = {
+        "epoch_id": None,
+        "epoch_status": None,
+        "total_sessions": 0,
+        "consecutive_valid_sessions": 0,
+        "latest_session": None,
+        "recent_sessions": [],
+    }
+    target = Path(db_path)
+    if not target.is_file():
+        return result
+
+    db = GenerationDB.open_readonly(target)
+    with db.connect(readonly=True) as conn:
+        epoch = conn.execute(
+            """SELECT epoch_id, status FROM metric_epochs
+               WHERE generation_id = ?
+               ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, start_session DESC, epoch_id DESC
+               LIMIT 1""",
+            (generation_id,),
+        ).fetchone()
+        if epoch is not None:
+            result["epoch_id"] = str(epoch["epoch_id"])
+            result["epoch_status"] = str(epoch["status"])
+
+        run_rows = conn.execute(
+            """SELECT session,
+                      SUM(CASE WHEN valid = 1 THEN 1 ELSE 0 END) AS valid_cohorts,
+                      SUM(CASE WHEN valid = 0 THEN 1 ELSE 0 END) AS failed_cohorts
+               FROM session_runs
+               GROUP BY session
+               ORDER BY session DESC"""
+        ).fetchall()
+        staged_map = {
+            str(r["session"]): int(r["n"])
+            for r in conn.execute(
+                "SELECT session, COUNT(DISTINCT cohort_id) AS n FROM staging_runs GROUP BY session"
+            ).fetchall()
+        }
+        fills_map = {
+            str(r["session"]): int(r["n"])
+            for r in conn.execute(
+                "SELECT session, COUNT(*) AS n FROM fills GROUP BY session"
+            ).fetchall()
+        }
+        snap_valid_map = {
+            str(r["session"]): int(r["n"])
+            for r in conn.execute(
+                "SELECT session, COUNT(*) AS n FROM account_snapshots WHERE valid = 1 GROUP BY session"
+            ).fetchall()
+        }
+
+    total_cohorts = len(EXPECTED_COHORTS)
+    result["total_sessions"] = len(run_rows)
+    if run_rows:
+        result["latest_session"] = str(run_rows[0]["session"])
+
+    consecutive = 0
+    for r in run_rows:
+        sess = str(r["session"])
+        if (
+            int(r["valid_cohorts"]) == total_cohorts
+            and int(r["failed_cohorts"]) == 0
+            and staged_map.get(sess, 0) == total_cohorts
+            and snap_valid_map.get(sess, 0) == total_cohorts
+        ):
+            consecutive += 1
+        else:
+            break
+    result["consecutive_valid_sessions"] = consecutive
+
+    recent = []
+    for r in run_rows[: max(0, sessions_limit)]:
+        sess = str(r["session"])
+        v = int(r["valid_cohorts"])
+        f = int(r["failed_cohorts"])
+        st = staged_map.get(sess, 0)
+        sn = snap_valid_map.get(sess, 0)
+        recent.append(
+            {
+                "session": sess,
+                "valid_cohorts": v,
+                "failed_cohorts": f,
+                "staged_cohorts": st,
+                "valid_snapshots": sn,
+                "fills": fills_map.get(sess, 0),
+                "complete": v == total_cohorts and f == 0 and st == total_cohorts and sn == total_cohorts,
+            }
+        )
+    result["recent_sessions"] = recent
+    return result
+
+
+def session_already_complete(state_dir: str | Path, trading_date: str) -> bool:
+    """Return True iff all 16 cohorts have valid ``session_runs`` and ``staging_runs``."""
+    db_path = Path(state_dir) / GENERATION_DB_FILENAME
+    if not db_path.is_file():
+        return False
+    expected = set(EXPECTED_COHORTS)
+    db = GenerationDB.open_readonly(db_path)
+    with db.connect(readonly=True) as conn:
+        valid_runs = {
+            str(r["cohort_id"])
+            for r in conn.execute(
+                "SELECT cohort_id FROM session_runs WHERE session = ? AND valid = 1",
+                (trading_date,),
+            ).fetchall()
+        }
+        staged_runs = {
+            str(r["cohort_id"])
+            for r in conn.execute(
+                "SELECT DISTINCT cohort_id FROM staging_runs WHERE session = ?",
+                (trading_date,),
+            ).fetchall()
+        }
+    return expected <= valid_runs and expected <= staged_runs
+
+
+def history_entry_from_report(
+    report: Mapping[str, Any], *, elapsed_s: float
+) -> dict[str, Any]:
+    """Derive a ``manifest.json`` run-history entry directly from an operational report."""
+    outcome = str(report["outcome"])
+    entry: dict[str, Any] = {
+        "date": str(report["session"]),
+        "action": "daily",
+        "outcome": outcome,
+        "success": outcome == "clean",
+        "execution_valid": bool(report["accounting_valid"]),
+        "input_coverage_valid": bool(report["input_coverage_valid"]),
+        "elapsed_s": elapsed_s,
+    }
+    if outcome == "degraded":
+        entry["degraded"] = True
+    if report.get("source_health_failures"):
+        entry["source_health_failures"] = list(report["source_health_failures"])
+    if report.get("candidate_input_issues"):
+        entry["candidate_input_issues"] = list(report["candidate_input_issues"])
+    cohorts = report.get("cohorts") or {}
+    failed = sorted(
+        name for name, row in cohorts.items() if not row.get("accounting_valid")
+    )
+    if outcome == "failed" and failed:
+        entry["error"] = f"{len(failed)}/{len(cohorts)} cohorts failed: {', '.join(failed)}"
+    return entry
+
+
 def build_operational_report(
     repo_root: str | Path,
     generation: str,
@@ -232,6 +386,13 @@ def build_operational_report(
             (session, epoch_id, epoch_id),
         ).fetchall()
 
+        committee_rows = conn.execute(
+            """SELECT cohort_id, payload_json
+               FROM committee_decisions
+               WHERE session = ? AND (? IS NULL OR epoch_id = ?)""",
+            (session, epoch_id, epoch_id),
+        ).fetchall()
+
     # Decode strategy health & candidate issues
     health_records: list[dict[str, Any]] = []
     source_failures: list[dict[str, Any]] = []
@@ -316,11 +477,22 @@ def build_operational_report(
     report["staging_valid"] = all(c["staging_valid"] for c in cohorts_out.values())
     report["input_coverage_valid"] = epoch_id is not None and not source_failures
 
+    committee_degraded = False
+    for r in committee_rows:
+        payload = json.loads(r["payload_json"]) if r["payload_json"] else {}
+        status = payload.get("status", {}) if isinstance(payload, Mapping) else {}
+        if isinstance(status, Mapping) and status.get("degraded"):
+            committee_degraded = True
+
     if has_explicit_failure or (has_any_run and not report["accounting_valid"]):
         report["outcome"] = "failed"
     elif epoch_id is not None and report["accounting_valid"] and report["staging_complete"]:
         report["outcome"] = (
-            "clean" if report["input_coverage_valid"] and report["staging_valid"] else "degraded"
+            "clean"
+            if report["input_coverage_valid"]
+            and report["staging_valid"]
+            and not committee_degraded
+            else "degraded"
         )
     else:
         diagnose("session_incomplete")

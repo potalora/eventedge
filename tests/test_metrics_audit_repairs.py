@@ -42,7 +42,7 @@ def test_reporting_reads_all_mature_scoped_outcomes(tmp_path):
 
 
 def sessions():
-    from tradingagents.strategies.metrics.calendar import XNYSCalendar
+    from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
     cal=XNYSCalendar(); current=date(2024,1,2); out=[]
     for _ in range(400):
         out.append(current.isoformat()); current=cal.next_session(current)

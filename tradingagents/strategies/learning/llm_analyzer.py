@@ -1,19 +1,36 @@
-"""LLM-based signal analyzer for active paper-trade strategies.
+"""Thread-safe LLM signal analyzer for active paper-trade strategies.
 
 Thesis analyzers (earnings_call, supply_chain) default to gemini-4-neon (high effort);
 bounded analyzers (commodity_macro, weather_ag) default to gemini-4-hydrogen (high effort).
+
+Every analysis call returns an immutable ``AnalysisResult`` with zero instance
+attribute mutation, allowing one shared ``LLMAnalyzer`` across parallel threads.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 import logging
-from copy import copy, deepcopy
-from typing import Any
+import threading
+from types import MappingProxyType
+from typing import Any, Mapping
 
 logger = logging.getLogger(__name__)
 
 
-def _parse_json_response(text: str) -> dict:
+@dataclass(frozen=True)
+class AnalysisResult:
+    """Immutable per-call analysis output and provenance (zero shared mutation)."""
+
+    payload: dict[str, Any] = field(default_factory=dict)
+    provenance: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    failure: str = ""
+    transport_failure: Mapping[str, Any] | None = None
+    research_request: Mapping[str, Any] | None = None
+    raw_text: str | None = None
+
+
+def _parse_json_response(text: str) -> dict[str, Any]:
     """Extract JSON from an LLM response, handling markdown fences and truncation."""
     text = text.strip()
     if text.startswith("```"):
@@ -21,7 +38,8 @@ def _parse_json_response(text: str) -> dict:
         lines = [line for line in lines if not line.strip().startswith("```")]
         text = "\n".join(lines)
     try:
-        return json.loads(text)
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
     except json.JSONDecodeError:
         pass
 
@@ -29,12 +47,14 @@ def _parse_json_response(text: str) -> dict:
     if start >= 0:
         candidate = text[start:]
         try:
-            return json.loads(candidate)
+            parsed = json.loads(candidate)
+            return parsed if isinstance(parsed, dict) else {}
         except json.JSONDecodeError:
             pass
-        for suffix in ["}", "]}", "\"}", "\"]}", "\"]}}"]:
+        for suffix in ["}", "]}", '"}', '"]}', '"]}}']:
             try:
-                return json.loads(candidate + suffix)
+                parsed = json.loads(candidate + suffix)
+                return parsed if isinstance(parsed, dict) else {}
             except json.JSONDecodeError:
                 continue
 
@@ -78,51 +98,37 @@ Keep ALL string values under 100 characters.""",
 
 
 class LLMAnalyzer:
-    """Generate trading signals for active strategies using configured Responses/LLM models."""
+    """Thread-safe Gemini signal analyzer returning immutable ``AnalysisResult`` values."""
 
-    def __init__(self, config: dict | None = None) -> None:
-        self.config = config or {}
-        ar = self.config.get("autoresearch", {})
-        self._model_name = ar.get("bounded_model") or ar.get("autoresearch_model", "gemini-4-hydrogen")
-        self._effort = ar.get("bounded_effort") or ar.get("llm_effort", "high")
-        if ar:
-            self._thesis_model = ar.get("thesis_model", ar.get("autoresearch_model", "gemini-4-neon"))
-            self._thesis_effort = ar.get("thesis_effort", ar.get("llm_effort", "high"))
-        else:
+    def __init__(self, config: Any = None) -> None:
+        self.config = config
+        if config is None:
+            self._model_name = "gemini-4-hydrogen"
+            self._effort = "high"
             self._thesis_model = "gemini-4-neon"
             self._thesis_effort = "high"
-        self.last_call_provenance: dict[str, Any] = {}
-        self.last_call_failure = ""
-        self.last_call_transport_failure: dict[str, Any] | None = None
-        self.last_research_request: dict[str, Any] | None = None
-        self.last_call_response: dict[str, Any] = {"received": False, "text": None}
-        self._temperature = ar.get("llm_temperature", 0.0)
+            self._temperature = 0.0
+        elif isinstance(config, Mapping):
+            ar = config.get("autoresearch", config)
+            self._model_name = str(
+                ar.get("bounded_model") or ar.get("autoresearch_model", "gemini-4-hydrogen")
+            )
+            self._effort = str(ar.get("bounded_effort") or ar.get("llm_effort", "high"))
+            self._thesis_model = str(
+                ar.get("thesis_model", ar.get("autoresearch_model", "gemini-4-neon"))
+            )
+            self._thesis_effort = str(
+                ar.get("thesis_effort", ar.get("llm_effort", "high"))
+            )
+            self._temperature = float(ar.get("llm_temperature", 0.0))
+        else:
+            self._model_name = str(config.bounded_model)
+            self._effort = str(config.bounded_effort)
+            self._thesis_model = str(config.thesis_model)
+            self._thesis_effort = str(config.thesis_effort)
+            self._temperature = 0.0
         self._client = None
-
-    def fork_for_parallel(self) -> "LLMAnalyzer":
-        """Isolate mutable analysis state while retaining exact native settings."""
-        def fork_client(client):
-            if client is None:
-                return None
-            from tradingagents.strategies.llm_utils import GeminiClient
-            if isinstance(client, GeminiClient):
-                return client
-            fork = getattr(client, "fork_for_parallel", None)
-            if callable(fork):
-                result = fork()
-                if result is not None and result is not client:
-                    return result
-            raise ValueError("parallel_client_unsupported")
-
-        result = copy(self)
-        result.config = deepcopy(self.config)
-        result.last_call_provenance = {}
-        result.last_call_failure = ""
-        result.last_call_transport_failure = None
-        result.last_research_request = None
-        result.last_call_response = {"received": False, "text": None}
-        result._client = fork_client(self._client)
-        return result
+        self._client_lock = threading.Lock()
 
     def get_prompt(self, strategy_name: str) -> str:
         """Return the system prompt for an active strategy."""
@@ -130,16 +136,23 @@ class LLMAnalyzer:
         return _DEFAULT_PROMPTS.get(strategy_name, _DEFAULT_PROMPTS.get(alias or "", ""))
 
     def _get_client(self):
-        """Lazy-init the Gemini 4 client; credentials stay in environment."""
-        if self._client is None:
-            try:
-                from tradingagents.strategies.llm_utils import GeminiClient, model_provider
-                model_provider(self._model_name)
-                self._client = GeminiClient.from_env()
-            except Exception:
-                logger.error("Failed to create Gemini LLM client", exc_info=True)
-                return None
-        return self._client
+        """Thread-safe lazy-init of the immutable Gemini 4 client."""
+        if self._client is not None:
+            return self._client
+        with self._client_lock:
+            if self._client is None:
+                try:
+                    from tradingagents.strategies.llm_utils import (
+                        GeminiClient,
+                        model_provider,
+                    )
+
+                    model_provider(self._model_name)
+                    self._client = GeminiClient.from_env()
+                except Exception:
+                    logger.error("Failed to create Gemini LLM client", exc_info=True)
+                    return None
+            return self._client
 
     @staticmethod
     def _regime_suffix(regime_context: dict | None) -> str:
@@ -157,8 +170,10 @@ class LLMAnalyzer:
             f"Factor regime into your conviction level."
         )
 
-    def _call_llm(self, system: str, user: str, max_tokens: int = 4096, *, role: str = "thesis") -> str:
-        """Make a single Gemini LLM call. Returns response text or empty string."""
+    def _call_llm(
+        self, system: str, user: str, max_tokens: int = 4096, *, role: str = "thesis"
+    ) -> AnalysisResult:
+        """Make one thread-safe Gemini call and return an immutable ``AnalysisResult``."""
         from tradingagents.strategies.llm_utils import (
             call_analysis_model,
             current_response_memo,
@@ -174,24 +189,18 @@ class LLMAnalyzer:
 
         model = self._model_name if role == "bounded" else self._thesis_model
         effort = self._effort if role == "bounded" else self._thesis_effort
-        self.last_research_request = request_receipt(
-            model=model,
-            role=role,
-            effort=effort,
-            max_tokens=max_tokens,
-            temperature=self._temperature,
-            system=system,
-            prompt=user,
+        receipt = MappingProxyType(
+            request_receipt(
+                model=model,
+                role=role,
+                effort=effort,
+                max_tokens=max_tokens,
+                temperature=self._temperature,
+                system=system,
+                prompt=user,
+            )
         )
-        self.last_call_response = {"received": False, "text": None}
-
-        def observed_response(text):
-            if type(text) is str:
-                self.last_call_response = {"received": True, "text": text}
-
-        self.last_call_failure = ""
-        self.last_call_transport_failure = None
-        self.last_call_provenance = {
+        provenance: dict[str, Any] = {
             "configured_model": model,
             "returned_model": None,
             "returned_revision": None,
@@ -205,18 +214,26 @@ class LLMAnalyzer:
             model_provider(model)
             client = self._get_client()
             if client is None:
-                self.last_call_failure = "model_unavailable"
-                return ""
+                return AnalysisResult(
+                    payload={},
+                    provenance=MappingProxyType(provenance),
+                    failure="model_unavailable",
+                    research_request=receipt,
+                )
             memo = current_response_memo()
             memo_key = (model, effort, system, user)
             if memo is not None:
                 hit = memo.get(memo_key)
                 if hit is not None:
-                    text, prov = hit
-                    self.last_call_provenance = {**prov, "role": role}
-                    observed_response(text)
+                    text, cached_prov = hit
                     model_timeout()
-                    return text
+                    return AnalysisResult(
+                        payload=_parse_json_response(text) if text else {},
+                        provenance=MappingProxyType({**cached_prov, "role": role}),
+                        failure="",
+                        research_request=receipt,
+                        raw_text=text,
+                    )
             text = call_analysis_model(
                 client,
                 model=model,
@@ -225,33 +242,51 @@ class LLMAnalyzer:
                 prompt=user,
                 temperature=self._temperature,
                 effort=effort,
-                provenance=self.last_call_provenance,
-                response_observer=observed_response,
+                provenance=provenance,
             )
-            self.last_call_provenance["role"] = role
+            provenance["role"] = role
             if memo is not None:
-                memo.put(memo_key, text, self.last_call_provenance)
-            return text
+                memo.put(memo_key, text, provenance)
+            return AnalysisResult(
+                payload=_parse_json_response(text) if text else {},
+                provenance=MappingProxyType(dict(provenance)),
+                failure="",
+                research_request=receipt,
+                raw_text=text,
+            )
         except ModelDeadlineExceeded:
-            self.last_call_failure = "model_deadline_exhausted"
-            return ""
+            return AnalysisResult(
+                payload={},
+                provenance=MappingProxyType(provenance),
+                failure="model_deadline_exhausted",
+                research_request=receipt,
+            )
         except ModelTransportError as exc:
             status = exc.status_code
-            self.last_call_transport_failure = {
-                "status_code": status if type(status) is int and 100 <= status <= 599 else None,
-                "error_metadata": validate_error_metadata(exc.error_metadata),
-            }
-            self.last_call_failure = "analysis_unavailable"
+            transport_failure = MappingProxyType(
+                {
+                    "status_code": status
+                    if type(status) is int and 100 <= status <= 599
+                    else None,
+                    "error_metadata": validate_error_metadata(exc.error_metadata),
+                }
+            )
             logger.error("LLM transport failed")
-            return ""
+            return AnalysisResult(
+                payload={},
+                provenance=MappingProxyType(provenance),
+                failure="analysis_unavailable",
+                transport_failure=transport_failure,
+                research_request=receipt,
+            )
         except Exception:
-            self.last_call_failure = "analysis_unavailable"
             logger.error("LLM call failed")
-            return ""
-
-    # ------------------------------------------------------------------
-    # Earnings call analysis (thesis: gemini-4-neon high)
-    # ------------------------------------------------------------------
+            return AnalysisResult(
+                payload={},
+                provenance=MappingProxyType(provenance),
+                failure="analysis_unavailable",
+                research_request=receipt,
+            )
 
     def analyze_earnings_call(
         self,
@@ -259,7 +294,7 @@ class LLMAnalyzer:
         ticker: str,
         regime_context: dict | None = None,
         text_source: str = "earnings_news",
-    ) -> dict[str, Any]:
+    ) -> AnalysisResult:
         """Detect tone shifts, deception, and guidance revisions from earnings news."""
         _ = text_source
         system = self.get_prompt("earnings_call")
@@ -272,12 +307,7 @@ class LLMAnalyzer:
             + self._regime_suffix(regime_context)
         )
         system += "\nInclude evidence_claim: one factual source-grounded catalyst assertion with company attribution; exclude return predictions and unsupported inference."
-        result = self._call_llm(system, user, role="thesis")
-        return _parse_json_response(result) if result else {}
-
-    # ------------------------------------------------------------------
-    # Supply chain analysis (thesis: gemini-4-neon high)
-    # ------------------------------------------------------------------
+        return self._call_llm(system, user, role="thesis")
 
     def analyze_supply_chain(
         self,
@@ -286,7 +316,7 @@ class LLMAnalyzer:
         source_ticker: str,
         peer_tickers: list[str],
         regime_context: dict | None = None,
-    ) -> dict[str, Any]:
+    ) -> AnalysisResult:
         """Multi-hop supply chain impact assessment."""
         system = _DEFAULT_PROMPTS["supply_chain"]
         user = (
@@ -299,12 +329,7 @@ class LLMAnalyzer:
             + self._regime_suffix(regime_context)
         )
         system += "\nInclude evidence_claim: one factual source-grounded catalyst assertion with company attribution; exclude return predictions and unsupported inference."
-        result = self._call_llm(system, user, role="thesis")
-        return _parse_json_response(result) if result else {}
-
-    # ------------------------------------------------------------------
-    # Commodity macro & ag weather analysis (bounded: gemini-4-hydrogen high)
-    # ------------------------------------------------------------------
+        return self._call_llm(system, user, role="thesis")
 
     def analyze_commodity_macro(
         self,
@@ -313,7 +338,7 @@ class LLMAnalyzer:
         cot_context: dict,
         macro_context: dict,
         regime_context: dict | None = None,
-    ) -> dict[str, Any]:
+    ) -> AnalysisResult:
         """Optional context only; complete deterministic COT rules remain authority."""
         system = """Analyze retained COT positioning and macro observations.
 Do not invent releases or infer commodity evidence from unrelated headlines.
@@ -328,8 +353,9 @@ Return JSON: direction (long/short/neutral), score (0-1), reasoning (source-grou
             default=str,
         )
         system += "\nInclude evidence_claim: one factual source-grounded catalyst assertion with company attribution; exclude return predictions and unsupported inference."
-        result = self._call_llm(system, user + self._regime_suffix(regime_context), role="bounded")
-        return _parse_json_response(result) if result else {}
+        return self._call_llm(
+            system, user + self._regime_suffix(regime_context), role="bounded"
+        )
 
     def analyze_ag_weather(
         self,
@@ -339,7 +365,7 @@ Return JSON: direction (long/short/neutral), score (0-1), reasoning (source-grou
         trailing_return: float = 0.0,
         hold_days: int = 21,
         regime_context: dict | None = None,
-    ) -> dict[str, Any]:
+    ) -> AnalysisResult:
         """Analyze agricultural supply disruption risk for a ticker."""
         system = self.get_prompt("ag_weather")
 
@@ -365,7 +391,9 @@ Return JSON: direction (long/short/neutral), score (0-1), reasoning (source-grou
                     continue
                 label = f"- {commodity}, {state}, {crop_class}, week ending {week}"
                 if ge is None:
-                    crop_lines.append(f"{label}: condition data unavailable (invalid or incomplete)")
+                    crop_lines.append(
+                        f"{label}: condition data unavailable (invalid or incomplete)"
+                    )
                     continue
                 prior_ge = observations.get((previous, state, crop_class))
                 change = (
@@ -381,7 +409,8 @@ Return JSON: direction (long/short/neutral), score (0-1), reasoning (source-grou
             if isinstance(d, dict) and d.get("D2", 0) + d.get("D3", 0) + d.get("D4", 0) > 20
         ]
 
-        user = f"""Analyzing {ticker} ({commodity_name}).
+        user = (
+            f"""Analyzing {ticker} ({commodity_name}).
 
 WEATHER (NOAA, last 30 days):
 - Heat stress days (>95F): {noaa.get('heat_stress_days', 'N/A')}
@@ -400,8 +429,9 @@ PRICE ACTION:
 - Trailing return: {trailing_return:.1%}
 
 Assess probability that ag supply disruption drives {ticker} higher over {hold_days} days.
-Return JSON.""" + self._regime_suffix(regime_context)
+Return JSON."""
+            + self._regime_suffix(regime_context)
+        )
 
         system += "\nInclude evidence_claim: one factual source-grounded catalyst assertion with company attribution; exclude return predictions and unsupported inference."
-        result = self._call_llm(system, user, role="bounded")
-        return _parse_json_response(result) if result else {}
+        return self._call_llm(system, user, role="bounded")

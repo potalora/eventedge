@@ -68,7 +68,7 @@ def test_late_terms_after_close_settle_once_without_rewriting_ex_date(tmp_path, 
     with pytest.raises(RuntimeError, match='power loss'):
         SessionExecutor(ledger, cfg(), after_phase_commit=crash).execute_open_and_mark(observed, 'epoch', source, {}, at(observed))
     # Single-TX ACID P0 rolls back completely on mid-P0 crash; retry with source commits cleanly.
-    assert ledger.connection.execute('SELECT COUNT(*) FROM dividend_payment_observations').fetchone()[0] == 0
+    assert ledger.connection.execute('SELECT COUNT(*) FROM corporate_actions WHERE payment_observed_at IS NOT NULL').fetchone()[0] == 0
     recovered = executor.execute_open_and_mark(observed, 'epoch', source, {}, at(observed))
     assert recovered.valid, recovered.invalid_reason
     signed = D(10) if side == 'buy' else D(-10)
@@ -79,10 +79,13 @@ def test_late_terms_after_close_settle_once_without_rewriting_ex_date(tmp_path, 
     assert paid.valid, paid.invalid_reason
     assert paid.snapshot.dividend_cash == signed
     assert paid.snapshot.dividend_receivable == 0
-    assert dict(ledger.connection.execute('SELECT * FROM corporate_actions').fetchone()) == original
+    action_row = dict(ledger.connection.execute('SELECT * FROM corporate_actions').fetchone())
+    assert action_row['action_id'] == original['action_id']
+    assert action_row['payment_date'] == str(pay)
+    assert action_row['payment_observed_at'] is not None
     assert ledger.read_snapshots(MON, MON)[0] == first.snapshot
     assert ledger.connection.execute("SELECT COUNT(*) FROM cash_events WHERE event_type='dividend'").fetchone()[0] == 1
-    assert ledger.connection.execute('SELECT COUNT(*) FROM dividend_payment_observations').fetchone()[0] == 1
+    assert ledger.connection.execute('SELECT COUNT(*) FROM corporate_actions WHERE payment_observed_at IS NOT NULL').fetchone()[0] == 1
     assert not ledger.pending_dividend_actions()
     assert executor.execute_open_and_mark(settlement, 'epoch', Source(settlement), {}, at(settlement)).snapshot == paid.snapshot
     ledger.close()
@@ -179,7 +182,11 @@ def test_crash_inside_payment_rolls_back_cash_and_settlement_together(tmp_path):
     pay = next_session(MON)
     known = replace(action(), payment_date=pay, payment_source='alpaca-corporate-actions-v1', payment_reference='native', payment_observed_at=at(MON))
     ledger.apply_corporate_actions(MON, [known], at(MON))
-    with patch.object(ledger, '_update_accounting_summary', side_effect=RuntimeError('power loss')):
+    real_insert = ledger._insert_named_cash_event
+    def crash_after_cash_insert(*args, **kwargs):
+        real_insert(*args, **kwargs)
+        raise RuntimeError('power loss')
+    with patch.object(ledger, '_insert_named_cash_event', side_effect=crash_after_cash_insert):
         with pytest.raises(RuntimeError, match='power loss'):
             ledger.settle_dividends(pay, at(pay))
     assert ledger.connection.execute("SELECT COUNT(*) FROM cash_events WHERE event_type='dividend'").fetchone()[0] == 0
@@ -213,18 +220,12 @@ def test_payment_mid_p0_crash_rolls_back_and_retries_cleanly(tmp_path):
     ledger.close()
 
 
-def test_retained_payment_state_legacy_read_only_missing_tables(tmp_path):
-    import sqlite3
+def test_retained_payment_state_read_only_never_mutates_db(tmp_path):
     path = tmp_path/'p.db'
     ledger = PortfolioLedger(path, 'cohort', D(10000))
     seed(ledger)
     ledger.apply_corporate_actions(MON, [action()], at(MON))
     ledger.close()
-    connection = sqlite3.connect(path)
-    connection.execute('DROP TABLE dividend_payment_observations')
-    connection.execute('DROP TABLE dividend_payment_terms')
-    connection.commit()
-    connection.close()
     before = path.read_bytes()
     ledger = PortfolioLedger.open_existing(path)
     assert ledger.dividend_receivable() == D(10)

@@ -6,7 +6,7 @@ import logging
 from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Mapping
 
 from tradingagents.strategies.execution import (
     AccountState,
@@ -40,37 +40,16 @@ from tradingagents.strategies.trading.risk_gate import (
 
 logger = logging.getLogger(__name__)
 
-_TRIMMABLE_RISK_PREFIXES = (
-    "max_position_pct:",
-    "buying_power:",
-    "cash_reserve:",
-    "margin_utilization:",
-)
-_TRIMMABLE_POLICY_REASONS = frozenset(
-    {
-        "max_position",
-        "max_sector_exposure",
-        "cash_reserve",
-        "max_single_short",
-        "max_short_exposure",
-        "margin_cash_buffer",
-        "max_risk_contribution",
-    }
-)
-
 
 def _is_trimmable_rejection(reason: str) -> bool:
-    """Return True only when a rejection is a size/exposure cap, never a hard risk gate."""
-    if reason.startswith(_TRIMMABLE_RISK_PREFIXES):
+    """Return True only for size/exposure cap rejections, never hard risk gates."""
+    if reason.startswith("buying_power:"):
         return True
     if reason.startswith("portfolio_policy:"):
         policy_reason = reason[len("portfolio_policy:") :]
-        if PortfolioPolicy.is_hard_rejection(policy_reason):
+        if policy_reason in {"missing_context", "nonpositive_weight"}:
             return False
-        if policy_reason in _TRIMMABLE_POLICY_REASONS:
-            return True
-        if policy_reason.startswith(("strategy:", "risk_tag:")):
-            return True
+        return not PortfolioPolicy.is_hard_rejection(policy_reason)
     return False
 
 
@@ -81,18 +60,44 @@ class ZeroShareIntentError(ValueError):
 class ExecutionBridge:
     """Persist orders before prices exist, then execute through one paper ledger."""
 
-    def __init__(self, config: dict, *, ledger: PortfolioLedger) -> None:
+    def __init__(
+        self,
+        config: Any,
+        *,
+        ledger: PortfolioLedger,
+    ) -> None:
         self.config = config
-        if config.get("execution", {}).get("mode", "paper") != "paper":
+        if isinstance(config, Mapping):
+            mode = config.get("execution", {}).get("mode", "paper")
+            ar = config.get("autoresearch", config)
+            raw_borrow = (ar.get("short_selling", {}) if isinstance(ar, Mapping) else {}).get(
+                "borrow_cost_reject_above", "0.05"
+            )
+            self._reentry_cooldown_days = int(
+                (ar.get("risk_discipline", {}) if isinstance(ar, Mapping) else {}).get(
+                    "reentry_cooldown_days", 0
+                )
+            )
+            self._max_open_chase_pct = float(
+                (ar.get("portfolio_policy", {}) if isinstance(ar, Mapping) else {}).get(
+                    "max_open_chase_pct", 0.05
+                )
+            )
+        else:
+            mode = getattr(config, "execution_mode", "paper")
+            raw_borrow = config.short_selling.borrow_cost_reject_above
+            self._reentry_cooldown_days = int(
+                config.risk_discipline.reentry_cooldown_days
+            )
+            self._max_open_chase_pct = float(config.portfolio_policy.max_open_chase_pct)
+
+        if mode != "paper":
             raise ValueError("EventEdge cohort execution must remain paper-only")
         self.ledger = ledger
-        self.risk_gate = RiskGate(RiskGateConfig.from_dict(config), ledger=ledger)
+        self.risk_gate = RiskGate(RiskGateConfig.from_config(config), ledger=ledger)
         self.last_open_trim: dict[str, Any] | None = None
-        short_config = config.get("autoresearch", {}).get("short_selling", {})
         try:
-            self._borrow_reject_above = Decimal(
-                str(short_config.get("borrow_cost_reject_above", "0.05"))
-            )
+            self._borrow_reject_above = Decimal(str(raw_borrow))
         except (InvalidOperation, ValueError) as error:
             raise ValueError("invalid borrow_cost_reject_above") from error
         if not self._borrow_reject_above.is_finite() or self._borrow_reject_above < 0:
@@ -105,6 +110,8 @@ class ExecutionBridge:
         marked_account: AccountState,
         decision_at: datetime,
         eligible_session: date,
+        *,
+        meta: Mapping[str, object] | None = None,
     ) -> OrderIntent:
         """Persist a deterministic next-open intent without mutating accounting."""
         self._require_aware(decision_at, "decision_at")
@@ -210,7 +217,19 @@ class ExecutionBridge:
             None,
             None,
         )
-        self.ledger.stage_intent(intent)
+        intent_meta: dict[str, object] = {
+            "event_key": recommendation.event_key or signals[0].event_key,
+            "source_event_keys": list(recommendation.source_event_keys),
+            "strategy_tags": list(
+                recommendation.strategy_tags
+                or tuple(sorted({s.strategy for s in signals}))
+            ),
+            "risk_tags": list(recommendation.risk_tags),
+            "sector": "Unknown",
+        }
+        if meta:
+            intent_meta.update(meta)
+        self.ledger.stage_intent(intent, meta=intent_meta)
         return intent
 
     def execute_due_intent(
@@ -331,14 +350,13 @@ class ExecutionBridge:
                     )
                 )
 
-            opening_equity = self.ledger.opening_equity(opening_bar.session, opening_prices)
-            cooldown = int(
-                self.config.get("autoresearch", {})
-                .get("risk_discipline", {})
-                .get("reentry_cooldown_days", 0)
+            opening_equity = self.ledger.opening_equity(
+                opening_bar.session, opening_prices
             )
             self.risk_gate.set_cooling_tickers(
-                self.ledger.cooling_tickers(opening_bar.session, cooldown)
+                self.ledger.cooling_tickers(
+                    opening_bar.session, self._reentry_cooldown_days
+                )
             )
             base_policy_context: PortfolioRiskContext | None = risk_context.get(
                 "portfolio_context"
@@ -346,28 +364,21 @@ class ExecutionBridge:
             base_recommendation: TradeRecommendation | None = risk_context.get(
                 "recommendation"
             )
-            policy_enabled = bool(risk_context.get("policy_enabled", False))
             strategies_tuple = tuple(sorted({signal.strategy for signal in signals}))
             session_realized = float(
                 self.ledger.session_realized_net(opening_bar.session)
             )
             pending_entries_tuple = tuple(pending_risk_entries)
             pending_pos_value = sum(
-                Decimal(str(entry.position_value)) for entry in pending_entries_tuple
-            )
-            pending_margin_total = sum(
-                Decimal(str(entry.margin_required)) for entry in pending_entries_tuple
+                (Decimal(str(entry.position_value)) for entry in pending_entries_tuple),
+                Decimal("0"),
             )
 
-            # Determine max_open_chase_pct and overnight gap vs staged reference_close
-            if base_policy_context is not None:
-                max_open_chase_pct = float(base_policy_context.config.max_open_chase_pct)
-            else:
-                max_open_chase_pct = float(
-                    self.config.get("autoresearch", {})
-                    .get("portfolio_policy", {})
-                    .get("max_open_chase_pct", 0.05)
-                )
+            max_open_chase_pct = (
+                float(base_policy_context.config.max_open_chase_pct)
+                if base_policy_context is not None
+                else self._max_open_chase_pct
+            )
             signal_ref_close = signals[0].reference_close
             if signal_ref_close > 0:
                 if intent.side == "buy":
@@ -397,13 +408,18 @@ class ExecutionBridge:
 
             def _evaluate_qty(
                 candidate_fill: Fill,
-            ) -> tuple[bool, str, AccountState, PortfolioRiskContext | None, TradeRecommendation | None]:
+            ) -> tuple[
+                bool,
+                str,
+                AccountState,
+                PortfolioRiskContext | None,
+                TradeRecommendation | None,
+            ]:
                 costs = (
                     candidate_fill.slippage
                     + candidate_fill.commission
                     + candidate_fill.other_fees
                 )
-                # Exposure is marked at the causal open; costs reduce equity and cash.
                 pos_value = reference_price * candidate_fill.quantity
                 acct = replace(
                     marked_account,
@@ -447,8 +463,6 @@ class ExecutionBridge:
                     float(pos_value),
                     strategies_tuple,
                     risk_context.get("open_trades"),
-                    risk_context.get("earnings_dates"),
-                    risk_context.get("short_interest"),
                     authoritative_account=acct,
                     daily_loss_equity=float(opening_equity),
                     session_realized_net=session_realized,
@@ -458,60 +472,38 @@ class ExecutionBridge:
                         if intent.side == "short"
                         else 0.0
                     ),
-                    policy_enabled=policy_enabled,
                     recommendation=scaled_rec,
                     portfolio_context=scaled_ctx,
                 )
                 return ok, fail_reason, acct, scaled_ctx, scaled_rec
 
+            policy = PortfolioPolicy()
+
             def _max_allowed_notional(
                 acct: AccountState,
                 pol_ctx: PortfolioRiskContext | None,
                 pol_rec: TradeRecommendation | None,
-            ) -> Decimal:
+            ) -> tuple[Decimal, bool]:
                 bounds: list[Decimal] = [acct.buying_power - pending_pos_value]
-                if policy_enabled and pol_ctx is not None and pol_rec is not None:
-                    allowed_w, _ = PortfolioPolicy().max_allowed_weight(pol_rec, pol_ctx)
-                    bounds.append(Decimal(str(allowed_w)) * acct.net_equity)
-                else:
-                    bounds.append(
-                        acct.net_equity
-                        * Decimal(str(self.risk_gate.config.max_position_pct))
-                    )
-                    if self.risk_gate.config.cash_reserve_pct > 0:
-                        min_cash = acct.net_equity * Decimal(
-                            str(self.risk_gate.config.cash_reserve_pct)
-                        )
-                        bounds.append(acct.buying_power - pending_pos_value - min_cash)
-                if (
-                    intent.side == "short"
-                    and self.risk_gate.config.max_margin_utilization_pct > 0
-                    and cost_model.margin_requirement > 0
-                ):
-                    margin_limit = Decimal(
-                        str(self.risk_gate.config.total_capital)
-                    ) * Decimal(str(self.risk_gate.config.max_margin_utilization_pct))
-                    margin_headroom = (
-                        margin_limit - acct.margin_used - pending_margin_total
-                    )
-                    bounds.append(margin_headroom / cost_model.margin_requirement)
-                return max(Decimal("0"), min(bounds))
+                is_hard = False
+                if pol_ctx is not None and pol_rec is not None:
+                    allowed_w, is_hard = policy.max_allowed_weight(pol_rec, pol_ctx)
+                    bounds.append(allowed_w * acct.net_equity)
+                return max(Decimal("0"), min(bounds)), is_hard
 
             passed, reason, risk_account, policy_context, recommendation = _evaluate_qty(
                 fill
             )
 
-            # Check if T+1 open fill price (including +10 bps slippage) pushed a
-            # staged-valid order above max_allowed_notional.
             unit_exec_price = (
                 fill.fill_price
                 if intent.side == "buy"
                 else reference_price + abs(fill.fill_price - reference_price)
             )
-            max_notional_risk = _max_allowed_notional(
+            max_notional_risk, hard_rejected = _max_allowed_notional(
                 risk_account, policy_context, recommendation
             )
-            max_notional_at_marked = _max_allowed_notional(
+            max_notional_at_marked, _ = _max_allowed_notional(
                 marked_account, base_policy_context, base_recommendation
             )
             buy_costed_breach = (
@@ -521,13 +513,17 @@ class ExecutionBridge:
                 and fill.fill_price * intent.requested_qty > max_notional_risk
             )
 
-            if (not passed and _is_trimmable_rejection(reason)) or buy_costed_breach:
+            if (
+                not hard_rejected
+                and ((not passed and _is_trimmable_rejection(reason)) or buy_costed_breach)
+            ):
                 staged_notional = signal_ref_close * intent.requested_qty
                 pushed_over_at_open = (
                     intent.price_rule == "next_session_open"
                     and signal_ref_close > 0
                     and staged_notional <= max_notional_at_marked + Decimal("1e-6")
-                    and unit_exec_price * intent.requested_qty > max_notional_risk - Decimal("1e-6")
+                    and unit_exec_price * intent.requested_qty
+                    > max_notional_risk - Decimal("1e-6")
                 )
                 if pushed_over_at_open:
                     if abs_gap_pct > max_open_chase_pct + 1e-9:
@@ -554,7 +550,11 @@ class ExecutionBridge:
                         quantity=fill_qty,
                     )
                     trim_ok, trim_reason, _, _, _ = _evaluate_qty(trimmed_fill)
-                    if not trim_ok and _is_trimmable_rejection(trim_reason) and fill_qty > 1:
+                    if (
+                        not trim_ok
+                        and _is_trimmable_rejection(trim_reason)
+                        and fill_qty > 1
+                    ):
                         fill_qty -= 1
                         trimmed_fill = cost_model.fill(
                             intent,

@@ -32,8 +32,6 @@ _BOOK_TABLES = frozenset({
     'committee_decisions',
     'signals',
     'intent_signals',
-    'policy_session_contexts',
-    'policy_audit_records',
 })
 
 
@@ -247,18 +245,18 @@ class Harness:
         if not self.scenario_path.exists():
             _json(self.scenario_path, {'now': '2026-10-14T22:00:00+00:00', 'session': '2026-10-14', 'fault': None})
         code = '''import hashlib, json
-from tradingagents.cli import _build_runtime_config, _load_secret_dotenv
+from tradingagents.cli import _load_runtime_config, _load_secret_dotenv
 from tradingagents.strategies.orchestration.generation_manager import GenerationManager
-_load_secret_dotenv(GenerationManager('.').repo_root)
+repo_root = GenerationManager('.').repo_root
+_load_secret_dotenv(repo_root)
 gen = GenerationManager('.').get_generation(%r)
-config = _build_runtime_config(GenerationManager('.').repo_root, gen)
-ar = config['autoresearch']
+config = _load_runtime_config(repo_root, gen)
 print(json.dumps({
-    'blocked_tickers': ar['blocked_tickers'],
-    'enabled_strategies': ar['enabled_strategies'],
-    'thesis_model': ar['thesis_model'],
-    'portfolio_committee_model': ar['paper_trade']['portfolio_committee_model'],
-    'source_configuration': hashlib.sha256(json.dumps(ar, sort_keys=True, default=str).encode()).hexdigest(),
+    'blocked_tickers': list(config.blocked_tickers),
+    'enabled_strategies': list(config.enabled_strategies),
+    'thesis_model': config.thesis_model,
+    'portfolio_committee_model': config.portfolio_committee_model,
+    'source_configuration': hashlib.sha256(config.canonical_json().encode()).hexdigest(),
 }))
 ''' % GENERATION
         result = subprocess.run([str(self.python), '-c', code], cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=20)
@@ -276,13 +274,7 @@ print(json.dumps({
         with sqlite3.connect(f'file:{unified}?mode=ro', uri=True) as connection:
             connection.row_factory = sqlite3.Row
             for cohort_id in CANONICAL_COHORTS:
-                if table == 'policy_session_contexts':
-                    rows = connection.execute(
-                        "SELECT *, payload_json AS context_json FROM policy_audit_records "
-                        "WHERE cohort_id=? AND record_type='policy_session_context'",
-                        (cohort_id,),
-                    ).fetchall()
-                elif table == 'intent_signals':
+                if table == 'intent_signals':
                     rows = connection.execute(
                         "SELECT i.* FROM intent_signals i "
                         "JOIN order_intents o ON o.intent_id = i.intent_id "

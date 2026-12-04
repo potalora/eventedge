@@ -1,19 +1,17 @@
+from dataclasses import replace
 from datetime import date
 from threading import Event
 
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.metrics.health import classify_strategy_run
 from tradingagents.strategies.metrics.models import MetricEpoch
 from tradingagents.strategies.metrics.store import MetricStore
 from tradingagents.strategies.modules import get_paper_trade_strategies
 from tradingagents.strategies.modules.base import Candidate
-from tradingagents.strategies.orchestration.cohort_orchestrator import (
-    CohortOrchestrator,
-)
+from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.data_acquisition import (
+    DataAcquisitionService,
     _gather_with_timeout,
-)
-from tradingagents.strategies.orchestration.multi_strategy_engine import (
-    MultiStrategyEngine,
 )
 
 
@@ -142,6 +140,20 @@ def test_store_keeps_exactly_one_health_record_per_active_strategy(tmp_path) -> 
     assert len(stored) == 5
 
 
+def _runner(strategies, *, registry=None):
+    runner = object.__new__(DailyRunner)
+    runner.config = DEFAULT_GENERATION_CONFIG
+    runner.strategies = list(strategies)
+    runner._active_strategy_names = frozenset(s.name for s in runner.strategies)
+    runner._disabled_strategies = {}
+    runner._epoch_id = "epoch-1"
+    runner._analyzer = None
+    runner.data_acquisition = DataAcquisitionService(
+        DEFAULT_GENERATION_CONFIG, registry=registry
+    )
+    return runner
+
+
 def test_screen_and_enrich_returns_health_for_exception_zero_and_signals(
     tmp_path,
 ) -> None:
@@ -152,9 +164,8 @@ def test_screen_and_enrich_returns_health_for_exception_zero_and_signals(
         score=0.8,
         metadata={},
     )
-    engine = MultiStrategyEngine(
-        config={"autoresearch": {"state_dir": str(tmp_path)}},
-        strategies=[
+    runner = _runner(
+        [
             _ScreenStrategy("signals", [signal], data_sources=("yfinance",)),
             _ScreenStrategy("zero", [], data_sources=("yfinance",)),
             _ScreenStrategy("provider_failure", [], data_sources=("finnhub",)),
@@ -163,13 +174,10 @@ def test_screen_and_enrich_returns_health_for_exception_zero_and_signals(
             ),
         ],
     )
-    engine._build_regime_model = lambda data: {}
-    signals, regime, health = engine.screen_and_enrich(
-        "2026-08-03",
+    signals, regime, health = runner._screen_for_horizon(
         {"yfinance": {}, "finnhub": {"error": "timeout"}},
-        horizon="30d",
-        epoch_id="epoch-1",
-        policy_id="policy-1",
+        "2026-08-03",
+        "30d",
     )
 
     assert "timestamp" in regime
@@ -183,15 +191,11 @@ def test_screen_and_enrich_returns_health_for_exception_zero_and_signals(
 
 
 def test_absent_required_source_is_data_failure(tmp_path) -> None:
-    engine = MultiStrategyEngine(
-        config={"autoresearch": {"state_dir": str(tmp_path)}},
-        strategies=[_ScreenStrategy("missing_source", [], data_sources=("usaspending",))],
+    runner = _runner(
+        [_ScreenStrategy("missing_source", [], data_sources=("usaspending",))],
     )
-    engine._build_regime_model = lambda data: {}
 
-    _, _, health = engine.screen_and_enrich(
-        "2026-08-03", {"finnhub": {}}, epoch_id="epoch-1", policy_id="policy-1"
-    )
+    _, _, health = runner._screen_for_horizon({"finnhub": {}}, "2026-08-03", "30d")
 
     assert health[0].status == "data_failure"
     assert health[0].evidence["provider_errors"] == {
@@ -202,17 +206,13 @@ def test_absent_required_source_is_data_failure(tmp_path) -> None:
 def test_unavailable_required_source_is_explicit_data_failure(tmp_path) -> None:
     from tradingagents.strategies.data_sources.registry import DataSourceRegistry
 
-    engine = MultiStrategyEngine(
-        config={"autoresearch": {"state_dir": str(tmp_path)}},
-        strategies=[_ScreenStrategy("unavailable_source", [], data_sources=("usaspending",))],
+    runner = _runner(
+        [_ScreenStrategy("unavailable_source", [], data_sources=("usaspending",))],
         registry=DataSourceRegistry(),
     )
-    engine._build_regime_model = lambda data: {}
-    data = engine._fetch_all_data("2026-07-01", "2026-08-03")
+    data = runner.data_acquisition.fetch_all_data("2026-07-01", "2026-08-03")
 
-    _, _, health = engine.screen_and_enrich(
-        "2026-08-03", data, epoch_id="epoch-1", policy_id="policy-1"
-    )
+    _, _, health = runner._screen_for_horizon(data, "2026-08-03", "30d")
 
     assert "usaspending" not in data
     assert health[0].status == "data_failure"
@@ -224,16 +224,14 @@ def test_unavailable_required_source_is_explicit_data_failure(tmp_path) -> None:
 def test_available_openbb_enrichment_source_is_not_missing_data_failure(
     tmp_path,
 ) -> None:
-    engine = MultiStrategyEngine(
-        config={"autoresearch": {"state_dir": str(tmp_path)}},
-        strategies=[_ScreenStrategy("openbb_enriched", [], data_sources=("enrichment",))],
+    runner = _runner(
+        [_ScreenStrategy("openbb_enriched", [], data_sources=("enrichment",))],
         registry=_OpenBBRegistry(available=True),
     )
-    engine._build_regime_model = lambda data: {}
-    data = engine._fetch_all_data("2026-07-01", "2026-08-03")
+    data = runner.data_acquisition.fetch_all_data("2026-07-01", "2026-08-03")
 
-    _, _, health = engine.screen_and_enrich(
-        "2026-08-03", {**data, "enrichment": {"enrichment_only": True}}, epoch_id="epoch-1", policy_id="policy-1"
+    _, _, health = runner._screen_for_horizon(
+        {**data, "enrichment": {"enrichment_only": True}}, "2026-08-03", "30d"
     )
 
     assert "enrichment" not in data
@@ -243,16 +241,16 @@ def test_available_openbb_enrichment_source_is_not_missing_data_failure(
 def test_unavailable_openbb_enrichment_source_is_optional(
     tmp_path,
 ) -> None:
-    engine = MultiStrategyEngine(
-        config={"autoresearch": {"state_dir": str(tmp_path)}},
-        strategies=[_ScreenStrategy("openbb_enriched", [], data_sources=("enrichment",))],
+    runner = _runner(
+        [_ScreenStrategy("openbb_enriched", [], data_sources=("enrichment",))],
         registry=_OpenBBRegistry(available=False),
     )
-    engine._build_regime_model = lambda data: {}
-    data = engine._fetch_all_data("2026-07-01", "2026-08-03")
+    data = runner.data_acquisition.fetch_all_data("2026-07-01", "2026-08-03")
 
-    _, _, health = engine.screen_and_enrich(
-        "2026-08-03", {**data, "enrichment": {"error": "source unavailable or skipped"}}, epoch_id="epoch-1", policy_id="policy-1"
+    _, _, health = runner._screen_for_horizon(
+        {**data, "enrichment": {"error": "source unavailable or skipped"}},
+        "2026-08-03",
+        "30d",
     )
 
     assert health[0].status == "legitimate_no_event"
@@ -267,18 +265,9 @@ def test_fetch_exception_is_retained_and_classified_as_data_failure(tmp_path) ->
         timeout_s=1,
         error_factory=lambda _name, exc: {"error": f"{type(exc).__name__}: {exc}"},
     )
-    engine = MultiStrategyEngine(
-        config={"autoresearch": {"state_dir": str(tmp_path)}},
-        strategies=[_ScreenStrategy("provider_failure", [])],
-    )
-    engine._build_regime_model = lambda data: {}
+    runner = _runner([_ScreenStrategy("provider_failure", [])])
 
-    _, _, health = engine.screen_and_enrich(
-        "2026-08-03",
-        data,
-        epoch_id="epoch-1",
-        policy_id="policy-1",
-    )
+    _, _, health = runner._screen_for_horizon(data, "2026-08-03", "30d")
 
     assert data["finnhub"]["error"] == "RuntimeError: upstream unavailable"
     assert health[0].status == "data_failure"
@@ -299,18 +288,9 @@ def test_timed_out_fetch_is_retained_and_classified_as_data_failure(tmp_path) ->
         )
     finally:
         release.set()
-    engine = MultiStrategyEngine(
-        config={"autoresearch": {"state_dir": str(tmp_path)}},
-        strategies=[_ScreenStrategy("provider_timeout", [])],
-    )
-    engine._build_regime_model = lambda data: {}
+    runner = _runner([_ScreenStrategy("provider_timeout", [])])
 
-    _, _, health = engine.screen_and_enrich(
-        "2026-08-03",
-        data,
-        epoch_id="epoch-1",
-        policy_id="policy-1",
-    )
+    _, _, health = runner._screen_for_horizon(data, "2026-08-03", "30d")
 
     assert "exceeded fetch timeout" in data["finnhub"]["error"]
     assert health[0].status == "data_failure"
@@ -319,21 +299,14 @@ def test_timed_out_fetch_is_retained_and_classified_as_data_failure(tmp_path) ->
 def test_default_params_exception_is_strategy_defect_and_other_health_survives(
     tmp_path,
 ) -> None:
-    engine = MultiStrategyEngine(
-        config={"autoresearch": {"state_dir": str(tmp_path)}},
-        strategies=[
+    runner = _runner(
+        [
             _DefaultParamsFailureStrategy("bad_params", []),
             _ScreenStrategy("zero", []),
         ],
     )
-    engine._build_regime_model = lambda data: {}
 
-    _, _, health = engine.screen_and_enrich(
-        "2026-08-03",
-        {"finnhub": {}},
-        epoch_id="epoch-1",
-        policy_id="policy-1",
-    )
+    _, _, health = runner._screen_for_horizon({"finnhub": {}}, "2026-08-03", "30d")
 
     assert {record.strategy: record.status for record in health} == {
         "bad_params": "strategy_defect",
@@ -361,7 +334,7 @@ def test_incomplete_strategy_health_invalidates_current_epoch(tmp_path) -> None:
             boundary_reason="started",
         )
     )
-    orchestrator = CohortOrchestrator.__new__(CohortOrchestrator)
+    orchestrator = DailyRunner.__new__(DailyRunner)
     orchestrator._metric_store = store
     orchestrator._epoch_id = "epoch-1"
     orchestrator._active_strategy_names = frozenset(
@@ -422,7 +395,7 @@ def test_impostor_strategy_name_invalidates_current_epoch(tmp_path) -> None:
         )
         for index, name in enumerate(active_names)
     ]
-    orchestrator = CohortOrchestrator.__new__(CohortOrchestrator)
+    orchestrator = DailyRunner.__new__(DailyRunner)
     orchestrator._metric_store = store
     orchestrator._epoch_id = "epoch-1"
     orchestrator._active_strategy_names = frozenset(active_names)
@@ -473,7 +446,7 @@ def test_invalid_health_batch_writes_nothing_and_invalidates_exact_epoch(
         )
         for index, name in enumerate(active_names)
     ]
-    orchestrator = CohortOrchestrator.__new__(CohortOrchestrator)
+    orchestrator = DailyRunner.__new__(DailyRunner)
     orchestrator._metric_store = store
     orchestrator._epoch_id = "epoch-1"
     orchestrator._active_strategy_names = frozenset(active_names)
@@ -508,13 +481,16 @@ def test_configured_health_policy_is_horizon_scoped_without_conflicts(tmp_path) 
         )
     )
     active_names = [strategy.name for strategy in get_paper_trade_strategies()]
-    orchestrator = CohortOrchestrator.__new__(CohortOrchestrator)
+    orchestrator = DailyRunner.__new__(DailyRunner)
     orchestrator._metric_store = store
     orchestrator._epoch_id = "epoch-1"
     orchestrator._active_strategy_names = frozenset(active_names)
-    orchestrator._base_config = {
-        "autoresearch": {"paper_ledger": {"policy_id": "configured-policy"}}
-    }
+    orchestrator.config = replace(
+        DEFAULT_GENERATION_CONFIG,
+        paper_ledger=replace(
+            DEFAULT_GENERATION_CONFIG.paper_ledger, policy_id="configured-policy"
+        ),
+    )
 
     policies = [
         orchestrator._policy_id_for_horizon(horizon) for horizon in ("30d", "3m")

@@ -104,13 +104,19 @@ def test_real_cli_multi_session_one_two_three_and_all_sixteen_books(tmp_path):
     signals = harness.book_rows('signals')
     links = harness.book_rows('intent_signals')
     for name, rows in staged.items():
-        buys = {row['intent_id'] for row in rows if row['side'] == 'buy'}
-        signal_ids = {row['signal_id'] for row in links[name] if row['intent_id'] in buys}
+        buys = [row for row in rows if row['side'] == 'buy']
+        buy_ids = {row['intent_id'] for row in buys}
+        signal_ids = {row['signal_id'] for row in links[name] if row['intent_id'] in buy_ids}
         assert signal_ids and all(row['ticker'] == 'NVDA' for row in signals[name] if row['signal_id'] in signal_ids)
-    contexts = harness.book_rows('policy_session_contexts')
+        assert buys and all(
+            json.loads(row['meta_json']).get('sector')
+            and 'annualized_volatility' in json.loads(row['meta_json'])
+            for row in buys
+        )
+    staging = harness.book_rows('staging_runs')
     assert all(
-        any(row['record_id'].endswith(':staging') for row in rows)
-        for rows in contexts.values()
+        any(row['session'] == '2026-10-14' and row['completed_at'] for row in rows)
+        for rows in staging.values()
     )
     assert all(not rows for rows in harness.book_rows('fills').values())
 

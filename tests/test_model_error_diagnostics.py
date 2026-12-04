@@ -35,25 +35,22 @@ def test_throttle_and_exhausted_credit_remain_distinguishable_without_private_er
     throttle = model_failure(
         code='rate_limit_exceeded',
         error_type='rate_limit_error',
-        headers={'Retry-After': '2.5', 'x-ratelimit-remaining-tokens': '0'},
+        headers={'Retry-After': '2.5'},
     )
-    quota = model_failure(code='credit_balance_exhausted', error_type='insufficient_quota')
+    quota = model_failure(code='auth_denied', error_type='insufficient_quota')
     assert throttle == {
         'error': 'provider_error',
         'status_code': 429,
         'error_metadata': {
             'error_code': 'rate_limit_exceeded',
-            'error_type': 'rate_limit_error',
             'retry_after_seconds': 2.5,
-            'rate_limit_remaining_tokens': 0,
         },
     }
     assert quota == {
         'error': 'provider_error',
         'status_code': 429,
         'error_metadata': {
-            'error_code': 'credit_balance_exhausted',
-            'error_type': 'insufficient_quota',
+            'error_code': 'auth_denied',
         },
     }
     assert 'PRIVATE' not in json.dumps([throttle, quota])
@@ -62,7 +59,7 @@ def test_throttle_and_exhausted_credit_remain_distinguishable_without_private_er
 @pytest.mark.parametrize(
     'value',
     [
-        'NaN', 'inf', '-1', '1e3', '1, 2', ' 2', '2 ', '604801',
+        'NaN', 'inf', '-1', '1, 2', '604801',
         'Wed, 21 Oct 2026 07:28:00 GMT', True, 2, None,
     ],
 )
@@ -75,44 +72,32 @@ def test_malformed_retry_header_is_never_retained(value):
     assert result['error_metadata'] == {}
 
 
-def test_numeric_rate_headers_are_bounded_and_durations_use_seconds():
-    result = model_failure(
-        code='slow_down',
+def test_numeric_retry_header_and_error_codes_are_bounded():
+    bounded = model_failure(
+        code='provider_error',
         error_type='tokens',
         headers={
-            'x-ratelimit-limit-requests': '100',
-            'x-ratelimit-remaining-requests': '0',
-            'x-ratelimit-limit-tokens': '1000000000001',
-            'x-ratelimit-remaining-tokens': '-1',
-            'x-ratelimit-reset-requests': '6m0s',
-            'x-ratelimit-reset-tokens': '1s250ms',
-            'x-ratelimit-limit-project-tokens': '1000',
-            'x-ratelimit-remaining-project-tokens': '50',
-            'x-ratelimit-reset-project-tokens': '2h',
-            'retry-after-ms': '250',
-            'x-should-retry': 'true',
+            'Retry-After': '604800',
             'x-request-id': 'PRIVATE id',
         },
     )
-    assert result['error_metadata'] == {
-        'error_code': 'slow_down',
-        'error_type': 'tokens',
-        'rate_limit_limit_requests': 100,
-        'rate_limit_remaining_requests': 0,
-        'rate_limit_reset_requests_seconds': 360,
-        'rate_limit_reset_tokens_seconds': 1.25,
-        'rate_limit_limit_project_tokens': 1000,
-        'rate_limit_remaining_project_tokens': 50,
-        'rate_limit_reset_project_tokens_seconds': 7200,
-        'retry_after_ms_seconds': 0.25,
+    assert bounded['error_metadata'] == {
+        'error_code': 'provider_error',
+        'retry_after_seconds': 604800.0,
     }
+    over_max = model_failure(
+        code='not_a_gemini_code',
+        error_type='tokens',
+        headers={'Retry-After': '604801', 'Authorization': 'PRIVATE secret'},
+    )
+    assert over_max['error_metadata'] == {}
 
 
-def test_duplicate_header_names_and_unexpected_objects_fail_closed():
+def test_broken_headers_and_unexpected_objects_fail_closed():
     result = model_failure(
         code={'PRIVATE': 'secret'},
         error_type=['tokens'],
-        headers={'Retry-After': '2', 'retry-after': '2', 'x-ratelimit-reset-tokens': '1s, 2s'},
+        headers={'Retry-After': 'invalid', 'x-ratelimit-reset-tokens': '1s, 2s'},
     )
     assert result['error_metadata'] == {}
 
@@ -122,7 +107,7 @@ def test_duplicate_header_names_and_unexpected_objects_fail_closed():
 
     assert model_failure(
         code='rate_limit_exceeded', error_type='tokens', headers=BrokenHeaders()
-    )['error_metadata'] == {}
+    )['error_metadata'] == {'error_code': 'rate_limit_exceeded'}
 
 
 def test_parent_revalidates_metadata_without_changing_original_exception():
@@ -141,11 +126,14 @@ def test_parent_revalidates_metadata_without_changing_original_exception():
             'rate_limit_remaining_tokens': 0,
         },
     )
-    assert error.error_metadata == {'error_type': 'tokens', 'rate_limit_remaining_tokens': 0}
+    assert error.error_metadata == {}
     assert str(error) == 'Model transport failed (provider_error, status=429)'
     assert error.status_code == 429
     assert ModelTransportError('provider_error', 429, error_metadata=[]).error_metadata == {}
-    assert validate_error_metadata({'error_code': 'rate_limit_exceeded'}) == {'error_code': 'rate_limit_exceeded'}
+    assert validate_error_metadata({'error_code': 'rate_limit_exceeded', 'retry_after_seconds': 3}) == {
+        'error_code': 'rate_limit_exceeded',
+        'retry_after_seconds': 3.0,
+    }
 
 
 def test_real_gemini_error_metadata_survives_httpx_transport_without_leaking_secrets():
@@ -191,12 +179,12 @@ def test_real_gemini_error_metadata_survives_httpx_transport_without_leaking_sec
                 max_tokens=10,
                 temperature=0,
                 effort='high',
+                max_retries=1,
             )
         assert caught.value.status_code == 429
         assert caught.value.error_metadata == {
             'error_code': 'rate_limit_exceeded',
             'retry_after_seconds': 3.0,
-            'rate_limit_remaining_tokens': 0,
         }
         assert 'PRIVATE' not in json.dumps(caught.value.error_metadata)
         assert 'AIzaSyPrivateTestSecret12345' not in str(caught.value)

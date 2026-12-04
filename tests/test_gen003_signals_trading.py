@@ -12,7 +12,8 @@ from unittest.mock import patch
 import pandas as pd
 import pytest
 
-from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+from tradingagents.strategies.config import SIZE_PROFILES
 from tradingagents.strategies.execution import (
     AccountState,
     Fill,
@@ -42,7 +43,6 @@ from tradingagents.strategies.modules.supply_chain import (
     get_supply_chain_universe,
 )
 from tradingagents.strategies.modules.weather_ag import AG_TICKERS_FULL, WeatherAgStrategy
-from tradingagents.strategies.orchestration.cohort_orchestrator import SIZE_PROFILES
 from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
 from tradingagents.strategies.trading.execution_bridge import ExecutionBridge
 from tradingagents.strategies.trading.portfolio_committee import (
@@ -563,7 +563,7 @@ def test_one_horizon_synthesis_call_sizes_deterministically_across_four_tiers():
     assert [r.ticker for r in horizon_recs] == ["MSFT", "BA"]
 
     policy = PortfolioPolicy()
-    policy_settings = DEFAULT_CONFIG["autoresearch"]["portfolio_policy"]
+    policy_settings = DEFAULT_GENERATION_CONFIG.portfolio_policy
     tier_results = {}
     for size in ("5k", "10k", "50k", "100k"):
         profile = SIZE_PROFILES[size]
@@ -600,25 +600,26 @@ def test_one_horizon_synthesis_call_sizes_deterministically_across_four_tiers():
 
 
 def test_t1_open_trim_on_moderate_gap_and_slippage_vs_reject_on_excessive_chase(tmp_path):
-    config = {
-        "execution": {"mode": "paper"},
-        "autoresearch": {
-            "total_capital": 5000,
-            "risk_gate": {
-                "long_only": False,
-                "min_position_value": 100,
-                "max_position_pct": 0.20,  # $1,000 cap on $5,000
-            },
-            "portfolio_policy": {
-                "version": "portfolio_policy_v2",
-                "annualized_volatility_floor": 0.15,
-                "volatility_lookback_sessions": 60,
-                "options_overlays_enabled": False,
-                "max_open_chase_pct": 0.05,
-            },
-            "short_selling": {"borrow_cost_reject_above": "0.05"},
-        },
-    }
+    config = replace(
+        DEFAULT_GENERATION_CONFIG,
+        total_capital=5000.0,
+        risk_gate=replace(
+            DEFAULT_GENERATION_CONFIG.risk_gate,
+            long_only=False,
+            min_position_value=100.0,
+            max_position_pct=0.20,  # $1,000 cap on $5,000
+        ),
+        portfolio_policy=replace(
+            DEFAULT_GENERATION_CONFIG.portfolio_policy,
+            annualized_volatility_floor=0.15,
+            volatility_lookback_sessions=60,
+            max_open_chase_pct=0.05,
+        ),
+        short_selling=replace(
+            DEFAULT_GENERATION_CONFIG.short_selling,
+            borrow_cost_reject_above=0.05,
+        ),
+    )
     ledger = _TrimAwareLedger(tmp_path / "trim.db", "cohort", Decimal("5000"))
     try:
         bridge = ExecutionBridge(config, ledger=ledger)
@@ -642,9 +643,28 @@ def test_t1_open_trim_on_moderate_gap_and_slippage_vs_reject_on_excessive_chase(
             "ev-hash-1",
         )
         ledger.record_signal(sig)
+        rec = TradeRecommendation("AAPL", "long", 0.20, 0.85, "beat", ["earnings_call"])
+        pol_cfg = PortfolioPolicyConfig.from_size_profile(
+            replace(SIZE_PROFILES["5k"], max_position_pct=0.20),
+            config.portfolio_policy,
+        )
+        pol_ctx = PortfolioRiskContext(
+            portfolio_value=5000.0,
+            cash=5000.0,
+            positions=(),
+            pending_positions=(),
+            sectors={"AAPL": "Technology"},
+            annualized_volatility={"AAPL": 0.15},
+            earnings_dates={},
+            short_interest={},
+            borrow_available={},
+            margin_used=0.0,
+            consumed_event_keys=frozenset(),
+            config=pol_cfg,
+        )
         # Stage exact 20% ($1,000 = 10 shares @ $100)
         intent = bridge.stage_intent(
-            TradeRecommendation("AAPL", "long", 0.20, 0.85, "beat", ["earnings_call"]),
+            rec,
             (sig,),
             ledger.account_state(),
             sig.decision_at,
@@ -672,6 +692,8 @@ def test_t1_open_trim_on_moderate_gap_and_slippage_vs_reject_on_excessive_chase(
             {
                 "processing_at": datetime(2026, 8, 3, 22, tzinfo=UTC),
                 "opening_prices": {"AAPL": Decimal("103")},
+                "portfolio_context": pol_ctx,
+                "recommendation": rec,
             },
             PaperCostModel(),
         )
@@ -747,25 +769,26 @@ def test_t1_open_trim_on_moderate_gap_and_slippage_vs_reject_on_excessive_chase(
 
 
 def test_t1_open_rejects_when_trimmed_below_one_share_or_hard_gate_fails(tmp_path):
-    config = {
-        "execution": {"mode": "paper"},
-        "autoresearch": {
-            "total_capital": 5000,
-            "risk_gate": {
-                "long_only": False,
-                "min_position_value": 100,
-                "max_position_pct": 0.20,  # $1,000 cap
-            },
-            "portfolio_policy": {
-                "version": "portfolio_policy_v2",
-                "annualized_volatility_floor": 0.15,
-                "volatility_lookback_sessions": 60,
-                "options_overlays_enabled": False,
-                "max_open_chase_pct": 0.05,
-            },
-            "short_selling": {"borrow_cost_reject_above": "0.05"},
-        },
-    }
+    config = replace(
+        DEFAULT_GENERATION_CONFIG,
+        total_capital=5000.0,
+        risk_gate=replace(
+            DEFAULT_GENERATION_CONFIG.risk_gate,
+            long_only=False,
+            min_position_value=100.0,
+            max_position_pct=0.20,  # $1,000 cap
+        ),
+        portfolio_policy=replace(
+            DEFAULT_GENERATION_CONFIG.portfolio_policy,
+            annualized_volatility_floor=0.15,
+            volatility_lookback_sessions=60,
+            max_open_chase_pct=0.05,
+        ),
+        short_selling=replace(
+            DEFAULT_GENERATION_CONFIG.short_selling,
+            borrow_cost_reject_above=0.05,
+        ),
+    )
     ledger = _TrimAwareLedger(tmp_path / "one_share.db", "cohort", Decimal("5000"))
     try:
         bridge = ExecutionBridge(config, ledger=ledger)
@@ -785,8 +808,27 @@ def test_t1_open_rejects_when_trimmed_below_one_share_or_hard_gate_fails(tmp_pat
             "ev-hash-one",
         )
         ledger.record_signal(sig)
+        rec_one = TradeRecommendation("BKNG", "long", 0.20, 0.85, "beat", ["earnings_call"])
+        pol_cfg_one = PortfolioPolicyConfig.from_size_profile(
+            replace(SIZE_PROFILES["5k"], max_position_pct=0.20),
+            config.portfolio_policy,
+        )
+        pol_ctx_one = PortfolioRiskContext(
+            portfolio_value=5000.0,
+            cash=5000.0,
+            positions=(),
+            pending_positions=(),
+            sectors={"BKNG": "Consumer Cyclical"},
+            annualized_volatility={"BKNG": 0.15},
+            earnings_dates={},
+            short_interest={},
+            borrow_available={},
+            margin_used=0.0,
+            consumed_event_keys=frozenset(),
+            config=pol_cfg_one,
+        )
         intent = bridge.stage_intent(
-            TradeRecommendation("BKNG", "long", 0.20, 0.85, "beat", ["earnings_call"]),
+            rec_one,
             (sig,),
             ledger.account_state(),
             sig.decision_at,
@@ -812,6 +854,8 @@ def test_t1_open_rejects_when_trimmed_below_one_share_or_hard_gate_fails(tmp_pat
             {
                 "processing_at": datetime(2026, 8, 3, 22, tzinfo=UTC),
                 "opening_prices": {"BKNG": Decimal("1010")},
+                "portfolio_context": pol_ctx_one,
+                "recommendation": rec_one,
             },
             PaperCostModel(),
         )
@@ -822,7 +866,7 @@ def test_t1_open_rejects_when_trimmed_below_one_share_or_hard_gate_fails(tmp_pat
 
 def test_policy_validate_rejects_excessive_overnight_gap():
     cfg = PortfolioPolicyConfig.from_size_profile(
-        SIZE_PROFILES["50k"], DEFAULT_CONFIG["autoresearch"]["portfolio_policy"]
+        SIZE_PROFILES["50k"], DEFAULT_GENERATION_CONFIG.portfolio_policy
     )
     ctx = PortfolioRiskContext(
         portfolio_value=50_000.0,
@@ -848,7 +892,7 @@ def test_policy_validate_rejects_excessive_overnight_gap():
 
 def test_unified_policy_and_risk_gate_do_not_duplicate_portfolio_checks():
     cfg = PortfolioPolicyConfig.from_size_profile(
-        SIZE_PROFILES["50k"], DEFAULT_CONFIG["autoresearch"]["portfolio_policy"]
+        SIZE_PROFILES["50k"], DEFAULT_GENERATION_CONFIG.portfolio_policy
     )
     ctx = PortfolioRiskContext(
         portfolio_value=50_000.0,
@@ -865,14 +909,13 @@ def test_unified_policy_and_risk_gate_do_not_duplicate_portfolio_checks():
         config=cfg,
     )
     # RiskGate has stricter legacy max_position_pct=0.05, while PortfolioPolicy allows 0.10.
-    # With policy_enabled=True, PortfolioPolicy is the single authority for max_position_pct.
+    # PortfolioPolicy is the single authority for max_position_pct.
     gate = RiskGate(
         RiskGateConfig(
             total_capital=50_000.0,
             max_positions=1,
             max_position_pct=0.05,
             min_position_value=100.0,
-            cash_reserve_pct=0.50,
             long_only=True,
         )
     )
@@ -893,13 +936,12 @@ def test_unified_policy_and_risk_gate_do_not_duplicate_portfolio_checks():
         4_000.0,
         ("earnings_call",),
         authoritative_account=acct,
-        policy_enabled=True,
         recommendation=rec,
         portfolio_context=ctx,
     )
     assert passed is True and reason == ""
 
-    # Hard risk gate (cooldown) still enforced when policy_enabled=True!
+    # Hard risk gate (cooldown) still enforced!
     gate.set_cooling_tickers({"MSFT"})
     passed_cd, reason_cd = gate.check(
         "MSFT",
@@ -907,7 +949,6 @@ def test_unified_policy_and_risk_gate_do_not_duplicate_portfolio_checks():
         4_000.0,
         ("earnings_call",),
         authoritative_account=acct,
-        policy_enabled=True,
         recommendation=rec,
         portfolio_context=ctx,
     )

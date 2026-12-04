@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import asdict, replace
-from datetime import date
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
@@ -46,8 +45,6 @@ _STRESS_BOOKS = frozenset(
     for size in ("5k", "10k", "50k")
 )
 _SCENARIO_BOOKS = _HEADLINE_BOOKS | _STRESS_BOOKS
-_POLICY_AUDIT_MAX_RECORDS = 4096
-_POLICY_AUDIT_DECISIONS = frozenset({"accepted", "trimmed", "rejected"})
 
 
 class MetricsService:
@@ -248,261 +245,53 @@ class MetricsService:
         self._assert_epoch_unchanged(epoch, self.store.load_epoch(epoch_id))
         return report
 
-    @staticmethod
-    def _unavailable_policy_audit(
-        *, epoch_id: str, status: str
-    ) -> dict[str, object]:
-        """Keep audit failures explicit rather than projecting zero activity."""
-        return {
-            "available": False,
-            "status": status,
-            "metric_epoch_id": epoch_id,
-            "policy_version": None,
-            "signals_examined": None,
-            "policy_candidate_decisions_examined": None,
-            "max_records": _POLICY_AUDIT_MAX_RECORDS,
-            "counts": None,
-            "reason_code_counts": None,
-        }
-
     def _policy_audit_for_cohort(
         self, cohort_id: str, epoch_id: str
     ) -> dict[str, object]:
-        """Build one bounded, tamper-evident policy-governance projection.
-
-        Recommendation decisions are counted once from immutable candidate
-        rows; signal companions supply ingress blocks and committee coverage.
-        It is deliberately not a financial-performance metric.
-        """
+        """Compact per-cohort summary over ``committee_decisions``, ``signals``, and ``order_intents``."""
         ledger = self._ledger(cohort_id)
         connection = ledger.connection
         owns_snapshot = not connection.in_transaction
         if owns_snapshot:
             connection.execute("BEGIN")
         try:
-            cohort_count = int(
-                connection.execute("SELECT COUNT(*) FROM accounting_state").fetchone()[0]
+            owned_signal_ids = ledger.cohort_signal_ids(epoch_id=epoch_id)
+            decision_count = int(
+                connection.execute(
+                    """SELECT COUNT(*) FROM committee_decisions
+                       WHERE cohort_id = ? AND epoch_id = ?""",
+                    (cohort_id, epoch_id),
+                ).fetchone()[0]
             )
-            rows = connection.execute(
-                """SELECT s.signal_id, s.reference_session, s.policy_id
-                   FROM signals s
-                   WHERE s.epoch_id = ?
-                     AND (
-                       s.signal_id IN (
-                           SELECT record_id FROM policy_audit_records
-                           WHERE cohort_id = ? AND record_type = 'signal_policy_provenance'
-                       )
-                       OR s.signal_id IN (
-                           SELECT signal_id FROM intent_signals
-                           WHERE cohort_id = ?
-                       )
-                       OR (
-                           s.signal_id NOT IN (
-                               SELECT record_id FROM policy_audit_records
-                               WHERE record_type = 'signal_policy_provenance'
-                           )
-                           AND (
-                               ? <= 1
-                               OR s.policy_id IN (
-                                   SELECT DISTINCT policy_id FROM staging_runs
-                                   WHERE cohort_id = ? AND epoch_id = ?
-                               )
-                           )
-                       )
-                     )
-                   ORDER BY s.reference_session, s.signal_id LIMIT ?""",
-                (
-                    epoch_id,
-                    cohort_id,
-                    cohort_id,
-                    cohort_count,
-                    cohort_id,
-                    epoch_id,
-                    _POLICY_AUDIT_MAX_RECORDS + 1,
-                ),
+            intent_rows = connection.execute(
+                """SELECT i.status, COUNT(DISTINCT i.intent_id) AS n
+                   FROM order_intents i
+                   JOIN intent_signals isg ON isg.intent_id = i.intent_id
+                   JOIN signals s ON s.signal_id = isg.signal_id
+                   WHERE i.cohort_id = ? AND s.epoch_id = ?
+                     AND i.side IN ('buy', 'short')
+                   GROUP BY i.status""",
+                (cohort_id, epoch_id),
             ).fetchall()
-            if len(rows) > _POLICY_AUDIT_MAX_RECORDS:
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="projection_limit_exceeded"
-                )
-            staging_rows = connection.execute(
-                """SELECT r.session, r.policy_id, r.epoch_id AS staging_epoch_id,
-                          b.epoch_id AS binding_epoch_id,
-                          json_extract(b.payload_json, '$.policy_version') AS policy_version
-                   FROM staging_runs r
-                   JOIN policy_audit_records b
-                     ON b.cohort_id = r.cohort_id
-                    AND b.record_type = 'policy_session_context'
-                    AND b.record_id = (r.session || ':staging')
-                   WHERE r.cohort_id = ? AND r.epoch_id = ?
-                   ORDER BY r.session, r.policy_id LIMIT ?""",
-                (cohort_id, epoch_id, _POLICY_AUDIT_MAX_RECORDS + 1),
-            ).fetchall()
-            if len(staging_rows) > _POLICY_AUDIT_MAX_RECORDS:
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="projection_limit_exceeded"
-                )
-            if any(row["binding_epoch_id"] != epoch_id for row in staging_rows):
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="provenance_read_failed"
-                )
-            policy_staging_keys = {
-                (date.fromisoformat(str(row["session"])), str(row["policy_id"]))
-                for row in staging_rows
-            }
-            if not rows and not policy_staging_keys:
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="no_policy_provenance"
-                )
-            signal_staging_keys = {
-                (date.fromisoformat(str(row["reference_session"])), str(row["policy_id"]))
-                for row in rows
-            }
-            if any(
-                not ledger.staging_completed(session, epoch_id, policy_id)
-                for session, policy_id in signal_staging_keys
-            ):
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="incomplete_staging"
-                )
-            provenances: list[dict[str, object]] = []
-            for row in rows:
-                try:
-                    provenance = ledger.read_signal_policy_provenance(
-                        str(row["signal_id"])
-                    )
-                except (LedgerConflictError, ValueError, TypeError):
-                    return self._unavailable_policy_audit(
-                        epoch_id=epoch_id, status="provenance_read_failed"
-                    )
-                if provenance is None:
-                    return self._unavailable_policy_audit(
-                        epoch_id=epoch_id, status="missing_policy_provenance"
-                    )
-                provenances.append(provenance)
-
-            candidate_decisions = ledger.read_policy_candidate_decisions(
-                epoch_id=epoch_id,
-                limit=4096,
-            )
-            decisions = {str(provenance["decision"]) for provenance in provenances}
-            if not decisions <= _POLICY_AUDIT_DECISIONS:
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="invalid_policy_decision"
-                )
-            manifests = ledger.read_policy_staging_audit_manifests(
-                epoch_id=epoch_id,
-                limit=_POLICY_AUDIT_MAX_RECORDS,
-            )
-            manifest_keys = {
-                (manifest["session"], str(manifest["policy_id"]))
-                for manifest in manifests
-            }
-            if manifest_keys != policy_staging_keys:
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="missing_policy_audit_manifest"
-                )
-            policy_versions = {
-                *(str(provenance["policy_version"]) for provenance in provenances),
-                *(str(decision["policy_version"]) for decision in candidate_decisions),
-                *(str(manifest["policy_version"]) for manifest in manifests),
-                *(str(row["policy_version"]) for row in staging_rows),
-            }
-            if len(policy_versions) != 1:
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="mixed_policy_versions"
-                )
-            manifest_decision_ids = {
-                str(decision_id)
-                for manifest in manifests
-                for decision_id in manifest["candidate_decision_ids"]
-            }
-            if manifest_decision_ids != {
-                str(decision["decision_id"]) for decision in candidate_decisions
-            }:
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="policy_audit_partition_mismatch"
-                )
-
-            counts = {
-                "accepted": 0,
-                "trimmed": 0,
-                "rejected": 0,
-                "journal_only": 0,
-                "consumed_event_blocks": 0,
-                "cutoff_late": 0,
-                "committee_not_selected": 0,
-            }
-            reason_code_counts: dict[str, int] = {}
-            candidate_signal_ids: set[str] = set()
-            for candidate in candidate_decisions:
-                decision = str(candidate["decision"])
-                if decision not in _POLICY_AUDIT_DECISIONS:
-                    return self._unavailable_policy_audit(
-                        epoch_id=epoch_id, status="invalid_policy_decision"
-                    )
-                counts[decision] += 1
-                candidate_signal_ids.update(
-                    str(signal_id) for signal_id in candidate["signal_ids"]
-                )
-                for reason in candidate["reason_codes"]:
-                    code = str(reason)
-                    reason_code_counts[code] = reason_code_counts.get(code, 0) + 1
-
-            ingress_eligible_signal_ids: set[str] = set()
-            for provenance in provenances:
-                if bool(provenance["journal_only"]):
-                    counts["journal_only"] += 1
-                reasons = tuple(str(code) for code in provenance["reason_codes"])
-                if "consumed_event" in reasons:
-                    counts["consumed_event_blocks"] += 1
-                if "cutoff_late" in reasons:
-                    counts["cutoff_late"] += 1
-                if bool(provenance["order_eligible"]):
-                    ingress_eligible_signal_ids.add(str(provenance["signal_id"]))
-                else:
-                    for reason in reasons:
-                        reason_code_counts[reason] = (
-                            reason_code_counts.get(reason, 0) + 1
-                        )
-            if not candidate_signal_ids <= ingress_eligible_signal_ids:
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="candidate_signal_mismatch"
-                )
-            manifest_ingress = {
-                str(signal_id)
-                for manifest in manifests
-                for signal_id in manifest["ingress_signal_ids"]
-            }
-            manifest_nonselected = {
-                str(signal_id)
-                for manifest in manifests
-                for signal_id in manifest["committee_not_selected_ids"]
-            }
-            if (
-                manifest_ingress != ingress_eligible_signal_ids
-                or manifest_nonselected
-                != ingress_eligible_signal_ids - candidate_signal_ids
-            ):
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="policy_audit_partition_mismatch"
-                )
-            counts["committee_not_selected"] = len(manifest_nonselected)
+            intent_counts = {str(r["status"]): int(r["n"]) for r in intent_rows}
+            available = bool(owned_signal_ids or decision_count or intent_counts)
             return {
-                "available": True,
-                "status": "available",
+                "available": available,
+                "status": "available" if available else "no_policy_provenance",
                 "metric_epoch_id": epoch_id,
-                "policy_version": next(iter(policy_versions)),
-                "signals_examined": len(provenances),
-                "policy_candidate_decisions_examined": len(candidate_decisions),
-                "max_records": _POLICY_AUDIT_MAX_RECORDS,
-                "counts": counts,
-                "reason_code_counts": dict(sorted(reason_code_counts.items())),
+                "signals_examined": len(owned_signal_ids),
+                "committee_decisions": decision_count,
+                "entry_intent_counts": intent_counts,
             }
         except (sqlite3.Error, LedgerConflictError, ValueError, TypeError):
-            return self._unavailable_policy_audit(
-                epoch_id=epoch_id, status="provenance_read_failed"
-            )
+            return {
+                "available": False,
+                "status": "provenance_read_failed",
+                "metric_epoch_id": epoch_id,
+                "signals_examined": None,
+                "committee_decisions": None,
+                "entry_intent_counts": None,
+            }
         finally:
             if owns_snapshot:
                 connection.execute("ROLLBACK")

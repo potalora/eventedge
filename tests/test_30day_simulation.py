@@ -33,12 +33,10 @@ from tradingagents.strategies.execution import (
 )
 from tradingagents.strategies.execution.price_source import AdjustedClose
 
-from tradingagents.strategies.orchestration.cohort_orchestrator import (
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+from tradingagents.strategies.orchestration.daily_pipeline import (
     CohortConfig,
-    CohortOrchestrator,
-)
-from tradingagents.strategies.orchestration.multi_strategy_engine import (
-    MultiStrategyEngine,
+    DailyRunner,
 )
 from tradingagents.strategies.execution.price_source import GovernedMarketDataError
 from tradingagents.strategies.orchestration.session_executor import (
@@ -202,68 +200,6 @@ def _with_health_padding(strategies: list[object]) -> list[object]:
     return strategies
 
 
-def _base_config(state_dir: str) -> dict:
-    """Minimal config for test isolation."""
-    return {
-        "autoresearch": {
-            "state_dir": state_dir,
-            "total_capital": 5000,
-            "paper_trade": {
-                "min_trades_for_evaluation": 2,
-                "portfolio_committee_enabled": False,
-            },
-        },
-        "execution": {"mode": "paper"},
-    }
-
-
-def _build_engine(
-    state_dir: str,
-    strategies=None,
-    adaptive: bool = False,
-) -> tuple[MultiStrategyEngine, GenerationDB]:
-    config = _base_config(state_dir)
-    db = GenerationDB.for_state_dir(state_dir)
-    strategies = strategies or [FakeStrategy(), FakeStrategy2()]
-    engine = MultiStrategyEngine(
-        config=config,
-        strategies=strategies,
-        use_llm=False,
-    )
-    return engine, db
-
-
-def _make_fake_committee(max_per_day: int = 3):
-    """Return a side_effect function for mocked PortfolioCommittee.synthesize."""
-
-    def fake_synthesize(
-        signals,
-        regime_context=None,
-        strategy_confidence=None,
-        current_positions=None,
-        total_capital=None,
-        **kwargs,
-    ):
-        recs = []
-        seen: set[str] = set()
-        for s in signals[:max_per_day]:
-            if s["ticker"] not in seen:
-                recs.append(
-                    TradeRecommendation(
-                        ticker=s["ticker"],
-                        direction=s["direction"],
-                        position_size_pct=0.08,
-                        confidence=0.6,
-                        rationale="test recommendation",
-                        contributing_strategies=[s["strategy"]],
-                    )
-                )
-                seen.add(s["ticker"])
-        return recs
-
-    return fake_synthesize
-
-
 # ===========================================================================
 # 2. TestExactSessionOutcomePrices
 # ===========================================================================
@@ -355,7 +291,8 @@ class AuthoritativePriceSource:
         session = start_session
         self.raw_calls.append((tuple(sorted(tickers)), session))
         fetched_at = self._raw_fetched_at.setdefault(
-            session, datetime.now(timezone.utc)
+            session,
+            max(datetime.now(timezone.utc), session_close(session) + timedelta(minutes=20)),
         )
         return {
             (ticker, session): MarketBar(
@@ -365,7 +302,7 @@ class AuthoritativePriceSource:
                 Decimal("102"),
                 Decimal("99"),
                 Decimal("101"),
-                "fixture-raw",
+                "alpaca-sip-1d-raw",
                 fetched_at,
                 False,
             )
@@ -380,10 +317,14 @@ class AuthoritativePriceSource:
         from tradingagents.strategies.orchestration.trading_calendar import previous_session
         self.benchmark_calls.append(end_session_inclusive)
         fetched_at = self._benchmark_fetched_at.setdefault(
-            end_session_inclusive, datetime.now(timezone.utc)
+            end_session_inclusive,
+            max(
+                datetime.now(timezone.utc),
+                session_close(end_session_inclusive) + timedelta(minutes=20),
+            ),
         )
         return {
-            (symbol, session): AdjustedClose(symbol, session, Decimal("650") if symbol == "SPY" else Decimal("91"), "fixture-adjusted", fetched_at, previous_session(session), Decimal("650") if symbol == "SPY" else Decimal("91"))
+            (symbol, session): AdjustedClose(symbol, session, Decimal("650") if symbol == "SPY" else Decimal("91"), "yfinance-adjusted", fetched_at, previous_session(session), Decimal("650") if symbol == "SPY" else Decimal("91"))
             for symbol in symbols for session in (start_session, end_session_inclusive)
         }
 
@@ -403,7 +344,7 @@ def _authoritative_orchestrator(
     cohorts=1,
     hold_days=2,
     strategy_modules=None,
-    model="sonnet",
+    model="gemini-4-hydrogen",
     *,
     cohort_configs=None,
     source=None,
@@ -413,24 +354,27 @@ def _authoritative_orchestrator(
     configs = cohort_configs or [
         _cohort_config(tmp_path, f"cohort_{index}") for index in range(cohorts)
     ]
-    config = {
-        "execution": {"mode": "paper"},
-        "autoresearch": {
-            "state_dir": str(state_dir_override or (tmp_path / "base")),
-            "autoresearch_model": model,
-            "total_capital": 5000,
-            "paper_trade": {"portfolio_committee_enabled": False},
-            "paper_ledger": {
-                "benchmark_symbols": ["SPY", "BIL"],
-                "bar_max_age_hours": 24,
-            },
-            "risk_gate": {
-                "min_position_value": 1,
-                "max_position_pct": 0.5,
-                "max_positions": 5,
-            },
-        },
-    }
+    resolved_model = {
+        "sonnet": "gemini-4-hydrogen",
+        "opus": "gemini-4-neon",
+    }.get(model, model)
+    config = replace(
+        DEFAULT_GENERATION_CONFIG,
+        bounded_model=resolved_model,
+        blocked_tickers=(),
+        total_capital=5000.0,
+        paper_ledger=replace(
+            DEFAULT_GENERATION_CONFIG.paper_ledger,
+            benchmark_symbols=("SPY", "BIL"),
+            bar_max_age_hours=24,
+        ),
+        risk_gate=replace(
+            DEFAULT_GENERATION_CONFIG.risk_gate,
+            min_position_value=1.0,
+            max_position_pct=0.5,
+            max_positions=5,
+        ),
+    )
     active_strategies = _with_health_padding(
         list(
             strategy_modules
@@ -438,24 +382,58 @@ def _authoritative_orchestrator(
             else [FakeStrategy(hold_days=hold_days), FakeStrategy2()]
         )
     )
-    with patch(
-        "tradingagents.strategies.modules.get_paper_trade_strategies",
-        return_value=active_strategies,
-    ):
-        orchestrator = CohortOrchestrator(
-            configs,
-            config,
-            generation_id="gen_test",
-            generation_commit="test-commit",
-            price_source=source,
-        )
-    for cohort in orchestrator.cohorts:
-        cohort["engine"]._fetch_all_data = lambda start, end: {"yfinance": {}}
-    orchestrator._fetch_openbb_enrichment = lambda signals: {}
+    orchestrator = DailyRunner(
+        configs,
+        config,
+        generation_id="gen_test",
+        generation_commit="test-commit",
+        state_dir=state_dir_override or (tmp_path / "base"),
+        price_source=source,
+        strategies=[],
+    )
+    orchestrator.strategies = active_strategies
+    orchestrator._active_strategy_names = frozenset(s.name for s in active_strategies)
+    from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
+
+    _xnys = XNYSCalendar()
+
+    def _offline_fetch_missing(tickers, start, end, **kwargs):
+        s_day = date.fromisoformat(str(start))
+        e_day = date.fromisoformat(str(end))
+        sessions: list[date] = []
+        cur = s_day if _xnys.is_session(s_day) else _xnys.next_session(s_day)
+        while cur < e_day:
+            sessions.append(cur)
+            cur = _xnys.next_session(cur)
+        idx = pd.DatetimeIndex([pd.Timestamp(d) for d in sessions])
+        out: dict[str, pd.DataFrame] = {}
+        for t in tickers:
+            rng = np.random.RandomState(42 + abs(hash(t)) % 10000)
+            prices = [100.0]
+            for r in rng.normal(0.001, 0.01, size=max(0, len(idx) - 1)):
+                prices.append(prices[-1] * (1.0 + r))
+            df = pd.DataFrame(
+                {"Close": prices[: len(idx)], "Volume": [1_000_000] * len(idx)},
+                index=idx,
+            )
+            orchestrator.data_acquisition.price_cache[t] = df
+            out[t] = df
+        return out
+
+    orchestrator.data_acquisition.fetch_all_data = lambda start, end, **kwargs: {
+        "yfinance": orchestrator.data_acquisition.price_cache
+    }
+    orchestrator.data_acquisition.fetch_missing_prices = _offline_fetch_missing
+    orchestrator._fetch_enrichment = lambda signals: {}
     return orchestrator, source
 
 
-def _authoritative_committee(signals, **kwargs):
+def _authoritative_committee(*args, **kwargs):
+    signals = (
+        args[1]
+        if len(args) >= 2 and isinstance(args[0], str)
+        else (args[0] if args else kwargs.get("signals", []))
+    )
     if not signals:
         return []
     signal = signals[0]
@@ -515,31 +493,6 @@ def _unrepresentable_corporate_gap(
     return CorporateActionBatchError(actions, errors)
 
 
-def _corrupt_persisted_market_bundle(ledger, session: date) -> None:
-    context = ledger.session_execution_context(session)
-    assert context is not None
-    economic = json.loads(context["economic_inputs_json"])
-    raw_bars = economic["market"]["raw_bars"]
-    assert raw_bars
-    raw_bars[0].pop("open")
-    economic_json = json.dumps(economic, sort_keys=True, separators=(",", ":"))
-    ledger.connection.execute(
-        """
-        UPDATE session_execution_contexts
-        SET economic_inputs_json = ?, input_digest = ?, market_digest = ?
-        WHERE cohort_id = ? AND session = ?
-        """,
-        (
-            economic_json,
-            stable_id("session_economic_inputs", economic),
-            stable_id("session_market_inputs", economic["market"]),
-            ledger.cohort_id,
-            session.isoformat(),
-        ),
-    )
-    ledger.connection.commit()
-
-
 class TestIdempotencyDoubleRun:
     def test_16_cohort_governed_rejection_stops_once_before_economic_mutation(
         self, tmp_path
@@ -560,13 +513,13 @@ class TestIdempotencyDoubleRun:
         )
         session = date(2026, 3, 30)
         for cohort in orchestrator.cohorts:
-            cohort["executor"].required_tickers = lambda *_args: ("ESS",)
+            cohort.executor.required_tickers = lambda *_args: ("ESS",)
         stop_calls = []
         original_stop = orchestrator._invalidate_epoch_for_market_data_gap
 
         def recording_stop(*args, **kwargs):
             for cohort in orchestrator.cohorts:
-                connection = cohort["ledger"].connection
+                connection = cohort.ledger.connection
                 for table in (
                     "fills",
                     "marks",
@@ -620,22 +573,22 @@ class TestIdempotencyDoubleRun:
         session = date(2026, 3, 30)
         first = orchestrator.cohorts[0]
         stored = orchestrator.cohorts[1]
-        epoch = first["executor"].ensure_metric_epoch(
+        epoch = first.executor.ensure_metric_epoch(
             orchestrator._metric_epoch_context, session
         )
         orchestrator._epoch_id = epoch.epoch_id
         complete_bundle = SessionExecutor.fetch_input_bundle(
             session,
-            first["executor"].benchmark_symbols,
+            first.executor.benchmark_symbols,
             source,
-            first["executor"].benchmark_symbols,
+            first.executor.benchmark_symbols,
         )
-        completed = first["executor"].execute_open_and_mark(
+        completed = first.executor.execute_open_and_mark(
             session, epoch.epoch_id, complete_bundle, {}, datetime.now(timezone.utc)
         )
         assert completed.valid and completed.snapshot is not None
-        policy_id = "foundation-30d"
-        first["ledger"].complete_staging(
+        policy_id = first.policy_id
+        first.ledger.complete_staging(
             session,
             epoch.epoch_id,
             policy_id,
@@ -647,28 +600,28 @@ class TestIdempotencyDoubleRun:
             if phase == "validate_market_data":
                 raise RuntimeError("stored resume fixture")
 
-        stored["executor"]._after_phase_commit = crash_after_validation
+        stored.executor._after_phase_commit = crash_after_validation
         with pytest.raises(RuntimeError, match="stored resume fixture"):
-            stored["executor"].execute_open_and_mark(
+            stored.executor.execute_open_and_mark(
                 session,
                 epoch.epoch_id,
                 complete_bundle,
                 {},
                 datetime.now(timezone.utc),
             )
-        stored["executor"]._after_phase_commit = lambda _phase: None
+        stored.executor._after_phase_commit = lambda _phase: None
         events = []
-        first["executor"].record_due_outcomes = lambda *_args: events.append("outcome")
-        original_resume = stored["executor"].execute_open_and_mark
+        first.executor.record_due_outcomes = lambda *_args: events.append("outcome")
+        original_resume = stored.executor.execute_open_and_mark
 
         def recording_resume(*args, **kwargs):
             events.append("resume")
             return original_resume(*args, **kwargs)
 
-        stored["executor"].execute_open_and_mark = recording_resume
+        stored.executor.execute_open_and_mark = recording_resume
         due_signal = type("DueSignal", (), {"ticker": "SPY"})()
-        first["executor"].due_outcome_signals = lambda *_args: ((due_signal, 5),)
-        first["executor"].record_due_invalid_outcomes = lambda *_args, **_kwargs: None
+        first.executor.due_outcome_signals = lambda *_args: ((due_signal, 5),)
+        first.executor.record_due_invalid_outcomes = lambda *_args, **_kwargs: None
 
         def failed_fetch(*_args, **_kwargs):
             events.append("fetch")
@@ -680,10 +633,10 @@ class TestIdempotencyDoubleRun:
             result = orchestrator.run_daily(session.isoformat())
 
         assert events == ["fetch"]
-        assert result[first["config"].name]["execution_valid"] is True
-        assert result[stored["config"].name]["execution_valid"] is False
+        assert result[first.config.name]["execution_valid"] is True
+        assert result[stored.config.name]["execution_valid"] is False
         assert (
-            result[orchestrator.cohorts[2]["config"].name]["execution_valid"] is False
+            result[orchestrator.cohorts[2].config.name]["execution_valid"] is False
         )
 
     def test_shared_corporate_action_error_without_bundle_starts_one_clean_gap(
@@ -698,7 +651,7 @@ class TestIdempotencyDoubleRun:
 
         def recording_stop(*args, **kwargs):
             for cohort in orchestrator.cohorts:
-                connection = cohort["ledger"].connection
+                connection = cohort.ledger.connection
                 for table in (
                     "fills",
                     "marks",
@@ -746,7 +699,7 @@ class TestIdempotencyDoubleRun:
             sessions.append(next_session(sessions[-1]))
 
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             for session in sessions:
@@ -754,15 +707,15 @@ class TestIdempotencyDoubleRun:
 
         assert all(not row["error"] for row in result.values())
         stores = {
-            id(cohort["executor"].metric_store) for cohort in orchestrator.cohorts
+            id(cohort.executor.metric_store) for cohort in orchestrator.cohorts
         }
         assert len(stores) == 1
-        store = orchestrator.cohorts[0]["executor"].metric_store
+        store = orchestrator.cohorts[0].executor.metric_store
         epoch = store.current_epoch()
         assert epoch is not None
         assert epoch.epoch_id == orchestrator._epoch_id
         for cohort in orchestrator.cohorts:
-            ledger = cohort["ledger"]
+            ledger = cohort.ledger
             snapshots = ledger.read_snapshots(sessions[0], sessions[-1])
             benchmarks = ledger.read_benchmark_observations(sessions[0], sessions[-1])
             signals = ledger.read_signals(sessions[0], sessions[-1])
@@ -784,26 +737,26 @@ class TestIdempotencyDoubleRun:
 
     def test_later_model_change_rotates_before_new_ledger_write(self, tmp_path):
         first, _ = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()], model="sonnet"
+            tmp_path, strategy_modules=[FakeStrategy()], model="gemini-4-hydrogen"
         )
         first_session = date(2026, 3, 30)
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             first.run_daily(first_session.isoformat())
-        store = first.cohorts[0]["executor"].metric_store
+        store = first.cohorts[0].executor.metric_store
         old_epoch = store.current_epoch()
         assert old_epoch is not None
         for cohort in first.cohorts:
-            cohort["ledger"].close()
+            cohort.ledger.close()
 
         changed, _ = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()], model="opus"
+            tmp_path, strategy_modules=[FakeStrategy()], model="gemini-4-neon"
         )
         next_day = next_session(first_session)
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             result = changed.run_daily(next_day.isoformat())
@@ -814,7 +767,7 @@ class TestIdempotencyDoubleRun:
         assert new_epoch.epoch_id != old_epoch.epoch_id
         assert new_epoch.start_session == next_day
         assert store.load_epoch(old_epoch.epoch_id).end_session == first_session
-        snapshots = changed.cohorts[0]["ledger"].read_snapshots(next_day, next_day)
+        snapshots = changed.cohorts[0].ledger.read_snapshots(next_day, next_day)
         assert {row.epoch_id for row in snapshots} == {new_epoch.epoch_id}
 
     @pytest.mark.parametrize(
@@ -834,7 +787,7 @@ class TestIdempotencyDoubleRun:
         for _ in range(5):
             sessions.append(next_session(sessions[-1]))
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             for session in sessions[:-1]:
@@ -868,8 +821,8 @@ class TestIdempotencyDoubleRun:
             )
             replay = orchestrator.run_daily(sessions[-1].isoformat())
 
-        ledger = orchestrator.cohorts[0]["ledger"]
-        store = orchestrator.cohorts[0]["executor"].metric_store
+        ledger = orchestrator.cohorts[0].ledger
+        store = orchestrator.cohorts[0].executor.metric_store
         invalid_epoch = store.current_epoch()
         assert result["cohort_0"]["error"]
         assert ledger.session_invalid_reason(sessions[-1])
@@ -912,7 +865,7 @@ class TestIdempotencyDoubleRun:
         source.get_daily_bars = original_get
         next_day = next_session(sessions[-1])
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             clean = orchestrator.run_daily(next_day.isoformat())
@@ -931,7 +884,7 @@ class TestIdempotencyDoubleRun:
         for _ in range(5):
             sessions.append(next_session(sessions[-1]))
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             for session in sessions[:-1]:
@@ -944,11 +897,9 @@ class TestIdempotencyDoubleRun:
                 return bars
 
             source.get_daily_bars = missing_bars
-            store = orchestrator.cohorts[0]["executor"].metric_store
+            store = orchestrator.cohorts[0].executor.metric_store
             original_upsert = store.upsert_outcome
-            original_invalidate = orchestrator.cohorts[0][
-                "executor"
-            ].invalidate_metric_epoch
+            original_invalidate = orchestrator.cohorts[0].executor.invalidate_metric_epoch
             events = []
 
             def recording_upsert(outcome):
@@ -960,9 +911,7 @@ class TestIdempotencyDoubleRun:
                 return original_invalidate(*args, **kwargs)
 
             store.upsert_outcome = recording_upsert
-            orchestrator.cohorts[0][
-                "executor"
-            ].invalidate_metric_epoch = recording_invalidate
+            orchestrator.cohorts[0].executor.invalidate_metric_epoch = recording_invalidate
             orchestrator._screen_for_horizon = lambda *args, **kwargs: (
                 _ for _ in ()
             ).throw(AssertionError("screening must stop after critical gap"))
@@ -979,7 +928,7 @@ class TestIdempotencyDoubleRun:
             tmp_path, strategy_modules=[FakeStrategy()]
         )
         session = date(2026, 3, 30)
-        executor = orchestrator.cohorts[0]["executor"]
+        executor = orchestrator.cohorts[0].executor
         invalidations = []
         original_invalidate = executor.invalidate_metric_epoch
 
@@ -1009,14 +958,14 @@ class TestIdempotencyDoubleRun:
         )
         session = date(2026, 3, 30)
         cohort = orchestrator.cohorts[0]
-        store = cohort["executor"].metric_store
-        original_stage = cohort["engine"].screen_and_stage
-        cohort["engine"].screen_and_stage = lambda *args, **kwargs: (
+        store = cohort.executor.metric_store
+        original_stage = orchestrator._stage_cohort
+        orchestrator._stage_cohort = lambda *args, **kwargs: (
             _ for _ in ()
         ).throw(AssertionError("staging must stop after candidate reference gap"))
 
         with patch(
-            "tradingagents.strategies.orchestration.session_executor.ensure_reference_bars",
+            "tradingagents.strategies.orchestration.daily_pipeline.ensure_reference_bars",
             side_effect=RuntimeError("deterministic candidate reference gap"),
         ):
             result = orchestrator.run_daily(session.isoformat())
@@ -1034,21 +983,21 @@ class TestIdempotencyDoubleRun:
             "candidate_bar_quarantines": [],
         }
         assert epoch.status == "open" and epoch.end_session is None
-        snapshot = cohort["ledger"].read_snapshots(
+        snapshot = cohort.ledger.read_snapshots(
             session, session, epoch_id=epoch_id, valid_only=True
         )
         assert len(snapshot) == 1
-        assert cohort["ledger"].session_invalid_reason(session) == ""
+        assert cohort.ledger.session_invalid_reason(session) == ""
         assert (
             len(source.raw_calls),
             len(source.action_calls),
             len(source.benchmark_calls),
         ) == (1, 1, 1)
 
-        cohort["engine"].screen_and_stage = original_stage
+        orchestrator._stage_cohort = original_stage
         later_session = next_session(session)
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             clean = orchestrator.run_daily(later_session.isoformat())
@@ -1063,7 +1012,7 @@ class TestIdempotencyDoubleRun:
         )
         first_session = date(2026, 3, 30)
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -1081,7 +1030,7 @@ class TestIdempotencyDoubleRun:
         ).throw(AssertionError("screening must stop after execution bundle failure"))
         result = orchestrator.run_daily(execution_session.isoformat())
 
-        epoch = orchestrator.cohorts[0]["executor"].metric_store.current_epoch()
+        epoch = orchestrator.cohorts[0].executor.metric_store.current_epoch()
         assert result["cohort_0"]["error"]
         assert epoch is not None and epoch.status == "invalid"
         assert epoch.end_session == execution_session
@@ -1092,7 +1041,7 @@ class TestIdempotencyDoubleRun:
         )
         first_session = date(2026, 3, 30)
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -1111,25 +1060,25 @@ class TestIdempotencyDoubleRun:
         source.get_corporate_actions = lambda tickers, session: (invalid_action,)
         cohort = orchestrator.cohorts[0]
         events = []
-        original_reject = cohort["ledger"].reject_corporate_action_batch
+        original_reject = cohort.ledger.reject_corporate_action_batch
 
         def recording_reject(*args, **kwargs):
             events.append("p0_rejection")
             return original_reject(*args, **kwargs)
 
-        cohort["ledger"].reject_corporate_action_batch = recording_reject
+        cohort.ledger.reject_corporate_action_batch = recording_reject
         orchestrator._screen_for_horizon = lambda *args, **kwargs: (
             _ for _ in ()
         ).throw(AssertionError("screening must stop after corporate action gap"))
 
         result = orchestrator.run_daily(execution_session.isoformat())
 
-        epoch = orchestrator.cohorts[0]["executor"].metric_store.current_epoch()
+        epoch = orchestrator.cohorts[0].executor.metric_store.current_epoch()
         assert result["cohort_0"]["error"]
         assert epoch is not None and epoch.status == "invalid"
         assert epoch.end_session == execution_session
         assert events == ["p0_rejection"]
-        assert not cohort["ledger"].session_is_valid(execution_session, "AAPL")
+        assert not cohort.ledger.session_is_valid(execution_session, "AAPL")
 
     def test_empty_orchestrator_without_pending_gap_returns_empty(self, tmp_path):
         empty, source = _authoritative_orchestrator(
@@ -1150,7 +1099,7 @@ class TestIdempotencyDoubleRun:
             sessions.append(next_session(sessions[-1]))
 
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             for session in sessions[:-1]:
@@ -1161,7 +1110,7 @@ class TestIdempotencyDoubleRun:
             replay = orchestrator.run_daily(sessions[-1].isoformat())
 
         cohort = orchestrator.cohorts[0]
-        outcomes = cohort["executor"].metric_store.read_outcomes(orchestrator._epoch_id)
+        outcomes = cohort.executor.metric_store.read_outcomes(orchestrator._epoch_id)
         assert not first["cohort_0"]["error"]
         assert not first["cohort_1"]["error"]
         assert source.raw_calls[raw_before_exit:] == [
@@ -1179,7 +1128,7 @@ class TestIdempotencyDoubleRun:
         assert replay["cohort_1"]["replayed"]
         assert len(source.raw_calls) == raw_after_exit
         assert (
-            len(cohort["executor"].metric_store.read_outcomes(orchestrator._epoch_id))
+            len(cohort.executor.metric_store.read_outcomes(orchestrator._epoch_id))
             == 2
         )
 
@@ -1191,11 +1140,11 @@ class TestIdempotencyDoubleRun:
         orchestrator, _ = _authoritative_orchestrator(tmp_path, cohorts=2)
 
         paths = {
-            cohort["executor"].metric_store.path for cohort in orchestrator.cohorts
+            cohort.executor.metric_store.path for cohort in orchestrator.cohorts
         }
         assert paths == {tmp_path / "base" / GENERATION_DB_FILENAME}
         assert all(
-            not (Path(cohort["config"].state_dir) / GENERATION_DB_FILENAME).exists()
+            not (Path(cohort.config.state_dir) / GENERATION_DB_FILENAME).exists()
             for cohort in orchestrator.cohorts
         )
 
@@ -1208,12 +1157,12 @@ class TestIdempotencyDoubleRun:
             sessions.append(next_session(sessions[-1]))
 
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             for session in sessions:
                 orchestrator.run_daily(session.isoformat())
-            store = orchestrator.cohorts[0]["executor"].metric_store
+            store = orchestrator.cohorts[0].executor.metric_store
             with sqlite3.connect(store.path) as connection:
                 connection.execute("DELETE FROM outcomes")
             raw_before_repair = len(source.raw_calls)
@@ -1232,12 +1181,12 @@ class TestIdempotencyDoubleRun:
             sessions.append(next_session(sessions[-1]))
 
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             for session in sessions:
                 orchestrator.run_daily(session.isoformat())
-            store = orchestrator.cohorts[0]["executor"].metric_store
+            store = orchestrator.cohorts[0].executor.metric_store
             with sqlite3.connect(store.path) as connection:
                 aapl_row = connection.execute(
                     "SELECT outcome_id, payload_json FROM outcomes WHERE ticker = 'AAPL' ORDER BY outcome_id LIMIT 1"
@@ -1249,7 +1198,7 @@ class TestIdempotencyDoubleRun:
                 )
             raw_before_replay = len(source.raw_calls)
             with pytest.raises(ValueError, match="immutable outcome_id"):
-                orchestrator.cohorts[0]["executor"].record_due_outcomes(
+                orchestrator.cohorts[0].executor.record_due_outcomes(
                     sessions[-1], orchestrator._epoch_id, {}, preserve_existing_valid=False
                 )
 
@@ -1261,7 +1210,7 @@ class TestIdempotencyDoubleRun:
         orchestrator, source = _authoritative_orchestrator(tmp_path)
         session = date(2026, 3, 30)
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ) as committee:
             first = orchestrator.run_daily(session.isoformat())
@@ -1273,7 +1222,7 @@ class TestIdempotencyDoubleRun:
             )
             second = orchestrator.run_daily(session.isoformat())
 
-        ledger = orchestrator.cohorts[0]["ledger"]
+        ledger = orchestrator.cohorts[0].ledger
         assert first["cohort_0"]["intents_staged"]
         assert second["cohort_0"]["replayed"]
         assert len(ledger.read_signals(session, session)) == 2
@@ -1291,20 +1240,19 @@ class TestIdempotencyDoubleRun:
     ):
         orchestrator, source = _authoritative_orchestrator(tmp_path, cohorts=2)
         session = date(2026, 3, 30)
-        second_engine = orchestrator.cohorts[1]["engine"]
-        original_stage = second_engine.screen_and_stage
+        original_stage = orchestrator._stage_cohort
         fail_once = True
 
-        def stage_with_one_crash(*args, **kwargs):
+        def stage_with_one_crash(book, *args, **kwargs):
             nonlocal fail_once
-            if fail_once:
+            if book.config.name == "cohort_1" and fail_once:
                 fail_once = False
                 raise RuntimeError("staging crash")
-            return original_stage(*args, **kwargs)
+            return original_stage(book, *args, **kwargs)
 
-        second_engine.screen_and_stage = stage_with_one_crash
+        orchestrator._stage_cohort = stage_with_one_crash
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             first = orchestrator.run_daily(session.isoformat())
@@ -1333,7 +1281,7 @@ class TestThirtyDayFullLifecycle:
             sessions.append(next_session(sessions[-1]))
 
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ) as committee:
             results = [
@@ -1341,11 +1289,11 @@ class TestThirtyDayFullLifecycle:
             ]
             before_replay = [
                 (
-                    len(cohort["ledger"].read_signals()),
-                    cohort["ledger"]
+                    len(cohort.ledger.read_signals()),
+                    cohort.ledger
                     .connection.execute("SELECT COUNT(*) FROM order_intents")
                     .fetchone()[0],
-                    len(cohort["ledger"].read_fills()),
+                    len(cohort.ledger.read_fills()),
                 )
                 for cohort in orchestrator.cohorts
             ]
@@ -1359,7 +1307,7 @@ class TestThirtyDayFullLifecycle:
 
         assert results[0]["cohort_0"]["trades_opened"] == []
         for index, cohort in enumerate(orchestrator.cohorts):
-            ledger = cohort["ledger"]
+            ledger = cohort.ledger
             fills = ledger.read_fills()
             snapshots = ledger.read_snapshots(valid_only=True)
             after_replay = (
@@ -1409,7 +1357,7 @@ class TestThirtyDayCohortDivergence:
         orchestrator, source = _authoritative_orchestrator(tmp_path, cohorts=2)
         session = date(2026, 3, 30)
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             result = orchestrator.run_daily(session.isoformat())
@@ -1419,7 +1367,7 @@ class TestThirtyDayCohortDivergence:
         assert len(source.benchmark_calls) == 1
         assert len(source.raw_calls) == 2
         assert all(
-            not hasattr(cohort["engine"], "_adaptive_confidence")
+            not hasattr(cohort.executor, "_adaptive_confidence")
             for cohort in orchestrator.cohorts
         )
 
@@ -1431,24 +1379,24 @@ class TestOpenBBEnrichment:
         enrichment = {"profiles": {"AAPL": {"sector": "Technology"}}}
         observed: list[dict] = []
 
-        def committee(signals, **kwargs):
+        def committee(horizon, signals, **kwargs):
             observed.append(kwargs["enrichment"])
-            return _authoritative_committee(signals)
+            return _authoritative_committee(horizon, signals)
 
         with (
             patch.object(
-                orchestrator, "_fetch_openbb_enrichment", return_value=enrichment
+                orchestrator, "_fetch_enrichment", return_value=enrichment
             ),
             patch(
-                "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+                "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
                 side_effect=committee,
             ),
         ):
             orchestrator.run_daily(session.isoformat())
 
-        assert observed == [enrichment, enrichment]
+        assert observed == [enrichment]
         assert all(
-            cohort["ledger"].read_snapshots(session, session)[0].valid
+            cohort.ledger.read_snapshots(session, session)[0].valid
             for cohort in orchestrator.cohorts
         )
 
@@ -1457,14 +1405,14 @@ class TestOpenBBEnrichment:
         session = date(2026, 3, 30)
         observed: list[dict] = []
 
-        def committee(signals, **kwargs):
+        def committee(horizon, signals, **kwargs):
             observed.append(kwargs["enrichment"])
-            return _authoritative_committee(signals)
+            return _authoritative_committee(horizon, signals)
 
         with (
-            patch.object(orchestrator, "_fetch_openbb_enrichment", return_value={}),
+            patch.object(orchestrator, "_fetch_enrichment", return_value={}),
             patch(
-                "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+                "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
                 side_effect=committee,
             ),
         ):

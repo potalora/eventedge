@@ -311,6 +311,7 @@ def test_distinct_fill_ids_count_entries_and_exits_separately(native_evidence):
                 requested_qty=10,
                 eligible_session=SESSION,
                 price_rule="next_session_open",
+                status="filled",
             )
             _insert(
                 connection,

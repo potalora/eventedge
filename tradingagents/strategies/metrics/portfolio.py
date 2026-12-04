@@ -16,7 +16,7 @@ from tradingagents.strategies.execution.models import (
     SignalRecord,
 )
 
-from .calendar import XNYSCalendar
+from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
 from .models import METRIC_SCHEMA_VERSION, PairedComparison, PortfolioMetrics
 
 

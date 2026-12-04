@@ -2,7 +2,7 @@
 
 All economic mutations are durable SQLite transactions preserving exact
 ``Decimal`` FIFO lot, cash, margin, borrow, financing, corporate-action,
-resting-stop, policy-audit, and 10-phase digest invariants.
+and resting-stop invariants.
 """
 
 from __future__ import annotations
@@ -32,7 +32,6 @@ from tradingagents.strategies.state.ledger.connection import (
 from tradingagents.strategies.state.ledger.corporate_actions import (
     CorporateActionsMixin,
 )
-from tradingagents.strategies.state.ledger.policy_audit import PolicyAuditMixin
 from tradingagents.strategies.state.ledger.session_lifecycle import (
     SessionLifecycleMixin,
 )
@@ -42,7 +41,6 @@ class PortfolioLedger(
     LedgerBookMixin,
     CorporateActionsMixin,
     SessionLifecycleMixin,
-    PolicyAuditMixin,
     LedgerConnection,
 ):
     """Authoritative cohort paper ledger over unified ``generation.sqlite3``.
@@ -58,13 +56,22 @@ class PortfolioLedger(
         cohort_id: str,
         initial_cash: Decimal,
         *,
-        paper_ledger_config: Mapping[str, object] | None = None,
-        short_selling_config: Mapping[str, object] | None = None,
+        paper_ledger_config: Mapping[str, object] | object | None = None,
+        short_selling_config: Mapping[str, object] | object | None = None,
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         connection: sqlite3.Connection | None = None,
     ) -> None:
         self._cost_model = PaperCostModel(paper_ledger_config)
-        short_values = short_selling_config or {}
+        if short_selling_config is None:
+            short_values: Mapping[str, object] = {}
+        elif isinstance(short_selling_config, Mapping):
+            short_values = short_selling_config
+        elif hasattr(short_selling_config, "to_dict"):
+            short_values = short_selling_config.to_dict()
+        else:
+            raise TypeError(
+                f"unsupported short_selling_config: {type(short_selling_config).__name__}"
+            )
         self._borrow_cost_reject_above = PaperCostModel._configured_decimal(
             short_values, "borrow_cost_reject_above", "0.05"
         )
@@ -85,7 +92,7 @@ class PortfolioLedger(
         immutable: bool = False,
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
     ) -> PortfolioLedger:
-        """Open an initialized ledger in strict read-only mode (no writes)."""
+        """Open an initialized v2 or v3 ledger in strict read-only mode (no writes)."""
         db, path, resolved_cohort, conn = cls._open_readonly_connection(
             path_or_db,
             cohort_id=cohort_id,

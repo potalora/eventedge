@@ -14,6 +14,7 @@ Uses fully mocked data (no API calls, no LLM).
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 import json
@@ -24,9 +25,6 @@ import pandas as pd
 import pytest
 
 from tradingagents.strategies.orchestration.daily_pipeline import _issue_reference
-from tradingagents.strategies.orchestration.multi_strategy_engine import (
-    MultiStrategyEngine,
-)
 from tradingagents.strategies.execution.models import MarketBar
 from tradingagents.strategies.execution.price_source import (
     CandidateBarAttempt,
@@ -191,31 +189,6 @@ class TestExactSessionOutcomes:
 
 
 class TestLearningLoop:
-    def _build_engine(
-        self,
-        state_dir,
-        strategies=None,
-        adaptive=False,
-        outcome_reader=None,
-    ):
-        """Build a MultiStrategyEngine with mocked dependencies."""
-        config = {
-            "autoresearch": {
-                "state_dir": state_dir,
-                "total_capital": 5000,
-                "paper_trade": {"min_trades_for_evaluation": 2},
-            },
-            "execution": {"mode": "paper"},
-        }
-        strategies = strategies or [FakeStrategy(), FakeStrategy2()]
-        db = GenerationDB.for_state_dir(state_dir)
-        engine = MultiStrategyEngine(
-            config=config,
-            strategies=strategies,
-            use_llm=False,
-        )
-        return engine, db
-
     @staticmethod
     def _outcome(index: int, *, hit: bool) -> OutcomeRecord:
         signed_return = Decimal("0.05" if hit else "-0.05")
@@ -274,14 +247,14 @@ class TestMultiDaySimulation:
             sessions.append(next_session(sessions[-1]))
 
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             daily = [
                 orchestrator.run_daily(session.isoformat()) for session in sessions
             ]
 
-        ledger = orchestrator.cohorts[0]["ledger"]
+        ledger = orchestrator.cohorts[0].ledger
         fills = ledger.read_fills()
         assert daily[0]["cohort_0"]["trades_opened"] == []
         assert fills[0].session == sessions[1]
@@ -300,7 +273,7 @@ class TestMultiDaySimulation:
         orchestrator, source = _authoritative_orchestrator(tmp_path, cohorts=2)
         session = date(2026, 3, 30)
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             result = orchestrator.run_daily(session.isoformat())
@@ -312,7 +285,7 @@ class TestMultiDaySimulation:
             (("AAPL", "MSFT"), session),
         ]
         assert all(
-            not hasattr(cohort["engine"], "_adaptive_confidence")
+            not hasattr(cohort.executor, "_adaptive_confidence")
             for cohort in orchestrator.cohorts
         )
 
@@ -526,6 +499,21 @@ def _candidate_lifecycle_orchestrator(tmp_path, source, *, overlap_only=False):
         cohort_configs=configs,
         source=source,
     )
+
+    def _offline_missing_prices(tickers, start, end, strict=False):
+        from tradingagents.strategies.orchestration.trading_calendar import previous_session
+
+        sessions = [previous_session(date.fromisoformat(end))]
+        for _ in range(70):
+            sessions.append(previous_session(sessions[-1]))
+        frame_index = pd.DatetimeIndex(reversed(sessions))
+        for ticker in tickers:
+            orchestrator.data_acquisition.price_cache[ticker] = pd.DataFrame(
+                {"Close": [100.0 + index * 0.5 for index in range(len(sessions))]},
+                index=frame_index,
+            )
+
+    orchestrator.data_acquisition.fetch_missing_prices = _offline_missing_prices
     return orchestrator, first_session
 
 
@@ -540,28 +528,25 @@ class TestCandidateBarLifecycle:
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
             tmp_path, source
         )
-        for cohort in orchestrator.cohorts:
-            cohort["engine"].paper_trade_strategies[0]._later_tickers = (
-                "NCL",
-                "UI",
-                "ZKH",
-            )
+        orchestrator.strategies[0]._later_tickers = (
+            "NCL",
+            "UI",
+            "ZKH",
+        )
         staged: dict[str, tuple[str, ...]] = {}
-        for cohort in orchestrator.cohorts:
-            original = cohort["engine"].screen_and_stage
-            name = cohort["config"].name
+        original = orchestrator._stage_cohort
 
-            def capture(*args, _original=original, _name=name, **kwargs):
-                staged[_name] = tuple(
-                    signal["ticker"] for signal in kwargs["shared_signals"]
-                )
-                return _original(*args, **kwargs)
+        def capture(book, state, shared_signals, *args, **kwargs):
+            staged[book.config.name] = tuple(
+                signal["ticker"] for signal in shared_signals
+            )
+            return original(book, state, shared_signals, *args, **kwargs)
 
-            cohort["engine"].screen_and_stage = capture
+        orchestrator._stage_cohort = capture
 
         session = next_session(first_session)
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -595,20 +580,18 @@ class TestCandidateBarLifecycle:
             tmp_path, source
         )
         staged_tickers: dict[str, list[str]] = {}
-        for cohort in orchestrator.cohorts:
-            original = cohort["engine"].screen_and_stage
-            name = cohort["config"].name
+        original = orchestrator._stage_cohort
 
-            def capture(*args, _original=original, _name=name, **kwargs):
-                staged_tickers[_name] = [
-                    signal["ticker"] for signal in kwargs["shared_signals"]
-                ]
-                return _original(*args, **kwargs)
+        def capture(book, state, shared_signals, *args, **kwargs):
+            staged_tickers[book.config.name] = [
+                signal["ticker"] for signal in shared_signals
+            ]
+            return original(book, state, shared_signals, *args, **kwargs)
 
-            cohort["engine"].screen_and_stage = capture
+        orchestrator._stage_cohort = capture
 
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -653,7 +636,7 @@ class TestCandidateBarLifecycle:
         assert regime["staging_valid"] is False
         assert regime["candidate_bar_quarantines"] == ["ALX"]
         for cohort in orchestrator.cohorts:
-            ledger = cohort["ledger"]
+            ledger = cohort.ledger
             assert not any(
                 signal.ticker == "ALX"
                 for signal in ledger.read_signals(
@@ -662,13 +645,22 @@ class TestCandidateBarLifecycle:
                     epoch_id=orchestrator._epoch_id,
                 )
             )
+            assert ledger._connection.execute(
+                """
+                SELECT COUNT(*)
+                FROM order_intents
+                WHERE json_extract(meta_json, '$.ticker') = ?
+                """,
+                ("ALX",),
+            ).fetchone()[0] == 0
+            decision = ledger.committee_decision(
+                next_session(first_session),
+                orchestrator._epoch_id,
+                cohort.policy_id,
+            )
             assert not any(
-                decision["ticker"] == "ALX"
-                for decision in ledger.read_policy_candidate_decisions(
-                    next_session(first_session),
-                    next_session(first_session),
-                    epoch_id=orchestrator._epoch_id,
-                )
+                rec.get("ticker") == "ALX"
+                for rec in (decision or {}).get("recommendations", ())
             )
             assert ledger._connection.execute(
                 "SELECT COUNT(*) FROM marks WHERE ticker = ? AND session = ?",
@@ -701,15 +693,17 @@ class TestCandidateBarLifecycle:
             tmp_path, source
         )
         staged: list[str] = []
-        original = orchestrator.cohorts[0]["engine"].screen_and_stage
+        original = orchestrator._stage_cohort
+        first_name = orchestrator.cohorts[0].config.name
 
-        def capture(*args, **kwargs):
-            staged.extend(signal["ticker"] for signal in kwargs["shared_signals"])
-            return original(*args, **kwargs)
+        def capture(book, state, shared_signals, *args, **kwargs):
+            if book.config.name == first_name:
+                staged.extend(signal["ticker"] for signal in shared_signals)
+            return original(book, state, shared_signals, *args, **kwargs)
 
-        orchestrator.cohorts[0]["engine"].screen_and_stage = capture
+        orchestrator._stage_cohort = capture
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -728,7 +722,7 @@ class TestCandidateBarLifecycle:
             tmp_path, source
         )
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -756,7 +750,7 @@ class TestCandidateBarLifecycle:
             tmp_path, source, overlap_only=True
         )
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -780,16 +774,15 @@ class TestCandidateBarLifecycle:
         session = next_session(first_session)
         original_resolver = source.resolve_candidate_daily_bars
         stage_calls = 0
-        for cohort in orchestrator.cohorts:
-            original_stage = cohort["engine"].screen_and_stage
+        original_stage = orchestrator._stage_cohort
 
-            def capture_stage(*args, _original=original_stage, **kwargs):
-                nonlocal stage_calls
-                if kwargs["trading_date"] == session.isoformat():
-                    stage_calls += 1
-                return _original(*args, **kwargs)
+        def capture_stage(book, state, *args, **kwargs):
+            nonlocal stage_calls
+            if state.trading_date == session.isoformat():
+                stage_calls += 1
+            return original_stage(book, state, *args, **kwargs)
 
-            cohort["engine"].screen_and_stage = capture_stage
+        orchestrator._stage_cohort = capture_stage
 
         def add_governed_bar(*args, **kwargs):
             resolution = original_resolver(*args, **kwargs)
@@ -815,7 +808,7 @@ class TestCandidateBarLifecycle:
             )
 
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -849,17 +842,18 @@ class TestCandidateBarLifecycle:
         session = next_session(first_session)
         original_resolver = source.resolve_candidate_daily_bars
         stage_reference_bars: list[set[str]] = []
-        for cohort in orchestrator.cohorts:
-            original_stage = cohort["engine"].screen_and_stage
+        original_stage = orchestrator._stage_cohort
 
-            def capture_stage(*args, _original=original_stage, **kwargs):
-                if kwargs["trading_date"] == session.isoformat():
-                    stage_reference_bars.append(
-                        set(kwargs["data"]["_execution_reference_bars"])
-                    )
-                return _original(*args, **kwargs)
+        def capture_stage(
+            book, state, shared_signals, shared_regime, enrichment, reference_bars, *args, **kwargs
+        ):
+            if state.trading_date == session.isoformat():
+                stage_reference_bars.append(set(reference_bars))
+            return original_stage(
+                book, state, shared_signals, shared_regime, enrichment, reference_bars, *args, **kwargs
+            )
 
-            cohort["engine"].screen_and_stage = capture_stage
+        orchestrator._stage_cohort = capture_stage
 
         def contradict_resolution(*args, **kwargs):
             resolution = original_resolver(*args, **kwargs)
@@ -878,7 +872,7 @@ class TestCandidateBarLifecycle:
             )
 
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -912,16 +906,15 @@ class TestCandidateBarLifecycle:
         session = next_session(first_session)
         original_resolver = source.resolve_candidate_daily_bars
         stage_calls = 0
-        for cohort in orchestrator.cohorts:
-            original_stage = cohort["engine"].screen_and_stage
+        original_stage = orchestrator._stage_cohort
 
-            def capture_stage(*args, _original=original_stage, **kwargs):
-                nonlocal stage_calls
-                if kwargs["trading_date"] == session.isoformat():
-                    stage_calls += 1
-                return _original(*args, **kwargs)
+        def capture_stage(book, state, *args, **kwargs):
+            nonlocal stage_calls
+            if state.trading_date == session.isoformat():
+                stage_calls += 1
+            return original_stage(book, state, *args, **kwargs)
 
-            cohort["engine"].screen_and_stage = capture_stage
+        orchestrator._stage_cohort = capture_stage
 
         def mismatch_bar(*args, **kwargs):
             resolution = original_resolver(*args, **kwargs)
@@ -950,7 +943,7 @@ class TestCandidateBarLifecycle:
             )
 
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -1001,16 +994,19 @@ class TestCandidateBarLifecycle:
             source=source,
         )
         raw_reference_bars: list[dict[str, MarketBar]] = []
-        engine = orchestrator.cohorts[0]["engine"]
-        original_stage = engine.screen_and_stage
+        original_stage = orchestrator._stage_cohort
 
-        def capture_reference_bars(*args, **kwargs):
-            raw_reference_bars.append(dict(kwargs["data"]["_execution_reference_bars"]))
-            return original_stage(*args, **kwargs)
+        def capture_reference_bars(
+            book, state, shared_signals, shared_regime, enrichment, reference_bars, *args, **kwargs
+        ):
+            raw_reference_bars.append(dict(reference_bars))
+            return original_stage(
+                book, state, shared_signals, shared_regime, enrichment, reference_bars, *args, **kwargs
+            )
 
-        engine.screen_and_stage = capture_reference_bars
+        orchestrator._stage_cohort = capture_reference_bars
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             result = orchestrator.run_daily(session.isoformat())
@@ -1061,29 +1057,34 @@ class TestCandidateBarLifecycle:
         )
         session = next_session(first_session)
         second = orchestrator.cohorts[1]
-        original = second["engine"].screen_and_stage
+        original = orchestrator._stage_cohort
         calls: list[tuple[dict, list[dict]]] = []
         fail_once = True
 
-        def fail_after_resolution(*args, **kwargs):
+        def fail_after_resolution(
+            book, state, shared_signals, shared_regime, enrichment, reference_bars, *args, **kwargs
+        ):
             nonlocal fail_once
-            calls.append(
-                (
-                    dict(kwargs["data"]["_execution_reference_bars"]),
-                    [dict(signal) for signal in kwargs["shared_signals"]],
+            if book.config.name == second.config.name:
+                calls.append(
+                    (
+                        dict(reference_bars),
+                        [dict(signal) for signal in shared_signals],
+                    )
                 )
+                if fail_once:
+                    fail_once = False
+                    raise RuntimeError("post-resolution staging failure")
+            return original(
+                book, state, shared_signals, shared_regime, enrichment, reference_bars, *args, **kwargs
             )
-            if fail_once:
-                fail_once = False
-                raise RuntimeError("post-resolution staging failure")
-            return original(*args, **kwargs)
 
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
-            second["engine"].screen_and_stage = fail_after_resolution
+            orchestrator._stage_cohort = fail_after_resolution
             first = orchestrator.run_daily(session.isoformat())
             calls_after_first = len(source.candidate_calls)
             source.resolve_candidate_daily_bars = (
@@ -1124,22 +1125,22 @@ class TestCandidateBarLifecycle:
         )
         session = next_session(first_session)
         second = orchestrator.cohorts[1]
-        original_stage = second["engine"].screen_and_stage
+        original_stage = orchestrator._stage_cohort
         stage_calls = 0
         fail_once = True
 
-        def fail_first_stage(*args, **kwargs):
+        def fail_first_stage(book, state, *args, **kwargs):
             nonlocal fail_once, stage_calls
-            if kwargs["trading_date"] == session.isoformat():
+            if book.config.name == second.config.name and state.trading_date == session.isoformat():
                 stage_calls += 1
                 if fail_once:
                     fail_once = False
                     raise RuntimeError("post-resolution staging failure")
-            return original_stage(*args, **kwargs)
+            return original_stage(book, state, *args, **kwargs)
 
-        second["engine"].screen_and_stage = fail_first_stage
+        orchestrator._stage_cohort = fail_first_stage
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -1150,9 +1151,7 @@ class TestCandidateBarLifecycle:
                     orchestrator._epoch_id, session
                 )
             )
-            original_reference_bars = second[
-                "executor"
-            ].validated_execution_reference_bars
+            original_reference_bars = second.executor.validated_execution_reference_bars
             governed_overlap = MarketBar(
                 ticker=overlap_ticker,
                 session=session,
@@ -1169,9 +1168,7 @@ class TestCandidateBarLifecycle:
                 bars = original_reference_bars(*args, **kwargs)
                 return {**bars, overlap_ticker: governed_overlap}
 
-            second[
-                "executor"
-            ].validated_execution_reference_bars = add_governed_overlap
+            second.executor.validated_execution_reference_bars = add_governed_overlap
             candidate_calls = len(source.candidate_calls)
             stage_calls_before_replay = stage_calls
             source.resolve_candidate_daily_bars = (
@@ -1218,7 +1215,7 @@ class TestCandidateBarLifecycle:
             raise RuntimeError(sentinel)
 
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -1259,19 +1256,19 @@ class TestCandidateBarLifecycle:
         )
         session = next_session(first_session)
         second = orchestrator.cohorts[1]
-        original_stage = second["engine"].screen_and_stage
+        original_stage = orchestrator._stage_cohort
         fail_once = True
 
-        def fail_first_stage(*args, **kwargs):
+        def fail_first_stage(book, state, *args, **kwargs):
             nonlocal fail_once
-            if kwargs["trading_date"] == session.isoformat() and fail_once:
+            if book.config.name == second.config.name and state.trading_date == session.isoformat() and fail_once:
                 fail_once = False
                 raise RuntimeError("post-resolution staging failure")
-            return original_stage(*args, **kwargs)
+            return original_stage(book, state, *args, **kwargs)
 
-        second["engine"].screen_and_stage = fail_first_stage
+        orchestrator._stage_cohort = fail_first_stage
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -1317,27 +1314,30 @@ class TestCandidateBarLifecycle:
         )
         session = next_session(first_session)
         second = orchestrator.cohorts[1]
-        original_second_stage = second["engine"].screen_and_stage
+        original_second_stage = orchestrator._stage_cohort
         replay_reference_bars: list[set[str]] = []
         fail_once = True
 
-        def stage_without_initial_position_then_fail_once(*args, **kwargs):
+        def stage_without_initial_position_then_fail_once(
+            book, state, shared_signals, shared_regime, enrichment, reference_bars, *args, **kwargs
+        ):
             nonlocal fail_once
-            if kwargs["trading_date"] == first_session.isoformat():
-                return original_second_stage(*args, **{**kwargs, "shared_signals": []})
-            replay_reference_bars.append(
-                set(kwargs["data"]["_execution_reference_bars"])
+            if book.config.name == second.config.name:
+                if state.trading_date == first_session.isoformat():
+                    return original_second_stage(
+                        book, state, [], shared_regime, enrichment, reference_bars, *args, **kwargs
+                    )
+                replay_reference_bars.append(set(reference_bars))
+                if fail_once:
+                    fail_once = False
+                    raise RuntimeError("post-resolution staging failure")
+            return original_second_stage(
+                book, state, shared_signals, shared_regime, enrichment, reference_bars, *args, **kwargs
             )
-            if fail_once:
-                fail_once = False
-                raise RuntimeError("post-resolution staging failure")
-            return original_second_stage(*args, **kwargs)
 
-        second[
-            "engine"
-        ].screen_and_stage = stage_without_initial_position_then_fail_once
+        orchestrator._stage_cohort = stage_without_initial_position_then_fail_once
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -1377,23 +1377,24 @@ class TestCandidateBarLifecycle:
 
         orchestrator._screen_for_horizon = horizon_specific_screen
         second = orchestrator.cohorts[1]
-        original_second_stage = second["engine"].screen_and_stage
+        original_second_stage = orchestrator._stage_cohort
         staged_tickers: list[tuple[str, ...]] = []
         fail_once = True
 
-        def stage_with_one_failure(*args, **kwargs):
+        def stage_with_one_failure(book, state, shared_signals, *args, **kwargs):
             nonlocal fail_once
-            staged_tickers.append(
-                tuple(signal["ticker"] for signal in kwargs["shared_signals"])
-            )
-            if kwargs["trading_date"] == session.isoformat() and fail_once:
-                fail_once = False
-                raise RuntimeError("post-resolution staging failure")
-            return original_second_stage(*args, **kwargs)
+            if book.config.name == second.config.name:
+                staged_tickers.append(
+                    tuple(signal["ticker"] for signal in shared_signals)
+                )
+                if state.trading_date == session.isoformat() and fail_once:
+                    fail_once = False
+                    raise RuntimeError("post-resolution staging failure")
+            return original_second_stage(book, state, shared_signals, *args, **kwargs)
 
-        second["engine"].screen_and_stage = stage_with_one_failure
+        orchestrator._stage_cohort = stage_with_one_failure
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -1419,7 +1420,7 @@ class TestCandidateBarLifecycle:
             tmp_path, source
         )
         session = next_session(first_session)
-        strategy = orchestrator.cohorts[0]["engine"].paper_trade_strategies[0]
+        strategy = orchestrator.strategies[0]
         strategy._later_tickers = ("ALX",)
         original_screen = orchestrator._screen_for_horizon
 
@@ -1432,19 +1433,19 @@ class TestCandidateBarLifecycle:
 
         orchestrator._screen_for_horizon = horizon_specific_identity
         second = orchestrator.cohorts[1]
-        original_second_stage = second["engine"].screen_and_stage
+        original_second_stage = orchestrator._stage_cohort
         fail_once = True
 
-        def stage_with_one_failure(*args, **kwargs):
+        def stage_with_one_failure(book, state, *args, **kwargs):
             nonlocal fail_once
-            if kwargs["trading_date"] == session.isoformat() and fail_once:
+            if book.config.name == second.config.name and state.trading_date == session.isoformat() and fail_once:
                 fail_once = False
                 raise RuntimeError("post-resolution staging failure")
-            return original_second_stage(*args, **kwargs)
+            return original_second_stage(book, state, *args, **kwargs)
 
-        second["engine"].screen_and_stage = stage_with_one_failure
+        orchestrator._stage_cohort = stage_with_one_failure
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -1470,29 +1471,29 @@ class TestCandidateBarLifecycle:
         )
         session = next_session(first_session)
         second = orchestrator.cohorts[1]
-        original_second_stage = second["engine"].screen_and_stage
+        original_second_stage = orchestrator._stage_cohort
         stage_calls = 0
         fail_once = True
 
-        def stage_with_one_failure(*args, **kwargs):
+        def stage_with_one_failure(book, state, *args, **kwargs):
             nonlocal fail_once, stage_calls
-            if kwargs["trading_date"] == session.isoformat():
+            if book.config.name == second.config.name and state.trading_date == session.isoformat():
                 stage_calls += 1
                 if fail_once:
                     fail_once = False
                     raise RuntimeError("post-resolution staging failure")
-            return original_second_stage(*args, **kwargs)
+            return original_second_stage(book, state, *args, **kwargs)
 
-        second["engine"].screen_and_stage = stage_with_one_failure
+        orchestrator._stage_cohort = stage_with_one_failure
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
             first = orchestrator.run_daily(session.isoformat())
             candidate_calls_before_replay = len(source.candidate_calls)
             stage_calls_before_replay = stage_calls
-            strategy = orchestrator.cohorts[0]["engine"].paper_trade_strategies[0]
+            strategy = orchestrator.strategies[0]
             strategy._identity_suffix = ":changed"
             replay = orchestrator.run_daily(session.isoformat())
 
@@ -1524,27 +1525,25 @@ class TestCandidateBarLifecycle:
         )
         session = next_session(first_session)
         second = orchestrator.cohorts[1]
-        original_second_stage = second["engine"].screen_and_stage
+        original_second_stage = orchestrator._stage_cohort
         fail_once = True
 
-        def stage_with_one_failure(*args, **kwargs):
+        def stage_with_one_failure(book, state, *args, **kwargs):
             nonlocal fail_once
-            if kwargs["trading_date"] == session.isoformat() and fail_once:
+            if book.config.name == second.config.name and state.trading_date == session.isoformat() and fail_once:
                 fail_once = False
                 raise RuntimeError("post-resolution staging failure")
-            return original_second_stage(*args, **kwargs)
+            return original_second_stage(book, state, *args, **kwargs)
 
-        second["engine"].screen_and_stage = stage_with_one_failure
+        orchestrator._stage_cohort = stage_with_one_failure
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
             first = orchestrator.run_daily(session.isoformat())
             candidate_calls_before_replay = len(source.candidate_calls)
-            original_reference_bars = second[
-                "executor"
-            ].validated_execution_reference_bars
+            original_reference_bars = second.executor.validated_execution_reference_bars
 
             def conflicting_reference_bars(*args, **kwargs):
                 bars = original_reference_bars(*args, **kwargs)
@@ -1556,9 +1555,7 @@ class TestCandidateBarLifecycle:
                 )
                 return bars
 
-            second[
-                "executor"
-            ].validated_execution_reference_bars = conflicting_reference_bars
+            second.executor.validated_execution_reference_bars = conflicting_reference_bars
             try:
                 replay = orchestrator.run_daily(session.isoformat())
             except ValueError as error:
@@ -1581,15 +1578,19 @@ class TestCandidateBarLifecycle:
         )
         session = next_session(first_session)
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
-            orchestrator._base_config["autoresearch"]["portfolio_policy"] = {
-                "volatility_lookback_sessions": 2,
-                "annualized_volatility_floor": 0.15,
-            }
-            orchestrator.cohorts[0]["engine"].data_acquisition.fetch_missing_prices = (
+            orchestrator.config = replace(
+                orchestrator.config,
+                portfolio_policy=replace(
+                    orchestrator.config.portfolio_policy,
+                    volatility_lookback_sessions=5,
+                    annualized_volatility_floor=0.15,
+                ),
+            )
+            orchestrator.data_acquisition.fetch_missing_prices = (
                 lambda *_args, **_kwargs: (_ for _ in ()).throw(
                     RuntimeError("volatility fixture failure")
                 )
@@ -1615,16 +1616,16 @@ class TestCandidateBarLifecycle:
         )
         session = next_session(first_session)
         second = orchestrator.cohorts[1]
-        original_second_stage = second["engine"].screen_and_stage
+        original_second_stage = orchestrator._stage_cohort
 
-        def fail_target_session(*args, **kwargs):
-            if kwargs["trading_date"] == session.isoformat():
+        def fail_target_session(book, state, *args, **kwargs):
+            if book.config.name == second.config.name and state.trading_date == session.isoformat():
                 raise RuntimeError("ordinary staging failure")
-            return original_second_stage(*args, **kwargs)
+            return original_second_stage(book, state, *args, **kwargs)
 
-        second["engine"].screen_and_stage = fail_target_session
+        orchestrator._stage_cohort = fail_target_session
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -1659,7 +1660,7 @@ class TestCandidateBarLifecycle:
 
         orchestrator._screen_for_horizon = incomplete_identity
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
@@ -1682,7 +1683,7 @@ class TestCandidateBarLifecycle:
         self, tmp_path
     ):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
+        from tradingagents.strategies.orchestration.daily_pipeline import (
             count_failed_cohorts,
         )
         from tradingagents.strategies.orchestration.trading_calendar import next_session
@@ -1693,32 +1694,33 @@ class TestCandidateBarLifecycle:
         )
         session = next_session(first_session)
         second = orchestrator.cohorts[1]
-        original_second_stage = second["engine"].screen_and_stage
+        original_second_stage = orchestrator._stage_cohort
         stage_calls: list[tuple[str, ...]] = []
         fail_once = True
 
-        def stage_with_one_failure(*args, **kwargs):
+        def stage_with_one_failure(book, state, shared_signals, *args, **kwargs):
             nonlocal fail_once
-            stage_calls.append(
-                tuple(signal["ticker"] for signal in kwargs["shared_signals"])
-            )
-            if fail_once:
-                fail_once = False
-                raise RuntimeError("post-resolution staging failure")
-            return original_second_stage(*args, **kwargs)
+            if book.config.name == second.config.name:
+                stage_calls.append(
+                    tuple(signal["ticker"] for signal in shared_signals)
+                )
+                if fail_once:
+                    fail_once = False
+                    raise RuntimeError("post-resolution staging failure")
+            return original_second_stage(book, state, shared_signals, *args, **kwargs)
 
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
-            second["engine"].screen_and_stage = stage_with_one_failure
+            orchestrator._stage_cohort = stage_with_one_failure
             first = orchestrator.run_daily(session.isoformat())
             issue_reference = first["horizon_3m"]["candidate_input_issues"][0]
             candidate_calls_before_replay = len(source.candidate_calls)
             stage_calls_before_replay = len(stage_calls)
             epoch_id = orchestrator._epoch_id
-            strategy = orchestrator.cohorts[0]["engine"].paper_trade_strategies[0]
+            strategy = orchestrator.strategies[0]
             strategy._identity_suffix = ":changed"
             replay = orchestrator.run_daily(session.isoformat())
 
@@ -1730,7 +1732,7 @@ class TestCandidateBarLifecycle:
         assert orchestrator._metric_store.load_epoch(epoch_id).status == "open"
         assert all(
             len(
-                cohort["ledger"].read_snapshots(
+                cohort.ledger.read_snapshots(
                     session, session, epoch_id=epoch_id, valid_only=True
                 )
             )
@@ -1765,7 +1767,7 @@ class TestCandidateBarLifecycle:
         self, tmp_path
     ):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
+        from tradingagents.strategies.orchestration.daily_pipeline import (
             count_failed_cohorts,
         )
         from tradingagents.strategies.orchestration.trading_calendar import next_session
@@ -1776,31 +1778,32 @@ class TestCandidateBarLifecycle:
         )
         session = next_session(first_session)
         second = orchestrator.cohorts[1]
-        original_second_stage = second["engine"].screen_and_stage
+        original_second_stage = orchestrator._stage_cohort
         stage_calls: list[tuple[str, ...]] = []
         fail_once = True
 
-        def stage_with_one_failure(*args, **kwargs):
+        def stage_with_one_failure(book, state, shared_signals, *args, **kwargs):
             nonlocal fail_once
-            stage_calls.append(
-                tuple(signal["ticker"] for signal in kwargs["shared_signals"])
-            )
-            if fail_once:
-                fail_once = False
-                raise RuntimeError("post-resolution staging failure")
-            return original_second_stage(*args, **kwargs)
+            if book.config.name == second.config.name:
+                stage_calls.append(
+                    tuple(signal["ticker"] for signal in shared_signals)
+                )
+                if fail_once:
+                    fail_once = False
+                    raise RuntimeError("post-resolution staging failure")
+            return original_second_stage(book, state, shared_signals, *args, **kwargs)
 
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             side_effect=_authoritative_committee,
         ):
             orchestrator.run_daily(first_session.isoformat())
-            second["engine"].screen_and_stage = stage_with_one_failure
+            orchestrator._stage_cohort = stage_with_one_failure
             first = orchestrator.run_daily(session.isoformat())
             candidate_calls_before_replay = len(source.candidate_calls)
             stage_calls_before_replay = len(stage_calls)
             epoch_id = orchestrator._epoch_id
-            strategy = orchestrator.cohorts[0]["engine"].paper_trade_strategies[0]
+            strategy = orchestrator.strategies[0]
             strategy._later_tickers = ("ALX", "GOOG")
             replay = orchestrator.run_daily(session.isoformat())
 

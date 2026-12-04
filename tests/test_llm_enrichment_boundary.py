@@ -5,9 +5,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.data_sources.registry import DataSourceRegistry
 from tradingagents.strategies.modules.base import Candidate
-from tradingagents.strategies.orchestration.multi_strategy_engine import MultiStrategyEngine
+from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
+from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
 
 
 @pytest.fixture(autouse=True)
@@ -21,18 +23,26 @@ def forbid_network(monkeypatch):
 
 
 def _enrich(tmp_path, result):
-    engine = MultiStrategyEngine(
-        config={"autoresearch": {"state_dir": str(tmp_path)}},
-        registry=DataSourceRegistry(),
+    engine = DailyRunner(
+        [],
+        DEFAULT_GENERATION_CONFIG,
+        generation_id="gen_test",
+        generation_commit="test-commit",
+        state_dir=tmp_path,
+        data_acquisition=DataAcquisitionService(DEFAULT_GENERATION_CONFIG, registry=DataSourceRegistry()),
+        analyzer=SimpleNamespace(analyze_supply_chain=lambda *args, **kwargs: result),
+        strategies=[],
     )
-    engine._analyzer = SimpleNamespace(analyze_supply_chain=lambda *args, **kwargs: result)
-    candidate = Candidate(
-        ticker="DAL", date="2026-09-10", direction="long", score=0.7,
-        metadata={"needs_llm_analysis": True, "analysis_type": "supply_chain", "headline": "Factory closes"},
-    )
-    enriched = engine._enrich_with_llm([candidate], "supply_chain")
-    assert enriched == [candidate]
-    return candidate
+    try:
+        candidate = Candidate(
+            ticker="DAL", date="2026-09-10", direction="long", score=0.7,
+            metadata={"needs_llm_analysis": True, "analysis_type": "supply_chain", "headline": "Factory closes"},
+        )
+        enriched = engine._enrich_with_llm([candidate], "supply_chain")
+        assert enriched == [candidate]
+        return candidate
+    finally:
+        engine.close()
 
 
 @pytest.mark.parametrize("field", ["conviction", "score"])

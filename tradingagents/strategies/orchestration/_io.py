@@ -283,20 +283,15 @@ def load_json_strict(
     return parsed
 
 
-@contextmanager
-def open_sqlite(
+def connect_sqlite(
     path: str | Path,
     *,
     readonly: bool = False,
     busy_timeout_ms: int = 10000,
     immutable: bool = False,
     isolation_level: str | None = "",
-) -> Iterator[sqlite3.Connection]:
-    """Open a SQLite connection with guaranteed closing() and hardened pragmas.
-
-    Read-write mode enforces WAL, foreign_keys=ON, synchronous=FULL, and
-    busy_timeout. Read-only mode opens with URI mode=ro and query_only=ON.
-    """
+) -> sqlite3.Connection:
+    """Open and configure one hardened SQLite connection (caller owns closing)."""
     timeout_ms = _validate_busy_timeout(busy_timeout_ms)
     timeout_s = timeout_ms / 1000.0
     target = Path(path)
@@ -324,16 +319,46 @@ def open_sqlite(
             isolation_level=isolation_level,
         )
 
-    with closing(conn):
+    try:
         conn.row_factory = sqlite3.Row
         conn.execute(f"PRAGMA busy_timeout={timeout_ms}")
         conn.execute("PRAGMA foreign_keys=ON")
         if readonly:
             conn.execute("PRAGMA query_only=ON")
-            yield conn
         else:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=FULL")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+@contextmanager
+def open_sqlite(
+    path: str | Path,
+    *,
+    readonly: bool = False,
+    busy_timeout_ms: int = 10000,
+    immutable: bool = False,
+    isolation_level: str | None = "",
+) -> Iterator[sqlite3.Connection]:
+    """Open a SQLite connection with guaranteed closing() and hardened pragmas.
+
+    Read-write mode enforces WAL, foreign_keys=ON, synchronous=FULL, and
+    busy_timeout. Read-only mode opens with URI mode=ro and query_only=ON.
+    """
+    conn = connect_sqlite(
+        path,
+        readonly=readonly,
+        busy_timeout_ms=busy_timeout_ms,
+        immutable=immutable,
+        isolation_level=isolation_level,
+    )
+    with closing(conn):
+        if readonly:
+            yield conn
+        else:
             try:
                 yield conn
             except BaseException:
@@ -408,6 +433,7 @@ __all__ = [
     "SourceTaxonomy",
     "atomic_write_text",
     "atomic_write_json",
+    "connect_sqlite",
     "load_json_strict",
     "open_sqlite",
     "snapshot_sqlite",
