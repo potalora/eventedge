@@ -191,7 +191,10 @@ class RiskGate:
                     getattr(authoritative_account, field_name),
                     f"authoritative {field_name}",
                 )
-        pending_position_value = sum(entry.position_value for entry in pending_entries)
+        pending_buying_power = sum(
+            entry.margin_required if entry.margin_required > 0 else entry.position_value
+            for entry in pending_entries
+        )
 
         # 1. Per-strategy limit
         for current_strategy in current_strategies:
@@ -222,7 +225,7 @@ class RiskGate:
             portfolio_value = float(authoritative_account.net_equity)
             buying_power = float(authoritative_account.buying_power)
             high_water_mark = float(authoritative_account.high_water_mark)
-        available_buying_power = buying_power - pending_position_value
+        available_buying_power = buying_power - pending_buying_power
 
         # 3. Daily loss limit
         loss_base = portfolio_value if daily_loss_equity is None else daily_loss_equity
@@ -248,9 +251,12 @@ class RiskGate:
             return False, f"cooldown: {ticker} stopped out recently"
 
         # 6. Buying power check
-        if position_value > available_buying_power:
+        required_buying_power = (
+            proposed_margin if proposed_margin > 0 else position_value
+        )
+        if required_buying_power > available_buying_power:
             return False, (
-                f"buying_power: need ${position_value:.0f}, have "
+                f"buying_power: need ${required_buying_power:.0f}, have "
                 f"${available_buying_power:.0f} after pending entries"
             )
 

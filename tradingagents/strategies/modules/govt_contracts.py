@@ -1,9 +1,6 @@
 from __future__ import annotations
 
 from datetime import date as calendar_date, datetime, timedelta
-from functools import lru_cache
-import hashlib
-import json
 import logging
 import math
 from pathlib import Path
@@ -11,20 +8,18 @@ import re
 from typing import Any, Mapping
 
 from tradingagents.strategies.data_sources.award_identity import (
+    CROSSWALK_SHA256,
+    DEFAULT_CROSSWALK_PATH,
+    canonical_crosswalk_sha256 as _canonical_crosswalk_sha256,
+    load_verified_crosswalk,
     native_uei,
     resolve_award_issuer,
 )
-from tradingagents.strategies.orchestration._io import load_json_strict
 
 from .base import Candidate
 from .admission import admit_candidates
 
 logger = logging.getLogger(__name__)
-
-DEFAULT_CROSSWALK_PATH = (
-    Path(__file__).resolve().parents[3] / "config" / "govt_contracts_uei_crosswalk.json"
-)
-CROSSWALK_SHA256 = "05cfc4ea0171d0cfce439c45724105130e016bfd2bc3c1b356d2021edb26cbc8"
 
 
 def _canonical_legal_name(value: object) -> str:
@@ -40,42 +35,6 @@ def _canonical_legal_name(value: object) -> str:
     return " ".join(tokens)
 
 
-def _canonical_crosswalk_sha256(doc: Mapping[str, Any]) -> str:
-    payload = json.dumps(
-        doc, sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
-
-
-@lru_cache(maxsize=4)
-def _load_crosswalk_cached(path_str: str, expected_sha256: str | None) -> dict[str, Any]:
-    raw = load_json_strict(Path(path_str))
-    if not isinstance(raw, dict):
-        raise ValueError("govt_contracts crosswalk must be a JSON object")
-    required = {
-        "version",
-        "verified_uei_issuers",
-        "verified_uei_no_listed_target",
-        "verified_legal_name_issuers",
-    }
-    missing = required - set(raw)
-    if missing:
-        raise ValueError(f"govt_contracts crosswalk missing required sections: {sorted(missing)}")
-    for section in (
-        "verified_uei_issuers",
-        "verified_uei_no_listed_target",
-        "verified_legal_name_issuers",
-    ):
-        if not isinstance(raw[section], dict):
-            raise ValueError(f"govt_contracts crosswalk section {section!r} must be an object")
-    actual_sha = _canonical_crosswalk_sha256(raw)
-    if expected_sha256 is not None and actual_sha != expected_sha256:
-        raise ValueError(
-            f"govt_contracts crosswalk SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}"
-        )
-    return {**raw, "_crosswalk_sha256": actual_sha}
-
-
 def load_govt_contracts_crosswalk(
     path: Path | str | None = None,
     *,
@@ -83,7 +42,7 @@ def load_govt_contracts_crosswalk(
 ) -> dict[str, Any]:
     """Load and hash-verify the externalized government contractor crosswalk."""
     target = Path(path) if path is not None else DEFAULT_CROSSWALK_PATH
-    return _load_crosswalk_cached(str(target.resolve()), expected_sha256)
+    return load_verified_crosswalk(target, expected_sha256=expected_sha256)
 
 
 def resolve_govt_contract_issuer(
@@ -274,6 +233,7 @@ class GovtContractsStrategy:
                             "recipient_uei": contract.get("recipient_uei", ""),
                             "recipient_id": contract.get("recipient_id", ""),
                             "parent_recipient_uei": contract.get("parent_recipient_uei", ""),
+                            "parent_recipient_name": contract.get("parent_recipient_name", ""),
                             "recipient_identity_status": contract.get(
                                 "recipient_identity_status", "missing_native_recipient"
                             ),

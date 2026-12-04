@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from html import escape
+import math
 from typing import Any, Iterable
 from tradingagents.strategies.metrics.availability import ratio_display, RATIO_REQUIREMENTS
 
@@ -25,13 +26,24 @@ INSUFFICIENT_HISTORY = RATIO_REQUIREMENTS
 
 
 def _pct(value: Any) -> str:
-    return "—" if value is None else f"{float(value):+.2%}"
+    if value is None or isinstance(value, bool):
+        return "—"
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    return f"{numeric:+.2%}" if math.isfinite(numeric) else "—"
 
 
 def _metric(value: Any, *, insufficient: bool = False) -> str:
-    if value is None:
-        return INSUFFICIENT_HISTORY if insufficient else "—"
-    return f"{float(value):.2f}"
+    fallback = INSUFFICIENT_HISTORY if insufficient else "—"
+    if value is None or isinstance(value, bool):
+        return fallback
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    return f"{numeric:.2f}" if math.isfinite(numeric) else fallback
 
 
 def _book_rows(books: dict[str, Any]) -> str:

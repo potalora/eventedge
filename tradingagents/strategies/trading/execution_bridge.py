@@ -322,6 +322,9 @@ class ExecutionBridge:
             opening_prices = risk_context.get("opening_prices", {})
             if not isinstance(opening_prices, dict):
                 raise ValueError("risk_context opening_prices must be a mapping")
+            short_margin_deposit = max(
+                cost_model.margin_requirement - Decimal("1"), Decimal("0")
+            )
             pending_risk_entries: list[PendingRiskEntry] = []
             for pending in prior_entries:
                 pending_signals = self.ledger.signals_for_intent(pending.intent_id)
@@ -344,7 +347,7 @@ class ExecutionBridge:
                         pending_ticker,
                         tuple(sorted({signal.strategy for signal in pending_signals})),
                         float(pending_value),
-                        float(pending_value * cost_model.margin_requirement)
+                        float(pending_value * short_margin_deposit)
                         if pending.side == "short"
                         else 0.0,
                     )
@@ -369,8 +372,17 @@ class ExecutionBridge:
                 self.ledger.session_realized_net(opening_bar.session)
             )
             pending_entries_tuple = tuple(pending_risk_entries)
-            pending_pos_value = sum(
-                (Decimal(str(entry.position_value)) for entry in pending_entries_tuple),
+            pending_bp_used = sum(
+                (
+                    Decimal(
+                        str(
+                            entry.margin_required
+                            if entry.margin_required > 0
+                            else entry.position_value
+                        )
+                    )
+                    for entry in pending_entries_tuple
+                ),
                 Decimal("0"),
             )
 
@@ -468,7 +480,7 @@ class ExecutionBridge:
                     session_realized_net=session_realized,
                     pending_entries=pending_entries_tuple,
                     proposed_margin=(
-                        float(pos_value * cost_model.margin_requirement)
+                        float(pos_value * short_margin_deposit)
                         if intent.side == "short"
                         else 0.0
                     ),
@@ -484,7 +496,12 @@ class ExecutionBridge:
                 pol_ctx: PortfolioRiskContext | None,
                 pol_rec: TradeRecommendation | None,
             ) -> tuple[Decimal, bool]:
-                bounds: list[Decimal] = [acct.buying_power - pending_pos_value]
+                remaining_bp = acct.buying_power - pending_bp_used
+                if intent.side == "short" and short_margin_deposit > 0:
+                    bp_notional_bound = remaining_bp / short_margin_deposit
+                else:
+                    bp_notional_bound = remaining_bp
+                bounds: list[Decimal] = [bp_notional_bound]
                 is_hard = False
                 if pol_ctx is not None and pol_rec is not None:
                     allowed_w, is_hard = policy.max_allowed_weight(pol_rec, pol_ctx)
@@ -506,6 +523,57 @@ class ExecutionBridge:
             max_notional_at_marked, _ = _max_allowed_notional(
                 marked_account, base_policy_context, base_recommendation
             )
+            staging_cap_notional = max_notional_at_marked
+            staging_equity: Decimal | None = None
+            ref_session = signals[0].reference_session
+            snap_row = self.ledger.connection.execute(
+                """SELECT net_equity FROM account_snapshots
+                   WHERE cohort_id = ? AND session = ? AND valid = 1
+                   LIMIT 1""",
+                (self.ledger.cohort_id, ref_session.isoformat()),
+            ).fetchone()
+            if snap_row is not None:
+                staging_equity = Decimal(str(snap_row["net_equity"]))
+            else:
+                has_open_split = self.ledger.connection.execute(
+                    """SELECT 1 FROM corporate_actions
+                       WHERE session = ? AND action_type = 'split'
+                       LIMIT 1""",
+                    (opening_bar.session.isoformat(),),
+                ).fetchone()
+                if has_open_split is None:
+                    staging_equity = self.ledger.account_state(
+                        None,
+                        max_mark_session=opening_bar.session,
+                        include_max_mark_session=False,
+                    ).net_equity
+            if (
+                staging_equity is not None
+                and staging_equity > marked_account.net_equity
+                and marked_account.net_equity > 0
+            ):
+                staging_acct = replace(marked_account, net_equity=staging_equity)
+                staging_ctx = base_policy_context
+                if staging_ctx is not None:
+                    eq_scale = float(marked_account.net_equity) / float(staging_equity)
+                    staging_ctx = replace(
+                        staging_ctx,
+                        portfolio_value=float(staging_equity),
+                        positions=tuple(
+                            replace(position, weight=position.weight * eq_scale)
+                            for position in staging_ctx.positions
+                        ),
+                        pending_positions=tuple(
+                            replace(position, weight=position.weight * eq_scale)
+                            for position in staging_ctx.pending_positions
+                        ),
+                    )
+                max_notional_at_staging, _ = _max_allowed_notional(
+                    staging_acct, staging_ctx, base_recommendation
+                )
+                staging_cap_notional = max(
+                    max_notional_at_marked, max_notional_at_staging
+                )
             buy_costed_breach = (
                 passed
                 and intent.side == "buy"
@@ -521,7 +589,7 @@ class ExecutionBridge:
                 pushed_over_at_open = (
                     intent.price_rule == "next_session_open"
                     and signal_ref_close > 0
-                    and staged_notional <= max_notional_at_marked + Decimal("1e-6")
+                    and staged_notional <= staging_cap_notional + Decimal("1e-6")
                     and unit_exec_price * intent.requested_qty
                     > max_notional_risk - Decimal("1e-6")
                 )

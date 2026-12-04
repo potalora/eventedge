@@ -92,9 +92,20 @@ def stream_bounded_bytes(
 ) -> tuple[int, dict[str, str], bytes]:
     """Stream a GET response with wall-clock deadline and decompressed byte cap."""
     httpx_timeout = build_timeout(timeout)
-    effective_deadline = deadline if deadline is not None else time.monotonic() + _timeout_seconds(timeout)
-    if time.monotonic() >= effective_deadline:
+    now = time.monotonic()
+    effective_deadline = deadline if deadline is not None else now + _timeout_seconds(timeout)
+    remaining = effective_deadline - now
+    if remaining <= 0:
         raise SourceFetchError("HTTP acquisition deadline exhausted", reason_code="timeout")
+    if deadline is not None:
+        clamped = max(0.05, remaining)
+        httpx_timeout = httpx.Timeout(
+            timeout=min(httpx_timeout.read or clamped, clamped),
+            connect=min(httpx_timeout.connect or clamped, clamped),
+            read=min(httpx_timeout.read or clamped, clamped),
+            write=min(httpx_timeout.write or clamped, clamped),
+            pool=min(httpx_timeout.pool or clamped, clamped),
+        )
     session = client or get_http_client()
     response: httpx.Response | None = None
     try:

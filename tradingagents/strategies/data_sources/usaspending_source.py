@@ -287,6 +287,7 @@ class USASpendingSource:
         """Bind parent identity to this award; 404 or failures retain deterministic search status."""
         _ = search_award
         contract["parent_recipient_uei"] = ""
+        contract["parent_recipient_name"] = ""
         contract["recipient_identity_status"] = "search_recipient"
         contract["recipient_identity_source"] = f"{BASE_URL}search/spending_by_award/"
         contract["issuer_attribution"] = resolve_award_issuer(contract)
@@ -324,10 +325,19 @@ class USASpendingSource:
                     or (contract["recipient_id"] and contract["recipient_id"] != recipient.get("recipient_hash"))):
                 raise ValueError("recipient identity mismatch")
             parent = recipient.get("parent_recipient_uei")
+            if isinstance(parent, str) and not parent.strip():
+                parent = None
             if parent is not None and not native_uei(parent):
                 raise ValueError("parent identity invalid")
-            contract.update(recipient_uei=uei, parent_recipient_uei=native_uei(parent),
-                            recipient_identity_status="native_award_verified", recipient_identity_source=url)
+            raw_parent_name = recipient.get("parent_recipient_name")
+            parent_name = raw_parent_name.strip() if isinstance(raw_parent_name, str) else ""
+            contract.update(
+                recipient_uei=uei,
+                parent_recipient_uei=native_uei(parent),
+                parent_recipient_name=parent_name,
+                recipient_identity_status="native_award_verified",
+                recipient_identity_source=url,
+            )
             contract["issuer_attribution"] = resolve_award_issuer(contract)
         except Exception:
             # Award acquisition remains complete. Attribution is separately

@@ -67,6 +67,7 @@ from tradingagents.strategies.orchestration.data_acquisition import (
 )
 from tradingagents.strategies.orchestration.event_identity import (
     ACTIVE_STRATEGY_NAMES,
+    _availability_timestamp,
     canonical_event_key,
     canonical_observation_time,
 )
@@ -212,35 +213,39 @@ def _issue_reference(issue: Any, affected_cohorts: Iterable[str]) -> dict[str, o
 def _metadata_timestamp(
     metadata: Mapping[str, Any], key: str, *, allow_date_only: bool
 ) -> datetime | None:
-    """Parse supplied provenance strictly; date-only evidence resolves to day end."""
+    """Parse supplied provenance strictly via ``event_identity._availability_timestamp``."""
     if key not in metadata:
         return None
     value = metadata[key]
     if value in (None, ""):
         raise ValueError(f"invalid candidate timestamp {key}")
-    if isinstance(value, datetime):
-        parsed = value
-    elif isinstance(value, date):
-        if not allow_date_only:
-            raise ValueError(f"candidate timestamp {key} requires an aware datetime")
-        return datetime.combine(value, datetime.max.time(), tzinfo=timezone.utc)
-    elif isinstance(value, str):
-        if allow_date_only:
-            try:
-                date_value = date.fromisoformat(value)
-            except ValueError:
-                date_value = None
-            if date_value is not None and value == date_value.isoformat():
-                return datetime.combine(date_value, datetime.max.time(), tzinfo=timezone.utc)
-        try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            raise ValueError(f"invalid candidate timestamp {key}") from None
-    else:
-        raise ValueError(f"invalid candidate timestamp {key}")
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise ValueError(f"candidate timestamp {key} must be timezone-aware")
-    return parsed.astimezone(timezone.utc)
+    return _availability_timestamp(value, date_only=allow_date_only, field=key)
+
+
+def _signal_observation_times(
+    strategy: str, metadata: Mapping[str, Any]
+) -> tuple[datetime | None, datetime | None]:
+    """Return ``(observed_at, event_at)`` in UTC for causal cutoff filtering."""
+    if strategy in ACTIVE_STRATEGY_NAMES:
+        observed_at = canonical_observation_time(strategy, metadata)
+        return observed_at, observed_at
+    event_times = [
+        parsed
+        for key in _EVENT_DATETIME_KEYS
+        if (parsed := _metadata_timestamp(metadata, key, allow_date_only=False)) is not None
+    ]
+    event_times.extend(
+        parsed
+        for key in _EVENT_DATE_ONLY_KEYS
+        if (parsed := _metadata_timestamp(metadata, key, allow_date_only=True)) is not None
+    )
+    event_at = max(event_times) if event_times else None
+    observed_at = (
+        _metadata_timestamp(metadata, "observed_at", allow_date_only=False)
+        if "observed_at" in metadata
+        else event_at
+    )
+    return observed_at, event_at
 
 
 _VOLATILE_COVERAGE_KEYS = frozenset(
@@ -289,12 +294,28 @@ def _enrichment_failures(enrichment: Mapping[str, Any]) -> list[dict[str, Any]]:
         "provider_error",
         "batch_failure",
     }
+    single_entry_ops = frozenset({"factors", "ken_french", "openbb", "enrichment"})
+    operations = (
+        "yfinance_profile",
+        "finra_short_interest",
+        "ken_french",
+        "openbb",
+        "enrichment",
+        "commodity_futures_curves",
+        "factors",
+        "profiles",
+        "short_interest",
+    )
     failures: list[dict[str, Any]] = []
-    for operation in ("commodity_futures_curves", "factors", "profiles", "short_interest"):
+    for operation in operations:
         entries = errors.get(operation)
         if not isinstance(entries, Mapping):
             continue
-        items = [(None, entries)] if operation == "factors" else entries.items()
+        is_single = operation in single_entry_ops or (
+            any(k in entries for k in ("status", "reason_code", "error"))
+            and not any(isinstance(v, Mapping) for v in entries.values())
+        )
+        items = [(None, entries)] if is_single else list(entries.items())
         for symbol, details in items:
             safe_symbol = (
                 symbol
@@ -305,7 +326,7 @@ def _enrichment_failures(enrichment: Mapping[str, Any]) -> list[dict[str, Any]]:
             failures.append(
                 {
                     "operation": operation,
-                    "symbol": None if operation == "factors" else safe_symbol,
+                    "symbol": None if is_single else safe_symbol,
                     "reason_code": reason if isinstance(reason, str) and reason in reasons else "provider_error",
                 }
             )
@@ -1129,6 +1150,7 @@ class DailyRunner:
                 with self.generation_db.transaction(immediate=True):
                     for book in state.fresh:
                         name = book.config.name
+                        # No live borrow-rate feed is wired; pass {} so new shorts fail closed at T+1 open.
                         lifecycle = book.executor.execute_open_and_mark(
                             session,
                             state.epoch_id,
@@ -1197,6 +1219,7 @@ class DailyRunner:
         failure_map = dict(sorted((governed_failure_map or {}).items()))
 
         with self._metric_store.db.transaction(immediate=True) as conn:
+            seen_outcome_ids: set[str] = set()
             for book in self.cohorts:
                 name, ledger, executor = book.config.name, book.ledger, book.executor
                 tx_conn = conn if ledger.path == self._metric_store.path else None
@@ -1212,7 +1235,11 @@ class DailyRunner:
                     for signal, _ in due:
                         invalid_reasons.setdefault(signal.ticker, "critical_market_data_gap")
                     executor.record_due_invalid_outcomes(
-                        session, epoch_id, invalid_reasons, preserve_existing=True
+                        session,
+                        epoch_id,
+                        invalid_reasons,
+                        preserve_existing=True,
+                        seen_outcome_ids=seen_outcome_ids,
                     )
                 action_error = (corporate_action_errors or {}).get(name)
                 if action_error is not None:
@@ -1858,7 +1885,7 @@ class DailyRunner:
                     health, state.session, self._policy_id_for_horizon(horizon)
                 )
             except ValueError as error:
-                if state.completed and "immutable health_id" in str(error):
+                if "immutable health_id" in str(error):
                     tickers = sorted(
                         {
                             str(s.get("ticker", "")).strip().upper()
@@ -1971,35 +1998,6 @@ class DailyRunner:
             if cached_bar is not None:
                 state.candidate_reference_bars[ticker] = cached_bar
                 unresolved.discard(ticker)
-        if not unresolved:
-            return unresolved
-        for book in state.completed:
-            conn = getattr(book.ledger, "connection", None) or getattr(
-                book.ledger, "_connection", None
-            )
-            if conn is None:
-                continue
-            for ticker in sorted(unresolved):
-                row = conn.execute(
-                    """SELECT open, high, low, close, source, observed_at, adjusted
-                       FROM marks WHERE ticker = ? AND session = ? AND adjusted = 0""",
-                    (ticker, state.session.isoformat()),
-                ).fetchone()
-                if row is not None and all(row[i] is not None for i in range(4)):
-                    state.candidate_reference_bars[ticker] = MarketBar(
-                        ticker=ticker,
-                        session=state.session,
-                        open=Decimal(str(row[0])),
-                        high=Decimal(str(row[1])),
-                        low=Decimal(str(row[2])),
-                        close=Decimal(str(row[3])),
-                        source=str(row[4]),
-                        fetched_at=datetime.fromisoformat(str(row[5])),
-                        adjusted=bool(row[6]),
-                    )
-                    unresolved.discard(ticker)
-            if not unresolved:
-                break
         return unresolved
 
     def _run_candidate_reference_validation(self, state: DailyRunState) -> dict[str, Any] | None:
@@ -2497,7 +2495,9 @@ class DailyRunner:
             raise LedgerConflictError(f"missing completed P0 session for {session}")
 
         policy_config = PortfolioPolicyConfig.from_size_profile(
-            book.size_profile, book.cohort_config.portfolio_policy
+            book.size_profile,
+            book.cohort_config.portfolio_policy,
+            margin_requirement=float(book.executor.cost_model.margin_requirement),
         )
         if state.shared_volatility_evidence is None:
             raise ValueError("fresh policy staging requires explicit annualized volatility evidence")
@@ -2624,28 +2624,7 @@ class DailyRunner:
                     "direction": direction,
                 }
             )
-            if strategy in ACTIVE_STRATEGY_NAMES:
-                observed_at = canonical_observation_time(strategy, metadata)
-                event_at = observed_at
-            else:
-                event_times = [
-                    parsed
-                    for key in _EVENT_DATETIME_KEYS
-                    if (parsed := _metadata_timestamp(metadata, key, allow_date_only=False))
-                    is not None
-                ]
-                event_times.extend(
-                    parsed
-                    for key in _EVENT_DATE_ONLY_KEYS
-                    if (parsed := _metadata_timestamp(metadata, key, allow_date_only=True))
-                    is not None
-                )
-                event_at = max(event_times) if event_times else None
-                observed_at = (
-                    _metadata_timestamp(metadata, "observed_at", allow_date_only=False)
-                    if "observed_at" in metadata
-                    else event_at
-                )
+            observed_at, event_at = _signal_observation_times(strategy, metadata)
             if observed_at is None:
                 raise ValueError(f"{strategy} candidate lacks observation time")
             decision_at = max(
@@ -2941,7 +2920,7 @@ class DailyRunner:
         )
 
         try:
-            with provider_budget("openbb", state.model_deadline):
+            with provider_budget("enrichment", state.model_deadline):
                 enrichment = self._fetch_enrichment(all_signals)
         except SourceFetchError as error:
             enrichment = {
@@ -2954,8 +2933,11 @@ class DailyRunner:
             }
 
         reference_bars = {**state.governed_reference_bars, **state.candidate_reference_bars}
+        cutoff = session_close(state.session)
 
         # 1 committee synthesis call per horizon (4/day, not 16/day).
+        # Exclude post-cutoff (16:00 ET) late signals before synthesis to prevent causal lookahead;
+        # full h_signals still reach _stage_cohort so late signals persist for T+1 pending_late_signals.
         horizon_committee_cache: dict[str, tuple[list[TradeRecommendation], dict[str, Any]]] = {}
         seen_horizons = sorted({b.config.horizon for b in state.valid})
         for h in seen_horizons:
@@ -2967,12 +2949,25 @@ class DailyRunner:
             ):
                 horizon_committee_cache[h] = ([], {"status": "replayed"})
                 continue
+            timely_h_signals: list[dict[str, Any]] = []
+            for sig in h_signals:
+                sig_strategy = str(sig.get("strategy", "")).strip()
+                sig_meta = sig.get("metadata") if isinstance(sig.get("metadata"), Mapping) else {}
+                try:
+                    obs_at, ev_at = _signal_observation_times(sig_strategy, sig_meta)
+                except (TypeError, ValueError):
+                    continue
+                if (obs_at is not None and obs_at > cutoff) or (
+                    ev_at is not None and ev_at > cutoff
+                ):
+                    continue
+                timely_h_signals.append(sig)
             h_enabled = any(b.config.use_llm for b in h_books)
             h_committee = PortfolioCommittee(self.config, enabled=h_enabled)
             with model_budget(state.model_deadline):
                 h_recs = h_committee.synthesize_horizon(
                     horizon=h,
-                    signals=h_signals,
+                    signals=timely_h_signals,
                     regime=h_regime,
                     enrichment=enrichment,
                     model_coverage=state.model_coverage,

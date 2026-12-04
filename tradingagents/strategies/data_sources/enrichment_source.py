@@ -8,16 +8,21 @@ Provides:
 from __future__ import annotations
 
 import calendar
+from contextlib import nullcontext
 from datetime import date, datetime
 import io
 import logging
+import time
 import zipfile
+import zlib
 from typing import Any
 
 from .evidence import acquisition_time
 from .fetch_errors import SourceFetchError, source_fetch_error, source_number, source_text
 from .finra_schedule import validate_current_settlement
 from .request_policy import (
+    current_provider_deadline,
+    provider_budget,
     provider_call,
     provider_clock_time,
     provider_request,
@@ -229,20 +234,28 @@ class EnrichmentSource:
         if ckey in self._cache:
             return self._cache[ckey]
         try:
-            response = provider_request(
-                "enrichment",
-                "GET",
-                _FF_URLS[model],
-                operation="factors_fama_french",
-                stream=True,
-                allow_redirects=False,
-                timeout=(5, 15),
+            budget_ctx = (
+                provider_budget("enrichment", time.monotonic() + 60)
+                if current_provider_deadline("enrichment") is None
+                else nullcontext()
             )
-            try:
-                raw_zip = read_bounded_response(response, provider="enrichment", max_bytes=_MAX_FF_ZIP_BYTES)
-            finally:
-                response.close()
-            result = _parse_ken_french_zip(raw_zip, model=model, acquired_at=acquisition_time())
+            with budget_ctx:
+                response = provider_request(
+                    "enrichment",
+                    "GET",
+                    _FF_URLS[model],
+                    operation="factors_fama_french",
+                    stream=True,
+                    allow_redirects=False,
+                    timeout=(5, 15),
+                )
+                try:
+                    raw_zip = read_bounded_response(response, provider="enrichment", max_bytes=_MAX_FF_ZIP_BYTES)
+                finally:
+                    response.close()
+                provider_timeout("enrichment")
+                result = _parse_ken_french_zip(raw_zip, model=model, acquired_at=acquisition_time())
+                provider_timeout("enrichment")
             self._cache[ckey] = result
             return result
         except Exception as exc:
@@ -251,15 +264,27 @@ class EnrichmentSource:
 
 
 def _parse_ken_french_zip(raw_zip: bytes, *, model: str, acquired_at: str) -> dict[str, Any]:
-    acquired = datetime.fromisoformat(acquired_at)
+    try:
+        acquired = datetime.fromisoformat(acquired_at)
+    except (TypeError, ValueError):
+        raise SourceFetchError("Fama-French acquisition clock invalid", reason_code="invalid_response") from None
     if acquired.utcoffset() is None:
         raise SourceFetchError("Fama-French acquisition clock invalid", reason_code="invalid_response")
     required = {"Mkt-RF", "SMB", "HML", "RF"} | ({"RMW", "CMA"} if model == "5" else set())
-    with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
-        csv_members = [m for m in zf.infolist() if m.filename.lower().endswith(".csv")]
-        if len(csv_members) != 1 or csv_members[0].file_size > _MAX_FF_CSV_BYTES:
-            raise SourceFetchError("Fama-French archive invalid", reason_code="invalid_response")
-        text = zf.read(csv_members[0]).decode("utf-8", errors="strict")
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+            csv_members = [m for m in zf.infolist() if m.filename.lower().endswith(".csv")]
+            if len(csv_members) != 1 or csv_members[0].file_size > _MAX_FF_CSV_BYTES:
+                raise SourceFetchError("Fama-French archive invalid", reason_code="invalid_response")
+            with zf.open(csv_members[0]) as fh:
+                raw_csv = fh.read(_MAX_FF_CSV_BYTES + 1)
+            if len(raw_csv) > _MAX_FF_CSV_BYTES:
+                raise SourceFetchError("Fama-French archive exceeds byte limit", reason_code="invalid_response")
+            text = raw_csv.decode("utf-8", errors="strict")
+    except SourceFetchError:
+        raise
+    except (zipfile.BadZipFile, zlib.error, KeyError, ValueError, OSError, RuntimeError, UnicodeError):
+        raise SourceFetchError("Fama-French archive invalid", reason_code="invalid_response") from None
 
     lines = text.splitlines()
     header_cols: list[str] | None = None
@@ -293,7 +318,10 @@ def _parse_ken_french_zip(raw_zip: bytes, *, model: str, acquired_at: str) -> di
         for col_name, raw_val in zip(header_cols, parts[1:]):
             if col_name not in required:
                 continue
-            val = float(raw_val) / 100.0
+            try:
+                val = float(raw_val) / 100.0
+            except ValueError:
+                raise SourceFetchError("Fama-French factor invalid", reason_code="invalid_response") from None
             if not source_number(val):
                 raise SourceFetchError("Fama-French factor invalid", reason_code="invalid_response")
             row[col_name] = val

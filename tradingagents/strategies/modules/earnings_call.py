@@ -30,21 +30,26 @@ def _finite_float(value: Any) -> float | None:
     return num if math.isfinite(num) else None
 
 
-def _eps_surprise_magnitude(item: Mapping[str, Any]) -> float | None:
-    """Return fractional absolute EPS surprise magnitude, or None if unavailable."""
-    pct = _finite_float(item.get("eps_surprise_pct"))
-    if pct is not None:
-        return abs(pct) / 100.0
+def _eps_pair(item: Mapping[str, Any]) -> tuple[float | None, float | None]:
     eps_actual = _finite_float(
         item.get("eps_actual") if item.get("eps_actual") is not None else item.get("epsActual")
     )
     eps_estimate = _finite_float(
         item.get("eps_estimate") if item.get("eps_estimate") is not None else item.get("epsEstimate")
     )
+    return eps_actual, eps_estimate
+
+
+def _eps_surprise_magnitude(item: Mapping[str, Any]) -> float | None:
+    """Return fractional absolute EPS surprise magnitude, or None if unavailable."""
+    eps_actual, eps_estimate = _eps_pair(item)
     if eps_actual is not None and eps_estimate is not None:
         denom = max(abs(eps_estimate), 0.10) if "epsActual" in item else abs(eps_estimate)
         if denom > 0.0:
             return abs(eps_actual - eps_estimate) / denom
+    pct = _finite_float(item.get("eps_surprise_pct"))
+    if pct is not None:
+        return abs(pct) / 100.0
     meta = item.get("metadata")
     if isinstance(meta, Mapping):
         return _eps_surprise_magnitude(meta)
@@ -185,8 +190,7 @@ class EarningsCallStrategy:
                 key = (sym, yr, qtr)
                 if key in seen_fiscal_events:
                     continue
-                eps_a = _finite_float(entry.get("eps_actual"))
-                eps_e = _finite_float(entry.get("eps_estimate"))
+                eps_a, eps_e = _eps_pair(entry)
                 if eps_a is None or eps_e is None or eps_e == 0.0:
                     continue
                 seen_fiscal_events.add(key)
@@ -205,8 +209,7 @@ class EarningsCallStrategy:
             # One fiscal period is one source event. Quantitative and text
             # evidence enrich the same candidate instead of creating colliding
             # ledger identities with different payloads.
-            eps_actual = _finite_float(t.get("eps_actual"))
-            eps_estimate = _finite_float(t.get("eps_estimate"))
+            eps_actual, eps_estimate = _eps_pair(t)
             has_numeric_surprise = (
                 eps_actual is not None
                 and eps_estimate is not None

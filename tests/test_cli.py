@@ -15,6 +15,7 @@ import pytest
 
 from tradingagents import cli
 from tradingagents.strategies.orchestration._io import CANONICAL_COHORTS
+from tradingagents.strategies.orchestration.event_identity import ACTIVE_STRATEGY_NAMES
 from tradingagents.strategies.orchestration.generation_manager import GenerationManager
 from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME, GenerationDB
 
@@ -76,11 +77,12 @@ def _seed_complete_session(
                    VALUES (?, ?, ?, 1, '', ?, ?)""",
                 (f"sr:{cohort_id}:{session}", cohort_id, session, f"{session}T22:00:00+00:00", f"{session}T22:00:00+00:00"),
             )
+            horizon = cohort_id.split("_")[1]
             conn.execute(
                 """INSERT OR REPLACE INTO staging_runs
                    (staging_run_id, cohort_id, session, epoch_id, policy_id, completed_at, post_state_digest)
                    VALUES (?, ?, ?, ?, ?, ?, '')""",
-                (f"st:{cohort_id}:{session}", cohort_id, session, epoch_id, f"policy:{cohort_id}", f"{session}T22:00:00+00:00"),
+                (f"st:{cohort_id}:{session}", cohort_id, session, epoch_id, f"foundation-{horizon}", f"{session}T22:00:00+00:00"),
             )
             conn.execute(
                 """INSERT OR REPLACE INTO account_snapshots
@@ -94,13 +96,26 @@ def _seed_complete_session(
                            '0.00', '0.00', '0.00', ?, ?, 1, '')""",
                 (f"snap:{cohort_id}:{session}", cohort_id, epoch_id, session, f"{session}T22:00:00+00:00", equity, equity, equity, equity, equity),
             )
-        if degraded:
-            conn.execute(
-                """INSERT OR REPLACE INTO strategy_health
-                   (health_id, epoch_id, session, strategy, status, payload_json)
-                   VALUES ('health_001', ?, ?, 'weather_ag', 'unavailable', ?)""",
-                (epoch_id, session, json.dumps({"sources": ["noaa"]})),
-            )
+        for horizon in ("30d", "3m", "6m", "1y"):
+            policy_id = f"foundation-{horizon}"
+            for strategy in sorted(ACTIVE_STRATEGY_NAMES):
+                status = (
+                    "unavailable"
+                    if degraded and horizon == "30d" and strategy == "weather_ag"
+                    else "legitimate_no_event"
+                )
+                payload = {
+                    "policy_id": policy_id,
+                    "strategy": strategy,
+                    "status": status,
+                    "evidence": {"provider_errors": {"noaa": "unavailable"}} if status == "unavailable" else {},
+                }
+                conn.execute(
+                    """INSERT OR REPLACE INTO strategy_health
+                       (health_id, epoch_id, session, strategy, status, payload_json)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (f"health:{policy_id}:{strategy}:{session}", epoch_id, session, strategy, status, json.dumps(payload)),
+                )
 
 
 def _clean_cohort_results() -> dict[str, dict[str, object]]:

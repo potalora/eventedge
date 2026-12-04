@@ -13,7 +13,7 @@ from decimal import Decimal
 import os
 from pathlib import Path
 import sqlite3
-from typing import Iterator, TypeVar
+from typing import Iterator, Mapping, TypeVar
 
 from tradingagents.strategies.execution.ids import (
     canonical_json as _canonical_json,
@@ -29,6 +29,8 @@ from tradingagents.strategies.state.generation_db import (
     SCHEMA_VERSION as GENERATION_SCHEMA_VERSION,
     SUPPORTED_READONLY_SCHEMA_VERSIONS,
     GenerationDB,
+    _SAVEPOINT_COUNTER,
+    effective_immutable,
 )
 
 
@@ -264,18 +266,15 @@ class LedgerConnection:
         if isinstance(path_or_db, GenerationDB):
             db = path_or_db
             path = db.path
-            use_immutable = immutable or db.immutable
+            use_immutable = effective_immutable(path, immutable or db.immutable)
         else:
             path = Path(path_or_db)
             if not os.path.lexists(path):
                 raise FileNotFoundError(path)
-            try:
-                db = GenerationDB.open_readonly(
-                    path, busy_timeout_ms=busy_timeout_ms, immutable=immutable
-                )
-            except ValueError:
-                db = None
-            use_immutable = immutable
+            use_immutable = effective_immutable(path, immutable)
+            db = GenerationDB.open_readonly(
+                path, busy_timeout_ms=busy_timeout_ms, immutable=use_immutable
+            )
         conn = connect_sqlite(
             path,
             readonly=True,
@@ -347,7 +346,18 @@ class LedgerConnection:
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         if self._connection.in_transaction:
-            yield self._connection
+            sp_name = f"sp_{next(_SAVEPOINT_COUNTER)}"
+            self._connection.execute(f"SAVEPOINT {sp_name}")
+            try:
+                yield self._connection
+            except BaseException:
+                if self._connection.in_transaction:
+                    self._connection.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    self._connection.execute(f"RELEASE SAVEPOINT {sp_name}")
+                raise
+            else:
+                if self._connection.in_transaction:
+                    self._connection.execute(f"RELEASE SAVEPOINT {sp_name}")
             return
         self._connection.execute("BEGIN IMMEDIATE")
         try:
@@ -378,6 +388,33 @@ class LedgerConnection:
                 },
             )
 
+    def _insert_row_idempotent(
+        self,
+        table: str,
+        id_column: str,
+        values: Mapping[str, object],
+        *,
+        compare_columns: tuple[str, ...] | None = None,
+    ) -> bool:
+        """Insert one row by primary key; raise LedgerConflictError if payload differs."""
+        encoded = {key: _encode(value) for key, value in values.items()}
+        identity = encoded[id_column]
+        existing = self._connection.execute(
+            f"SELECT * FROM {table} WHERE {id_column} = ?", (identity,)
+        ).fetchone()
+        if existing is not None:
+            cols = compare_columns or tuple(encoded)
+            if any(existing[col] != encoded[col] for col in cols):
+                raise LedgerConflictError(f"conflicting {table} identity {identity}")
+            return False
+        cols_sql = ", ".join(encoded)
+        marks_sql = ", ".join("?" for _ in encoded)
+        self._connection.execute(
+            f"INSERT INTO {table} ({cols_sql}) VALUES ({marks_sql})",
+            tuple(encoded.values()),
+        )
+        return True
+
     def _insert_idempotent(
         self,
         table: str,
@@ -392,20 +429,7 @@ class LedgerConnection:
             or values.get(identity_column) != identity
         ):
             raise ValueError(f"unapproved ledger columns for {table}")
-        existing = self._connection.execute(
-            f"SELECT * FROM {table} WHERE {identity_column} = ?", (identity,)
-        ).fetchone()
-        encoded = {key: _encode(value) for key, value in values.items()}
-        if existing is not None:
-            if any(existing[key] != encoded[key] for key in encoded):
-                raise LedgerConflictError(f"conflicting {table} identity {identity}")
-            return False
-        columns = ", ".join(encoded)
-        marks = ", ".join("?" for _ in encoded)
-        self._connection.execute(
-            f"INSERT INTO {table} ({columns}) VALUES ({marks})", tuple(encoded.values())
-        )
-        return True
+        return self._insert_row_idempotent(table, identity_column, values)
 
     @staticmethod
     def _encode(value: object) -> object:

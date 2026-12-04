@@ -126,12 +126,29 @@ def resolve_governed_bars(
     requested = sorted({str(t).strip().upper() for t in tickers if str(t).strip()})
     if not requested:
         return {}
-    as_of = now if now is not None else _utc_now()
+    before_fetch = _utc_now()
+    as_of = now if now is not None else before_fetch
     if as_of.tzinfo is None or as_of.utcoffset() is None:
         raise GovernedMarketDataError({t: f"invalid_clock {t}/{session}" for t in requested})
     try:
         raw_map = price_source.get_daily_bars(requested, session, session, adjusted=False)
-        validation_at = max(as_of, _utc_now())
+        after_fetch = _utc_now()
+        if now is None:
+            validation_at = max(as_of, after_fetch)
+        elif (
+            as_of <= after_fetch
+            and after_fetch - as_of <= max_age
+            and raw_map
+            and all(
+                bar.fetched_at.tzinfo is not None
+                and bar.fetched_at.utcoffset() is not None
+                and before_fetch <= bar.fetched_at <= after_fetch
+                for bar in raw_map.values()
+            )
+        ):
+            validation_at = max(as_of, after_fetch)
+        else:
+            validation_at = as_of
         validate_required_bars(raw_map, set(requested), session, validation_at, max_age)
         return {ticker: raw_map[(ticker, session)] for ticker in requested}
     except GovernedMarketDataError:
@@ -444,7 +461,7 @@ class YahooActionsBenchmarksSource:
                         "APCA-API-KEY-ID": key,
                         "APCA-API-SECRET-KEY": secret,
                     },
-                    timeout=min(5.0, deadline - time.monotonic()),
+                    timeout=max(0.05, min(5.0, deadline - time.monotonic())),
                 )
                 if not isinstance(payload, dict) or not isinstance(
                     payload.get("corporate_actions"), dict
@@ -659,9 +676,12 @@ class AlpacaSIPPriceSource:
         if supplied_result is not None:
             result = supplied_result
         else:
-            result = self._sip_source.fetch_daily_bar(
-                ticker, session, now=fetched_at
-            )
+            try:
+                result = self._sip_source.fetch_daily_bar(
+                    ticker, session, now=fetched_at
+                )
+            except (TimeoutError, ConnectionError):
+                return None, AlpacaBarFailure.TRANSPORT_ERROR, fetched_at
         if not isinstance(result, AlpacaDailyBarResult):
             return None, AlpacaBarFailure.INVALID_RESPONSE, fetched_at
         if result.failure is not None:
@@ -705,6 +725,37 @@ class AlpacaSIPPriceSource:
             return None, AlpacaBarFailure.INVALID_RESPONSE, fetched_at
         return bar, None, bar.fetched_at
 
+    def _fetch_sip_batch(
+        self,
+        chunk: list[str],
+        session: date,
+        batch_fetch: Callable,
+    ) -> tuple[dict[str, AlpacaDailyBarResult], datetime]:
+        acquired_at = self._now()
+        if acquired_at.tzinfo is None or acquired_at.utcoffset() is None:
+            raise BarValidationError("now must return a timezone-aware datetime")
+        try:
+            batch_results = batch_fetch(chunk, session, now=acquired_at)
+        except (TimeoutError, ConnectionError):
+            batch_results = {
+                ticker: AlpacaDailyBarResult(
+                    None,
+                    AlpacaBarFailure.TRANSPORT_ERROR,
+                    reason_code="transport_error",
+                )
+                for ticker in chunk
+            }
+        if not isinstance(batch_results, dict) or set(batch_results) != set(chunk):
+            batch_results = {
+                ticker: AlpacaDailyBarResult(
+                    None,
+                    AlpacaBarFailure.INVALID_RESPONSE,
+                    reason_code="invalid_response",
+                )
+                for ticker in chunk
+            }
+        return batch_results, acquired_at
+
     @_sip_acquisition
     def get_daily_bars(
         self,
@@ -730,34 +781,20 @@ class AlpacaSIPPriceSource:
                 batch_results = None
                 acquired_at = None
                 if use_batch:
-                    acquired_at = self._now()
-                    if acquired_at.tzinfo is None or acquired_at.utcoffset() is None:
-                        raise BarValidationError("now must return a timezone-aware datetime")
-                    try:
-                        batch_results = batch_fetch(chunk, session, now=acquired_at)
-                    except (TimeoutError, ConnectionError):
-                        batch_results = {
-                            ticker: AlpacaDailyBarResult(
-                                None, AlpacaBarFailure.TRANSPORT_ERROR, reason_code="transport_error"
-                            )
-                            for ticker in chunk
-                        }
-                    if not isinstance(batch_results, dict) or set(batch_results) != set(chunk):
-                        batch_results = {
-                            ticker: AlpacaDailyBarResult(
-                                None, AlpacaBarFailure.INVALID_RESPONSE, reason_code="invalid_response"
-                            )
-                            for ticker in chunk
-                        }
+                    assert callable(batch_fetch)
+                    batch_results, acquired_at = self._fetch_sip_batch(
+                        chunk, session, batch_fetch
+                    )
                 for ticker in chunk:
                     supplied = batch_results.get(ticker) if batch_results is not None else None
+                    fetch_at = acquired_at if acquired_at is not None else self._now()
                     bar, failure, _ = self._fetch(
                         ticker,
                         session,
-                        acquired_at or self._now(),
+                        fetch_at,
                         timedelta(hours=24),
                         supplied_result=supplied,
-                        acquired_at=acquired_at,
+                        acquired_at=fetch_at,
                     )
                     if failure is not None:
                         failures[ticker] = failure
@@ -791,29 +828,27 @@ class AlpacaSIPPriceSource:
             batch_results = None
             acquired_at = None
             if use_batch:
-                acquired_at = self._now()
-                if acquired_at.tzinfo is None or acquired_at.utcoffset() is None:
-                    raise BarValidationError("now must return a timezone-aware datetime")
-                try:
-                    batch_results = batch_fetch(chunk, session, now=acquired_at)
-                except (TimeoutError, ConnectionError):
-                    batch_results = {
-                        ticker: AlpacaDailyBarResult(
-                            None, AlpacaBarFailure.TRANSPORT_ERROR, reason_code="transport_error"
-                        )
-                        for ticker in chunk
-                    }
-                if not isinstance(batch_results, dict) or set(batch_results) != set(chunk):
-                    batch_results = {
-                        ticker: AlpacaDailyBarResult(
-                            None, AlpacaBarFailure.INVALID_RESPONSE, reason_code="invalid_response"
-                        )
-                        for ticker in chunk
-                    }
+                assert callable(batch_fetch)
+                batch_results, acquired_at = self._fetch_sip_batch(
+                    chunk, session, batch_fetch
+                )
             for ticker in chunk:
+                fetch_at = acquired_at
                 result = batch_results.get(ticker) if batch_results is not None else None
                 if result is None and not use_batch:
-                    result = self._sip_source.fetch_daily_bar(ticker, session, now=self._now())
+                    fetch_at = self._now()
+                    if fetch_at.tzinfo is None or fetch_at.utcoffset() is None:
+                        raise BarValidationError("now must return a timezone-aware datetime")
+                    try:
+                        result = self._sip_source.fetch_daily_bar(
+                            ticker, session, now=fetch_at
+                        )
+                    except (TimeoutError, ConnectionError):
+                        result = AlpacaDailyBarResult(
+                            None,
+                            AlpacaBarFailure.TRANSPORT_ERROR,
+                            reason_code="transport_error",
+                        )
                 if (
                     batch_results is not None
                     and ticker in batch_results
@@ -828,7 +863,7 @@ class AlpacaSIPPriceSource:
                     processed_at,
                     max_age,
                     supplied_result=result,
-                    acquired_at=acquired_at,
+                    acquired_at=fetch_at,
                 )
                 error = f"{failure.value} {ticker}/{session}" if failure else None
                 if failure and result is not None and result.reason_code is not None:

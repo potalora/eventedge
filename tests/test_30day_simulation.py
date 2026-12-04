@@ -31,6 +31,7 @@ from tradingagents.strategies.execution import (
     SignalRecord,
     stable_id,
 )
+from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.execution.price_source import AdjustedClose
 
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
@@ -938,7 +939,7 @@ class TestIdempotencyDoubleRun:
 
         executor.invalidate_metric_epoch = recording_invalidate
         source.get_total_return_closes = lambda *args, **kwargs: (_ for _ in ()).throw(
-            RuntimeError("benchmark fetch failed")
+            SourceFetchError("benchmark fetch failed")
         )
         orchestrator._screen_for_horizon = lambda *args, **kwargs: (
             _ for _ in ()

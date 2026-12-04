@@ -291,16 +291,25 @@ def _cmd_run(args: argparse.Namespace) -> int:
             history_entry = history_entry_from_report(rep, elapsed_s=elapsed_s)
             mgr.record_run_history(gen.gen_id, history_entry)
 
-            if rep["outcome"] == "failed":
+            if rep["outcome"] not in ("clean", "degraded"):
                 any_failed = True
                 failed = [
                     name
                     for name, row in rep["cohorts"].items()
                     if not row.get("accounting_valid")
                 ]
+                unstaged = [
+                    name
+                    for name, row in rep["cohorts"].items()
+                    if not row.get("staging_complete")
+                ]
+                detail = (
+                    f"{len(failed)}/{len(rep['cohorts'])} cohorts failed"
+                    if rep["outcome"] == "failed"
+                    else f"{len(unstaged)}/{len(rep['cohorts'])} cohorts unstaged"
+                )
                 print(
-                    f"error: {gen.gen_id} session {trading_date} failed "
-                    f"({len(failed)}/{len(rep['cohorts'])} cohorts failed)",
+                    f"error: {gen.gen_id} session {trading_date} {rep['outcome']} ({detail})",
                     file=sys.stderr,
                 )
 

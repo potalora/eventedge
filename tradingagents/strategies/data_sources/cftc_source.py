@@ -6,7 +6,6 @@ status-aware transport and in-memory parsing. No API key or HTML scraping needed
 
 from __future__ import annotations
 
-import base64
 from datetime import date, datetime, time as daytime, timedelta
 import io
 import logging
@@ -164,19 +163,40 @@ class CFTCSource:
         if archive_spec is None:
             raise ValueError(f"Unknown report type: {report_type}")
 
-        from datetime import date, timedelta
         end = date.fromisoformat(as_of)
         # Annual archives contain observation dates. Extra weeks cover late
         # acquisition near year boundaries without inventing release Fridays.
         start = end - timedelta(weeks=lookback_weeks + 2)
+        expected_obs_year = date.fromisoformat(
+            _zip_freshness_scope(as_of, acquisition_time())["expected_observation_date"]
+        ).year
         frames = []
         for year in range(start.year, end.year + 1):
             provider_timeout('cftc')
-            frame = _annual_report(year, *archive_spec)
+            try:
+                frame = _annual_report(year, *archive_spec)
+            except SourceFetchError as exc:
+                if (
+                    exc.reason_code == "http_error"
+                    and exc.http_status == 404
+                    and year == end.year
+                    and year > start.year
+                    and expected_obs_year < end.year
+                ):
+                    logger.info(
+                        "CFTC %s archive for %d not yet published (expected obs year %d); using prior year(s)",
+                        report_type,
+                        year,
+                        expected_obs_year,
+                    )
+                    continue
+                raise
             provider_timeout('cftc')
             if not isinstance(frame, pd.DataFrame) or not {COL_MARKET, COL_DATE, COL_MM_LONG, COL_MM_SHORT}.issubset(frame.columns):
                 raise SourceFetchError("CFTC report invalid", reason_code="invalid_response")
             frames.append(frame)
+        if not frames:
+            raise SourceFetchError("CFTC annual archive unavailable", reason_code="http_error", http_status=404)
         df = pd.concat(frames, ignore_index=True)
         identity = [COL_MARKET, COL_DATE]
         conflicts = df.groupby(identity, dropna=False)[[COL_MM_LONG, COL_MM_SHORT]].nunique(dropna=False)

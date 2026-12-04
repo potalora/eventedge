@@ -146,26 +146,22 @@ class MetricsService:
             benchmarks = tuple(ledger.read_benchmark_observations(epoch_id=epoch_id))
             owned_signal_ids = ledger.cohort_signal_ids(epoch_id=epoch_id)
             raw_signal_observations = ledger.read_signal_observations(epoch_id=epoch_id)
-            if not owned_signal_ids and raw_signal_observations:
-                has_db_scope = (
-                    connection.execute(
-                        "SELECT 1 FROM staging_runs WHERE cohort_id = ? AND epoch_id = ? LIMIT 1",
-                        (cohort_id, epoch_id),
-                    ).fetchone()
-                    is not None
-                    or connection.execute(
-                        "SELECT 1 FROM signals WHERE epoch_id = ? LIMIT 1",
-                        (epoch_id,),
-                    ).fetchone()
-                    is not None
-                )
-                signal_observations = [] if has_db_scope else list(raw_signal_observations)
-            else:
+            if owned_signal_ids:
                 signal_observations = [
                     obs
                     for obs in raw_signal_observations
                     if obs[0].signal_id in owned_signal_ids
                 ]
+            elif raw_signal_observations and (
+                connection.execute(
+                    "SELECT 1 FROM signals WHERE epoch_id = ? LIMIT 1",
+                    (epoch_id,),
+                ).fetchone()
+                is None
+            ):
+                signal_observations = list(raw_signal_observations)
+            else:
+                signal_observations = []
             window = (
                 validate_snapshot_series(
                     cohort_id=cohort_id,
@@ -197,7 +193,7 @@ class MetricsService:
                 else ()
             )
         finally:
-            if owns_snapshot:
+            if owns_snapshot and connection.in_transaction:
                 connection.execute("ROLLBACK")
         return window, benchmarks, deduped.records, fills
 
@@ -293,7 +289,7 @@ class MetricsService:
                 "entry_intent_counts": None,
             }
         finally:
-            if owns_snapshot:
+            if owns_snapshot and connection.in_transaction:
                 connection.execute("ROLLBACK")
 
     def generation_report(self, epoch_id: str | None = None) -> dict[str, object]:

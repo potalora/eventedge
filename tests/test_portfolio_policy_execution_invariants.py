@@ -25,7 +25,6 @@ from tradingagents.strategies.state.portfolio_ledger import (
 from tradingagents.strategies.trading.portfolio_policy import (
     PolicyPosition,
     PortfolioRiskContext,
-    portfolio_risk_context_document,
 )
 
 
@@ -213,23 +212,8 @@ def _staging_context(
 ) -> dict[str, object]:
     policy = executor.portfolio_policy_config
     assert policy is not None
-    all_positions = positions + pending
-    return portfolio_risk_context_document(
-        PortfolioRiskContext(
-            portfolio_value=5000.0,
-            cash=5000.0 - sum(item.weight * 5000.0 for item in positions),
-            positions=positions,
-            pending_positions=pending,
-            sectors={item.ticker: item.sector for item in all_positions},
-            annualized_volatility=volatility,
-            earnings_dates={},
-            short_interest={},
-            borrow_available={},
-            margin_used=0.0,
-            consumed_event_keys=frozenset(),
-            config=policy,
-        )
-    )
+    _ = positions, pending
+    return {"annualized_volatility": dict(volatility)}
 
 
 def _seed_post_exit_volatility_case(

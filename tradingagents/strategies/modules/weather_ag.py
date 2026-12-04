@@ -15,6 +15,7 @@ Signal logic:
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 import pandas as pd
@@ -186,22 +187,37 @@ class WeatherAgStrategy:
 
         # Momentum gate: any ag ticker trailing return > 2%
         ag_returns: list[tuple[str, str, float, str]] = []
-        for name, ticker in eligible_tickers.items():
-            df = prices.get(ticker)
-            if df is None or df.empty:
-                continue
-            df = df.loc[:date]
-            if len(df) < lookback:
-                continue
-            close = df["Close"]
-            trailing_return = (close.iloc[-1] / close.iloc[-lookback]) - 1.0
-            observation = df.index[-1]
-            window_end = (
-                observation.date().isoformat()
-                if hasattr(observation, "date")
-                else str(observation)
-            )
-            ag_returns.append((name, ticker, trailing_return, window_end))
+        if lookback >= 1:
+            for name, ticker in eligible_tickers.items():
+                df = prices.get(ticker)
+                if df is None or df.empty or "Close" not in df.columns:
+                    continue
+                df = df.loc[:date]
+                if len(df) < lookback:
+                    continue
+                close = df["Close"]
+                try:
+                    latest_close = float(close.iloc[-1])
+                    prior_close = float(close.iloc[-lookback])
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    not math.isfinite(latest_close)
+                    or not math.isfinite(prior_close)
+                    or latest_close <= 0.0
+                    or prior_close <= 0.0
+                ):
+                    continue
+                trailing_return = (latest_close / prior_close) - 1.0
+                if not math.isfinite(trailing_return):
+                    continue
+                observation = df.index[-1]
+                window_end = (
+                    observation.date().isoformat()
+                    if hasattr(observation, "date")
+                    else str(observation)
+                )
+                ag_returns.append((name, ticker, trailing_return, window_end))
 
         if not gate_triggered or not ag_returns:
             return []

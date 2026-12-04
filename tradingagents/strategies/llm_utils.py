@@ -327,7 +327,7 @@ def _call_gemini_direct(
     return text
 
 
-_RETRYABLE_GEMINI_STATUSES = frozenset({429, 503, 529})
+_RETRYABLE_GEMINI_STATUSES = frozenset({429, 500, 502, 503, 504, 529})
 
 
 def call_analysis_model(
@@ -392,6 +392,10 @@ def call_analysis_model(
         except ModelDeadlineExceeded:
             raise
         except (TimeoutError, httpx.TimeoutException):
+            model_timeout()
+            if attempt + 1 < max_retries:
+                model_backoff(2.0 * (2 ** attempt))
+                continue
             raise ModelDeadlineExceeded("model_deadline_exhausted") from None
         except GeminiTransportError as exc:
             status = exc.status_code if isinstance(exc.status_code, int) else None
@@ -400,6 +404,13 @@ def call_analysis_model(
                 continue
             raise ModelTransportError(
                 "provider_error", status, error_metadata=extract_error_metadata(exc)
+            ) from None
+        except httpx.TransportError:
+            if attempt + 1 < max_retries:
+                model_backoff(2.0 * (2 ** attempt))
+                continue
+            raise ModelTransportError(
+                "provider_error", None, error_metadata={"error_code": "provider_error"}
             ) from None
         except httpx.HTTPError:
             raise ModelTransportError(

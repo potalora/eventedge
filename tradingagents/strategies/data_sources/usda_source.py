@@ -8,14 +8,21 @@ Rate limits: 50,000 records per request. No explicit throttle.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import logging
 import os
+import time
 from datetime import date as calendar_date
 from typing import Any
 
 from .evidence import current_session_date, require_current_vintage, acquisition_time
-from .request_policy import provider_request, read_bounded_response
+from .request_policy import (
+    current_provider_deadline,
+    provider_budget,
+    provider_request,
+    read_bounded_response,
+)
 from .fetch_errors import SourceFetchError, source_text, source_date
 
 logger = logging.getLogger(__name__)
@@ -196,21 +203,27 @@ class USDASource:
             "format": "JSON",
         }
 
-        response = provider_request(
-            "usda", "GET", BASE_URL, operation="crop_condition",
-            params=params, timeout=15, stream=True,
+        budget_ctx = (
+            provider_budget("usda", time.monotonic() + 60)
+            if current_provider_deadline("usda") is None
+            else nullcontext()
         )
-        try:
-            raw = read_bounded_response(response, provider="usda", max_bytes=8 * 1024 * 1024)
-            data = json.loads(raw)
-            if not isinstance(data, dict) or not isinstance(data.get("data"), list) or not all(isinstance(row, dict) for row in data["data"]):
-                raise ValueError("invalid crop schema")
-        except SourceFetchError:
-            raise
-        except Exception:
-            raise SourceFetchError("USDA crop response invalid", reason_code="invalid_response") from None
-        finally:
-            response.close()
+        with budget_ctx:
+            response = provider_request(
+                "usda", "GET", BASE_URL, operation="crop_condition",
+                params=params, timeout=15, stream=True,
+            )
+            try:
+                raw = read_bounded_response(response, provider="usda", max_bytes=8 * 1024 * 1024)
+                data = json.loads(raw)
+                if not isinstance(data, dict) or not isinstance(data.get("data"), list) or not all(isinstance(row, dict) for row in data["data"]):
+                    raise ValueError("invalid crop schema")
+            except SourceFetchError:
+                raise
+            except Exception:
+                raise SourceFetchError("USDA crop response invalid", reason_code="invalid_response") from None
+            finally:
+                response.close()
 
         # Keep wheat classes separate while pivoting condition categories.
         grouped: dict[tuple[str, str, str], dict[str, Any]] = {}

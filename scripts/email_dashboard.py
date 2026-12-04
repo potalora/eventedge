@@ -27,7 +27,15 @@ def _load_manifest_generations() -> list[dict]:
         print(f"ERROR: manifest not found at {path}", file=sys.stderr)
         sys.exit(1)
     data = json.loads(path.read_text())
-    return data.get("generations", [])
+    gens = data.get("generations", [])
+    resolved: list[dict] = []
+    for gen in gens:
+        item = dict(gen)
+        state_dir = item.get("state_dir")
+        if isinstance(state_dir, str) and state_dir and not Path(state_dir).is_absolute():
+            item["state_dir"] = str(REPO_ROOT / state_dir)
+        resolved.append(item)
+    return resolved
 
 
 def _select_generations(args_gens: list[str]) -> list[dict]:

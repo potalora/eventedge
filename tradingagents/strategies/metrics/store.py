@@ -80,8 +80,12 @@ class MetricStore:
     def read_only(self) -> bool:
         return self._read_only
 
+    def _require_writable(self) -> None:
+        if self._read_only:
+            raise PermissionError("cannot write to readonly MetricStore")
+
     def _connect(self):
-        return self.db.connect(readonly=self._read_only)
+        return self.db.connect(readonly=True, immutable=self._immutable)
 
     @staticmethod
     def _json(record: object) -> str:
@@ -155,6 +159,7 @@ class MetricStore:
     # ------------------------------------------------------------------
 
     def save_epoch(self, epoch: MetricEpoch) -> None:
+        self._require_writable()
         payload = self._json(epoch)
         with self.db.transaction(immediate=True) as conn:
             existing = conn.execute(
@@ -186,7 +191,7 @@ class MetricStore:
             )
 
     def load_epoch(self, epoch_id: str) -> MetricEpoch:
-        with self.db.connect(readonly=True) as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 "SELECT payload_json FROM metric_epochs WHERE epoch_id = ?",
                 (epoch_id,),
@@ -196,7 +201,7 @@ class MetricStore:
         return self._epoch(row[0])
 
     def current_epoch(self) -> MetricEpoch | None:
-        with self.db.connect(readonly=True) as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 """SELECT payload_json FROM metric_epochs
                    ORDER BY start_session DESC, epoch_id DESC LIMIT 1"""
@@ -212,6 +217,7 @@ class MetricStore:
         *,
         conn: sqlite3.Connection | None = None,
     ) -> MetricEpoch:
+        self._require_writable()
         if not self._calendar.is_session(end_session):
             raise ValueError(f"{end_session} is not an XNYS session")
         target_status = "invalid" if invalid else "closed"
@@ -264,6 +270,7 @@ class MetricStore:
     # ------------------------------------------------------------------
 
     def upsert_outcome(self, outcome: OutcomeRecord) -> None:
+        self._require_writable()
         payload = self._json(outcome)
         with self.db.transaction(immediate=True) as conn:
             self._insert_immutable(
@@ -292,11 +299,11 @@ class MetricStore:
             )
 
     def outcome_ids(self) -> set[str]:
-        with self.db.connect(readonly=True) as conn:
+        with self._connect() as conn:
             return {row[0] for row in conn.execute("SELECT outcome_id FROM outcomes")}
 
     def load_outcome(self, outcome_id: str) -> OutcomeRecord:
-        with self.db.connect(readonly=True) as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 "SELECT payload_json FROM outcomes WHERE outcome_id = ?",
                 (outcome_id,),
@@ -318,11 +325,12 @@ class MetricStore:
         if limit is not None:
             sql += " LIMIT ?"
             params += (limit,)
-        with self.db.connect(readonly=True) as conn:
+        with self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
         return tuple(self._outcome(row[0]) for row in rows)
 
     def save_strategy_health(self, health: StrategyHealthRecord) -> None:
+        self._require_writable()
         payload = self._json(health)
         with self.db.transaction(immediate=True) as conn:
             self._insert_immutable(
@@ -363,7 +371,7 @@ class MetricStore:
             clauses.append("session = ?")
             values.append(session.isoformat())
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self.db.connect(readonly=True) as conn:
+        with self._connect() as conn:
             rows = conn.execute(
                 f"SELECT payload_json FROM strategy_health {where} "
                 "ORDER BY session, health_id LIMIT ?",
@@ -410,6 +418,7 @@ class MetricStore:
         created_at: str | None = None,
     ) -> CandidateInputIssue:
         """Idempotently persist one skipped non-held candidate input issue."""
+        self._require_writable()
         norm_ticker = str(ticker).strip().upper()
         stamp = created_at or datetime.now(timezone.utc).isoformat()
         issue_id = stable_id(
@@ -433,6 +442,7 @@ class MetricStore:
         return record
 
     def save_candidate_input_issue(self, record: CandidateInputIssue) -> None:
+        self._require_writable()
         payload = json.dumps(
             {"reason_code": record.reason_code, "detail": record.detail},
             sort_keys=True,
@@ -457,7 +467,7 @@ class MetricStore:
     def load_candidate_input_issue(
         self, *, epoch_id: str, session: date, dependency_kind: str, ticker: str
     ) -> CandidateInputIssue | None:
-        with self.db.connect(readonly=True) as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 """SELECT issue_id, epoch_id, session, dependency_kind, ticker, payload_json, created_at
                    FROM candidate_input_issues
@@ -470,7 +480,7 @@ class MetricStore:
         self, epoch_id: str, session: date | None = None, *, limit: int = 1_000
     ) -> tuple[CandidateInputIssue, ...]:
         self._validate_limit(limit)
-        with self.db.connect(readonly=True) as conn:
+        with self._connect() as conn:
             if session is None:
                 rows = conn.execute(
                     """SELECT issue_id, epoch_id, session, dependency_kind, ticker, payload_json, created_at

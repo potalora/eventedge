@@ -106,11 +106,3 @@ class XNYSCalendar:
 
     def session_open(self, session: date) -> datetime:
         return session_open(session)
-
-
-def resolve_trading_date(date_str: str | None = None) -> str:
-    """Resolve a date to the current or prior XNYS session in New York time."""
-    local = exchange_date() if date_str is None else date.fromisoformat(date_str)
-    if is_session(local):
-        return local.isoformat()
-    return _XNYS.date_to_session(_label(local), direction="previous").date().isoformat()

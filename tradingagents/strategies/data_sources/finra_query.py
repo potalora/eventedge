@@ -63,12 +63,6 @@ def fail_attempt(attempt, error):
     return failure
 
 
-def _symbols(value, maximum=MAX_SYMBOLS):
-    return (type(value) is list and len(value) <= maximum
-        and all(type(symbol) is str and _SYMBOL.fullmatch(symbol) for symbol in value)
-        and value == sorted(set(value)))
-
-
 def _pairs(pairs):
     result = {}
     for key, value in pairs:
@@ -217,6 +211,7 @@ def acquire(symbols, attempt, *, acquired_at, as_of=None):
         attempt['query_coverage'] = coverage
         provider_timeout(provider)
         values, errors = {}, {}
+        batch_results = []
         for start in range(0, len(symbols), BATCH_SIZE):
             batch_symbols = symbols[start:start + BATCH_SIZE]
             batch = {'requested_symbols': batch_symbols, 'http_status': None,
@@ -229,7 +224,7 @@ def acquire(symbols, attempt, *, acquired_at, as_of=None):
                 timeout = provider_timeout(provider)
                 deadline = current_provider_deadline(provider)
                 deadline = deadline if deadline is not None else provider_clock_time(provider) + timeout
-                if target_settlement is not None:
+                if target_settlement is not None and not dynamic_mode:
                     compare_filter = {'fieldName': 'settlementDate',
                         'fieldValue': target_settlement, 'compareType': 'EQUAL'}
                     request_limit = len(batch_symbols) + 1
@@ -305,53 +300,56 @@ def acquire(symbols, attempt, *, acquired_at, as_of=None):
                                 raise _invalid()
                             if parsed_row_date > effective_day:
                                 raise _invalid()
-                    if target_settlement is None:
-                        eligible_dates = sorted({
-                            r['settlementDate'] for r in rows
-                            if r['settlementDate'] <= effective_day.isoformat()
-                        })
-                        if eligible_dates:
-                            candidate = eligible_dates[-1]
-                            if validate_current_settlement(candidate, acquired_at=acquired_at, as_of=as_of)['status'] != 'current':
-                                raise _invalid()
-                            target_settlement = candidate
-                            coverage['required_settlement_date'] = candidate
-                    cycle_rows = (
-                        [r for r in rows if r['settlementDate'] == target_settlement]
-                        if target_settlement is not None else []
-                    )
-                    if len(cycle_rows) > len(batch_symbols):
-                        raise _invalid()
-                    seen = set()
-                    for row in cycle_rows:
-                        symbol = row['symbolCode']
-                        seen.add(symbol)
-                        position, volume, days = (row.get(key) for key in (
-                            'currentShortPositionQuantity', 'averageDailyVolumeQuantity', 'daysToCoverQuantity'))
-                        if (not source_number(position, minimum=0)
-                                or not source_number(volume, minimum=0)
-                                or days is not None and not source_number(days, minimum=0)
-                                or days is None and volume <= 0):
-                            errors[symbol] = {'error': 'Invalid FINRA short interest numbers', 'reason_code': 'invalid_response'}
-                            continue
-                        try:
-                            normalized = normalize_short_interest(symbol, [SimpleNamespace(symbol=symbol,
-                                settlement_date=row['settlementDate'], current_short_position=position,
-                                avg_daily_volume=volume, days_to_cover=days)], acquired_at=acquired_at, as_of=as_of)
-                        except SourceFetchError as error:
-                            if error.reason_code != 'invalid_response':
-                                raise
-                            errors[symbol] = {'error': 'Invalid FINRA short interest numbers', 'reason_code': 'invalid_response'}
-                            continue
-                        if 'error' in normalized:
-                            raise _invalid()
-                        values[symbol] = normalized
-                    for symbol in sorted(set(batch_symbols) - seen):
-                        errors[symbol] = {'error': 'Current published FINRA short interest unavailable',
-                            'reason_code': 'provider_error'}
+                    batch_results.append((batch_symbols, rows))
                     provider_timeout(provider)
             finally:
                 _close(response)
+        if target_settlement is None:
+            eligible_dates = sorted({
+                r['settlementDate'] for r in raw_rows
+                if r['settlementDate'] <= effective_day.isoformat()
+            })
+            if eligible_dates:
+                candidate = eligible_dates[-1]
+                if validate_current_settlement(candidate, acquired_at=acquired_at, as_of=as_of)['status'] != 'current':
+                    raise _invalid()
+                target_settlement = candidate
+                coverage['required_settlement_date'] = candidate
+        for batch_symbols, rows in batch_results:
+            cycle_rows = (
+                [r for r in rows if r['settlementDate'] == target_settlement]
+                if target_settlement is not None else []
+            )
+            if len(cycle_rows) > len(batch_symbols):
+                raise _invalid()
+            seen = set()
+            for row in cycle_rows:
+                symbol = row['symbolCode']
+                seen.add(symbol)
+                position, volume, days = (row.get(key) for key in (
+                    'currentShortPositionQuantity', 'averageDailyVolumeQuantity', 'daysToCoverQuantity'))
+                if (not source_number(position, minimum=0)
+                        or not source_number(volume, minimum=0)
+                        or days is not None and not source_number(days, minimum=0)
+                        or days is None and volume <= 0):
+                    errors[symbol] = {'error': 'Invalid FINRA short interest numbers', 'reason_code': 'invalid_response'}
+                    continue
+                try:
+                    normalized = normalize_short_interest(symbol, [SimpleNamespace(symbol=symbol,
+                        settlement_date=row['settlementDate'], current_short_position=position,
+                        avg_daily_volume=volume, days_to_cover=days)], acquired_at=acquired_at, as_of=as_of)
+                except SourceFetchError as error:
+                    if error.reason_code != 'invalid_response':
+                        raise
+                    errors[symbol] = {'error': 'Invalid FINRA short interest numbers', 'reason_code': 'invalid_response'}
+                    continue
+                if 'error' in normalized:
+                    raise _invalid()
+                values[symbol] = normalized
+            for symbol in sorted(set(batch_symbols) - seen):
+                errors[symbol] = {'error': 'Current published FINRA short interest unavailable',
+                    'reason_code': 'provider_error'}
+            provider_timeout(provider)
         provider_timeout(provider)
         try:
             attempt['rowset_sha256'] = _rowset_digest(raw_rows)

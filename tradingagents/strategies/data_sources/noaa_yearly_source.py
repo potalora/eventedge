@@ -16,13 +16,15 @@ import json
 import os
 from pathlib import Path
 import re
-import time
 from typing import Any
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
+from tradingagents.strategies.http_client import strip_url_query
+
 from .fetch_errors import SourceFetchError, source_fetch_error
 from .request_policy import (
+    provider_clock_time,
     provider_request,
     provider_subbudget,
     provider_timeout,
@@ -220,7 +222,7 @@ class NOAAYearlySource:
         with provider_subbudget(
             "noaa",
             maximum_seconds=REGIONAL_BUDGET_SECONDS,
-            absolute_deadline=time.monotonic() + REGIONAL_BUDGET_SECONDS,
+            absolute_deadline=provider_clock_time("noaa") + REGIONAL_BUDGET_SECONDS,
         ):
             provider_timeout("noaa")
             yield
@@ -376,7 +378,7 @@ class NOAAYearlySource:
         except Exception as exc:
             raise _attach_diagnostics(
                 source_fetch_error("NOAA station acquisition failed", exc),
-                {"error_class": type(exc).__name__, "error_message": str(exc)[:200]},
+                {"error_class": type(exc).__name__, "error_message": strip_url_query(str(exc))[:200]},
             ) from None
         finally:
             response.close()

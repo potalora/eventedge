@@ -9,6 +9,7 @@ import pytest
 from test_30day_simulation import (
     FakeStrategy, _authoritative_orchestrator, _authoritative_committee,
 )
+from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.execution import SignalRecord
 from tradingagents.strategies.execution.price_source import CorporateActionValidationError
 from tradingagents.strategies.orchestration.trading_calendar import next_session, session_close
@@ -305,7 +306,7 @@ def test_legacy_bound_replay_never_fetches_missing_diagnostic_inputs(tmp_path):
                 orch.run_daily(day.isoformat())
             # Simulate a previously accepted accounting context whose outcome rows
             # were cleared; replay computes AAPL outcomes from persisted marks without fetching.
-            with orch._metric_store._connect() as connection:
+            with orch._metric_store.db.transaction(immediate=True) as connection:
                 connection.execute("DELETE FROM outcomes")
             calls = (len(source.raw_calls), len(source.action_calls), len(source.benchmark_calls))
             result = orch.run_daily(days[-1].isoformat())
@@ -333,13 +334,13 @@ def test_later_action_fetch_failure_cannot_erase_governed_price_failure(tmp_path
             failed_once = False
 
             def no_governed_quotes(*args, **kwargs):
-                raise RuntimeError("governed quote unavailable")
+                raise SourceFetchError("governed quote unavailable")
 
             def actions(tickers, session):
                 nonlocal failed_once
                 if not failed_once:
                     failed_once = True
-                    raise RuntimeError("shared action fetch failed")
+                    raise SourceFetchError("shared action fetch failed")
                 return original_actions(tickers, session)
 
             source.get_daily_bars = no_governed_quotes

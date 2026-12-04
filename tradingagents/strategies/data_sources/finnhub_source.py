@@ -29,6 +29,7 @@ from .fetch_errors import (
 from .request_policy import (
     current_provider_deadline,
     provider_budget,
+    provider_clock_time,
     provider_request,
     provider_subbudget,
     read_bounded_response,
@@ -36,7 +37,6 @@ from .request_policy import (
 
 logger = logging.getLogger(__name__)
 
-_RATE_DELAY = 1.1  # ~60 calls/min → 1 call/sec with margin
 _MIN_REQUEST_BUDGET_S = 0.05
 _MAX_ATTEMPTS_CAP = 4
 _MAX_REQUEST_TIMEOUT_S = 60.0
@@ -48,7 +48,6 @@ _DEFAULT_WORKFLOW_BUDGET_S = 240.0
 _MAX_WORKFLOW_BUDGET_S = 270.0
 
 _DEFAULT_RELIABILITY: dict[str, Any] = {
-    "rate_delay_s": _RATE_DELAY,
     "workflow_budget_s": _DEFAULT_WORKFLOW_BUDGET_S,
     "earnings_calendar": {
         "connect_timeout_s": 5.0,
@@ -205,6 +204,11 @@ class FinnhubSource:
     def _monotonic(self) -> float:
         return (self._monotonic_fn or time.monotonic)()
 
+    def _clock_now(self) -> float:
+        if current_provider_deadline("finnhub") is not None:
+            return provider_clock_time("finnhub")
+        return self._monotonic()
+
     def new_workflow_deadline(self, max_budget_s: float | None = None) -> float:
         """Return the cooperative scheduling deadline for a Finnhub fetch."""
         budget_s = self._workflow_budget_s
@@ -213,7 +217,7 @@ class FinnhubSource:
                 budget_s,
                 _bounded_float(max_budget_s, 0.0, maximum=_MAX_WORKFLOW_BUDGET_S),
             )
-        return self._monotonic() + budget_s
+        return self._clock_now() + budget_s
 
     def _resolve_deadline(self, deadline: float | None) -> float:
         own = deadline if deadline is not None else self.new_workflow_deadline()
@@ -221,7 +225,7 @@ class FinnhubSource:
         return min(own, shared) if shared is not None else own
 
     def _has_budget(self, deadline: float) -> bool:
-        return deadline - self._monotonic() > _MIN_REQUEST_BUDGET_S
+        return deadline - self._clock_now() > _MIN_REQUEST_BUDGET_S
 
     def _safe_error_message(self, exc: BaseException) -> str:
         """Return a bounded exception message with API credentials redacted."""
@@ -239,7 +243,7 @@ class FinnhubSource:
         max_bytes: int = _MAX_RESPONSE_BYTES,
     ) -> Any:
         workflow_deadline = self._resolve_deadline(deadline)
-        remaining = workflow_deadline - self._monotonic()
+        remaining = workflow_deadline - self._clock_now()
         if remaining <= _MIN_REQUEST_BUDGET_S:
             logger.warning(
                 "Finnhub request skipped strategy=%s endpoint=%s symbol=%s "
@@ -536,7 +540,7 @@ class FinnhubSource:
     ) -> dict[str, list[dict]]:
         """Fetch a deduplicated peer batch serially under one shared deadline."""
         unique_symbols = list(dict.fromkeys(symbol for symbol in symbols if symbol))
-        started = self._monotonic()
+        started = self._clock_now()
         workflow_deadline = self._resolve_deadline(deadline)
         chains: dict[str, list[dict]] = {}
         attempted = 0
@@ -566,7 +570,7 @@ class FinnhubSource:
             attempted,
             len(chains),
             str(deadline_exhausted).lower(),
-            self._monotonic() - started,
+            self._clock_now() - started,
         )
         if failures:
             raise SourceFetchError(

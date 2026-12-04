@@ -11,6 +11,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timezone
 import hashlib
+import itertools
 import json
 import logging
 from pathlib import Path
@@ -481,6 +482,25 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_SAVEPOINT_COUNTER = itertools.count(1)
+
+
+def effective_immutable(path: Path, requested_immutable: bool) -> bool:
+    """Only honor SQLite immutable=1 when requested and no active WAL/SHM sidecar exists."""
+    if not requested_immutable:
+        return False
+    wal_path = Path(f"{path}-wal")
+    shm_path = Path(f"{path}-shm")
+    try:
+        if wal_path.exists() and wal_path.stat().st_size > 0:
+            return False
+        if shm_path.exists():
+            return False
+    except OSError:
+        return False
+    return True
+
+
 class GenerationDB:
     """Unified single-SQLite-per-generation database handle.
 
@@ -604,20 +624,29 @@ class GenerationDB:
         self,
         *,
         readonly: bool | None = None,
+        immutable: bool | None = None,
     ) -> Iterator[sqlite3.Connection]:
         """Yield a managed SQLite connection with closing() enforced."""
         use_ro = self.readonly if readonly is None else bool(readonly)
         if self.readonly and not use_ro:
             raise PermissionError("GenerationDB was opened readonly")
         shared = self.shared_connection
-        if shared is not None and not self.readonly:
+        if shared is not None and not self.readonly and not use_ro:
             yield shared
             return
+        req_immutable = (
+            self.immutable
+            if immutable is None
+            else (bool(immutable) or self.immutable)
+        )
+        use_immutable = (
+            effective_immutable(self.path, req_immutable) if use_ro else False
+        )
         with open_sqlite(
             self.path,
             readonly=use_ro,
             busy_timeout_ms=self.busy_timeout_ms,
-            immutable=self.immutable if use_ro else False,
+            immutable=use_immutable,
         ) as conn:
             yield conn
 
@@ -629,7 +658,18 @@ class GenerationDB:
         shared = self.shared_connection
         if shared is not None:
             if shared.in_transaction:
-                yield shared
+                sp_name = f"sp_{next(_SAVEPOINT_COUNTER)}"
+                shared.execute(f"SAVEPOINT {sp_name}")
+                try:
+                    yield shared
+                except BaseException:
+                    if shared.in_transaction:
+                        shared.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                        shared.execute(f"RELEASE SAVEPOINT {sp_name}")
+                    raise
+                else:
+                    if shared.in_transaction:
+                        shared.execute(f"RELEASE SAVEPOINT {sp_name}")
                 return
             shared.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
             try:

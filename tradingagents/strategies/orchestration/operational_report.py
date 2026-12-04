@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import date
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -19,6 +20,7 @@ from tradingagents.strategies.orchestration._io import (
     CANONICAL_COHORTS,
     atomic_write_text,
 )
+from tradingagents.strategies.orchestration.event_identity import ACTIVE_STRATEGY_NAMES
 from tradingagents.strategies.orchestration.source_coverage import (
     canonical_source_scope_limits,
     source_scope_limits_from_health,
@@ -47,7 +49,7 @@ def _select_epoch_id(conn: sqlite3.Connection, generation: str, session: str) ->
            FROM metric_epochs
            WHERE generation_id = ? AND start_session <= ?
              AND (end_session IS NULL OR end_session >= ?)
-           ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, start_session DESC, epoch_id DESC""",
+           ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, start_session DESC, epoch_id DESC""",
         (generation, session, session),
     ).fetchall()
     if rows:
@@ -55,7 +57,7 @@ def _select_epoch_id(conn: sqlite3.Connection, generation: str, session: str) ->
     fallback = conn.execute(
         """SELECT epoch_id FROM metric_epochs
            WHERE generation_id = ?
-           ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, start_session DESC, epoch_id DESC
+           ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, start_session DESC, epoch_id DESC
            LIMIT 1""",
         (generation,),
     ).fetchone()
@@ -86,7 +88,7 @@ def read_generation_session_status(
         epoch = conn.execute(
             """SELECT epoch_id, status FROM metric_epochs
                WHERE generation_id = ?
-               ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, start_session DESC, epoch_id DESC
+               ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, start_session DESC, epoch_id DESC
                LIMIT 1""",
             (generation_id,),
         ).fetchone()
@@ -281,16 +283,19 @@ def build_operational_report(
         diagnose("manifest_invalid")
         return report
 
+    configured_strategies: tuple[str, ...] | None = None
     if metadata and metadata.get("config_file"):
         try:
             raw_cfg = Path(str(metadata["config_file"]))
             cfg_path = raw_cfg if raw_cfg.is_absolute() else (repo / raw_cfg)
-            _, _, digest = read_generation_config_bytes(
+            _, loaded_cfg, digest = read_generation_config_bytes(
                 cfg_path,
                 expected_file_sha256=metadata.get("config_sha256"),
                 allow_legacy_keys=True,
             )
             report["profile_sha256"] = digest
+            if getattr(loaded_cfg, "enabled_strategies", None):
+                configured_strategies = tuple(sorted(str(s) for s in loaded_cfg.enabled_strategies))
         except (OSError, ValueError, TypeError, KeyError):
             diagnose("frozen_profile_invalid")
 
@@ -301,6 +306,7 @@ def build_operational_report(
         return report
 
     db = GenerationDB.open_readonly(db_path)
+    db_schema_version = db.schema_version()
     with db.connect(readonly=True) as conn:
         epoch_id = _select_epoch_id(conn, generation, session)
         report["epoch_id"] = epoch_id
@@ -314,13 +320,14 @@ def build_operational_report(
                 (session,),
             ).fetchall()
         }
-        staging_cohorts = {
-            str(r["cohort_id"])
-            for r in conn.execute(
-                "SELECT DISTINCT cohort_id FROM staging_runs WHERE session = ?",
-                (session,),
-            ).fetchall()
-        }
+        staging_rows = conn.execute(
+            "SELECT cohort_id, policy_id FROM staging_runs WHERE session = ?",
+            (session,),
+        ).fetchall()
+        staging_cohorts = {str(r["cohort_id"]) for r in staging_rows}
+        staging_policy_ids = sorted(
+            {str(r["policy_id"]) for r in staging_rows if str(r["policy_id"] or "")}
+        )
         snapshots = {
             str(r["cohort_id"]): r
             for r in conn.execute(
@@ -346,9 +353,11 @@ def build_operational_report(
         intents_by_cohort: dict[str, dict[str, int]] = {}
         for r in conn.execute(
             """SELECT cohort_id, status, COUNT(*) AS n
-               FROM order_intents WHERE eligible_session = ?
+               FROM order_intents
+               WHERE eligible_session = ?
+                  OR (status = 'pending' AND (created_at = '0' OR substr(created_at, 1, 10) <= ?))
                GROUP BY cohort_id, status""",
-            (session,),
+            (session, session),
         ).fetchall():
             bucket = intents_by_cohort.setdefault(
                 str(r["cohort_id"]), {"pending": 0, "filled": 0, "cancelled": 0, "total": 0}
@@ -397,12 +406,14 @@ def build_operational_report(
     health_records: list[dict[str, Any]] = []
     source_failures: list[dict[str, Any]] = []
     disabled: dict[str, str] = {}
+    present_health_scopes: set[tuple[str, str]] = set()
     for r in health_rows:
         payload = json.loads(r["payload_json"]) if r["payload_json"] else {}
         evidence = payload.get("evidence", {}) if isinstance(payload, Mapping) else {}
         policy_id = str(payload.get("policy_id", "")) if isinstance(payload, Mapping) else ""
         status = str(r["status"])
         strategy = str(r["strategy"])
+        present_health_scopes.add((policy_id, strategy))
         health_records.append(
             {"policy_id": policy_id, "strategy": strategy, "status": status, "evidence": evidence}
         )
@@ -419,6 +430,23 @@ def build_operational_report(
                     "sources": sorted(str(k) for k in errors) if isinstance(errors, Mapping) else [],
                 }
             )
+    if epoch_id is not None and db_schema_version >= 3 and staging_policy_ids:
+        expected_strategies = configured_strategies or tuple(sorted(ACTIVE_STRATEGY_NAMES))
+        for policy_id in staging_policy_ids:
+            for strategy in expected_strategies:
+                if (policy_id, strategy) not in present_health_scopes:
+                    missing_id = hashlib.sha256(
+                        json.dumps([epoch_id, session, policy_id, strategy]).encode()
+                    ).hexdigest()[:32]
+                    source_failures.append(
+                        {
+                            "health_id": "missing_health_" + missing_id,
+                            "policy_id": policy_id,
+                            "strategy": strategy,
+                            "status": "missing_health",
+                            "sources": [],
+                        }
+                    )
     source_failures.sort(key=lambda item: (item["policy_id"], item["strategy"], item["health_id"]))
     report["source_health_failures"] = source_failures
     report["disabled_strategies"] = dict(sorted(disabled.items()))
@@ -429,9 +457,16 @@ def build_operational_report(
     except (ValueError, TypeError, KeyError):
         diagnose("source_scope_limits_invalid")
 
+    default_affected_cohorts = sorted(set(session_runs) | staging_cohorts) or list(EXPECTED_COHORTS)
     candidate_issues: list[dict[str, Any]] = []
     for r in issue_rows:
         payload = json.loads(r["payload_json"]) if r["payload_json"] else {}
+        raw_affected = payload.get("affected_cohorts") if isinstance(payload, Mapping) else None
+        affected = (
+            sorted(str(c) for c in raw_affected)
+            if raw_affected
+            else list(default_affected_cohorts)
+        )
         candidate_issues.append(
             {
                 "issue_id": str(r["issue_id"]),
@@ -439,7 +474,7 @@ def build_operational_report(
                 "reason_code": str(payload.get("reason_code", "unknown")),
                 "ticker": str(r["ticker"]),
                 "detail": str(payload.get("detail", "")),
-                "affected_cohorts": sorted(str(c) for c in (payload.get("affected_cohorts") or [])),
+                "affected_cohorts": affected,
             }
         )
     report["candidate_input_issues"] = candidate_issues
@@ -458,9 +493,11 @@ def build_operational_report(
         acct_valid = bool(srun is not None and srun["valid"] and snap is not None and bool(snap["valid"]))
         staged = name in staging_cohorts
         staging_valid = staged and (not candidate_issues or _short_history_only(candidate_issues))
+        srun_reason = srun["invalid_reason"] if srun else ""
+        snap_reason = "" if snap is None else str(snap["invalid_reason"] or "")
         cohorts_out[name] = {
             "accounting_valid": acct_valid,
-            "invalid_reason": (srun["invalid_reason"] if srun else ("" if snap is None else str(snap["invalid_reason"] or ""))),
+            "invalid_reason": srun_reason or snap_reason,
             "staging_complete": staged,
             "staging_valid": staging_valid,
             "net_equity": None if snap is None else str(snap["net_equity"]),
@@ -475,7 +512,7 @@ def build_operational_report(
     report["accounting_valid"] = all(c["accounting_valid"] for c in cohorts_out.values())
     report["staging_complete"] = all(c["staging_complete"] for c in cohorts_out.values())
     report["staging_valid"] = all(c["staging_valid"] for c in cohorts_out.values())
-    report["input_coverage_valid"] = epoch_id is not None and not source_failures
+    report["input_coverage_valid"] = epoch_id is not None and bool(health_rows) and not source_failures
 
     committee_degraded = False
     for r in committee_rows:

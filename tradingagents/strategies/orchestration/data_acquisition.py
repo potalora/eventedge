@@ -13,7 +13,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 import logging
 import math
@@ -57,35 +56,6 @@ YAHOO_RESEARCH_CORE_TICKERS: tuple[str, ...] = (
     "CTVA",
     "DE",
     "FMC",
-)
-
-# Default supply-chain bellwether universe (overridable via strategy/ar params).
-DEFAULT_SUPPLY_CHAIN_TICKERS: tuple[str, ...] = (
-    "AAPL",
-    "TSLA",
-    "NVDA",
-    "AMZN",
-    "BA",
-    "CAT",
-    "DE",
-    "MSFT",
-    "AVGO",
-    "AMD",
-    "QCOM",
-    "TXN",
-    "HON",
-    "GE",
-    "UNP",
-    "FDX",
-    "UPS",
-    "GM",
-    "F",
-    "WMT",
-    "COST",
-    "TGT",
-    "JNJ",
-    "NKE",
-    "XOM",
 )
 
 # Canonical mapping from runtime data-source keys to _io.SOURCE_TAXONOMY names.
@@ -373,42 +343,6 @@ def evaluate_strategy_circuit_breaker(
     return decisions
 
 
-@dataclass
-class SessionDataStore:
-    """Single per-session in-memory data container."""
-
-    session: date | None = None
-    sources: dict[str, Any] = field(default_factory=dict)
-    prices: dict[tuple[str, date, date], pd.DataFrame] = field(default_factory=dict)
-    bars: dict[tuple[str, date], Any] = field(default_factory=dict)
-
-    def get_source(self, name: str) -> Any | None:
-        return self.sources.get(name)
-
-    def set_source(self, name: str, payload: Any) -> Any:
-        self.sources[name] = payload
-        return payload
-
-    def get_price(self, ticker: str, start: date, end: date) -> pd.DataFrame | None:
-        return self.prices.get((ticker, start, end))
-
-    def set_price(self, ticker: str, start: date, end: date, df: pd.DataFrame) -> pd.DataFrame:
-        self.prices[(ticker, start, end)] = df
-        return df
-
-    def get_bar(self, ticker: str, session: date) -> Any | None:
-        return self.bars.get((ticker, session))
-
-    def set_bar(self, ticker: str, session: date, bar: Any) -> Any:
-        self.bars[(ticker, session)] = bar
-        return bar
-
-    def clear(self) -> None:
-        self.sources.clear()
-        self.prices.clear()
-        self.bars.clear()
-
-
 def check_sources(
     config: Any,
     session: date | str | None = None,
@@ -482,7 +416,6 @@ class DataAcquisitionService:
         config: Any = None,
         *,
         registry: DataSourceRegistry | None = None,
-        session_store: SessionDataStore | None = None,
     ) -> None:
         self.config = config
         if isinstance(config, Mapping):
@@ -495,7 +428,6 @@ class DataAcquisitionService:
             self.ar_config = {}
             registry_cfg = {}
         self.registry: DataSourceRegistry = registry or build_default_registry(registry_cfg)
-        self.session_store: SessionDataStore = session_store or SessionDataStore()
         self.price_cache: dict[str, pd.DataFrame] = {}
         self.last_source_status: dict[str, dict[str, Any]] = {}
 
@@ -559,7 +491,6 @@ class DataAcquisitionService:
                         payload = {"data": payload}
                     if diagnostics:
                         payload["_request_diagnostics"] = list(diagnostics)
-                    self.session_store.set_source(name, payload)
                     return payload
             except Exception as exc:
                 safe = source_fetch_error(f"{name} acquisition failed", exc)
@@ -710,9 +641,6 @@ class DataAcquisitionService:
 
         result["prices"] = prices
         self.price_cache.update(prices)
-        s_date, e_date = date.fromisoformat(start_date), date.fromisoformat(end_date)
-        for tk, df in prices.items():
-            self.session_store.set_price(tk, s_date, e_date, df)
 
         try:
             vix_df = source.fetch_vix(start_date, end_date)

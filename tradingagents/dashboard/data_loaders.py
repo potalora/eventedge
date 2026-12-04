@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from pathlib import Path
 from typing import Any
 
@@ -16,11 +15,12 @@ from tradingagents.strategies.state.generation_db import (
     GenerationDB,
 )
 
-_BASE_DIR = Path(os.path.dirname(__file__)).parent.parent / "data" / "generations"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-def _manifest_path() -> Path:
-    return _BASE_DIR / "manifest.json"
+def _resolve_state_dir(gen_state_dir: str | Path) -> Path:
+    path = Path(gen_state_dir)
+    return path if path.is_absolute() else (_REPO_ROOT / path)
 
 
 def _open_metrics_service(gen_state_dir: str):
@@ -28,7 +28,7 @@ def _open_metrics_service(gen_state_dir: str):
     from tradingagents.strategies.metrics.service import MetricsService
     from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
 
-    root = Path(gen_state_dir)
+    root = _resolve_state_dir(gen_state_dir)
     gen_db_path = root / GENERATION_DB_FILENAME
     if gen_db_path.is_file():
         db = GenerationDB.open_readonly(gen_db_path)
@@ -44,7 +44,7 @@ def _open_metrics_service(gen_state_dir: str):
             bindings = {}
             for cohort_id in cohort_ids:
                 ledger = PortfolioLedger.open_existing(
-                    db, cohort_id=cohort_id, immutable=True
+                    db, cohort_id=cohort_id, immutable=False
                 )
                 ledgers.append(ledger)
                 bindings[cohort_id] = ledger
@@ -70,15 +70,6 @@ def cohort_metric_books(report: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {**headline, **stress}
 
 
-def get_active_generations() -> list[dict[str, Any]]:
-    """Return metadata for all active generations."""
-    path = _manifest_path()
-    if not path.exists():
-        return []
-    data = json.loads(path.read_text())
-    return [g for g in data.get("generations", []) if g.get("status") == "active"]
-
-
 def load_generation_metrics(gen_id: str, gen_state_dir: str) -> dict[str, Any]:
     """Load the one immutable metric-v2 report used by dashboard surfaces."""
     service, ledgers = _open_metrics_service(gen_state_dir)
@@ -98,13 +89,6 @@ def load_generation_metrics(gen_id: str, gen_state_dir: str) -> dict[str, Any]:
             ],
             "stress_tests": {},
             "cohort_series": {},
-            "candidate_bar_recoveries": [],
-            "candidate_bar_recovery_scope": {
-                "total_records": 0,
-                "returned_records": 0,
-                "truncated": False,
-                "order": "newest_first",
-            },
             "dependent_scenarios": True,
         }
     try:
@@ -121,7 +105,7 @@ def load_generation_metrics(gen_id: str, gen_state_dir: str) -> dict[str, Any]:
 
 def load_regime_history(gen_id: str, gen_state_dir: str) -> list[dict[str, Any]]:
     """Load regime snapshots from ``generation.sqlite3`` (deduped by date)."""
-    root = Path(gen_state_dir)
+    root = _resolve_state_dir(gen_state_dir)
     gen_db_path = root / GENERATION_DB_FILENAME
     if gen_db_path.is_file():
         db = GenerationDB.open_readonly(gen_db_path)

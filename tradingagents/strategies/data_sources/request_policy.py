@@ -127,6 +127,9 @@ def provider_timeout(provider, maximum=15):
     return min(maximum, remaining)
 
 
+_DEFAULT_READ_TIMEOUT = 15.0
+
+
 def read_bounded_response(response, *, provider: str | None = None, max_bytes: int,
                           chunk_size: int = 65536, deadline: float | None = None) -> bytes:
     """Read streamed, decompressed bytes within the caller's active budget.
@@ -140,11 +143,27 @@ def read_bounded_response(response, *, provider: str | None = None, max_bytes: i
         raise ValueError("invalid response byte limit")
     if type(chunk_size) is not int or not 1 <= chunk_size <= 65536:
         raise ValueError("invalid response chunk size")
+    if deadline is not None and (
+        isinstance(deadline, bool)
+        or not isinstance(deadline, (int, float))
+        or not math.isfinite(deadline)
+    ):
+        raise ValueError("invalid response deadline")
+
+    budget = _CURRENT.get()
+    has_matching_budget = (
+        provider is not None and budget is not None and budget.provider == provider
+    )
+    effective_deadline = (
+        deadline
+        if deadline is not None
+        else (None if has_matching_budget else time.monotonic() + _DEFAULT_READ_TIMEOUT)
+    )
 
     def _check_deadline() -> None:
         if provider is not None:
             provider_timeout(provider)
-        if deadline is not None and time.monotonic() >= deadline:
+        if effective_deadline is not None and time.monotonic() >= effective_deadline:
             raise SourceFetchError("Provider acquisition deadline exhausted", reason_code="timeout")
 
     _check_deadline()

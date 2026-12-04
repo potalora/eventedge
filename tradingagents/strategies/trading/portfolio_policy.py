@@ -8,7 +8,7 @@ only to calculate historical volatility.
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
 from math import isfinite, sqrt
@@ -100,12 +100,15 @@ class PortfolioPolicyConfig:
     volatility_lookback_sessions: int
     annualized_volatility_floor: float
     max_open_chase_pct: float
+    margin_requirement: float = 1.5
 
     @classmethod
     def from_size_profile(
         cls,
         profile: Any,
         policy_settings: Any,
+        *,
+        margin_requirement: float | None = None,
     ) -> "PortfolioPolicyConfig":
         """Build a config from a cohort profile without cross-size fallbacks."""
         settings = (
@@ -117,6 +120,14 @@ class PortfolioPolicyConfig:
             max_open_chase_pct = float(settings.get("max_open_chase_pct", 0.05))
             if not isfinite(max_open_chase_pct) or not (0.0 < max_open_chase_pct <= 0.50):
                 raise ValueError("max_open_chase_pct must be in (0, 0.50]")
+            raw_margin_req = (
+                margin_requirement
+                if margin_requirement is not None
+                else settings.get("margin_requirement", 1.5)
+            )
+            margin_req = float(raw_margin_req)
+            if not isfinite(margin_req) or margin_req < 1.0:
+                raise ValueError("margin_requirement must be finite and >= 1.0")
             short_eligible = bool(
                 getattr(
                     profile,
@@ -150,6 +161,7 @@ class PortfolioPolicyConfig:
                     settings["annualized_volatility_floor"]
                 ),
                 max_open_chase_pct=max_open_chase_pct,
+                margin_requirement=margin_req,
             )
         except (AttributeError, KeyError, TypeError) as exc:
             raise ValueError(
@@ -700,21 +712,29 @@ class PortfolioPolicy:
                 )
             )
 
+        margin_deposit_rate = max(cfg.margin_requirement - 1.0, 0.0)
+        pending_long_notional = sum(
+            abs(position.weight) * context.portfolio_value
+            for position in context.pending_positions
+            if position.direction == "long"
+        )
+        pending_short_margin = sum(
+            abs(position.weight) * context.portfolio_value * margin_deposit_rate
+            for position in context.pending_positions
+            if position.direction == "short"
+        )
+        available_free_cash = (
+            context.cash
+            - context.margin_used
+            - pending_long_notional
+            - pending_short_margin
+        )
+
         if recommendation.direction == "long":
-            pending_long_notional = sum(
-                abs(position.weight) * context.portfolio_value
-                for position in context.pending_positions
-                if position.direction == "long"
-            )
             reserved_cash = cfg.cash_reserve_pct * context.portfolio_value
             caps.append(
                 (
-                    (
-                        context.cash
-                        - pending_long_notional
-                        - reserved_cash
-                    )
-                    / context.portfolio_value,
+                    (available_free_cash - reserved_cash) / context.portfolio_value,
                     "cash_reserve",
                 )
             )
@@ -737,14 +757,19 @@ class PortfolioPolicy:
             if correlated_shorts >= cfg.max_correlated_shorts:
                 return 0.0, "max_correlated_shorts"
 
-            pending_short_notional = sum(
-                abs(position.weight) * context.portfolio_value
-                for position in context.pending_positions
-                if position.direction == "short"
-            )
             margin_buffer = (
                 cfg.margin_cash_buffer_pct * context.portfolio_value
             )
+            if margin_deposit_rate > 0:
+                margin_cap_weight = (available_free_cash - margin_buffer) / (
+                    margin_deposit_rate * context.portfolio_value
+                )
+            else:
+                margin_cap_weight = (
+                    cfg.max_single_short_pct
+                    if available_free_cash >= margin_buffer
+                    else 0.0
+                )
             caps.extend(
                 [
                     (cfg.max_single_short_pct, "max_single_short"),
@@ -753,13 +778,7 @@ class PortfolioPolicy:
                         "max_short_exposure",
                     ),
                     (
-                        (
-                            context.cash
-                            - context.margin_used
-                            - pending_short_notional
-                            - margin_buffer
-                        )
-                        / context.portfolio_value,
+                        margin_cap_weight,
                         "margin_cash_buffer",
                     ),
                 ]
@@ -812,103 +831,3 @@ class PortfolioPolicy:
         if not sector or sector.casefold() == "unknown":
             return "Unknown"
         return sector.casefold()
-
-
-def portfolio_policy_config_document(
-    config: PortfolioPolicyConfig,
-) -> dict[str, object]:
-    """Return the stable JSON-compatible policy document used by epochs/bindings."""
-    return {field.name: getattr(config, field.name) for field in fields(config)}
-
-
-def portfolio_risk_context_document(
-    context: PortfolioRiskContext,
-) -> dict[str, object]:
-    """Serialize an immutable context without timestamps or mutable containers."""
-
-    def position_document(position: PolicyPosition) -> dict[str, object]:
-        return {
-            "ticker": position.ticker,
-            "direction": position.direction,
-            "weight": position.weight,
-            "sector": position.sector,
-            "strategy_tags": list(position.strategy_tags),
-            "risk_tags": list(position.risk_tags),
-            "annualized_volatility": position.annualized_volatility,
-        }
-
-    return {
-        "portfolio_value": context.portfolio_value,
-        "cash": context.cash,
-        "positions": [position_document(item) for item in context.positions],
-        "pending_positions": [
-            position_document(item) for item in context.pending_positions
-        ],
-        "sectors": dict(context.sectors),
-        "annualized_volatility": dict(context.annualized_volatility),
-        "earnings_dates": dict(context.earnings_dates),
-        "short_interest": dict(context.short_interest),
-        "borrow_available": dict(context.borrow_available),
-        "margin_used": context.margin_used,
-        "consumed_event_keys": sorted(context.consumed_event_keys),
-        "require_borrow": context.require_borrow,
-    }
-
-
-def portfolio_risk_context_from_document(
-    document: Mapping[str, Any], config: PortfolioPolicyConfig
-) -> PortfolioRiskContext:
-    """Rehydrate the exact typed context from an immutable ledger binding."""
-
-    volatility_evidence = _validated_volatility_evidence(
-        document["annualized_volatility"]
-    )
-
-    def position(value: Mapping[str, Any]) -> PolicyPosition:
-        ticker = _canonical_ticker(value["ticker"])
-        if ticker not in volatility_evidence:
-            raise ValueError(
-                f"missing annualized volatility evidence for governed ticker {ticker}"
-            )
-        serialized_volatility = float(value["annualized_volatility"])
-        if serialized_volatility != volatility_evidence[ticker]:
-            raise ValueError(
-                f"annualized volatility evidence is inconsistent for {ticker}"
-            )
-        return PolicyPosition(
-            ticker=str(value["ticker"]),
-            direction=str(value["direction"]),
-            weight=float(value["weight"]),
-            sector=str(value["sector"]),
-            strategy_tags=tuple(str(tag) for tag in value["strategy_tags"]),
-            risk_tags=tuple(str(tag) for tag in value["risk_tags"]),
-            annualized_volatility=float(value["annualized_volatility"]),
-        )
-
-    return PortfolioRiskContext(
-        portfolio_value=float(document["portfolio_value"]),
-        cash=float(document["cash"]),
-        positions=tuple(position(item) for item in document["positions"]),
-        pending_positions=tuple(
-            position(item) for item in document["pending_positions"]
-        ),
-        sectors={str(key): str(value) for key, value in document["sectors"].items()},
-        annualized_volatility=volatility_evidence,
-        earnings_dates={
-            str(key): int(value) for key, value in document["earnings_dates"].items()
-        },
-        short_interest={
-            str(key): float(value)
-            for key, value in document["short_interest"].items()
-        },
-        borrow_available={
-            str(key): bool(value)
-            for key, value in document["borrow_available"].items()
-        },
-        margin_used=float(document["margin_used"]),
-        consumed_event_keys=frozenset(
-            str(value) for value in document["consumed_event_keys"]
-        ),
-        config=config,
-        require_borrow=bool(document.get("require_borrow", True)),
-    )

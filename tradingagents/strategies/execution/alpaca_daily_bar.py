@@ -201,7 +201,12 @@ class AlpacaHistoricalSIPSource:
                 )
                 provider_timeout("alpaca")
                 if response.status_code != 200:
-                    return fail_all(AlpacaBarFailure.HTTP_ERROR, "http_error", http_status=response.status_code)
+                    return fail_all(
+                        AlpacaBarFailure.HTTP_ERROR,
+                        "http_error",
+                        http_status=response.status_code,
+                        attempts=1,
+                    )
                 content = read_bounded_response(
                     response, provider="alpaca", max_bytes=MAX_BATCH_BYTES - total_bytes,
                 )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -199,12 +199,6 @@ class SessionExecutor:
 
         if mode != "paper":
             raise ValueError("EventEdge cohort execution must remain paper-only")
-        self.policy_enabled = size_profile is not None and policy_settings is not None
-        self.portfolio_policy_config = (
-            PortfolioPolicyConfig.from_size_profile(size_profile, policy_settings)
-            if self.policy_enabled
-            else None
-        )
         self.ledger_config = ledger_cfg
         self.pricing_version = self.ledger_config.get("pricing_version")
         if self.pricing_version not in {None, SIP_PRICING_VERSION}:
@@ -217,6 +211,16 @@ class SessionExecutor:
         ):
             raise ValueError("benchmark_symbols must be unique and non-empty")
         self.cost_model = PaperCostModel(self.ledger_config)
+        self.policy_enabled = size_profile is not None and policy_settings is not None
+        self.portfolio_policy_config = (
+            PortfolioPolicyConfig.from_size_profile(
+                size_profile,
+                policy_settings,
+                margin_requirement=float(self.cost_model.margin_requirement),
+            )
+            if self.policy_enabled
+            else None
+        )
         self.borrow_reject_above = PaperCostModel._configured_decimal(
             short_cfg,
             "borrow_cost_reject_above",
@@ -231,15 +235,14 @@ class SessionExecutor:
         )
         self._after_phase_mutation = after_phase_mutation or (lambda phase: None)
         self._after_phase_commit = after_phase_commit or (lambda phase: None)
-
-    def portfolio_policy_document(self) -> dict[str, object] | None:
-        """Return the normalized profile-bound policy or ``None`` if disabled."""
-        if self.portfolio_policy_config is None:
-            return None
-        return {
-            f.name: getattr(self.portfolio_policy_config, f.name)
-            for f in fields(self.portfolio_policy_config)
-        }
+        self._validated_bundle_cache: tuple[
+            tuple[object, ...],
+            tuple[
+                dict[str, MarketBar],
+                tuple[CorporateAction, ...],
+                dict[str, AdjustedClose],
+            ],
+        ] | None = None
 
     def _resolve_staged_volatility_evidence(
         self, session: date, epoch_id: str
@@ -308,9 +311,6 @@ class SessionExecutor:
                 row["price"] |= session == entry or session in exits
                 row["actions"] |= session > entry
         return plan
-
-    def outcome_tickers(self, session: date, epoch_id: str) -> tuple[str, ...]:
-        return tuple(sorted(self.outcome_dependency_plan(session)))
 
     def _metric_signal(self, signal: SignalRecord) -> SignalMetricRecord:
         from tradingagents.strategies.metrics.populations import signal_eligibility
@@ -501,6 +501,7 @@ class SessionExecutor:
         invalid_reasons: Mapping[str, str],
         *,
         preserve_existing: bool = True,
+        seen_outcome_ids: set[str] | None = None,
     ) -> int:
         """Recover due invalid outcomes without current-session market input."""
         return self.record_due_outcomes(
@@ -509,6 +510,7 @@ class SessionExecutor:
             {},
             invalid_reasons,
             preserve_existing_valid=preserve_existing,
+            seen_outcome_ids=seen_outcome_ids,
         )
 
     def validated_outcome_bars(
@@ -625,7 +627,6 @@ class SessionExecutor:
             OSError,
             TimeoutError,
             ConnectionError,
-            RuntimeError,
         ) as error:
             partial = SessionInputBundle(
                 session, tuple(sorted(tickers)), bars, actions, {}, failure_map,
@@ -645,12 +646,7 @@ class SessionExecutor:
             OSError,
             TimeoutError,
             ConnectionError,
-            RuntimeError,
-            ValueError,
-            KeyError,
         ) as error:
-            if isinstance(error, LedgerConflictError):
-                raise
             raw_benchmarks = None
             benchmarks = {}
             failure_map.update(
@@ -984,47 +980,8 @@ class SessionExecutor:
         market_validated_at: datetime,
         annualized_volatility_evidence: Mapping[str, float],
     ) -> None:
-        """Build one post-exit baseline, then validate every due entry against it."""
+        """Execute due entry intents, rebuilding exact prospective policy state per intent."""
         _ = epoch_id
-        portfolio_context = None
-        if self.portfolio_policy_config is not None:
-            account = self.ledger.account_state(opening_prices)
-            current = self.ledger.policy_open_lot_projection(session, prices=opening_prices)
-            pending = self._policy_pending_with_execution_prices(
-                session, self.ledger.policy_pending_entry_projection(), opening_prices
-            )
-            sectors = {
-                str(row["ticker"]): str(row.get("sector", "Unknown"))
-                for row in current + pending
-            }
-            borrow_available = {
-                str(row["ticker"]): borrow_rates.get(str(row["ticker"])) is not None
-                for row in pending
-                if str(row.get("direction")) == "short"
-            }
-            active_tickers = {
-                str(row["ticker"]).strip().upper() for row in current + pending
-            }
-            active_volatility_evidence = {
-                ticker: value
-                for ticker, value in annualized_volatility_evidence.items()
-                if ticker in active_tickers
-            }
-            portfolio_context = build_portfolio_risk_context(
-                portfolio_value=float(account.net_equity),
-                cash=float(account.cash),
-                current_positions=current,
-                pending_positions=pending,
-                price_cache=None,
-                annualized_volatility_evidence=(active_volatility_evidence or None),
-                earnings_dates={},
-                short_interest={},
-                borrow_available=borrow_available,
-                margin_used=float(account.margin_used),
-                consumed_event_keys=self.ledger.consumed_event_keys(),
-                config=self.portfolio_policy_config,
-                sectors=sectors,
-            )
         self._execute_intents(
             session,
             {"buy", "short"},
@@ -1034,7 +991,7 @@ class SessionExecutor:
             borrow_rates,
             processed_at,
             market_validated_at,
-            portfolio_context=portfolio_context,
+            annualized_volatility_evidence=annualized_volatility_evidence,
         )
 
     @staticmethod
@@ -1068,7 +1025,10 @@ class SessionExecutor:
         intent_id: str,
         opening_prices: Mapping[str, Decimal],
         borrow_rates: Mapping[str, Decimal | None],
-        baseline: PortfolioRiskContext,
+        baseline: PortfolioRiskContext | None = None,
+        *,
+        annualized_volatility_evidence: Mapping[str, float] | None = None,
+        candidate_ticker: str | None = None,
     ) -> PortfolioRiskContext:
         """Rebuild the prospective view after each prior fill/rejection."""
         if self.portfolio_policy_config is None:
@@ -1080,7 +1040,7 @@ class SessionExecutor:
             opening_prices,
         )
         account = self.ledger.account_state(opening_prices)
-        sectors = dict(baseline.sectors)
+        sectors = dict(baseline.sectors) if baseline is not None else {}
         sectors.update(
             {
                 str(row["ticker"]): str(row.get("sector", "Unknown"))
@@ -1092,15 +1052,33 @@ class SessionExecutor:
             for row in pending
             if str(row.get("direction")) == "short"
         }
+        if baseline is not None:
+            vol_evidence = baseline.annualized_volatility or None
+            earnings_dates = baseline.earnings_dates
+            short_interest = baseline.short_interest
+        else:
+            active_tickers = {
+                str(row["ticker"]).strip().upper() for row in current + pending
+            }
+            if candidate_ticker:
+                active_tickers.add(str(candidate_ticker).strip().upper())
+            vol_map = {
+                ticker: value
+                for ticker, value in (annualized_volatility_evidence or {}).items()
+                if ticker in active_tickers
+            }
+            vol_evidence = vol_map or None
+            earnings_dates = {}
+            short_interest = {}
         return build_portfolio_risk_context(
             portfolio_value=float(account.net_equity),
             cash=float(account.cash),
             current_positions=current,
             pending_positions=pending,
             price_cache=None,
-            annualized_volatility_evidence=(baseline.annualized_volatility or None),
-            earnings_dates=baseline.earnings_dates,
-            short_interest=baseline.short_interest,
+            annualized_volatility_evidence=vol_evidence,
+            earnings_dates=earnings_dates,
+            short_interest=short_interest,
             borrow_available=borrow_available,
             margin_used=float(account.margin_used),
             consumed_event_keys=self.ledger.consumed_event_keys(),
@@ -1120,6 +1098,7 @@ class SessionExecutor:
         market_validated_at: datetime,
         *,
         portfolio_context: PortfolioRiskContext | None = None,
+        annualized_volatility_evidence: Mapping[str, float] | None = None,
         intraday: bool = False,
     ) -> None:
         intents = sorted(
@@ -1152,7 +1131,7 @@ class SessionExecutor:
             recommendation = None
             intent_context = portfolio_context
             if self.policy_enabled and intent.side in {"buy", "short"}:
-                if portfolio_context is None:
+                if portfolio_context is None and annualized_volatility_evidence is None:
                     raise LedgerConflictError(
                         f"missing execution policy context for {intent.intent_id}"
                     )
@@ -1168,6 +1147,8 @@ class SessionExecutor:
                     opening_prices,
                     borrow_rates,
                     portfolio_context,
+                    annualized_volatility_evidence=annualized_volatility_evidence,
+                    candidate_ticker=ticker,
                 )
                 intent_context = replace(
                     intent_context,
@@ -1276,6 +1257,28 @@ class SessionExecutor:
         tuple[CorporateAction, ...],
         dict[str, AdjustedClose],
     ]:
+        requirements = self.ledger.inventory_action_requirements(session)
+        payment_ids = frozenset(
+            str(row[0])
+            for row in self.ledger.connection.execute(
+                """SELECT DISTINCT action_id
+                   FROM dividend_receivables
+                   WHERE cohort_id = ? AND settled_session IS NULL""",
+                (self.ledger.cohort_id,),
+            )
+        )
+        cache_key = (
+            bundle,
+            required,
+            session,
+            processed_at,
+            tuple(sorted((day, tuple(ts)) for day, ts in requirements.items())),
+            payment_ids,
+        )
+        cached = self._validated_bundle_cache
+        if cached is not None and cached[0] == cache_key:
+            cached_bars, cached_actions, cached_benchmarks = cached[1]
+            return dict(cached_bars), cached_actions, dict(cached_benchmarks)
         if bundle.session != session:
             raise BarValidationError("input bundle session mismatch")
         if bundle.governed_failure_map:
@@ -1297,7 +1300,6 @@ class SessionExecutor:
             validation_at,
             max_age,
         )
-        requirements = self.ledger.inventory_action_requirements(session)
         for day, tickers in requirements.items():
             if not set(tickers).issubset(bundle.action_coverage.get(day, ())):
                 raise CorporateActionValidationError(
@@ -1315,15 +1317,6 @@ class SessionExecutor:
         actions += tuple(a for a in bundle.continuity_actions if a.ticker in requirements.get(a.session, ()))
         # Payment-only refreshes belong strictly to this cohort's unsettled
         # dividend receivables and never recreate entitlements in another cohort.
-        payment_ids = {
-            str(row[0])
-            for row in self.ledger.connection.execute(
-                """SELECT DISTINCT action_id
-                   FROM dividend_receivables
-                   WHERE cohort_id = ? AND settled_session IS NULL""",
-                (self.ledger.cohort_id,),
-            )
-        }
         payment_actions = tuple(a for a in bundle.payment_actions if a.action_id in payment_ids)
         for action in payment_actions:
             if action.session >= session or action.payment_observed_at is None:
@@ -1374,6 +1367,7 @@ class SessionExecutor:
             symbol: bundle.benchmarks[(symbol, session)]
             for symbol in self.benchmark_symbols
         }
+        self._validated_bundle_cache = (cache_key, (dict(bars), actions, dict(benchmarks)))
         return bars, actions, benchmarks
 
     @staticmethod

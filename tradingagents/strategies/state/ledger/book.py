@@ -77,37 +77,6 @@ class LedgerBookMixin:
     """Signals, order intents, FIFO fills, accruals, marks, benchmarks, snapshots."""
 
     # ------------------------------------------------------------------
-    # Generic Idempotent Row Persistence
-    # ------------------------------------------------------------------
-
-    def _insert_row_idempotent(
-        self,
-        table: str,
-        id_column: str,
-        values: Mapping[str, object],
-        *,
-        compare_columns: tuple[str, ...] | None = None,
-    ) -> bool:
-        """Insert one row by primary key; raise LedgerConflictError if payload differs."""
-        encoded = {key: _encode(value) for key, value in values.items()}
-        identity = encoded[id_column]
-        existing = self._connection.execute(
-            f"SELECT * FROM {table} WHERE {id_column} = ?", (identity,)
-        ).fetchone()
-        if existing is not None:
-            cols = compare_columns or tuple(encoded)
-            if any(existing[col] != encoded[col] for col in cols):
-                raise LedgerConflictError(f"conflicting {table} identity {identity}")
-            return False
-        cols_sql = ", ".join(encoded)
-        marks_sql = ", ".join("?" for _ in encoded)
-        self._connection.execute(
-            f"INSERT INTO {table} ({cols_sql}) VALUES ({marks_sql})",
-            tuple(encoded.values()),
-        )
-        return True
-
-    # ------------------------------------------------------------------
     # Signals & Committee Decisions
     # ------------------------------------------------------------------
 
@@ -402,6 +371,20 @@ class LedgerBookMixin:
         if len({lot_id for lot_id, _ in lot_quantities}) != len(lot_quantities):
             raise ValueError("exit lot IDs must be unique")
         with self.transaction():
+            existing_intent_row = self._connection.execute(
+                "SELECT * FROM order_intents WHERE intent_id = ?",
+                (intent.intent_id,),
+            ).fetchone()
+            if existing_intent_row is not None and self._matches_split_adjusted_intent(
+                intent, self._intent_from_row(existing_intent_row)
+            ):
+                if self._matches_split_adjusted_exit_lots(
+                    intent.intent_id, lot_quantities
+                ):
+                    return
+                raise LedgerConflictError(
+                    f"conflicting exit lot ownership {intent.intent_id}"
+                )
             for lot_id, quantity in lot_quantities:
                 row = self._connection.execute(
                     """SELECT direction, open_qty FROM lots
@@ -1491,7 +1474,9 @@ class LedgerBookMixin:
             )
             existing_margin = _decimal(lot["margin_reserved"])
             released_margin = (
-                existing_margin * Decimal(close_qty) / Decimal(lot_open_qty)
+                existing_margin
+                if close_qty == lot_open_qty
+                else existing_margin * Decimal(close_qty) / Decimal(lot_open_qty)
             )
             self._connection.execute(
                 "INSERT INTO lot_closures VALUES (?, ?, ?, ?, ?, ?)",
@@ -1663,7 +1648,6 @@ class LedgerBookMixin:
             "close",
             "return_basis",
             "source",
-            "observed_at",
             "valid",
             "invalid_reason",
         )
@@ -1814,6 +1798,14 @@ class LedgerBookMixin:
         max_mark_session: date | None = None,
         include_max_mark_session: bool = True,
     ) -> AccountState:
+        if (
+            prices is None
+            and max_mark_session is None
+            and self._active_p0_session is not None
+            and not self.session_completed(self._active_p0_session)
+        ):
+            max_mark_session = self._active_p0_session
+            include_max_mark_session = False
         open_lots = self._open_lots(
             include_latest_mark=True,
             max_mark_session=max_mark_session,
@@ -1913,6 +1905,13 @@ class LedgerBookMixin:
     ) -> list[sqlite3.Row]:
         params: list[object] = []
         if include_latest_mark:
+            if (
+                max_mark_session is None
+                and self._active_p0_session is not None
+                and not self.session_completed(self._active_p0_session)
+            ):
+                max_mark_session = self._active_p0_session
+                include_max_mark_session = False
             upper_clause = ""
             if max_mark_session is not None:
                 op = "<=" if include_max_mark_session else "<"
@@ -1922,6 +1921,7 @@ class LedgerBookMixin:
                 f""", (
                 SELECT m.close FROM marks m
                 WHERE m.ticker = l.ticker
+                  AND m.adjusted = 0
                   AND m.session >= l.opened_session{upper_clause}
                 ORDER BY m.session DESC, m.mark_id DESC LIMIT 1
             ) AS mark_close"""
@@ -1947,9 +1947,11 @@ class LedgerBookMixin:
             expected = {
                 "ticker": ticker,
                 "session": _encode(bar.session),
+                "open": _encode(bar.open),
+                "high": _encode(bar.high),
+                "low": _encode(bar.low),
                 "close": _encode(bar.close),
                 "source": bar.source,
-                "observed_at": _encode(bar.fetched_at),
                 "adjusted": 0,
             }
             if any(existing[col] != val for col, val in expected.items()):
@@ -2014,7 +2016,7 @@ class LedgerBookMixin:
         marks_by_ticker: dict[str, MarketBar] = {}
         for ticker in tickers:
             row = self._connection.execute(
-                "SELECT * FROM marks WHERE ticker = ? AND session = ?",
+                "SELECT * FROM marks WHERE ticker = ? AND session = ? AND adjusted = 0",
                 (ticker, _encode(session)),
             ).fetchone()
             if row is None:

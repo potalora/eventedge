@@ -783,11 +783,14 @@ def test_policy_reserves_pending_short_margin_and_cash_buffer() -> None:
         "AAPL", 0.04, direction="short", sector="Consumer"
     )
 
+    # Reg-T 150% margin deposit = 0.5x notional:
+    # free_cash = 23_500 - 5_000 (margin_used) - 2_000 (0.5 * 4_000 pending short) = 16_500
+    # headroom above 15_000 buffer = 1_500 -> max short notional = 1_500 / 0.5 = 3_000 (0.03)
     accepted = PortfolioPolicy().apply(
         [_recommendation("MSFT", 0.05, direction="short")],
         _context(
             pending=(pending,),
-            cash=27_000.0,
+            cash=23_500.0,
             sectors={"MSFT": "Technology"},
             borrow_available={"MSFT": True},
             margin_used=5_000.0,

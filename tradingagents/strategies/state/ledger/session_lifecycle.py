@@ -185,6 +185,8 @@ class SessionLifecycleMixin:
     def _invalidate_session(
         self, session: date, reason: str, invalidated_at: datetime
     ) -> None:
+        if not reason:
+            raise ValueError("session invalidation reason is required")
         run_id = stable_id("session_run", self.cohort_id, session)
         existing = self._connection.execute(
             "SELECT valid, invalid_reason FROM session_runs WHERE session_run_id = ?",
@@ -201,6 +203,11 @@ class SessionLifecycleMixin:
                     _encode(invalidated_at),
                     _encode(invalidated_at),
                 ),
+            )
+            return
+        if existing["valid"] != 0 or existing["invalid_reason"] != reason:
+            raise LedgerConflictError(
+                f"conflicting invalid session run {self.cohort_id}/{session}"
             )
 
     def _session_invalid_reason(
