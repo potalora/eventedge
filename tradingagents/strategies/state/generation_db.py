@@ -856,9 +856,12 @@ class GenerationDB:
                     raise ValueError(
                         f"regime_snapshots digest mismatch for session {session_str!r}"
                     )
-                existing_payload = json.loads(existing["payload_json"])
-                if existing_payload == comparable_payload:
+                if (
+                    existing["payload_sha256"] == payload_sha256
+                    and existing["payload_json"] == payload_json
+                ):
                     return
+                existing_payload = json.loads(existing["payload_json"])
                 if (
                     existing_payload.get("staging_valid") is False
                     and staging_valid is True

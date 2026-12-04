@@ -360,7 +360,15 @@ def build_operational_report(
             (session, session),
         ).fetchall():
             bucket = intents_by_cohort.setdefault(
-                str(r["cohort_id"]), {"pending": 0, "filled": 0, "cancelled": 0, "total": 0}
+                str(r["cohort_id"]),
+                {
+                    "pending": 0,
+                    "filled": 0,
+                    "cancelled": 0,
+                    "rejected": 0,
+                    "expired": 0,
+                    "total": 0,
+                },
             )
             st = str(r["status"])
             cnt = int(r["n"])
@@ -505,7 +513,17 @@ def build_operational_report(
             "realized_pnl": None if snap is None else str(snap["realized_pnl"]),
             "unrealized_pnl": None if snap is None else str(snap["unrealized_pnl"]),
             "fills": fills_by_cohort.get(name, {"entries": 0, "exits": 0, "total": 0}),
-            "order_intents": intents_by_cohort.get(name, {"pending": 0, "filled": 0, "cancelled": 0, "total": 0}),
+            "order_intents": intents_by_cohort.get(
+                name,
+                {
+                    "pending": 0,
+                    "filled": 0,
+                    "cancelled": 0,
+                    "rejected": 0,
+                    "expired": 0,
+                    "total": 0,
+                },
+            ),
         }
 
     report["cohorts"] = cohorts_out

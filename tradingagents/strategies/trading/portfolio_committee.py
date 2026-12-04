@@ -43,30 +43,35 @@ class PortfolioCommittee:
     LONG_CONVICTION_THRESHOLD = 0.65
 
     @staticmethod
-    def _signal_conviction(s: dict) -> float:
-        """LLM conviction (0-1) for a signal — never falls back to raw rule score."""
-        if s.get("llm_conviction") is not None and not isinstance(
-            s.get("llm_conviction"), bool
-        ):
+    def _extract_llm_conviction(s: dict) -> float | None:
+        """Return validated LLM conviction in [0, 1], or None when absent/invalid."""
+        direct = s.get("llm_conviction")
+        if direct is not None and not isinstance(direct, bool):
             try:
-                val = float(s["llm_conviction"])
+                val = float(direct)
                 if math.isfinite(val):
                     return max(0.0, min(1.0, val))
             except (TypeError, ValueError):
                 pass
         la = (s.get("metadata") or {}).get("llm_analysis")
-        if (
-            isinstance(la, dict)
-            and la.get("conviction") is not None
-            and not isinstance(la.get("conviction"), bool)
-        ):
-            try:
-                val = float(la["conviction"])
-                if math.isfinite(val):
-                    return max(0.0, min(1.0, val))
-            except (TypeError, ValueError):
-                return 0.0
-        return 0.0
+        if isinstance(la, dict):
+            raw = la.get("conviction")
+            if raw is None:
+                raw = la.get("score")
+            if raw is not None and not isinstance(raw, bool):
+                try:
+                    val = float(raw)
+                    if math.isfinite(val):
+                        return max(0.0, min(1.0, val))
+                except (TypeError, ValueError):
+                    return None
+        return None
+
+    @classmethod
+    def _signal_conviction(cls, s: dict) -> float:
+        """LLM conviction (0-1) for a signal — never falls back to raw rule score."""
+        conv = cls._extract_llm_conviction(s)
+        return conv if conv is not None else 0.0
 
     @staticmethod
     def _signal_raw_score(s: dict) -> float:
@@ -692,11 +697,9 @@ class PortfolioCommittee:
         direction = str(signal.get("direction", "?"))
         strategy = str(signal.get("strategy", "unknown"))
         raw_score = round(cls._signal_raw_score(signal), 4)
-        conv = cls._signal_conviction(signal)
-        has_llm_conv = (
-            signal.get("llm_conviction") is not None
-            or llm_analysis.get("conviction") is not None
-        )
+        extracted_conv = cls._extract_llm_conviction(signal)
+        conv = extracted_conv if extracted_conv is not None else 0.0
+        has_llm_conv = extracted_conv is not None
         bull_count = signal.get("long_count", signal.get("bull_signal_count"))
         bear_count = signal.get("short_count", signal.get("bear_signal_count"))
         if bull_count is None and bear_count is None:
@@ -938,6 +941,7 @@ Synthesize into ranked trade list. Return JSON array."""
                 return None
             if (
                 not isinstance(item.get("rationale", ""), str)
+                or not isinstance(item.get("regime_alignment", "neutral"), str)
                 or not isinstance(item.get("contributing_strategies", []), list)
                 or any(
                     not isinstance(v, str)

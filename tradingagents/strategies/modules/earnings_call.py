@@ -56,28 +56,31 @@ def _eps_surprise_magnitude(item: Mapping[str, Any]) -> float | None:
     return None
 
 
+_LIQUIDITY_KEYS = (
+    "marketCap",
+    "market_cap",
+    "revenueActual",
+    "revenue_actual",
+    "revenueEstimate",
+    "revenue_estimate",
+    "avg_dollar_volume",
+    "dollar_volume",
+    "avgVolume",
+    "avg_volume",
+    "liquidity",
+    "volume",
+)
+
+
 def _liquidity_metric(item: Mapping[str, Any]) -> float:
     """Extract market cap / dollar volume liquidity signal (0.0 if absent)."""
-    keys = (
-        "marketCap",
-        "market_cap",
-        "revenueActual",
-        "revenue_actual",
-        "revenueEstimate",
-        "avg_dollar_volume",
-        "dollar_volume",
-        "avgVolume",
-        "avg_volume",
-        "liquidity",
-        "volume",
-    )
-    for key in keys:
+    for key in _LIQUIDITY_KEYS:
         val = _finite_float(item.get(key))
         if val is not None and val > 0:
             return val
     meta = item.get("metadata")
     if isinstance(meta, Mapping):
-        for key in keys:
+        for key in _LIQUIDITY_KEYS:
             val = _finite_float(meta.get(key))
             if val is not None and val > 0:
                 return val
@@ -247,7 +250,7 @@ class EarningsCallStrategy:
                 metadata["observed_at"] = earnings_calendar_observed_at(
                     report_date, hour
                 ).isoformat()
-            for liq_key in ("market_cap", "avg_dollar_volume", "dollar_volume", "liquidity", "volume"):
+            for liq_key in _LIQUIDITY_KEYS:
                 val = _finite_float(t.get(liq_key))
                 if val is not None and val > 0:
                     metadata[liq_key] = val
@@ -337,7 +340,8 @@ class EarningsCallStrategy:
         if holding_days >= hold_days:
             return True, "hold_period"
         # Stop loss at 5%
-        pnl_pct = (1 if direction == "long" else -1) * (current_price - entry_price) / entry_price
-        if pnl_pct < -0.05:
-            return True, "stop_loss"
+        if entry_price > 0:
+            pnl_pct = (1 if direction == "long" else -1) * (current_price - entry_price) / entry_price
+            if pnl_pct < -0.05:
+                return True, "stop_loss"
         return False, ""

@@ -1653,6 +1653,10 @@ class DailyRunner:
 
             c.direction = llm_result["direction"]
             c.score = score
+            if hasattr(c, "set_llm_conviction"):
+                c.set_llm_conviction(score)
+            else:
+                c.llm_conviction = score
             c.metadata["llm_analysis"] = llm_result
             c.metadata["analysis_status"] = "validated"
             if c.metadata.get("non_actionable_reason") == "missing_source_text":
@@ -2228,10 +2232,6 @@ class DailyRunner:
                 expected_sessions=expected_sessions,
             )
 
-            yf_payload = state.shared_data.get("yfinance") if isinstance(state.shared_data, dict) else None
-            if isinstance(yf_payload, dict) and yf_payload.get("error"):
-                raise RuntimeError("yahoo provider outage")
-
             candidate_refetch = _invalid_volatility_tickers(
                 price_cache,
                 candidate_tickers,
@@ -2264,6 +2264,9 @@ class DailyRunner:
             )
             to_quarantine = sorted(set(fetch_errors) | still_invalid)
             if to_quarantine:
+                yf_payload = state.shared_data.get("yfinance") if isinstance(state.shared_data, dict) else None
+                if isinstance(yf_payload, dict) and yf_payload.get("error"):
+                    raise RuntimeError("yahoo provider outage")
                 peer_candidates = sorted(set(price_cache) - set(to_quarantine))
                 has_healthy_peer = any(
                     not _invalid_volatility_tickers(

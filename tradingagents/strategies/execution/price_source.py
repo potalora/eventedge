@@ -361,14 +361,15 @@ class YahooActionsBenchmarksSource:
         frame, fetched_at = self._raw_frame(tickers, session, session, adjusted=False)
         actions: list[CorporateAction] = []
         normalized = normalize_tickers(tickers)
+        row_pos = _session_row_position(frame, session)
         _require_flat_frame_provenance(frame, normalized)
         for original, yf_ticker in zip(tickers, normalized):
             for field, action_type, target in (
                 ("Stock Splits", "split", "ratio"),
                 ("Dividends", "cash_dividend", "cash_per_share"),
             ):
-                value = _frame_value(
-                    frame, field, yf_ticker, original, pd.Timestamp(session)
+                value = _frame_value_at(
+                    frame, field, yf_ticker, original, row_pos, session
                 )
                 action_value = _optional_action_decimal(value, original, session, field)
                 if action_value is None:
@@ -962,6 +963,63 @@ def _session_date(value: object) -> date:
     return pd.Timestamp(value).date()
 
 
+def _session_row_position(frame: pd.DataFrame, session: date) -> int:
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
+        raise CorporateActionValidationError(f"missing action evidence for {session}")
+    matches: list[int] = []
+    for pos, ts in enumerate(frame.index):
+        if pd.isna(ts):
+            raise CorporateActionValidationError(f"invalid action index for {session}")
+        try:
+            row_date = _session_date(ts)
+        except (TypeError, ValueError) as exc:
+            raise CorporateActionValidationError(
+                f"invalid action index for {session}"
+            ) from exc
+        if row_date == session:
+            matches.append(pos)
+    if not matches:
+        raise CorporateActionValidationError(f"missing action evidence for {session}")
+    if len(matches) > 1:
+        raise CorporateActionValidationError(
+            f"ambiguous duplicate action rows for {session}"
+        )
+    return matches[0]
+
+
+def _frame_value_at(
+    frame: pd.DataFrame,
+    field: str,
+    yf_ticker: str,
+    original_ticker: str,
+    row_pos: int,
+    session: date,
+) -> object:
+    if isinstance(frame.columns, pd.MultiIndex):
+        for ticker in (yf_ticker, original_ticker):
+            key = (field, ticker)
+            col_positions = [
+                pos for pos, col_key in enumerate(frame.columns) if col_key == key
+            ]
+            if len(col_positions) > 1:
+                raise CorporateActionValidationError(
+                    f"ambiguous duplicate action column {original_ticker}/{session} {field}"
+                )
+            if col_positions:
+                return frame.iloc[row_pos, col_positions[0]]
+        return None
+    col_positions = [
+        pos for pos, col_key in enumerate(frame.columns) if col_key == field
+    ]
+    if len(col_positions) > 1:
+        raise CorporateActionValidationError(
+            f"ambiguous duplicate action column {original_ticker}/{session} {field}"
+        )
+    if col_positions:
+        return frame.iloc[row_pos, col_positions[0]]
+    return None
+
+
 def _frame_value(
     frame: pd.DataFrame,
     field: str,
@@ -969,6 +1027,8 @@ def _frame_value(
     original_ticker: str,
     index: object,
 ) -> object:
+    if index not in frame.index:
+        return None
     if isinstance(frame.columns, pd.MultiIndex):
         for ticker in (yf_ticker, original_ticker):
             key = (field, ticker)

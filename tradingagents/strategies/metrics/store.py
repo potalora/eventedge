@@ -6,12 +6,14 @@ Backed by ``GenerationDB`` (``generation.sqlite3``) via ``open_sqlite`` /
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
 from pathlib import Path
 import sqlite3
+from typing import Iterator
 
 from tradingagents.strategies.execution.ids import stable_id
 from tradingagents.strategies.state.generation_db import (
@@ -84,8 +86,15 @@ class MetricStore:
         if self._read_only:
             raise PermissionError("cannot write to readonly MetricStore")
 
-    def _connect(self):
-        return self.db.connect(readonly=True, immutable=self._immutable)
+    @contextmanager
+    def _connect(
+        self, conn: sqlite3.Connection | None = None
+    ) -> Iterator[sqlite3.Connection]:
+        if conn is not None:
+            yield conn
+            return
+        with self.db.connect(readonly=True, immutable=self._immutable) as read_conn:
+            yield read_conn
 
     @staticmethod
     def _json(record: object) -> str:
@@ -200,9 +209,11 @@ class MetricStore:
             raise KeyError(epoch_id)
         return self._epoch(row[0])
 
-    def current_epoch(self) -> MetricEpoch | None:
-        with self._connect() as conn:
-            row = conn.execute(
+    def current_epoch(
+        self, *, conn: sqlite3.Connection | None = None
+    ) -> MetricEpoch | None:
+        with self._connect(conn) as active_conn:
+            row = active_conn.execute(
                 """SELECT payload_json FROM metric_epochs
                    ORDER BY start_session DESC, epoch_id DESC LIMIT 1"""
             ).fetchone()

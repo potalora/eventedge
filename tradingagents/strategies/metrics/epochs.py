@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 from datetime import date
 import hashlib
 import json
+import sqlite3
 
 from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
 from .models import METRIC_SCHEMA_VERSION, MetricEpoch
@@ -116,10 +117,10 @@ class EpochManager:
         return epoch
 
     def invalidate_current(
-        self, session: date, reason: str, *, conn: object | None = None
+        self, session: date, reason: str, *, conn: sqlite3.Connection | None = None
     ) -> MetricEpoch:
         self._validate_session(session)
-        current = self.store.current_epoch()
+        current = self.store.current_epoch(conn=conn)
         if current is None:
             raise RuntimeError("no open metric epoch")
         if (
