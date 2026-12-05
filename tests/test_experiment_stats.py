@@ -124,7 +124,13 @@ def test_student_t_p_and_critical_quantiles_float_df_and_large_df() -> None:
     norm_p_196 = 2.0 * NormalDist().cdf(-1.96)
     for huge_df in (1e8, 10**16, 10**17, 10**19, 10**400):
         assert student_t_two_sided_p(1.96, huge_df) == pytest.approx(norm_p_196, abs=1e-7)
-    assert student_t_two_sided_p(10.0, 10**19) == pytest.approx(2.0 * NormalDist().cdf(-10.0), rel=1e-12)
+    expected_tail_10 = math.erfc(10.0 / math.sqrt(2.0))
+    assert expected_tail_10 > 0.0
+    assert student_t_two_sided_p(10.0, 10**19) == pytest.approx(expected_tail_10, rel=1e-12)
+    assert student_t_two_sided_p(10.0, 1.01e8) == pytest.approx(expected_tail_10, rel=1e-12)
+    crit_1e20 = student_t_critical(1e-20, 1e9)
+    p_1e20 = student_t_two_sided_p(crit_1e20, 1e9)
+    assert p_1e20 > 0.0 and p_1e20 == pytest.approx(1e-20, rel=1e-12)
     assert student_t_critical(0.05, 10**400) == pytest.approx(NormalDist().inv_cdf(0.975), abs=1e-12)
 
     for bad_df in (0, -3, 0.0, -0.5, float("nan"), float("inf"), True, np.bool_(True)):
@@ -1222,3 +1228,314 @@ def test_r2_historical_mcap_validation_return_components_and_adj_transitions(tmp
     assert compute_total_return(manual, "MIX", "2026-05-01", "2026-05-04") == (pytest.approx(0.0), None)
     assert compute_total_return(manual, "MIX", "2026-05-01", "2026-05-06") == (None, "adjusted_flag_mismatch")
     assert compute_total_return(manual, "MIX", "2026-05-04", "2026-05-05") == (None, "adjusted_flag_mismatch")
+
+
+# ---------------------------------------------------------------------------
+# Round 3 regression tests (#82 Bugs #1, #2, #4, #5, #6, #8, #9, Material #3)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_stats_erfc_tails_dsr_subnormal_null_tol_and_critical_precision() -> None:
+    # P1 #5: erfc tail in deflated_sharpe_ratio (no flush to 0.0 for z <= -8.5) and -inv_cdf(1/n_trials).
+    neg_dsr = deflated_sharpe_ratio(-1.0, 200, n_trials=1)
+    assert neg_dsr.status == "ok" and neg_dsr.z_stat is not None and neg_dsr.z_stat < -10.0
+    exp_neg = 0.5 * math.erfc(-neg_dsr.z_stat / math.sqrt(2.0))
+    assert neg_dsr.dsr is not None and neg_dsr.dsr > 0.0 and neg_dsr.dsr == pytest.approx(exp_neg, rel=1e-12)
+
+    euler_gamma = 0.5772156649015329
+    nd = NormalDist()
+    for nt in (10**15, 10**16, 10**50):
+        res_nt = deflated_sharpe_ratio(0.2, 50, n_trials=nt)
+        assert res_nt.status == "ok" and res_nt.expected_max_sr is not None
+        q1 = 1.0 / nt
+        ref_em = (1.0 / math.sqrt(49)) * ((1.0 - euler_gamma) * (-nd.inv_cdf(q1)) + euler_gamma * (-nd.inv_cdf(q1 / math.e)))
+        assert res_nt.expected_max_sr == pytest.approx(ref_em, rel=1e-12)
+    assert deflated_sharpe_ratio(0.2, 50, n_trials=10**325).status == "invalid_variance"
+
+    # P2 #8: subnormal std underflow in ttest_1samp never emits contradictory std=0.0 with finite t_stat.
+    tiny_arr = [0.0] * 999 + [5e-324]
+    tt_tiny = ttest_1samp(tiny_arr)
+    assert tt_tiny.n == 1000 and tt_tiny.std is None and tt_tiny.t_stat is None and tt_tiny.p_value is None
+    sm_tiny = summarize_sample(tiny_arr, n_resamples=20, seed=0)
+    assert sm_tiny["status"] == "degenerate_variance" and sm_tiny["limiter"] == "numeric_underflow"
+    assert sm_tiny["std"] is None and sm_tiny["t_stat"] is None and sm_tiny["p_value"] is None and sm_tiny["noise_floor"] is None
+    json.dumps(sm_tiny, allow_nan=False)
+
+    # P2 #8: matched_random_null scale-invariant relative tol_s across [1e-300, 1e-16].
+    zero_peers = [
+        {"session": "2026-01-05", "ticker": "P1", "cap_tier": "mega", "sector": "tech", "direction": "long", "value": 0.0},
+        {"session": "2026-01-05", "ticker": "P2", "cap_tier": "mega", "sector": "tech", "direction": "long", "value": 0.0},
+    ]
+    for obs_v in (1e-16, 1e-20, 1e-100, 1e-101, 1e-300):
+        evt = [{"session": "2026-01-05", "ticker": "E", "cap_tier": "mega", "sector": "tech", "direction": "long", "value": obs_v}]
+        r_null = matched_random_null(evt, zero_peers, n_draws=99, seed=0)
+        assert r_null.p_value == pytest.approx(0.01), (obs_v, r_null.p_value)
+    r_zero = matched_random_null(
+        [{"session": "2026-01-05", "ticker": "E", "cap_tier": "mega", "sector": "tech", "direction": "long", "value": 0.0}],
+        zero_peers, n_draws=99, seed=0,
+    )
+    assert r_zero.p_value == pytest.approx(1.0)
+
+    # P2 #8: student_t_critical relative tolerance near alpha -> 1.
+    alpha_near_1 = 1.0 - 1e-14
+    exact_cauchy = math.tan(0.5 * math.pi * (1.0 - alpha_near_1))
+    assert student_t_critical(alpha_near_1, 1) == pytest.approx(exact_cauchy, rel=1e-10)
+
+
+def test_r3_trial_ledger_rowid_replace_view_shadow_corrupt_page2_export_and_int64(tmp_path: Path) -> None:
+    # P1 #1: NOT NULL on trial_id + rowid INSERT OR REPLACE blocked with recursive_triggers=OFF & foreign_keys=OFF.
+    ledger = tmp_path / "r3_ledger.sqlite3"
+    append_trial_record(ledger, _make_record("t1", p=0.42))
+    with sqlite3.connect(str(ledger)) as conn:
+        conn.execute("PRAGMA recursive_triggers = OFF")
+        conn.execute("PRAGMA foreign_keys = OFF")
+        tamper_sqls = (
+            (1, "t_forged_1"),
+            (0, "t_forged_0"),
+            (-1, "t_forged_neg1"),
+            (-2, "t_forged_neg2"),
+            (999, "t1"),
+        )
+        for rid, tid in tamper_sqls:
+            with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+                conn.execute(
+                    "INSERT OR REPLACE INTO trials (rowid, trial_id, schema_version, recorded_at_us, recorded_at_utc, "
+                    "experiment_kind, label, git_commit, config_sha256, dataset_fingerprint, n_obs, primary_metric, "
+                    "sharpe, p_value, hypothesis_count, metadata_json) "
+                    "VALUES (?, ?, 1, 0, '2026-06-01T20:00:00.000000Z', 'k', 'tampered', 'g', 'c', 'd', 10, 0.1, 0.1, 0.0001, 1, '{}')",
+                    (rid, tid),
+                )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO trials (trial_id, schema_version, recorded_at_us, recorded_at_utc, "
+                "experiment_kind, label, git_commit, config_sha256, dataset_fingerprint, n_obs, primary_metric, "
+                "sharpe, p_value, hypothesis_count, metadata_json) "
+                "VALUES (NULL, 1, 0, '2026-06-01T20:00:00.000000Z', 'k', 'l', 'g', 'c', 'd', 10, 0.1, 0.1, 0.1, 1, '{}')"
+            )
+    # Normal auto-assigned insert still succeeds after all tamper attempts.
+    append_trial_record(ledger, _make_record("t2", p=0.11))
+    summary = read_trial_ledger(ledger)
+    assert [(e.record.trial_id, e.record.p_value) for e in summary.entries] == [("t1", pytest.approx(0.42)), ("t2", pytest.approx(0.11))]
+
+    # Legacy DB upgrade installs rowid triggers under IF NOT EXISTS.
+    legacy = tmp_path / "legacy_r3.sqlite3"
+    with sqlite3.connect(str(legacy)) as conn:
+        conn.execute(
+            "CREATE TABLE trials (trial_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, "
+            "recorded_at_us INTEGER NOT NULL, recorded_at_utc TEXT NOT NULL, experiment_kind TEXT NOT NULL, "
+            "label TEXT NOT NULL, git_commit TEXT NOT NULL, config_sha256 TEXT NOT NULL, "
+            "dataset_fingerprint TEXT NOT NULL, n_obs INTEGER NOT NULL, primary_metric REAL, "
+            "sharpe REAL, p_value REAL, hypothesis_count INTEGER NOT NULL, metadata_json TEXT NOT NULL)"
+        )
+    append_trial_record(legacy, _make_record("leg1", p=0.33))
+    with sqlite3.connect(str(legacy)) as conn:
+        conn.execute("PRAGMA recursive_triggers = OFF")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute(
+                "INSERT OR REPLACE INTO trials (rowid, trial_id, schema_version, recorded_at_us, recorded_at_utc, "
+                "experiment_kind, label, git_commit, config_sha256, dataset_fingerprint, n_obs, primary_metric, "
+                "sharpe, p_value, hypothesis_count, metadata_json) "
+                "VALUES (1, 'forged', 1, 0, '2026-06-01T20:00:00.000000Z', 'k', 'tampered', 'g', 'c', 'd', 10, 0.1, 0.1, 0.0001, 1, '{}')"
+            )
+
+    # VIEW shadowing `trials` rejected on both append and read; extra table/view alongside `trials` also rejected.
+    view_shadow = tmp_path / "view_shadow.sqlite3"
+    with sqlite3.connect(str(view_shadow)) as conn:
+        conn.execute("CREATE VIEW trials AS SELECT 'fake' AS trial_id")
+    with pytest.raises(ValueError, match="unrelated SQLite database"):
+        append_trial_record(view_shadow, _make_record("vs1"))
+    with pytest.raises(ValueError, match="missing trials table"):
+        read_trial_ledger(view_shadow)
+
+    extra_obj = tmp_path / "extra_obj.sqlite3"
+    append_trial_record(extra_obj, _make_record("eo1"))
+    with sqlite3.connect(str(extra_obj)) as conn:
+        conn.execute("CREATE VIEW v_extra AS SELECT 1 AS x")
+    with pytest.raises(ValueError, match="unrelated SQLite database"):
+        append_trial_record(extra_obj, _make_record("eo2"))
+    with pytest.raises(ValueError, match="unrelated SQLite database"):
+        read_trial_ledger(extra_obj)
+
+    # Non-writable existing corrupt page-2 WAL DB rejected cleanly with ValueError (zero stray sidecars).
+    corrupt_dir = tmp_path / "corrupt_ro_dir"
+    corrupt_dir.mkdir()
+    corrupt_db = corrupt_dir / "corrupt_p2.sqlite3"
+    append_trial_record(corrupt_db, _make_record("cp1"))
+    raw = bytearray(corrupt_db.read_bytes())
+    assert len(raw) >= 8192
+    raw[4096:8192] = b"\xff" * 4096
+    corrupt_db.write_bytes(bytes(raw))
+    corrupt_db.chmod(0o444)
+    corrupt_dir.chmod(0o555)
+    try:
+        with pytest.raises(ValueError, match="corrupt trial ledger"):
+            read_trial_ledger(corrupt_db)
+        with pytest.raises(ValueError, match="corrupt trial ledger"):
+            append_trial_record(corrupt_db, _make_record("cp2"))
+        assert sorted(p.name for p in corrupt_dir.iterdir()) == ["corrupt_p2.sqlite3"]
+    finally:
+        corrupt_dir.chmod(0o755)
+        corrupt_db.chmod(0o644)
+
+    # P2 #6: export_trial_ledger_jsonl rejects Tier-1 DBs, sidecars, symlinks, and self-overwrite.
+    gen_db = tmp_path / "generation.sqlite3"
+    gen_db.write_bytes(b"sentinel-gen")
+    with pytest.raises(ValueError, match="Tier-1"):
+        export_trial_ledger_jsonl(ledger, gen_db)
+    assert gen_db.read_bytes() == b"sentinel-gen"
+
+    disguised_t1 = tmp_path / "copy_prod.sqlite3"
+    with sqlite3.connect(str(disguised_t1)) as conn:
+        conn.execute("CREATE TABLE fills (fill_id TEXT PRIMARY KEY)")
+    disg_before = disguised_t1.read_bytes()
+    with pytest.raises(ValueError, match="Tier-1"):
+        export_trial_ledger_jsonl(ledger, disguised_t1)
+    assert disguised_t1.read_bytes() == disg_before
+
+    ledger_before = ledger.read_bytes()
+    with pytest.raises(ValueError, match="overwrite trial ledger"):
+        export_trial_ledger_jsonl(ledger, ledger)
+    for sfx in ("-wal", "-shm", "-journal"):
+        with pytest.raises(ValueError, match="sidecar"):
+            export_trial_ledger_jsonl(ledger, tmp_path / f"r3_ledger.sqlite3{sfx}")
+    sym_out = tmp_path / "out_link.jsonl"
+    sym_out.symlink_to(tmp_path / "real_out.jsonl")
+    with pytest.raises(ValueError, match="symlink"):
+        export_trial_ledger_jsonl(ledger, sym_out)
+    assert ledger.read_bytes() == ledger_before
+
+    # Material #3: SQLite signed 64-bit integer bounds validated in TrialRecord.
+    max_i64 = (1 << 63) - 1
+    with pytest.raises(ValueError, match="n_obs"):
+        _make_record("big_n", n_obs=max_i64 + 1)
+    with pytest.raises(ValueError, match="hypothesis_count"):
+        _make_record("big_h", h=max_i64 + 1)
+    big_ok_db = tmp_path / "max_i64.sqlite3"
+    append_trial_record(big_ok_db, _make_record("ok_i64", n_obs=max_i64, h=max_i64, sr=None, p=0.5))
+    loaded_i64 = read_trial_ledger(big_ok_db)
+    assert loaded_i64.entries[0].record.n_obs == max_i64 and loaded_i64.total_trials == max_i64
+
+
+def test_r3_readonly_wal_no_sidecars_0555_live_wal_fetch_json_and_tags(tmp_path: Path) -> None:
+    # P1 #2: cleanly-closed WAL DBs leave zero -wal/-shm sidecars and work in 0555 dirs.
+    t1_dir = tmp_path / "t1_wal"
+    t1_dir.mkdir()
+    disg_wal = t1_dir / "disguised.sqlite3"
+    conn = sqlite3.connect(str(disg_wal))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("CREATE TABLE lots (lot_id TEXT PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+    assert sorted(p.name for p in t1_dir.iterdir()) == ["disguised.sqlite3"]
+    with pytest.raises(ValueError, match="Tier-1"):
+        assert_not_tier1_db(disg_wal)
+    assert sorted(p.name for p in t1_dir.iterdir()) == ["disguised.sqlite3"]
+
+    for_dir = tmp_path / "foreign_wal"
+    for_dir.mkdir()
+    f_wal = for_dir / "prediction_lab.sqlite3"
+    fconn = sqlite3.connect(str(f_wal))
+    fconn.execute("PRAGMA journal_mode=WAL")
+    fconn.execute("CREATE TABLE pm_markets (market_id TEXT PRIMARY KEY)")
+    fconn.commit()
+    fconn.close()
+    with pytest.raises(ValueError, match="unrelated SQLite database"):
+        append_trial_record(f_wal, _make_record("fw1"))
+    assert sorted(p.name for p in for_dir.iterdir()) == ["prediction_lab.sqlite3"]
+
+    # Live uncheckpointed WAL: Tier-1 `lots` table written in -wal is STILL detected!
+    live_dir = tmp_path / "live_wal"
+    live_dir.mkdir()
+    live_db = live_dir / "live.sqlite3"
+    holder = sqlite3.connect(str(live_db), isolation_level=None)
+    try:
+        holder.execute("PRAGMA journal_mode=WAL")
+        holder.execute("PRAGMA wal_autocheckpoint=0")
+        holder.execute("CREATE TABLE benign (id INTEGER PRIMARY KEY)")
+        holder.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        holder.execute("CREATE TABLE lots (lot_id TEXT PRIMARY KEY)")
+        assert (live_dir / "live.sqlite3-wal").stat().st_size > 0
+        with pytest.raises(ValueError, match="Tier-1"):
+            assert_not_tier1_db(live_db)
+    finally:
+        holder.close()
+
+    # 0555 read-only parent directory for both read_trial_ledger and load_readonly_corpus (with P2 #9 tags check!).
+    ro_dir = tmp_path / "ro_parent"
+    ro_dir.mkdir()
+    ldb = ro_dir / "ledger.sqlite3"
+    append_trial_record(ldb, _make_record("ro1", p=0.05))
+    gdb = ro_dir / "gen.sqlite3"
+    db = _init_db(gdb)
+    with db.connect() as c:
+        for sid, ctx in (
+            ("s_null", json.dumps({"signal": {"score": 0.5, "strategy_tags": None, "risk_tags": None}})),
+            ("s_str", json.dumps({"signal": {"score": 0.5, "strategy_tags": "earnings_call", "risk_tags": "high_vol"}})),
+            ("s_int", json.dumps({"signal": {"score": 0.5, "strategy_tags": 123, "risk_tags": {"a": 1}}})),
+            ("s_ok", json.dumps({"signal": {"score": 0.5, "strategy_tags": ["ec", "", 99, "sc"], "risk_tags": ["gap"]}})),
+        ):
+            c.execute(
+                "INSERT INTO signals VALUES (?, 'e1', 'p1', 'ek', 'earnings_call', 'AAPL', 'long', NULL, '2026-05-01T20:00:00Z', '2026-05-01', '100', '2026-05-01T20:00:00Z', 'h')",
+                (sid,),
+            )
+            c.execute("INSERT INTO signal_candidate_contexts VALUES (?, ?, 'ph', '2026-05-01T20:00:00Z')", (sid, ctx))
+    db.close()
+    assert sorted(p.name for p in ro_dir.iterdir()) == ["gen.sqlite3", "ledger.sqlite3"]
+    ro_dir.chmod(0o555)
+    try:
+        assert read_trial_ledger(ldb).total_records == 1
+        corpus = load_readonly_corpus([gdb])
+        assert sorted(p.name for p in ro_dir.iterdir()) == ["gen.sqlite3", "ledger.sqlite3"]
+    finally:
+        ro_dir.chmod(0o755)
+    by_sid = {s.signal_id: s for s in corpus.signals}
+    assert by_sid["s_null"].strategy_tags == () and by_sid["s_null"].risk_tags == ()
+    assert by_sid["s_str"].strategy_tags == () and by_sid["s_str"].risk_tags == ()
+    assert by_sid["s_int"].strategy_tags == () and by_sid["s_int"].risk_tags == ()
+    assert by_sid["s_ok"].strategy_tags == ("ec", "sc") and by_sid["s_ok"].risk_tags == ("gap",)
+
+    # P1 #4: 503 retry followed by 200 invalid JSON reports invalid_response, recovered=False, attempts=2 (no 3rd retry).
+    class _Resp:
+        def __init__(self, status: int, body: bytes) -> None:
+            self.status_code = status
+            self.headers: dict[str, str] = {}
+            self._body = body
+            self.closed = False
+
+        def iter_bytes(self, chunk_size: int | None = None):
+            yield self._body
+
+        def close(self) -> None:
+            self.closed = True
+
+    seen_resps: list[_Resp] = []
+    now = [500.0]
+
+    def _retry_then_bad_json(url: str, **opts: Any) -> _Resp:
+        r = _Resp(503, b"retry") if not seen_resps else _Resp(200, b"{not json")
+        seen_resps.append(r)
+        return r
+
+    with provider_budget(
+        "prediction_markets", 510.0, clock=lambda: now[0],
+        sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+        random_fn=lambda: 0.0, max_attempts=3, limits=((10, 1),), base_backoff=0.05, jitter=0.0,
+    ) as diags:
+        with pytest.raises(SourceFetchError) as exc_bad:
+            fetch_strict_json(
+                "prediction_markets", "https://example.com/m?secret=HIDE_ME", timeout=5.0,
+                transport=_retry_then_bad_json,
+            )
+    assert exc_bad.value.reason_code == "invalid_response"
+    assert exc_bad.value.attempts == 2
+    assert "HIDE_ME" not in str(exc_bad.value)
+    assert len(seen_resps) == 2 and all(r.closed for r in seen_resps)
+    assert len(diags) == 1
+    assert diags[0]["reason_code"] == "invalid_response"
+    assert diags[0]["recovered"] is False
+    assert diags[0]["attempts"] == 2
+
+    # Valid JSON false / null / 0 still returned faithfully through captured list.
+    for raw_b, expected in ((b"null", None), (b"false", False), (b"0", 0)):
+        got = fetch_strict_json("prediction_markets", "https://example.com/v", timeout=1.0, transport=lambda u, _b=raw_b, **o: _Resp(200, _b))
+        assert got is expected if expected in (None, False) else got == expected

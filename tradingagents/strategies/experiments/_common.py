@@ -42,7 +42,7 @@ from tradingagents.strategies.orchestration._io import (
     open_sqlite,
 )
 from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
-from tradingagents.strategies.state.generation_db import GenerationDB
+from tradingagents.strategies.state.generation_db import GenerationDB, effective_immutable
 from tradingagents.strategies.state.ledger.book import _unpack_signal_context
 
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -255,7 +255,7 @@ def _inspect_sqlite_tier1_tables(
     size, header = read_file_header(header_path or target, len(SQLITE_MAGIC), reject_symlink=reject_symlink)
     if size > 0 and header == SQLITE_MAGIC:
         try:
-            with open_sqlite(target, readonly=True) as conn:
+            with open_sqlite(target, readonly=True, immutable=effective_immutable(target.resolve(), True)) as conn:
                 names = {str(r["name"]).lower() for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")}
         except sqlite3.DatabaseError as exc:
             raise ValueError(f"corrupt SQLite database {display}: {exc}") from exc
@@ -363,11 +363,22 @@ def fetch_strict_json(
         scope = nullcontext()
     safe_url = strip_url_query(url)
     req_transport = transport or (lambda u, **opts: httpx_request("GET", u, stream=True, client=client, **opts))
-    captured: list[bytes] = []
+    captured: list[Any] = []
+    json_invalid = [False]
 
     def _read_bounded(response: Any) -> None:
         captured.clear()
-        captured.append(read_bounded_response(response, provider=provider, max_bytes=max_bytes))
+        json_invalid[0] = False
+        body = read_bounded_response(response, provider=provider, max_bytes=max_bytes)
+        try:
+            parsed = loads_json_strict(body, max_bytes=max_bytes)
+        except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+            json_invalid[0] = True
+            raise SourceFetchError(
+                strip_url_query(f"{provider} JSON invalid ({safe_url})"),
+                reason_code="invalid_response",
+            ) from None
+        captured.append(parsed)
 
     try:
         with scope:
@@ -383,15 +394,14 @@ def fetch_strict_json(
                 except Exception:
                     pass
     except SourceFetchError as exc:
+        msg = f"{provider} JSON invalid ({safe_url})" if json_invalid[0] else f"{provider} request failed ({safe_url})"
         raise SourceFetchError(
-            strip_url_query(f"{provider} request failed ({safe_url})"),
+            strip_url_query(msg),
             reason_code=exc.reason_code, http_status=exc.http_status, attempts=exc.attempts,
         ) from None
-    body = captured[0] if captured else b""
-    try:
-        return loads_json_strict(body, max_bytes=max_bytes)
-    except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
-        raise SourceFetchError(strip_url_query(f"{provider} JSON invalid ({safe_url})"), reason_code="invalid_response") from None
+    if not captured:
+        raise SourceFetchError(strip_url_query(f"{provider} JSON invalid ({safe_url})"), reason_code="invalid_response")
+    return captured[0]
 
 
 def _parse_text_float(value: Any, *, positive: bool = False) -> float | None:
@@ -536,7 +546,8 @@ def load_readonly_corpus(
 
     for raw_path in db_paths:
         path = Path(raw_path)
-        with GenerationDB.open_readonly(path) as db:
+        open_path = path.resolve() if path.is_symlink() and path.exists() else path
+        with GenerationDB.open_readonly(open_path, immutable=True) as db:
             schema_ver = db.schema_version()
             with db.connect(readonly=True) as conn:
                 sig_rows = conn.execute(
@@ -658,12 +669,13 @@ def load_readonly_corpus(
             raw_sv, conf_v, llm_c = _parse_text_float(sb.get("raw_signal_score")), _parse_text_float(sb.get("confidence")), _parse_text_float(sb.get("llm_conviction"))
             if llm_c is None and isinstance((la := meta.get("llm_analysis")), Mapping):
                 llm_c = _parse_text_float(la.get("conviction") if la.get("conviction") is not None else la.get("score"))
+            raw_stags, raw_rtags = sb.get("strategy_tags"), sb.get("risk_tags")
             signals_by_id[sig_id] = SignalEvent(
                 sig_id, sess, str(r["strategy"]).strip(), tkr, direction, raw_dir, str(r["event_key"] or ""),
                 score, score if raw_sv is None else raw_sv, score if conf_v is None else conf_v,
                 llm_c, bool(sb.get("journal_only", False)), sector, mcap, mcap_src, cap_tier,
-                tuple(str(t) for t in sb.get("strategy_tags", ()) if isinstance(t, str) and t),
-                tuple(str(t) for t in sb.get("risk_tags", ()) if isinstance(t, str) and t), meta,
+                tuple(t for t in raw_stags if isinstance(t, str) and t) if isinstance(raw_stags, (list, tuple)) else (),
+                tuple(t for t in raw_rtags if isinstance(t, str) and t) if isinstance(raw_rtags, (list, tuple)) else (), meta,
             )
 
         for r in comm_rows:

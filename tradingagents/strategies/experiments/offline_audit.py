@@ -11,7 +11,7 @@ from collections import defaultdict
 import csv
 from dataclasses import replace
 from datetime import date, datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, DecimalException
 import hashlib
 import itertools
 import json
@@ -33,7 +33,7 @@ from tradingagents.strategies.experiments._common import (
     load_readonly_corpus, require_finite_float, write_report_files,
 )
 from tradingagents.strategies.experiments.stats import (
-    OlsFactorModel, benjamini_hochberg, bootstrap_ci, compute_abnormal_returns,
+    OlsFactorModel, _as_int, benjamini_hochberg, bootstrap_ci, compute_abnormal_returns,
     fit_ols_factor_model, matched_random_null, student_t_critical,
     student_t_two_sided_p, sum_car, summarize_sample, ttest_1samp,
 )
@@ -62,6 +62,7 @@ _LLM_NON_ACTIONABLE: frozenset[str] = frozenset({"model_sample_incomplete", "req
 _ACTION_SKIP_REASONS: frozenset[str] = frozenset({"unadjusted_corporate_action", "adjusted_flag_mismatch"})
 _EXCLUDED_COMMITTEE_STATUSES: frozenset[str] = frozenset({"failed", "research_hold", "degraded"})
 _ISO_NON_COMPARABLE_ROLES: frozenset[str] = frozenset({"rule_baseline"})
+_MAX_BORROW_RATE: float = 1e12
 _SIZE_RANK: dict[str, int] = {"100k": 4, "50k": 3, "10k": 2, "5k": 1}
 _TRIAL_SEQ = itertools.count(1)
 _FFSource = str | Path | bytes | bytearray | pd.DataFrame | Mapping[str, Mapping[str, float]]
@@ -89,6 +90,28 @@ def _parse_cohort_id(cohort_id: str, *, fallback_horizon: str = "unknown", fallb
             "size_profile": fallback_size if fallback_size not in ("", "unknown") else "100k",
         }
     return {"layout": "matrix", "horizon": m.group("horizon"), "size_profile": m.group("size"), "role": "matrix"}
+
+
+def _is_comparable_iso_role(role: str) -> bool:
+    """Return True for full-universe isolated cohorts (excludes ``rule_baseline`` and ``iso_src_*``)."""
+    return role not in _ISO_NON_COMPARABLE_ROLES and not role.startswith("src_")
+
+
+def _cohort_role_rank(info: Mapping[str, str]) -> int:
+    """Deterministic preference rank when cohorts tie on capital tier."""
+    layout, role = info.get("layout", ""), info.get("role", "")
+    if layout == "matrix":
+        return 5
+    if layout == "isolated":
+        if role == "full_ai_pm":
+            return 4
+        if role == "push_formula":
+            return 3
+        if role == "rule_baseline":
+            return 2
+        if role.startswith("src_"):
+            return 1
+    return 0
 
 
 def _normalize_date_str(raw: Any) -> str:
@@ -133,10 +156,14 @@ def _canon_ff_pairs(pairs: Sequence[tuple[str, Any]], *, values_in_percent: bool
     """Parse canonical FF columns; return ``None`` when any column holds a missing sentinel."""
     scale = 0.01 if values_in_percent else 1.0
     out: dict[str, float] = {}
+    seen_canon: set[str] = set()
     has_sentinel = False
     for key, val in pairs:
         if (canon := _FF_ALIASES.get(str(key).strip().lower())) is None:
             continue
+        if canon in seen_canon:
+            raise ValueError(f"duplicate canonical FF factor column {canon!r} (from {key!r})")
+        seen_canon.add(canon)
         if (num := _opt_float(val)) is None:
             raise ValueError(f"non-finite FF factor value for {key!r}: {val!r}")
         if (values_in_percent and abs(num) >= 99.0) or math.isclose(num, -99.99, rel_tol=0.0, abs_tol=1e-9) or math.isclose(num, -999.0, rel_tol=0.0, abs_tol=1e-9):
@@ -195,10 +222,20 @@ def _load_daily_ff_factors_with_meta(
             raise ValueError(f"no FF3/FF5 header found in {label}")
     elif isinstance(source, (pd.DataFrame, Mapping)):
         if isinstance(source, pd.DataFrame):
-            dcol_idx = next(
-                (i for i, c in enumerate(source.columns) if str(c).strip().lower() in {"date", "session", "yyyymmdd"}),
-                None,
-            )
+            if not source.columns.is_unique:
+                raise ValueError("daily_ff_factors DataFrame has duplicate column names")
+            seen_df_canon: set[str] = set()
+            for col in source.columns:
+                if (canon := _FF_ALIASES.get(str(col).strip().lower())) is not None:
+                    if canon in seen_df_canon:
+                        raise ValueError(f"duplicate canonical FF factor column {canon!r} (from {col!r})")
+                    seen_df_canon.add(canon)
+            dcol_idxs = [
+                i for i, c in enumerate(source.columns) if str(c).strip().lower() in {"date", "session", "yyyymmdd"}
+            ]
+            if len(dcol_idxs) > 1:
+                raise ValueError("daily_ff_factors DataFrame has duplicate date columns")
+            dcol_idx = dcol_idxs[0] if dcol_idxs else None
             raw_dates = source.iloc[:, dcol_idx].tolist() if dcol_idx is not None else source.index.tolist()
             raw_iter = list(zip(raw_dates, source.to_dict("records")))
         else:
@@ -278,6 +315,18 @@ def _noise_floor_95(std: float | None, n: int, *, df: float | None = None) -> fl
     return float(val) if math.isfinite(val) else None
 
 
+def _scaled_sample_std(arr: np.ndarray) -> float:
+    if np.all(arr == arr[0]):
+        return 0.0
+    diff = arr - arr[0]
+    peak = float(np.max(np.abs(diff)))
+    if not math.isfinite(peak) or peak <= 0.0:
+        return 0.0 if peak == 0.0 else float("nan")
+    if peak > 1e50 or peak < 1e-50:
+        return float(np.std(diff / peak, ddof=1)) * peak
+    return float(np.std(diff, ddof=1))
+
+
 def _welch_ttest(a: Sequence[float], b: Sequence[float]) -> tuple[float | None, float | None, float | None, float | None]:
     """Two-sample Welch t-test passing continuous ``float`` ``df`` into ``student_t_two_sided_p``."""
     if len(a) < 2 or len(b) < 2:
@@ -285,20 +334,26 @@ def _welch_ttest(a: Sequence[float], b: Sequence[float]) -> tuple[float | None, 
         return (sp if (sp is not None and math.isfinite(sp)) else None), None, None, None
     aa, bb = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
     peak = max(float(np.max(np.abs(aa))), float(np.max(np.abs(bb))))
-    scale = peak if (peak > 1e100 or 0.0 < peak < 1e-100) else 1.0
-    sa, sb = aa / scale, bb / scale
+    scale = peak if (peak > 1e50 or 0.0 < peak < 1e-50) else 1.0
+    sa, sb = (aa / scale, bb / scale) if scale != 1.0 else (aa, bb)
     spread_s = float(np.mean(sa) - np.mean(sb))
     spread = spread_s * scale
     if not math.isfinite(spread):
         return None, None, None, None
-    va = 0.0 if np.all(sa == sa[0]) else float(np.var(sa - sa[0], ddof=1))
-    vb = 0.0 if np.all(sb == sb[0]) else float(np.var(sb - sb[0], ddof=1))
     na, nb = len(sa), len(sb)
-    se2 = va / na + vb / nb
-    denom = ((va / na) ** 2) / (na - 1) + ((vb / nb) ** 2) / (nb - 1)
-    if not (math.isfinite(se2) and se2 > 0.0 and math.isfinite(denom) and denom > 0.0):
+    se_a = _scaled_sample_std(sa) / math.sqrt(na)
+    se_b = _scaled_sample_std(sb) / math.sqrt(nb)
+    s_max = max(se_a, se_b)
+    se = math.hypot(se_a, se_b)
+    if not (math.isfinite(se) and se > 0.0 and math.isfinite(s_max) and s_max > 0.0):
         return spread, None, None, None
-    df, t_stat = (se2 * se2) / denom, spread_s / math.sqrt(se2)
+    ra = (se_a / s_max) ** 2
+    rb = (se_b / s_max) ** 2
+    denom = (ra * ra) / (na - 1) + (rb * rb) / (nb - 1)
+    if not (math.isfinite(denom) and denom > 0.0):
+        return spread, None, None, None
+    rs = ra + rb
+    df, t_stat = (rs * rs) / denom, spread_s / se
     if not (math.isfinite(df) and df > 0.0 and math.isfinite(t_stat)):
         return spread, None, None, None
     return spread, float(t_stat), student_t_two_sided_p(t_stat, float(df)), float(df)
@@ -555,7 +610,7 @@ def _track1_section(
                 (multi if len(feeders) >= 2 else single).append(c_val)
             spread, t_stat, p_val, df = _welch_ttest(multi, single)
             s_st, m_st = _group_stats(single), _group_stats(multi)
-            se = math.sqrt((m_st["std"] ** 2) / len(multi) + (s_st["std"] ** 2) / len(single)) if (m_st["std"] is not None and s_st["std"] is not None) else None
+            se = math.hypot(m_st["std"] / math.sqrt(len(multi)), s_st["std"] / math.sqrt(len(single))) if (m_st["std"] is not None and s_st["std"] is not None) else None
             nf = float(student_t_critical(0.05, df) * se) if (df is not None and se is not None and math.isfinite(se)) else (0.0 if se == 0.0 else None)
             if len(multi) >= 2 and len(single) >= 2:
                 cst, clim = ("ok", "none") if t_stat is not None else ("degenerate_variance", "degenerate_variance")
@@ -600,9 +655,15 @@ def _pm_spread_section(
     signals_by_sess: Mapping[str, list[SignalEvent]], committee_records: Sequence[CommitteeRecord],
     *, horizons: tuple[int, ...], market_signed: Mapping[int, Mapping[str, float]], null_draws: int, seed: int, threshold: float,
 ) -> dict[str, Any]:
+    parsed_recs = [
+        (rec, _parse_cohort_id(rec.cohort_id, fallback_horizon=rec.horizon, fallback_size=rec.size_profile))
+        for rec in committee_records
+    ]
+    has_full_ai_pm = any(info["layout"] == "isolated" and info["role"] == "full_ai_pm" for _, info in parsed_recs)
     active: list[CommitteeRecord] = []
-    failed_excl = hold_excl = degraded_excl = 0
-    for rec in committee_records:
+    iso_compared: set[str] = set()
+    failed_excl = hold_excl = degraded_excl = iso_excl = 0
+    for rec, info in parsed_recs:
         st_low = rec.status.strip().lower()
         if st_low == "failed":
             failed_excl += 1
@@ -610,9 +671,17 @@ def _pm_spread_section(
             hold_excl += 1
         elif _is_non_decision_committee(rec):
             degraded_excl += 1
+        elif info["layout"] == "isolated" and (
+            not _is_comparable_iso_role(info["role"]) or (has_full_ai_pm and info["role"] != "full_ai_pm")
+        ):
+            iso_excl += 1
         else:
+            if info["layout"] == "isolated":
+                iso_compared.add(rec.cohort_id)
             active.append(rec)
     excl_meta = {
+        "isolated_cohorts_compared": sorted(iso_compared),
+        "isolated_non_comparable_rows_excluded": iso_excl,
         "failed_committee_rows_excluded": failed_excl,
         "research_hold_rows_excluded": hold_excl,
         "degraded_non_decision_rows_excluded": degraded_excl,
@@ -626,6 +695,7 @@ def _pm_spread_section(
         if not active:
             lim = (
                 "no_committee_decisions_recorded" if not committee_records
+                else "no_comparable_full_source_cohorts" if (iso_excl > 0 and failed_excl == 0 and hold_excl == 0 and degraded_excl == 0)
                 else ("all_committee_decisions_failed" if (hold_excl == 0 and degraded_excl == 0) else "all_committee_decisions_failed_or_held")
             )
             by_h[str(h)] = _envelope(
@@ -722,8 +792,7 @@ def _rule_replay_section(
         info = _parse_cohort_id(rec.cohort_id, fallback_horizon=rec.horizon, fallback_size=rec.size_profile)
         eff_h = info["horizon"] if info["horizon"] != "unknown" else "3m"
         if info["layout"] == "isolated":
-            role = info["role"]
-            if role in _ISO_NON_COMPARABLE_ROLES or role.startswith("src_"):
+            if not _is_comparable_iso_role(info["role"]):
                 iso_excluded += 1
                 continue
             scope = (rec.session, eff_h, rec.cohort_id)
@@ -816,26 +885,33 @@ def _rule_replay_section(
 def _canonical_session_recs(
     committee_records: Sequence[CommitteeRecord], rule_replay_recs: Mapping[str, list[TradeRecommendation]]
 ) -> tuple[dict[str, list[TradeRecommendation]], str]:
-    by_sess: dict[str, list[tuple[CommitteeRecord, str]]] = defaultdict(list)
+    by_sess: dict[str, list[tuple[CommitteeRecord, dict[str, str]]]] = defaultdict(list)
     for rec in committee_records:
         if rec.recommendations and not _is_non_decision_committee(rec):
-            by_sess[rec.session].append((rec, _parse_cohort_id(rec.cohort_id, fallback_horizon=rec.horizon, fallback_size=rec.size_profile)["size_profile"]))
+            by_sess[rec.session].append((rec, _parse_cohort_id(rec.cohort_id, fallback_horizon=rec.horizon, fallback_size=rec.size_profile)))
     out: dict[str, list[TradeRecommendation]] = {}
     for sess in sorted(by_sess):
-        best, _ = max(by_sess[sess], key=lambda p: (_SIZE_RANK.get(p[1], 0), len(p[0].recommendations), p[0].cohort_id))
+        best, _ = max(
+            by_sess[sess],
+            key=lambda p: (_SIZE_RANK.get(p[1]["size_profile"], 0), _cohort_role_rank(p[1]), len(p[0].recommendations), p[0].cohort_id),
+        )
         parsed: list[TradeRecommendation] = []
         for it in best.recommendations:
             tkr, d = str(it.get("ticker", "")).strip().upper(), str(it.get("direction", "")).strip().lower()
             if tkr and d in {"long", "short"}:
                 cv = _opt_float(it.get("confidence"))
-                contribs = [str(c) for c in (it.get("contributing_strategies") or ())]
+                raw_contribs = it.get("contributing_strategies")
+                contribs = [str(c) for c in raw_contribs] if isinstance(raw_contribs, (list, tuple)) else []
+                raw_st, raw_rt = it.get("strategy_tags"), it.get("risk_tags")
+                st_tags = tuple(str(t) for t in raw_st if isinstance(t, str) and t) if isinstance(raw_st, (list, tuple)) else ()
+                rt_tags = tuple(str(t) for t in raw_rt if isinstance(t, str) and t) if isinstance(raw_rt, (list, tuple)) else ()
                 parsed.append(TradeRecommendation(
                     ticker=tkr, direction=d, position_size_pct=0.0,
                     confidence=0.5 if cv is None else max(0.0, min(1.0, cv)),
                     rationale=str(it.get("rationale", "")), contributing_strategies=contribs,
                     event_key=str(it.get("event_key", f"{sess}:{tkr}:{d}")),
-                    strategy_tags=tuple(str(t) for t in (it.get("strategy_tags") or contribs)),
-                    risk_tags=tuple(str(t) for t in (it.get("risk_tags") or ())),
+                    strategy_tags=st_tags or tuple(contribs),
+                    risk_tags=rt_tags,
                     journal_only=bool(it.get("journal_only", False)),
                 ))
         if parsed:
@@ -893,12 +969,19 @@ def _budget_sweep_section(
         key = (s.session, s.ticker)
         for prio, bk in ((2, "annual_borrow_rate"), (1, "borrow_rate")):
             if (bv := _opt_float(s.metadata.get(bk))) is not None and bv >= 0.0:
+                if bv > _MAX_BORROW_RATE:
+                    raise ValueError(f"extreme {bk} for {s.ticker} on {s.session}: {bv!r}")
                 if prio >= signal_borrow_prio.get(key, 0):
                     signal_borrow[key] = bv
                     signal_borrow_prio[key] = prio
                 break
     policy, slip_frac = PortfolioPolicy(), cost_model.slippage_bps / Decimal("10000")
-    fill_fee = float(quantize_cash(cost_model.commission_per_fill) + quantize_cash(cost_model.other_fee_per_fill))
+    try:
+        fill_fee = float(quantize_cash(cost_model.commission_per_fill) + quantize_cash(cost_model.other_fee_per_fill))
+    except (DecimalException, OverflowError) as exc:
+        raise ValueError(f"invalid fill fee in cost_model: {exc}") from exc
+    if not math.isfinite(fill_fee):
+        raise ValueError("non-finite fill fee in cost_model")
     p_settings = {"version": "portfolio_policy_v2", "volatility_lookback_sessions": 60, "annualized_volatility_floor": 0.15, "max_open_chase_pct": max_open_chase_pct, "margin_requirement": float(cost_model.margin_requirement)}
     ref_tier = "100k" if "100k" in budgets else budgets[-1]
     diff_key = f"paired_diff_vs_{ref_tier}"
@@ -996,10 +1079,13 @@ def _budget_sweep_section(
                     continue
 
                 notional = qty * e_fill
-                slip_cost = float(
-                    quantize_cash(abs(e_fill_d - e_dec) * qty)
-                    + quantize_cash(abs(x_shares_fill_d - x_shares_gross) * qty)
-                )
+                try:
+                    slip_cost = float(
+                        quantize_cash(abs(e_fill_d - e_dec) * qty)
+                        + quantize_cash(abs(x_shares_fill_d - x_shares_gross) * qty)
+                    )
+                except (DecimalException, OverflowError) as exc:
+                    raise ValueError(f"slippage decimal overflow for {rec.ticker} on {sess}: {exc}") from exc
                 borrow_fee = margin_locked = 0.0
                 if rec.direction == "long":
                     cash = max(0.0, cash - notional - fill_fee)
@@ -1011,7 +1097,12 @@ def _budget_sweep_section(
                     gross_pnl = qty * (e_fill - x_fill)
                     ann_r = signal_borrow.get((sess, rec.ticker), short_borrow_rate)
                     if ann_r > 0.0 and hold_days > 0:
-                        borrow_fee = float(cost_model.borrow_charge(Decimal(str(notional)) * Decimal(hold_days), Decimal(str(ann_r))))
+                        try:
+                            borrow_fee = float(cost_model.borrow_charge(Decimal(str(notional)) * Decimal(hold_days), Decimal(str(ann_r))))
+                        except (DecimalException, OverflowError) as exc:
+                            raise ValueError(f"borrow charge decimal overflow for {rec.ticker} on {sess}: {exc}") from exc
+                if not (math.isfinite(slip_cost) and math.isfinite(borrow_fee)):
+                    raise ValueError(f"non-finite execution cost for {rec.ticker} on {sess}")
                 fees = 2.0 * fill_fee + borrow_fee
                 pnl += gross_pnl - fees
                 total_costs += slip_cost + fees
@@ -1143,15 +1234,18 @@ def run_offline_audit(
     if not norm_h_list:
         raise ValueError(f"horizons must contain positive integers, got {horizons!r}")
     norm_h = tuple(norm_h_list)
-    if any(isinstance(v, (bool, np.bool_)) for v in (est_window, est_gap, min_est_obs, null_draws, seed)):
-        raise ValueError("invalid causal estimation parameters or null_draws")
-    if est_gap < 1 or est_window <= est_gap or min_est_obs < 3 or null_draws < 1:
+    est_window_i = _as_int(est_window, "est_window", minimum=2)
+    est_gap_i = _as_int(est_gap, "est_gap", minimum=1)
+    min_est_obs_i = _as_int(min_est_obs, "min_est_obs", minimum=3)
+    null_draws_i = _as_int(null_draws, "null_draws", minimum=1)
+    seed_i = _as_int(seed, "seed")
+    if est_window_i <= est_gap_i:
         raise ValueError("invalid causal estimation parameters or null_draws")
     slip_val = require_finite_float(slippage_bps, "slippage_bps")
     chase_val = require_finite_float(max_open_chase_pct, "max_open_chase_pct")
     borrow_val = require_finite_float(short_borrow_rate, "short_borrow_rate")
     assert slip_val is not None and chase_val is not None and borrow_val is not None
-    if slip_val < 0.0 or not (0.0 < chase_val <= 0.50) or borrow_val < 0.0:
+    if slip_val < 0.0 or not (0.0 < chase_val <= 0.50) or borrow_val < 0.0 or borrow_val > _MAX_BORROW_RATE:
         raise ValueError("invalid slippage_bps, max_open_chase_pct, or short_borrow_rate")
     norm_budgets = tuple(str(b) for b in budgets)
     if bad_b := [b for b in norm_budgets if b not in SIZE_PROFILES]:
@@ -1172,7 +1266,7 @@ def run_offline_audit(
     replay_by_sess: dict[str, list[SignalEvent]] = defaultdict(list)
     for s in corpus.signals:
         if not s.journal_only:
-            if s.direction in {"long", "short"}:
+            if s.direction in {"long", "short"} and not s.metadata.get("non_actionable_reason"):
                 sigs_by_sess[s.session].append(s)
             if s.raw_direction in {"long", "short"}:
                 replay_by_sess[s.session].append(s)
@@ -1189,21 +1283,22 @@ def run_offline_audit(
             )
 
     p_h = norm_h[0]
-    car_sec, mkt_signed, mkt_car, bh_car = _car_section(dir_sigs, horizons=norm_h, est_window=est_window, est_gap=est_gap, min_est_obs=min_est_obs, null_draws=null_draws, seed=seed, mkt_sym=mkt_sym, sector_etf=norm_sec, ff_table=ff_table, ff_cols=ff_cols, ff_sentinels=ff_sentinels, grid=grid, threshold=thresholds["causal_car"])
+    car_sec, mkt_signed, mkt_car, bh_car = _car_section(dir_sigs, horizons=norm_h, est_window=est_window_i, est_gap=est_gap_i, min_est_obs=min_est_obs_i, null_draws=null_draws_i, seed=seed_i, mkt_sym=mkt_sym, sector_etf=norm_sec, ff_table=ff_table, ff_cols=ff_cols, ff_sentinels=ff_sentinels, grid=grid, threshold=thresholds["causal_car"])
     p_car = car_sec["models"]["market"][str(p_h)]
-    null_sec = _matched_null_section(dir_sigs, horizons=norm_h, market_signed=mkt_signed, mkt_car=mkt_car, null_draws=null_draws, seed=seed, mkt_sym=mkt_sym, grid=grid, corpus=corpus, hist_mcap=hist_mcap, threshold=thresholds["matched_random_null"])
-    track1_sec = _track1_section(dir_sigs, horizons=norm_h, market_signed=mkt_signed, primary_car=p_car, grid=grid, null_draws=null_draws, seed=seed, threshold=thresholds["track1_breakdown"], co_threshold=thresholds["co_occurrence"])
-    pm_sec = _pm_spread_section(sigs_by_sess, corpus.committee_records, horizons=norm_h, market_signed=mkt_signed, null_draws=null_draws, seed=seed, threshold=thresholds["pm_selection_spread"])
+    null_sec = _matched_null_section(dir_sigs, horizons=norm_h, market_signed=mkt_signed, mkt_car=mkt_car, null_draws=null_draws_i, seed=seed_i, mkt_sym=mkt_sym, grid=grid, corpus=corpus, hist_mcap=hist_mcap, threshold=thresholds["matched_random_null"])
+    track1_sec = _track1_section(dir_sigs, horizons=norm_h, market_signed=mkt_signed, primary_car=p_car, grid=grid, null_draws=null_draws_i, seed=seed_i, threshold=thresholds["track1_breakdown"], co_threshold=thresholds["co_occurrence"])
+    pm_sec = _pm_spread_section(sigs_by_sess, corpus.committee_records, horizons=norm_h, market_signed=mkt_signed, null_draws=null_draws_i, seed=seed_i, threshold=thresholds["pm_selection_spread"])
     replay_sec, replayed = _rule_replay_section(replay_by_sess, corpus.committee_records, corpus.regimes, mkt_signed[p_h], primary_h=p_h, mkt_sym=mkt_sym, grid=grid, mkt_car=mkt_car, threshold=thresholds["rule_only_replay"])
-    sweep_sec = _budget_sweep_section(corpus, grid, replayed, primary_h=p_h, budgets=norm_budgets, cost_model=eff_cost, short_borrow_rate=borrow_val, max_open_chase_pct=chase_val, null_draws=null_draws, seed=seed, threshold=thresholds["budget_sweep"])
+    sweep_sec = _budget_sweep_section(corpus, grid, replayed, primary_h=p_h, budgets=norm_budgets, cost_model=eff_cost, short_borrow_rate=borrow_val, max_open_chase_pct=chase_val, null_draws=null_draws_i, seed=seed_i, threshold=thresholds["budget_sweep"])
 
     cfg_payload = {
-        "horizons": list(norm_h), "est_window": est_window, "est_gap": est_gap, "min_est_obs": min_est_obs,
-        "null_draws": null_draws, "seed": seed, "market_symbol": mkt_sym, "sector_etf_map": dict(sorted(norm_sec.items())),
+        "horizons": list(norm_h), "est_window": est_window_i, "est_gap": est_gap_i, "min_est_obs": min_est_obs_i,
+        "null_draws": null_draws_i, "seed": seed_i, "market_symbol": mkt_sym, "sector_etf_map": dict(sorted(norm_sec.items())),
         "has_daily_ff_factors": ff_table is not None, "ff_cols": list(ff_cols), "ff_values_in_percent": bool(ff_values_in_percent),
         "slippage_bps": float(eff_cost.slippage_bps), "commission_per_fill": float(eff_cost.commission_per_fill),
         "other_fee_per_fill": float(eff_cost.other_fee_per_fill), "margin_requirement": float(eff_cost.margin_requirement),
         "short_borrow_rate": float(borrow_val), "max_open_chase_pct": float(chase_val), "budgets": list(norm_budgets),
+        "decision_thresholds": dict(sorted(thresholds.items())),
     }
     _, cfg_sha = sha256_canonical(cfg_payload)
     ds_payload = {
@@ -1236,15 +1331,15 @@ def run_offline_audit(
         "ledger_record": None,
     }
     if ledger_path is not None:
-        pm, ps, pn = p_car["mean"], p_car["std"], int(p_car["n"])
-        sr = float(pm / ps) if (pm is not None and ps is not None and ps > 0.0 and pn >= 3) else None
+        pm, pn = p_car["mean"], int(p_car["n"])
+        sr = p_car.get("sharpe") if pn >= 3 else None
         _, sfx = sha256_canonical((ledger_label, cfg_sha, ds_fp, p_h, "causal_car", generated_at, next(_TRIAL_SEQ)))
         rec = TrialRecord(
             trial_id=f"audit_causal_car_h{p_h}_{cfg_sha[:8]}_{ds_fp[:8]}_{sfx[:8]}", recorded_at=generated_at,
             experiment_kind="offline_audit", label=ledger_label, git_commit=git_commit, config_sha256=cfg_sha,
             dataset_fingerprint=ds_fp, n_obs=pn, primary_metric=pm, sharpe=sr, p_value=p_car["p_value"],
             hypothesis_count=max(1, sum(1 for r in bh_car if r.get("p_value") is not None)),
-            metadata={"primary_horizon": p_h, "section": "causal_car", "horizons": list(norm_h), "db_count": len(db_paths), "null_draws": null_draws, "seed": seed},
+            metadata={"primary_horizon": p_h, "section": "causal_car", "horizons": list(norm_h), "db_count": len(db_paths), "null_draws": null_draws_i, "seed": seed_i},
         )
         append_trial_record(ledger_path, rec)
         report["ledger_record"] = rec.to_dict()

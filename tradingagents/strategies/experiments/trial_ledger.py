@@ -26,8 +26,10 @@ from tradingagents.strategies.experiments.stats import (
     deflated_sharpe_ratio,
 )
 from tradingagents.strategies.orchestration._io import _validate_mode, atomic_write_text, open_sqlite
+from tradingagents.strategies.state.generation_db import effective_immutable
 
 SCHEMA_VERSION: int = 1
+_SQLITE_INT64_MAX: int = (1 << 63) - 1
 _FIELDS: tuple[str, ...] = (
     "schema_version", "trial_id", "recorded_at", "experiment_kind", "label",
     "git_commit", "config_sha256", "dataset_fingerprint", "n_obs",
@@ -36,7 +38,7 @@ _FIELDS: tuple[str, ...] = (
 _REQUIRED_KEYS: frozenset[str] = frozenset(_FIELDS)
 _DDL_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS trials (
-        trial_id TEXT PRIMARY KEY,
+        trial_id TEXT PRIMARY KEY NOT NULL,
         schema_version INTEGER NOT NULL CHECK(schema_version = 1),
         recorded_at_us INTEGER NOT NULL,
         recorded_at_utc TEXT NOT NULL,
@@ -53,6 +55,8 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         metadata_json TEXT NOT NULL
     )""",
     "CREATE TRIGGER IF NOT EXISTS trg_trials_no_duplicate BEFORE INSERT ON trials WHEN EXISTS (SELECT 1 FROM trials WHERE trial_id = NEW.trial_id) BEGIN SELECT RAISE(ABORT, 'duplicate trial_id: trials ledger is append-only'); END",
+    "CREATE TRIGGER IF NOT EXISTS trg_trials_no_rowid_replace BEFORE INSERT ON trials WHEN NEW.rowid < -1 OR NEW.rowid = 0 OR EXISTS (SELECT 1 FROM trials WHERE rowid = NEW.rowid) BEGIN SELECT RAISE(ABORT, 'duplicate or invalid rowid: trials ledger is append-only'); END",
+    "CREATE TRIGGER IF NOT EXISTS trg_trials_valid_rowid AFTER INSERT ON trials WHEN NEW.rowid < 1 BEGIN SELECT RAISE(ABORT, 'invalid rowid: trials ledger is append-only'); END",
     "CREATE TRIGGER IF NOT EXISTS trg_trials_no_update BEFORE UPDATE ON trials BEGIN SELECT RAISE(ABORT, 'trials ledger is append-only'); END",
     "CREATE TRIGGER IF NOT EXISTS trg_trials_no_delete BEFORE DELETE ON trials BEGIN SELECT RAISE(ABORT, 'trials ledger is append-only'); END",
 )
@@ -101,10 +105,10 @@ class TrialRecord:
             if type(val) is not str or not val.strip():
                 raise ValueError(f"{attr} must be a non-empty string")
         rec_utc = format_utc_iso(parse_utc_timestamp(self.recorded_at, field_name="recorded_at"))
-        if type(self.n_obs) is not int or self.n_obs < 0:
-            raise ValueError(f"n_obs must be an int >= 0, got {self.n_obs!r}")
-        if type(self.hypothesis_count) is not int or self.hypothesis_count < 1:
-            raise ValueError(f"hypothesis_count must be an int >= 1, got {self.hypothesis_count!r}")
+        if type(self.n_obs) is not int or not (0 <= self.n_obs <= _SQLITE_INT64_MAX):
+            raise ValueError(f"n_obs must be an int in [0, {_SQLITE_INT64_MAX}], got {self.n_obs!r}")
+        if type(self.hypothesis_count) is not int or not (1 <= self.hypothesis_count <= _SQLITE_INT64_MAX):
+            raise ValueError(f"hypothesis_count must be an int in [1, {_SQLITE_INT64_MAX}], got {self.hypothesis_count!r}")
         pm = require_finite_float(self.primary_metric, "primary_metric", allow_none=True)
         sr = require_finite_float(self.sharpe, "sharpe", allow_none=True)
         pv = require_finite_float(self.p_value, "p_value", allow_none=True)
@@ -166,18 +170,32 @@ class TrialLedgerSummary:
         }
 
 
-def _assert_no_foreign_tables(conn: sqlite3.Connection, target: Path) -> None:
-    objs = {
-        str(r["name"]).lower()
-        for r in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'"
-        )
-    }
-    unexpected = sorted(objs - {"trials"})
+def _assert_no_foreign_tables(conn: sqlite3.Connection, target: Path, *, require_trials: bool = False) -> bool:
+    rows = conn.execute(
+        "SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'"
+    ).fetchall()
+    has_trials = False
+    unexpected: list[str] = []
+    for r in rows:
+        obj_type, obj_name = str(r["type"]).lower(), str(r["name"])
+        if obj_type == "table" and obj_name == "trials":
+            has_trials = True
+        else:
+            unexpected.append(f"{obj_type}:{obj_name}")
+    if require_trials and not has_trials:
+        raise ValueError(f"corrupt trial ledger database (missing trials table): {target}")
     if unexpected:
         raise ValueError(
-            f"refusing to append trials to unrelated SQLite database {target} with existing tables {unexpected}"
+            f"refusing unrelated SQLite database {target} with unexpected schema objects {sorted(unexpected)}"
         )
+    return has_trials
+
+
+def _assert_sqlite_quick_check(conn: sqlite3.Connection, target: Path) -> None:
+    row = conn.execute("PRAGMA quick_check(1)").fetchone()
+    if row is None or str(row[0]).lower() != "ok":
+        detail = row[0] if row is not None else "empty quick_check result"
+        raise ValueError(f"corrupt trial ledger database {target}: {detail}")
 
 
 def append_trial_record(path: str | Path, record: TrialRecord, *, mode: int = 0o600) -> Path:
@@ -191,8 +209,9 @@ def append_trial_record(path: str | Path, record: TrialRecord, *, mode: int = 0o
     meta_json = json.dumps(_thaw(record.metadata), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     try:
         if existed:
-            with open_sqlite(target, readonly=True) as ro_conn:
+            with open_sqlite(target, readonly=True, immutable=effective_immutable(target.resolve(), True)) as ro_conn:
                 _assert_no_foreign_tables(ro_conn, target)
+                _assert_sqlite_quick_check(ro_conn, target)
         with open_sqlite(target, isolation_level=None) as conn:
             conn.execute("PRAGMA recursive_triggers = ON")
             conn.execute("BEGIN IMMEDIATE")
@@ -243,9 +262,9 @@ def read_trial_ledger(path: str | Path, *, alpha: float = 0.05) -> TrialLedgerSu
     if size == 0:
         return TrialLedgerSummary(str(target), alpha_f, 0, 0, 0, 0, ())
     try:
-        with open_sqlite(target, readonly=True) as conn:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trials'").fetchone() is None:
-                raise ValueError(f"corrupt trial ledger database (missing trials table): {target}")
+        with open_sqlite(target, readonly=True, immutable=effective_immutable(target.resolve(), True)) as conn:
+            _assert_no_foreign_tables(conn, target, require_trials=True)
+            _assert_sqlite_quick_check(conn, target)
             rows = conn.execute(
                 "SELECT trial_id, schema_version, recorded_at_us, recorded_at_utc, experiment_kind, "
                 "label, git_commit, config_sha256, dataset_fingerprint, n_obs, primary_metric, "
@@ -299,11 +318,25 @@ def read_trial_ledger(path: str | Path, *, alpha: float = 0.05) -> TrialLedgerSu
 
 def export_trial_ledger_jsonl(db_path: str | Path, out_path: str | Path, *, mode: int = 0o600) -> Path:
     """Export a validated SQLite trial ledger atomically to strict JSONL."""
+    out_target = assert_not_tier1_db(out_path, reject_symlink=True)
+    db_res = Path(db_path).expanduser().resolve(strict=False)
+    out_res = out_target.resolve(strict=False)
+    same_target = out_res == db_res
+    if not same_target and os.path.exists(str(db_res)) and os.path.exists(str(out_res)):
+        try:
+            same_target = os.path.samefile(str(db_res), str(out_res))
+        except OSError:
+            same_target = False
+    if same_target or (
+        out_res.parent == db_res.parent
+        and any(out_res.name.lower() == f"{db_res.name.lower()}{sfx}" for sfx in ("-wal", "-shm", "-journal"))
+    ):
+        raise ValueError(f"refusing to overwrite trial ledger database or sidecar {db_path}: {out_path}")
     lines = [
         json.dumps(e.record.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
         for e in read_trial_ledger(db_path).entries
     ]
-    return atomic_write_text(out_path, ("\n".join(lines) + "\n") if lines else "", mode=mode)
+    return atomic_write_text(out_target, ("\n".join(lines) + "\n") if lines else "", mode=mode)
 
 
 __all__ = [
