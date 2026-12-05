@@ -295,6 +295,10 @@ def test_deflated_sharpe_ratio_monotonic_and_fail_closed() -> None:
         out = deflated_sharpe_ratio(bad, 50, n_trials=2)
         assert out.dsr is None and out.status == "invalid_variance"
 
+    # Huge n_trials where 1 - 1/n_trials saturates to 1.0 in float64 fails closed (no StatisticsError).
+    huge = deflated_sharpe_ratio(0.2, 50, n_trials=10**18)
+    assert huge.dsr is None and huge.status == "invalid_variance"
+
     with pytest.raises(ValueError):
         deflated_sharpe_ratio(0.1, 2, n_trials=1)
     with pytest.raises(ValueError):
@@ -423,3 +427,66 @@ def test_trial_ledger_rejects_symlinks_nan_and_corrupt_lines(tmp_path: Path) -> 
     trunc.write_text('{"trial_id": "cut"\n', encoding="utf-8")
     with pytest.raises(ValueError, match="corrupt"):
         read_trial_ledger(trunc)
+
+    # Lowercase 'z' UTC timestamp accepted (py3.10 compat).
+    z_ledger = tmp_path / "lower_z.jsonl"
+    z_rec = TrialRecord(
+        trial_id="tz_lower",
+        recorded_at="2026-06-01T20:00:00z",
+        experiment_kind="offline_audit",
+        label="z",
+        git_commit="abc",
+        config_sha256="a" * 64,
+        dataset_fingerprint="b" * 64,
+        n_obs=10,
+        primary_metric=0.01,
+        sharpe=0.1,
+        p_value=0.2,
+    )
+    append_trial_record(z_ledger, z_rec)
+    assert read_trial_ledger(z_ledger).total_records == 1
+
+    # Poison-pill negative trial_sr_std rejected at construction and on raw tampered read.
+    with pytest.raises(ValueError, match="trial_sr_std"):
+        TrialRecord(
+            trial_id="poison",
+            recorded_at="2026-06-01T20:00:00Z",
+            experiment_kind="offline_audit",
+            label="p",
+            git_commit="abc",
+            config_sha256="a" * 64,
+            dataset_fingerprint="b" * 64,
+            n_obs=10,
+            primary_metric=0.01,
+            sharpe=0.2,
+            p_value=0.1,
+            metadata={"trial_sr_std": -1.0},
+        )
+    poison_file = tmp_path / "poison.jsonl"
+    raw_ok = _make_record("p_raw").to_dict()
+    raw_ok["metadata"] = {"trial_sr_std": -1.0}
+    poison_file.write_text(json.dumps(raw_ok) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="corrupt trial ledger record.*:1"):
+        read_trial_ledger(poison_file)
+
+    # Non-numeric skewness override fails closed to status="invalid_variance" without crashing read.
+    bad_skew = tmp_path / "bad_skew.jsonl"
+    append_trial_record(
+        bad_skew,
+        TrialRecord(
+            trial_id="bsk",
+            recorded_at="2026-06-01T20:00:00Z",
+            experiment_kind="offline_audit",
+            label="b",
+            git_commit="abc",
+            config_sha256="a" * 64,
+            dataset_fingerprint="b" * 64,
+            n_obs=10,
+            primary_metric=0.01,
+            sharpe=0.2,
+            p_value=0.1,
+            metadata={"skewness": "not-a-number"},
+        ),
+    )
+    bsk_dsr = read_trial_ledger(bad_skew).entries[0].deflated_sharpe
+    assert bsk_dsr is not None and bsk_dsr.dsr is None and bsk_dsr.status == "invalid_variance"

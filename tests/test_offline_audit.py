@@ -103,6 +103,7 @@ def _repo_python_files() -> list[Path]:
                 "--exclude-standard",
                 "tradingagents",
                 "scripts",
+                "main.py",
             ],
             cwd=str(REPO_ROOT),
         )
@@ -120,7 +121,17 @@ def _repo_python_files() -> list[Path]:
                 found.extend(
                     p for p in root.rglob("*.py") if "__pycache__" not in p.parts
                 )
+        main_py = REPO_ROOT / "main.py"
+        if main_py.is_file():
+            found.append(main_py)
         return sorted(found)
+
+
+def test_worktree_import_resolution() -> None:
+    """Guard against stale editable .pth resolving tradingagents to another checkout."""
+    import tradingagents
+
+    assert REPO_ROOT in Path(tradingagents.__file__).resolve().parents
 
 
 def test_ast_guard_no_unlocked_imports_and_py310_compatible() -> None:
@@ -570,6 +581,23 @@ def test_offline_audit_rejects_monthly_ff_factors_and_undated_market_caps(tmp_pa
     with pytest.raises(ValueError, match="monthly|low-frequency"):
         load_daily_ff_factors(sparse_df)
 
+    # Weekly (7-day spacing) factor table must also be rejected.
+    weekly_df = pd.DataFrame(
+        {
+            "date": ["2025-01-03", "2025-01-10", "2025-01-17", "2025-01-24"],
+            "Mkt-RF": [0.01, -0.01, 0.005, 0.002],
+            "SMB": [0.001, 0.002, -0.001, 0.0],
+            "HML": [0.0, -0.001, 0.002, 0.001],
+        }
+    )
+    with pytest.raises(ValueError, match="weekly|low-frequency"):
+        load_daily_ff_factors(weekly_df)
+
+    # Invalid calendar dates (compact & ISO) must be rejected fail-closed.
+    for bad_date in ("20269999", "2026-02-30"):
+        with pytest.raises(ValueError, match="invalid calendar date"):
+            load_daily_ff_factors({bad_date: {"Mkt-RF": 0.01, "SMB": 0.0, "HML": 0.0}})
+
     daily_csv = tmp_path / "ff_daily.csv"
     daily_csv.write_text(
         "Copyright note\n,Mkt-RF,SMB,HML,RF\n20250102,0.50,0.10,-0.20,0.01\n20250103,-0.30,0.05,0.10,0.01\nAnnual Factors:\n2025,10,1,2,4\n",
@@ -613,3 +641,133 @@ def test_offline_audit_reads_v2_and_deduplicates_multi_db(tmp_path: Path) -> Non
     assert [m["schema_version"] for m in report["databases"]] == [2, 3]
     assert report["corpus_summary"]["duplicate_signals_deduped"] == report["corpus_summary"]["total_unique_signals"]
     assert report["sections"]["causal_car"]["status"] == "ok"
+
+
+def test_offline_audit_preserves_zero_confidence_and_explicit_none_conviction(tmp_path: Path) -> None:
+    """Valid 0.0 confidence/score must not be overwritten; conviction=None falls back to score."""
+    from tradingagents.strategies.experiments.offline_audit import (
+        _canonical_session_recs,
+        _load_readonly_corpus,
+    )
+
+    db_path = tmp_path / "falsy.sqlite3"
+    db = GenerationDB(db_path, readonly=False)
+    envelope = {
+        "__eventedge_signal_context_v2__": True,
+        "candidate_context": {
+            "signal": {
+                "ticker": "ZERO",
+                "strategy": "earnings_call",
+                "direction": "long",
+                "score": 0.7,
+                "raw_signal_score": 0.0,
+                "confidence": 0.0,
+                "metadata": {"llm_analysis": {"conviction": None, "score": 0.8}},
+            }
+        },
+        "journal_payload": {"score": 0.7},
+    }
+    ctx_json = json.dumps(envelope, sort_keys=True)
+    comm_json = json.dumps(
+        {
+            "status": {"status": "selected", "selected_signal_ids": ["s0"]},
+            "recommendations": [
+                {"ticker": "ZERO", "direction": "long", "confidence": 0.0, "contributing_strategies": ["earnings_call"]}
+            ],
+        },
+        sort_keys=True,
+    )
+    with db.transaction() as conn:
+        conn.execute(
+            """INSERT INTO signals VALUES
+               ('s0', 'ep1', 'pol1', 'ev0', 'earnings_call', 'ZERO', 'long',
+                '2025-02-03T15:00:00Z', '2025-02-03T16:00:00Z', '2025-02-03', '10',
+                '2025-02-03T20:00:00Z', 'eh')"""
+        )
+        conn.execute(
+            "INSERT INTO signal_candidate_contexts VALUES ('s0', ?, ?, '2025-02-03T20:00:00Z')",
+            (ctx_json, hashlib.sha256(ctx_json.encode()).hexdigest()),
+        )
+        conn.execute(
+            "INSERT INTO committee_decisions VALUES ('horizon_3m_size_100k', '2025-02-03', 'ep1', 'pol1', ?, ?, '2025-02-03T20:05:00Z')",
+            (comm_json, hashlib.sha256(comm_json.encode()).hexdigest()),
+        )
+    db.close()
+
+    corpus = _load_readonly_corpus([db_path], {}, None)
+    sig = corpus.signals[0]
+    assert sig.raw_signal_score == 0.0
+    assert sig.confidence == 0.0
+    assert sig.llm_conviction == pytest.approx(0.8)
+    canon, _ = _canonical_session_recs(corpus.committee_records, {})
+    assert canon["2025-02-03"][0].confidence == 0.0
+
+
+def test_offline_audit_handles_unadjusted_splits_verified_and_unverified(tmp_path: Path) -> None:
+    """Verified 10:1 split on raw (adjusted=0) marks adjusts cleanly; unverified fails closed."""
+    sessions = _weekdays(date(2025, 1, 2), 60)
+    rng = np.random.default_rng(9)
+    spy_ret = rng.normal(0.0003, 0.008, size=len(sessions))
+    spy_px = np.cumprod(np.concatenate([[500.0], 1.0 + spy_ret[1:]]))
+    # Underlying stock tracks SPY 1:1 with zero abnormal return; 10:1 split on session 45 (in T+1..T+5 of event at 43).
+    base_px = np.cumprod(np.concatenate([[100.0], 1.0 + spy_ret[1:]]))
+
+    def _run_with_verified(verified_flag: int) -> dict[str, Any]:
+        db_path = tmp_path / f"split_v{verified_flag}.sqlite3"
+        db = GenerationDB(db_path, readonly=False)
+        with db.transaction() as conn:
+            for i, sess in enumerate(sessions):
+                conn.execute(
+                    """INSERT INTO benchmark_observations VALUES
+                       (?, 'ep1', ?, 'SPY', ?, 'close', 'fix', ?, 1, '')""",
+                    (f"spy_{i}", sess, f"{spy_px[i]:.12f}", f"{sess}T21:00:00Z"),
+                )
+                raw_px = base_px[i] / 10.0 if i >= 45 else base_px[i]
+                conn.execute(
+                    """INSERT INTO marks VALUES (?, 'SPLT', ?, ?, ?, ?, ?, 'fix', ?, 0)""",
+                    (f"splt_{i}", sess, f"{raw_px:.12f}", f"{raw_px:.12f}", f"{raw_px:.12f}", f"{raw_px:.12f}", f"{sess}T21:00:00Z"),
+                )
+            conn.execute(
+                """INSERT INTO corporate_actions VALUES
+                   ('act_split', 'SPLT', ?, 'split', '10', NULL, NULL, NULL, 'fix', ?, ?)""",
+                (sessions[45], f"{sessions[45]}T12:00:00Z", verified_flag),
+            )
+            conn.execute(
+                """INSERT INTO signals VALUES
+                   ('sig_splt', 'ep1', 'pol1', 'ev_splt', 'govt_contracts', 'SPLT', 'long',
+                    ?, ?, ?, '100', ?, 'eh')""",
+                (f"{sessions[43]}T15:00:00Z", f"{sessions[43]}T16:00:00Z", sessions[43], f"{sessions[43]}T20:00:00Z"),
+            )
+            c_json = json.dumps(
+                {
+                    "status": {"status": "selected", "selected_signal_ids": ["sig_splt"]},
+                    "recommendations": [
+                        {"ticker": "SPLT", "direction": "long", "confidence": 0.8, "contributing_strategies": ["govt_contracts"]}
+                    ],
+                },
+                sort_keys=True,
+            )
+            conn.execute(
+                "INSERT INTO committee_decisions VALUES ('horizon_3m_size_100k', ?, 'ep1', 'pol1', ?, ?, ?)",
+                (sessions[43], c_json, hashlib.sha256(c_json.encode()).hexdigest(), f"{sessions[43]}T20:05:00Z"),
+            )
+        db.close()
+        return run_offline_audit(
+            [db_path], horizons=(5,), est_window=35, est_gap=2, min_est_obs=20, null_draws=20, seed=0
+        )
+
+    rep_ok = _run_with_verified(1)
+    assert rep_ok["corpus_summary"]["unadjusted_marks_count"] == len(sessions)
+    assert rep_ok["corpus_summary"]["verified_splits_applied"] == 1
+    assert rep_ok["corpus_summary"]["unadjusted_split_steps_skipped"] == 0
+    mkt_ok = rep_ok["sections"]["causal_car"]["models"]["market"]["5"]
+    assert mkt_ok["n"] == 1 and abs(mkt_ok["mean"]) < 1e-9
+    t100 = rep_ok["sections"]["budget_sweep"]["tiers"]["100k"]
+    assert t100["executed_trades"] == 1 and t100["split_rejections"] == 0
+    assert abs(t100["mean_deployed_return"]) < 0.15  # Not -90%!
+
+    rep_bad = _run_with_verified(0)
+    assert rep_bad["corpus_summary"]["unadjusted_split_steps_skipped"] == 1
+    mkt_bad = rep_bad["sections"]["causal_car"]["models"]["market"]["5"]
+    assert mkt_bad["n"] == 0 and mkt_bad["skipped"].get("unadjusted_split") == 1
+    assert rep_bad["sections"]["budget_sweep"]["tiers"]["100k"]["split_rejections"] == 1
