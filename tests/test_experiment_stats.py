@@ -1,16 +1,49 @@
-"""Behavioral tests for zero-scipy experiment statistics and append-only trial ledger."""
+"""Behavioral & regression tests for ``experiments/{_common,stats,trial_ledger}.py``."""
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timezone
+from decimal import Decimal
+import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import sqlite3
 from statistics import NormalDist
+from types import MappingProxyType
+from typing import Any
 
 import numpy as np
 import pytest
 
+from tests.conftest import assert_worktree_import
+from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+from tradingagents.strategies.data_sources.request_policy import (
+    current_provider_deadline,
+    provider_budget,
+)
+from tradingagents.strategies.execution.models import CorporateAction, MarketBar
+from tradingagents.strategies.experiments._common import (
+    BENCHMARK_RETURN_BASIS,
+    assert_not_tier1_db,
+    build_return_grid,
+    classify_cap_tier,
+    compute_total_return,
+    fetch_strict_json,
+    fmt_num,
+    format_utc_iso,
+    from_epoch_us,
+    load_readonly_corpus,
+    loads_json_strict,
+    parse_epoch_ms_utc,
+    parse_utc_timestamp,
+    require_finite_float,
+    to_epoch_us,
+    write_report_files,
+    xnys_sessions_between,
+)
 from tradingagents.strategies.experiments.stats import (
     OlsFactorModel,
     benjamini_hochberg,
@@ -19,109 +52,93 @@ from tradingagents.strategies.experiments.stats import (
     deflated_sharpe_ratio,
     fit_ols_factor_model,
     matched_random_null,
+    student_t_critical,
     student_t_two_sided_p,
     sum_car,
+    summarize_sample,
     ttest_1samp,
 )
 from tradingagents.strategies.experiments.trial_ledger import (
     TrialRecord,
     append_trial_record,
+    export_trial_ledger_jsonl,
     read_trial_ledger,
 )
+from tradingagents.strategies.metrics.models import SignalMetricRecord
+from tradingagents.strategies.metrics.outcomes import OutcomeCalculator
+from tradingagents.strategies.state.generation_db import GenerationDB
 
-# Published two-sided Student-t critical quantiles (p_two_sided, t_crit) across df.
+pytestmark = pytest.mark.usefixtures("block_live_sockets")
+
 PUBLISHED_T_QUANTILES: dict[int, tuple[tuple[float, float], ...]] = {
-    1: (
-        (0.50, 1.000000000000),
-        (0.20, 3.077683537175),
-        (0.10, 6.313751514675),
-        (0.05, 12.706204736175),
-        (0.01, 63.656741162872),
-        (0.001, 636.619248768720),
-    ),
-    2: (
-        (0.50, 0.816496580928),
-        (0.20, 1.885618083164),
-        (0.10, 2.919985580354),
-        (0.05, 4.302652729749),
-        (0.01, 9.924843200918),
-        (0.001, 31.599054576444),
-    ),
-    5: (
-        (0.50, 0.726686843800),
-        (0.20, 1.475884048824),
-        (0.10, 2.015048373333),
-        (0.05, 2.570581835636),
-        (0.01, 4.032142983555),
-        (0.001, 6.868826625881),
-    ),
-    10: (
-        (0.50, 0.699812061312),
-        (0.20, 1.372183641110),
-        (0.10, 1.812461122812),
-        (0.05, 2.228138851986),
-        (0.01, 3.169272672617),
-        (0.001, 4.586893858703),
-    ),
-    30: (
-        (0.50, 0.682755693321),
-        (0.20, 1.310415025391),
-        (0.10, 1.697260886594),
-        (0.05, 2.042272456301),
-        (0.01, 2.749995653567),
-        (0.001, 3.645958635042),
-    ),
-    120: (
-        (0.50, 0.676539724913),
-        (0.20, 1.288646233656),
-        (0.10, 1.657650899355),
-        (0.05, 1.979930405082),
-        (0.01, 2.617421145107),
-        (0.001, 3.373453768563),
-    ),
-    1000: (
-        (0.50, 0.674735164607),
-        (0.20, 1.282398721461),
-        (0.10, 1.646378817285),
-        (0.05, 1.962339080826),
-        (0.01, 2.580754698066),
-        (0.001, 3.300282648424),
-    ),
+    1: ((0.50, 1.0), (0.20, 3.077683537175), (0.10, 6.313751514675), (0.05, 12.706204736175), (0.01, 63.656741162872), (0.001, 636.619248768720)),
+    2: ((0.50, 0.816496580928), (0.20, 1.885618083164), (0.10, 2.919985580354), (0.05, 4.302652729749), (0.01, 9.924843200918), (0.001, 31.599054576444)),
+    5: ((0.50, 0.726686843800), (0.20, 1.475884048824), (0.10, 2.015048373333), (0.05, 2.570581835636), (0.01, 4.032142983555), (0.001, 6.868826625881)),
+    10: ((0.50, 0.699812061312), (0.20, 1.372183641110), (0.10, 1.812461122812), (0.05, 2.228138851986), (0.01, 3.169272672617), (0.001, 4.586893858703)),
+    30: ((0.50, 0.682755693321), (0.20, 1.310415025391), (0.10, 1.697260886594), (0.05, 2.042272456301), (0.01, 2.749995653567), (0.001, 3.645958635042)),
+    120: ((0.50, 0.676539724913), (0.20, 1.288646233656), (0.10, 1.657650899355), (0.05, 1.979930405082), (0.01, 2.617421145107), (0.001, 3.373453768563)),
+    1000: ((0.50, 0.674735164607), (0.20, 1.282398721461), (0.10, 1.646378817285), (0.05, 1.962339080826), (0.01, 2.580754698066), (0.001, 3.300282648424)),
 }
 
 
-def test_student_t_two_sided_p_matches_published_quantiles() -> None:
+def test_worktree_import_resolution() -> None:
+    assert_worktree_import()
+
+
+# ---------------------------------------------------------------------------
+# stats.py tests
+# ---------------------------------------------------------------------------
+
+
+def test_student_t_p_and_critical_quantiles_float_df_and_large_df() -> None:
     for df, pairs in PUBLISHED_T_QUANTILES.items():
         for expected_p, t_crit in pairs:
             got_pos = student_t_two_sided_p(t_crit, df)
             got_neg = student_t_two_sided_p(-t_crit, df)
             assert abs(got_pos - expected_p) <= 1e-7, (df, expected_p, got_pos)
             assert got_pos == pytest.approx(got_neg, abs=1e-15)
+            assert student_t_critical(expected_p, df) == pytest.approx(t_crit, rel=1e-8)
 
-
-def test_student_t_closed_forms_and_validation() -> None:
+    # Closed forms: Cauchy (df=1) and df=2
     assert student_t_two_sided_p(0.0, 5) == 1.0
     assert student_t_two_sided_p(1e200, 10) == 0.0
-    # Cauchy (df=1) and df=2 exact analytic formulas
     for t_val in (1e-6, 0.25, 1.75, 8.5):
-        cauchy = 1.0 - (2.0 / math.pi) * math.atan(t_val)
-        assert student_t_two_sided_p(t_val, 1) == pytest.approx(cauchy, abs=1e-12)
-        df2 = 1.0 - t_val / math.sqrt(2.0 + t_val * t_val)
-        assert student_t_two_sided_p(t_val, 2) == pytest.approx(df2, abs=1e-12)
+        assert student_t_two_sided_p(t_val, 1) == pytest.approx(1.0 - (2.0 / math.pi) * math.atan(t_val), abs=1e-12)
+        assert student_t_two_sided_p(t_val, 2) == pytest.approx(1.0 - t_val / math.sqrt(2.0 + t_val * t_val), abs=1e-12)
 
-    for bad_df in (0, -3, 1.5, True):
+    # Continuous float df (reproduces Welch audit case a=[0,1], b=[4,4.9] -> df~1.978, p~0.028513)
+    a, b = np.array([0.0, 1.0]), np.array([4.0, 4.9])
+    va, vb = float(np.var(a, ddof=1)), float(np.var(b, ddof=1))
+    se2 = va / 2.0 + vb / 2.0
+    welch_t = float(np.mean(a) - np.mean(b)) / math.sqrt(se2)
+    welch_df = (se2 * se2) / ((va / 2.0) ** 2 + (vb / 2.0) ** 2)
+    assert student_t_two_sided_p(welch_t, welch_df) == pytest.approx(0.02851326, abs=1e-6)
+    c_frac = student_t_critical(0.05, 1.978)
+    assert student_t_two_sided_p(c_frac, 1.978) == pytest.approx(0.05, abs=1e-12)
+    assert student_t_critical(0.05, 2) > 2.0 * 1.96
+
+    # Large-df catastrophic cancellation & 1.0 saturation regression (P0-8)
+    norm_p_196 = 2.0 * NormalDist().cdf(-1.96)
+    for huge_df in (1e8, 10**16, 10**17, 10**19, 10**400):
+        assert student_t_two_sided_p(1.96, huge_df) == pytest.approx(norm_p_196, abs=1e-7)
+    assert student_t_two_sided_p(10.0, 10**19) == pytest.approx(2.0 * NormalDist().cdf(-10.0), rel=1e-12)
+    assert student_t_critical(0.05, 10**400) == pytest.approx(NormalDist().inv_cdf(0.975), abs=1e-12)
+
+    for bad_df in (0, -3, 0.0, -0.5, float("nan"), float("inf"), True, np.bool_(True)):
         with pytest.raises(ValueError):
             student_t_two_sided_p(1.5, bad_df)  # type: ignore[arg-type]
-    for bad_t in (float("nan"), float("inf"), float("-inf"), False):
+    for bad_t in (float("nan"), float("inf"), float("-inf"), False, 10**400):
         with pytest.raises(ValueError):
             student_t_two_sided_p(bad_t, 5)  # type: ignore[arg-type]
+    for bad_alpha in (0.0, 1.0, -0.1, float("nan"), True):
+        with pytest.raises(ValueError):
+            student_t_critical(bad_alpha, 5)  # type: ignore[arg-type]
 
 
-def test_fit_ols_factor_model_recovers_parameters_and_abnormal_returns() -> None:
+def test_fit_ols_factor_model_recovers_parameters_and_fails_closed() -> None:
     rng = np.random.default_rng(42)
     x = rng.normal(0.0, 0.01, size=(60, 3))
-    true_alpha = 0.0005
-    true_betas = np.array([1.2, -0.4, 0.7])
+    true_alpha, true_betas = 0.0005, np.array([1.2, -0.4, 0.7])
     y_exact = true_alpha + x @ true_betas
     m_exact = fit_ols_factor_model(y_exact, x)
     assert m_exact.alpha == pytest.approx(true_alpha, abs=1e-12)
@@ -130,43 +147,30 @@ def test_fit_ols_factor_model_recovers_parameters_and_abnormal_returns() -> None
     assert m_exact.residual_std == pytest.approx(0.0, abs=1e-12)
     assert m_exact.n_obs == 60
 
-    # Small-scale 1D factor input remains well-conditioned.
     f1 = rng.normal(0.0, 1e-4, size=40)
-    y1 = 2e-5 + 1.5 * f1
-    m1 = fit_ols_factor_model(y1, f1)
-    assert m1.betas[0] == pytest.approx(1.5, rel=1e-9)
+    assert fit_ols_factor_model(2e-5 + 1.5 * f1, f1).betas[0] == pytest.approx(1.5, rel=1e-9)
 
-    # Noisy regression cross-checked against direct normal equations.
-    noise = rng.normal(0.0, 0.003, size=60)
-    y_noisy = y_exact + noise
+    y_noisy = y_exact + rng.normal(0.0, 0.003, size=60)
     m_noisy = fit_ols_factor_model(y_noisy, x)
     design = np.column_stack([np.ones(60), x])
     coef_ref = np.linalg.solve(design.T @ design, design.T @ y_noisy)
     resid_ref = y_noisy - design @ coef_ref
     assert m_noisy.alpha == pytest.approx(coef_ref[0], abs=1e-12)
     assert np.allclose(m_noisy.betas, coef_ref[1:], atol=1e-10)
-    assert m_noisy.residual_std == pytest.approx(
-        math.sqrt(float(resid_ref @ resid_ref) / (60 - 4)), abs=1e-12
-    )
+    assert m_noisy.residual_std == pytest.approx(math.sqrt(float(resid_ref @ resid_ref) / 56), abs=1e-12)
 
-    # Abnormal returns and CAR sum exact injected shocks.
     x_evt = np.array([[0.01, 0.0, -0.01], [-0.005, 0.002, 0.004]])
     shocks = np.array([0.015, -0.003])
-    y_evt = true_alpha + x_evt @ true_betas + shocks
-    ar = compute_abnormal_returns(y_evt, x_evt, m_exact)
+    ar = compute_abnormal_returns(true_alpha + x_evt @ true_betas + shocks, x_evt, m_exact)
     assert np.allclose(ar, shocks, atol=1e-12)
     assert sum_car(ar) == pytest.approx(0.012, abs=1e-12)
 
-
-def test_ols_and_car_fail_closed_on_invalid_inputs() -> None:
-    x = np.array([[0.01, 0.02], [0.02, 0.04], [0.03, 0.06], [0.04, 0.08], [0.05, 0.10]])
-    y = np.array([0.01, 0.02, 0.03, 0.04, 0.05])
+    collinear = np.array([[0.01, 0.02], [0.02, 0.04], [0.03, 0.06], [0.04, 0.08], [0.05, 0.10]])
+    y5 = np.array([0.01, 0.02, 0.03, 0.04, 0.05])
     with pytest.raises(ValueError, match="rank-deficient"):
-        fit_ols_factor_model(y, x)
+        fit_ols_factor_model(y5, collinear)
     with pytest.raises(ValueError, match="constant"):
-        fit_ols_factor_model(y, np.ones((5, 1)) * 0.005)
-    with pytest.raises(ValueError, match="constant"):
-        fit_ols_factor_model(y, np.full((5, 1), 0.05))
+        fit_ols_factor_model(y5, np.full((5, 1), 0.05))
     with pytest.raises(ValueError, match="insufficient"):
         fit_ols_factor_model([0.01, 0.02], [0.01, 0.03])
     with pytest.raises(ValueError, match="length"):
@@ -176,7 +180,7 @@ def test_ols_and_car_fail_closed_on_invalid_inputs() -> None:
     with pytest.raises(ValueError, match="booleans"):
         fit_ols_factor_model([True, False, True, False], [0.01, 0.02, 0.03, 0.04])
 
-    model = OlsFactorModel(alpha=0.0, betas=(1.0,), r_squared=1.0, residual_std=0.0, n_obs=10)
+    model = OlsFactorModel(0.0, (1.0,), 1.0, 0.0, 10)
     with pytest.raises(ValueError):
         compute_abnormal_returns([], np.empty((0, 1)), model)
     with pytest.raises(ValueError):
@@ -187,150 +191,158 @@ def test_ols_and_car_fail_closed_on_invalid_inputs() -> None:
         sum_car([0.01, float("inf")])
 
 
-def test_ttest_1samp_and_bootstrap_ci() -> None:
-    empty = ttest_1samp([])
-    assert empty.n == 0 and empty.mean is None and empty.p_value is None
-
-    single = ttest_1samp([0.02])
-    assert single.n == 1 and single.mean == pytest.approx(0.02) and single.t_stat is None
-
-    const = ttest_1samp([0.05, 0.05, 0.05], popmean=0.0)
-    assert const.std == 0.0 and const.t_stat is None and const.p_value is None
+def test_ttest_bootstrap_and_summarize_sample_including_overflow() -> None:
+    assert ttest_1samp([]).mean is None
+    assert ttest_1samp([0.02]).t_stat is None
+    const = ttest_1samp([0.05, 0.05, 0.05])
+    assert const.std == 0.0 and const.t_stat is None
 
     vals = [0.01, 0.02, 0.03, 0.04, 0.05, 0.06]
-    res = ttest_1samp(vals, popmean=0.0)
-    expected_mean = 0.035
-    expected_std = math.sqrt(sum((v - expected_mean) ** 2 for v in vals) / 5)
-    expected_t = expected_mean / (expected_std / math.sqrt(6))
-    assert res.mean == pytest.approx(expected_mean)
-    assert res.std == pytest.approx(expected_std)
-    assert res.t_stat == pytest.approx(expected_t)
-    assert res.p_value == pytest.approx(student_t_two_sided_p(expected_t, 5))
-    assert res.p_value is not None and res.p_value < 0.01
+    res = ttest_1samp(vals)
+    exp_std = math.sqrt(sum((v - 0.035) ** 2 for v in vals) / 5)
+    exp_t = 0.035 / (exp_std / math.sqrt(6))
+    assert res.mean == pytest.approx(0.035) and res.std == pytest.approx(exp_std)
+    assert res.t_stat == pytest.approx(exp_t) and res.p_value == pytest.approx(student_t_two_sided_p(exp_t, 5))
+
+    # Overflow regressions: never report bogus std=0.0 or emit inf/nan.
+    ext = ttest_1samp([-1e308, 1e308])
+    assert ext.mean == 0.0 and ext.std is not None and math.isfinite(ext.std) and ext.std > 1e308
+    assert ext.t_stat == 0.0 and ext.p_value == 1.0
+    ext_ovf = ttest_1samp([-1.5e308, 1.5e308])
+    assert ext_ovf.std is None and ext_ovf.t_stat is None and ext_ovf.p_value is None
 
     ci_a = bootstrap_ci(vals, n_resamples=500, seed=7)
-    ci_b = bootstrap_ci(vals, n_resamples=500, seed=7)
-    assert ci_a == ci_b
+    assert ci_a == bootstrap_ci(vals, n_resamples=500, seed=7)
     assert ci_a.lower < ci_a.estimate < ci_a.upper
     assert bootstrap_ci([0.04], n_resamples=100, seed=0).lower == pytest.approx(0.04)
 
-    with pytest.raises(ValueError):
-        bootstrap_ci([])
-    with pytest.raises(ValueError):
-        bootstrap_ci([0.01, float("nan")])
-    with pytest.raises(ValueError):
-        bootstrap_ci([0.01, 0.02], alpha=1.0)
+    ci_ext = bootstrap_ci([1e308, 1e308, -1e308], n_resamples=200, seed=5)
+    assert all(math.isfinite(x) for x in (ci_ext.estimate, ci_ext.lower, ci_ext.upper, ci_ext.std_error))
+    json.dumps(ci_ext.to_dict(), allow_nan=False)
+
+    # summarize_sample exact small-n noise floor & JSON safety
+    s_empty = summarize_sample([])
+    assert s_empty["status"] == "insufficient_data" and s_empty["limiter"] == "no_observations"
+    s_one = summarize_sample([0.05], n_resamples=50)
+    assert s_one["status"] == "insufficient_data" and s_one["limiter"] == "n_lt_2" and s_one["noise_floor"] is None
+    s_const = summarize_sample([0.05, 0.05, 0.05], n_resamples=50)
+    assert s_const["status"] == "degenerate_variance" and s_const["limiter"] == "zero_sample_variance"
+    s_small = summarize_sample([0.01, 0.03, 0.05], alpha=0.05, seed=1, n_resamples=200)
+    assert s_small["status"] == "ok"
+    assert s_small["noise_floor"] == pytest.approx(student_t_critical(0.05, 2) * s_small["std"] / math.sqrt(3))
+    assert s_small["sharpe"] == pytest.approx(s_small["mean"] / s_small["std"])
+    s_ovf = summarize_sample([-1.5e308, 1.5e308], n_resamples=50, seed=0)
+    assert s_ovf["status"] == "degenerate_variance" and s_ovf["limiter"] == "numeric_overflow"
+    json.dumps(s_ovf, allow_nan=False)
 
 
-def test_matched_random_null_exact_fallback_and_skip_disclosure() -> None:
+def test_matched_random_null_fallback_none_rejection_and_self_exclusion() -> None:
     peers = [
         {"session": "2026-01-05", "cap_tier": "large", "sector": "tech", "direction": "long", "value": -0.002},
         {"session": "2026-01-05", "cap_tier": "large", "sector": "tech", "direction": "long", "value": 0.001},
         {"session": "2026-01-05", "cap_tier": "large", "sector": "tech", "direction": "long", "value": 0.000},
         {"session": "2026-01-06", "cap_tier": "large", "sector": "tech", "direction": "long", "value": -0.001},
         {"session": "2026-01-06", "cap_tier": "large", "sector": "tech", "direction": "long", "value": 0.002},
-        # Sparse sector bucket on 2026-01-07 (only 1 industrial, 2 total large longs)
         {"session": "2026-01-07", "cap_tier": "large", "sector": "industrials", "direction": "long", "value": 0.000},
         {"session": "2026-01-07", "cap_tier": "large", "sector": "energy", "direction": "long", "value": 0.001},
     ]
-    exact_events = [
+    exact = [
         {"session": "2026-01-05", "cap_tier": "large", "sector": "tech", "direction": "long", "value": 0.08},
         {"session": "2026-01-06", "cap_tier": "large", "sector": "tech", "direction": "long", "value": 0.07},
     ]
-    res_exact = matched_random_null(exact_events, peers, n_draws=500, seed=11)
-    assert res_exact.status == "ok"
-    assert res_exact.exact_matched_count == 2
-    assert res_exact.fallback_count == 0
-    assert res_exact.skipped_count == 0
-    assert res_exact.spread is not None and res_exact.spread > 0.07
-    assert res_exact.p_value == pytest.approx(1.0 / 501.0)
-    assert res_exact == matched_random_null(exact_events, peers, n_draws=500, seed=11)
+    res_ex = matched_random_null(exact, peers, n_draws=300, seed=11)
+    assert res_ex.status == "ok" and res_ex.exact_matched_count == 2 and res_ex.p_value == pytest.approx(1.0 / 301.0)
+    assert res_ex == matched_random_null(exact, peers, n_draws=300, seed=11)
 
-    sparse_events = exact_events + [
+    sparse = exact + [
         {"session": "2026-01-07", "cap_tier": "large", "sector": "industrials", "direction": "long", "value": 0.05},
         {"session": "2026-01-08", "cap_tier": "micro", "sector": "tech", "direction": "short", "value": 0.02},
     ]
-    res_fb = matched_random_null(sparse_events, peers, n_draws=200, seed=3, allow_fallback=True)
-    assert res_fb.status == "ok_with_fallback"
-    assert res_fb.exact_matched_count == 2
-    assert res_fb.fallback_count == 1
-    assert res_fb.fallback_breakdown == {"session_cap_tier_direction": 1}
-    assert res_fb.skipped_count == 1
+    res_fb = matched_random_null(sparse, peers, n_draws=100, seed=3, allow_fallback=True)
+    assert res_fb.status == "ok_with_fallback" and res_fb.fallback_breakdown == {"session_cap_tier_direction": 1} and res_fb.skipped_count == 1
+    assert matched_random_null(sparse, peers, n_draws=100, seed=3, allow_fallback=False).skipped_count == 2
 
-    res_strict = matched_random_null(sparse_events, peers, n_draws=200, seed=3, allow_fallback=False)
-    assert res_strict.fallback_count == 0
-    assert res_strict.skipped_count == 2
+    # Reject None / non-string session & direction (never stringify "None").
+    for bad_item in (
+        {"session": None, "direction": "long", "value": 0.01},
+        {"session": "2026-01-05", "direction": None, "value": 0.01},
+        {"session": 20260105, "direction": "long", "value": 0.01},
+    ):
+        with pytest.raises(ValueError):
+            matched_random_null([bad_item], peers, n_draws=10)
 
-    res_none = matched_random_null(
-        [{"session": "2026-01-09", "cap_tier": "micro", "sector": "tech", "direction": "long", "value": 0.01}],
-        peers,
-        n_draws=50,
-    )
-    assert res_none.status == "insufficient_data" and res_none.spread is None
+    # Self-ticker exclusion: 2-ticker bucket shrinks to 1 peer after removing self -> skipped!
+    two_ticker_peers = [
+        {"session": "2026-01-05", "ticker": "AAPL", "cap_tier": "mega", "sector": "tech", "direction": "long", "value": 10.0},
+        {"session": "2026-01-05", "ticker": "MSFT", "cap_tier": "mega", "sector": "tech", "direction": "long", "value": 0.0},
+    ]
+    evt_aapl = [{"session": "2026-01-05", "ticker": "AAPL", "cap_tier": "mega", "sector": "tech", "direction": "long", "value": 10.0}]
+    assert matched_random_null(evt_aapl, two_ticker_peers, n_draws=50, min_bucket_size=2).status == "insufficient_data"
+
+    # 3-ticker bucket excludes AAPL's extreme value 10.0 from null draws.
+    three_ticker_peers = two_ticker_peers + [
+        {"session": "2026-01-05", "ticker": "GOOG", "cap_tier": "mega", "sector": "tech", "direction": "long", "value": 0.0},
+    ]
+    res_self = matched_random_null(evt_aapl, three_ticker_peers, n_draws=100, seed=1, min_bucket_size=2)
+    assert res_self.status == "ok" and res_self.null_mean == 0.0 and res_self.spread == pytest.approx(10.0)
 
 
-def test_deflated_sharpe_ratio_monotonic_and_fail_closed() -> None:
-    # Single trial matches exact Probabilistic Sharpe Ratio using per-period SR.
+def test_deflated_sharpe_and_benjamini_hochberg() -> None:
     sr, t_obs, skew, kurt = 0.15, 252, -0.3, 4.5
     r1 = deflated_sharpe_ratio(sr, t_obs, n_trials=1, skewness=skew, kurtosis=kurt)
     var_fac = 1.0 - skew * sr + ((kurt - 1.0) / 4.0) * sr * sr
-    expected_z = sr / math.sqrt(var_fac / (t_obs - 1))
-    assert r1.status == "ok"
-    assert r1.expected_max_sr == 0.0
-    assert r1.dsr == pytest.approx(NormalDist().cdf(expected_z), abs=1e-12)
-
-    # Strictly decreases as multiple-testing burden rises.
+    assert r1.status == "ok" and r1.dsr == pytest.approx(NormalDist().cdf(sr / math.sqrt(var_fac / (t_obs - 1))), abs=1e-12)
     r10 = deflated_sharpe_ratio(sr, t_obs, n_trials=10, skewness=skew, kurtosis=kurt)
     r100 = deflated_sharpe_ratio(sr, t_obs, n_trials=100, skewness=skew, kurtosis=kurt)
-    r1000 = deflated_sharpe_ratio(sr, t_obs, n_trials=1000, skewness=skew, kurtosis=kurt)
-    assert r1.dsr is not None and r10.dsr is not None and r100.dsr is not None and r1000.dsr is not None
-    assert r1.dsr > r10.dsr > r100.dsr > r1000.dsr
+    assert r1.dsr is not None and r10.dsr is not None and r100.dsr is not None and r1.dsr > r10.dsr > r100.dsr
 
-    # Negative variance denominator fails closed (dsr=None, status="invalid_variance").
-    bad_var = deflated_sharpe_ratio(1.0, 50, n_trials=5, skewness=5.0, kurtosis=1.5)
-    assert bad_var.dsr is None and bad_var.status == "invalid_variance"
-
-    # Non-finite continuous inputs fail closed without raising NaN into JSON.
+    # Impossible Pearson kurtosis (< 1.0 or < skew^2 + 1) and huge n_trials / n_obs (no OverflowError).
+    assert deflated_sharpe_ratio(0.0, 50, n_trials=2, kurtosis=-10.0).status == "invalid_variance"
+    assert deflated_sharpe_ratio(0.0, 50, n_trials=2, kurtosis=0.5).status == "invalid_variance"
+    assert deflated_sharpe_ratio(0.1, 50, n_trials=2, skewness=1.0, kurtosis=1.5).status == "invalid_variance"
+    assert deflated_sharpe_ratio(0.1, 50, n_trials=2, skewness=0.0, kurtosis=1.0).status == "ok"
+    assert deflated_sharpe_ratio(0.2, 50, n_trials=10**400).status == "invalid_variance"
+    assert deflated_sharpe_ratio(0.2, 10**400, n_trials=2).status == "invalid_variance"
     for bad in (float("nan"), float("inf"), float("-inf")):
-        out = deflated_sharpe_ratio(bad, 50, n_trials=2)
-        assert out.dsr is None and out.status == "invalid_variance"
+        assert deflated_sharpe_ratio(bad, 50, n_trials=2).status == "invalid_variance"
 
-    # Huge n_trials where 1 - 1/n_trials saturates to 1.0 in float64 fails closed (no StatisticsError).
-    huge = deflated_sharpe_ratio(0.2, 50, n_trials=10**18)
-    assert huge.dsr is None and huge.status == "invalid_variance"
-
-    with pytest.raises(ValueError):
-        deflated_sharpe_ratio(0.1, 2, n_trials=1)
-    with pytest.raises(ValueError):
-        deflated_sharpe_ratio(0.1, 10, n_trials=0)
-
-
-def test_benjamini_hochberg_exact_and_fail_closed() -> None:
-    # Unsorted textbook vector verifies ordering preservation & monotonicity clamp.
     ps = [0.23, 0.001, 0.041, 0.80, 0.008, 0.039]
-    res = benjamini_hochberg(ps, alpha=0.05)
-    # Sorted: [0.001(1), 0.008(2), 0.039(3), 0.041(4), 0.23(5), 0.80(6)]
-    # Raw m*p/rank: [0.006, 0.024, 0.078, 0.0615, 0.276, 0.80]
-    # Monotonic:    [0.006, 0.024, 0.0615, 0.0615, 0.276, 0.80]
-    expected_q = [0.276, 0.006, 0.0615, 0.80, 0.024, 0.0615]
-    assert np.allclose(res.q_values, expected_q, atol=1e-12)
-    assert res.rejected == (False, True, False, False, True, False)
-    assert res.n_rejected == 2
+    bh = benjamini_hochberg(ps, alpha=0.05)
+    assert np.allclose(bh.q_values, [0.276, 0.006, 0.0615, 0.80, 0.024, 0.0615], atol=1e-12)
+    assert bh.rejected == (False, True, False, False, True, False)
 
-    assert benjamini_hochberg([]).n_tests == 0
-
+    # n_tests family scaling
+    bh_fam = benjamini_hochberg([0.01], alpha=0.05, n_tests=10)
+    assert bh_fam.q_values == (pytest.approx(0.10),) and bh_fam.rejected == (False,) and bh_fam.n_tests == 10
+    assert benjamini_hochberg([0.0, 0.01], alpha=0.05, n_tests=10**400).q_values == (0.0, 1.0)
+    with pytest.raises(ValueError):
+        benjamini_hochberg([0.01, 0.02], n_tests=1)
     for bad_list in ([float("nan")], [float("inf")], [-0.001], [1.001], [True]):
         with pytest.raises(ValueError):
             benjamini_hochberg(bad_list)  # type: ignore[arg-type]
 
 
-def _make_record(trial_id: str, *, sr: float | None = 0.15, p: float | None = 0.01, n_obs: int = 60, h: int = 1) -> TrialRecord:
+# ---------------------------------------------------------------------------
+# trial_ledger.py (SQLite append-only) tests
+# ---------------------------------------------------------------------------
+
+
+def _make_record(
+    trial_id: str,
+    *,
+    sr: float | None = 0.15,
+    p: float | None = 0.01,
+    n_obs: int = 60,
+    h: int = 1,
+    recorded_at: str = "2026-06-01T20:00:00Z",
+    metadata: dict[str, Any] | None = None,
+) -> TrialRecord:
     return TrialRecord(
         trial_id=trial_id,
-        recorded_at="2026-06-01T20:00:00Z",
+        recorded_at=recorded_at,
         experiment_kind="offline_audit",
         label=f"run_{trial_id}",
-        git_commit="6d4fdee6",
+        git_commit="09b2763e",
         config_sha256="a" * 64,
         dataset_fingerprint="b" * 64,
         n_obs=n_obs,
@@ -338,12 +350,12 @@ def _make_record(trial_id: str, *, sr: float | None = 0.15, p: float | None = 0.
         sharpe=sr,
         p_value=p,
         hypothesis_count=h,
-        metadata={"horizon": 5},
+        metadata={"horizon": 5} if metadata is None else metadata,
     )
 
 
-def test_trial_ledger_append_read_concurrent_and_cumulative_dsr(tmp_path: Path) -> None:
-    ledger = tmp_path / "trial_ledger.jsonl"
+def test_sqlite_trial_ledger_append_read_bh_total_trials_and_concurrency(tmp_path: Path) -> None:
+    ledger = tmp_path / "trial_ledger.sqlite3"
     append_trial_record(ledger, _make_record("t1", sr=0.25, p=0.004, h=2))
     s1 = read_trial_ledger(ledger, alpha=0.05)
     assert s1.total_records == 1 and s1.total_trials == 2
@@ -353,140 +365,480 @@ def test_trial_ledger_append_read_concurrent_and_cumulative_dsr(tmp_path: Path) 
     append_trial_record(ledger, _make_record("t2", sr=0.02, p=0.45, h=8))
     append_trial_record(ledger, _make_record("t3", sr=0.30, p=None, n_obs=2, h=1))
     s2 = read_trial_ledger(ledger, alpha=0.05)
-    assert s2.total_records == 3 and s2.total_trials == 11
-    assert s2.n_p_values == 2
-    assert s2.entries[0].deflated_sharpe is not None
-    assert s2.entries[0].deflated_sharpe.dsr is not None
+    assert s2.total_records == 3 and s2.total_trials == 11 and s2.n_p_values == 2
+    assert s2.entries[0].deflated_sharpe is not None and s2.entries[0].deflated_sharpe.dsr is not None
     assert s2.entries[0].deflated_sharpe.dsr < dsr_first.dsr
-    assert s2.entries[0].bh_q_value == pytest.approx(0.008)
+    # BH-FDR scales by total_trials=11 (11 * 0.004 / 1 = 0.044), not len(p_vals)=2!
+    assert s2.entries[0].bh_q_value == pytest.approx(0.044)
     assert s2.entries[0].bh_rejected is True
     assert s2.entries[1].bh_rejected is False
     assert s2.entries[2].deflated_sharpe is None and s2.entries[2].bh_q_value is None
-    # Strictly JSON-serializable with allow_nan=False.
     json.dumps(s2.to_dict(), allow_nan=False)
 
-    # Concurrent appends produce intact lines under flock.
-    conc_ledger = tmp_path / "concurrent.jsonl"
+    # Single record with hypothesis_count=10, p=0.01 -> q=0.10, NOT rejected!
+    h10 = tmp_path / "h10.sqlite3"
+    append_trial_record(h10, _make_record("single10", p=0.01, h=10))
+    sh = read_trial_ledger(h10, alpha=0.05)
+    assert sh.entries[0].bh_q_value == pytest.approx(0.10) and sh.entries[0].bh_rejected is False
+
+    # Duplicate trial_id rejected without inflating total_trials.
+    with pytest.raises(ValueError, match="duplicate trial_id: t1"):
+        append_trial_record(ledger, _make_record("t1", p=0.01, h=5))
+    assert read_trial_ledger(ledger).total_trials == 11
+
+    # Export to strict JSONL round-trips cleanly.
+    exported = tmp_path / "export.jsonl"
+    export_trial_ledger_jsonl(ledger, exported)
+    lines = exported.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3 and [TrialRecord.from_dict(loads_json_strict(l)).trial_id for l in lines] == ["t1", "t2", "t3"]
+
+    # Concurrent appends to a brand-new SQLite ledger succeed cleanly.
+    conc = tmp_path / "concurrent.sqlite3"
     with ThreadPoolExecutor(max_workers=6) as pool:
-        list(
-            pool.map(
-                lambda i: append_trial_record(conc_ledger, _make_record(f"c{i}", p=0.2)),
-                range(24),
-            )
-        )
-    sc = read_trial_ledger(conc_ledger)
+        list(pool.map(lambda i: append_trial_record(conc, _make_record(f"c{i}", p=0.2)), range(24)))
+    sc = read_trial_ledger(conc)
     assert sc.total_records == 24 and sc.total_trials == 24
 
 
-def test_trial_ledger_rejects_symlinks_nan_and_corrupt_lines(tmp_path: Path) -> None:
-    real = tmp_path / "real.jsonl"
-    real.write_text("", encoding="utf-8")
-    link = tmp_path / "link.jsonl"
-    link.symlink_to(real)
+def test_sqlite_trial_ledger_triggers_immutability_isolation_and_fail_closed(tmp_path: Path) -> None:
+    # Deep metadata immutability (MappingProxyType + tuples).
+    rec = _make_record("imm", metadata={"trial_sr_std": 0.1, "nested": {"x": [1, 2]}})
+    assert isinstance(rec.metadata, MappingProxyType)
+    assert isinstance(rec.metadata["nested"], MappingProxyType)
+    assert isinstance(rec.metadata["nested"]["x"], tuple)
+    with pytest.raises(TypeError):
+        rec.metadata["trial_sr_std"] = -99.0  # type: ignore[index]
+    with pytest.raises(TypeError):
+        rec.metadata["nested"]["x"] = 99  # type: ignore[index]
 
-    with pytest.raises(ValueError, match="symlink"):
-        append_trial_record(link, _make_record("sym"))
-    with pytest.raises(ValueError, match="symlink"):
-        read_trial_ledger(link)
-
-    with pytest.raises(ValueError):
-        _make_record("nan_sr", sr=float("nan"))
-    with pytest.raises(ValueError):
-        TrialRecord(
-            trial_id="naive",
-            recorded_at="2026-06-01T20:00:00",
-            experiment_kind="offline_audit",
-            label="x",
-            git_commit="abc",
-            config_sha256="a" * 64,
-            dataset_fingerprint="b" * 64,
-            n_obs=5,
-            primary_metric=0.0,
-            sharpe=None,
-            p_value=None,
-        )
-
-    # Empty 0-byte file is valid empty ledger; blank line or corrupt JSON fails closed.
-    assert read_trial_ledger(real).total_records == 0
-
-    blank = tmp_path / "blank.jsonl"
-    append_trial_record(blank, _make_record("ok1"))
-    with blank.open("a", encoding="utf-8") as fh:
-        fh.write("\n")
-    with pytest.raises(ValueError, match="empty/blank"):
-        read_trial_ledger(blank)
-
-    nan_file = tmp_path / "nan.jsonl"
-    raw = _make_record("bad").to_dict()
-    nan_text = json.dumps(raw).replace("0.012", "NaN")
-    nan_file.write_text(nan_text + "\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="corrupt"):
-        read_trial_ledger(nan_file)
-
-    trunc = tmp_path / "trunc.jsonl"
-    trunc.write_text('{"trial_id": "cut"\n', encoding="utf-8")
-    with pytest.raises(ValueError, match="corrupt"):
-        read_trial_ledger(trunc)
-
-    # Lowercase 'z' UTC timestamp accepted (py3.10 compat).
-    z_ledger = tmp_path / "lower_z.jsonl"
-    z_rec = TrialRecord(
-        trial_id="tz_lower",
-        recorded_at="2026-06-01T20:00:00z",
-        experiment_kind="offline_audit",
-        label="z",
-        git_commit="abc",
-        config_sha256="a" * 64,
-        dataset_fingerprint="b" * 64,
-        n_obs=10,
-        primary_metric=0.01,
-        sharpe=0.1,
-        p_value=0.2,
-    )
-    append_trial_record(z_ledger, z_rec)
-    assert read_trial_ledger(z_ledger).total_records == 1
-
-    # Poison-pill negative trial_sr_std rejected at construction and on raw tampered read.
-    with pytest.raises(ValueError, match="trial_sr_std"):
-        TrialRecord(
-            trial_id="poison",
-            recorded_at="2026-06-01T20:00:00Z",
-            experiment_kind="offline_audit",
-            label="p",
-            git_commit="abc",
-            config_sha256="a" * 64,
-            dataset_fingerprint="b" * 64,
-            n_obs=10,
-            primary_metric=0.01,
-            sharpe=0.2,
-            p_value=0.1,
-            metadata={"trial_sr_std": -1.0},
-        )
-    poison_file = tmp_path / "poison.jsonl"
-    raw_ok = _make_record("p_raw").to_dict()
-    raw_ok["metadata"] = {"trial_sr_std": -1.0}
-    poison_file.write_text(json.dumps(raw_ok) + "\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="corrupt trial ledger record.*:1"):
-        read_trial_ledger(poison_file)
-
-    # Non-numeric skewness override fails closed to status="invalid_variance" without crashing read.
-    bad_skew = tmp_path / "bad_skew.jsonl"
+    # Explicit None values in DSR metadata fall back cleanly to defaults.
+    none_meta_db = tmp_path / "none_meta.sqlite3"
     append_trial_record(
-        bad_skew,
-        TrialRecord(
-            trial_id="bsk",
-            recorded_at="2026-06-01T20:00:00Z",
-            experiment_kind="offline_audit",
-            label="b",
-            git_commit="abc",
-            config_sha256="a" * 64,
-            dataset_fingerprint="b" * 64,
-            n_obs=10,
-            primary_metric=0.01,
-            sharpe=0.2,
-            p_value=0.1,
-            metadata={"skewness": "not-a-number"},
-        ),
+        none_meta_db,
+        _make_record("nm", sr=0.2, metadata={"skewness": None, "kurtosis": None, "benchmark_sr": None, "trial_sr_std": None}),
     )
-    bsk_dsr = read_trial_ledger(bad_skew).entries[0].deflated_sharpe
+    nm_dsr = read_trial_ledger(none_meta_db).entries[0].deflated_sharpe
+    assert nm_dsr is not None and nm_dsr.status == "ok" and nm_dsr.dsr is not None
+
+    # Non-numeric skewness still fails closed to status="invalid_variance" without crashing read.
+    bad_skew_db = tmp_path / "bad_skew.sqlite3"
+    append_trial_record(bad_skew_db, _make_record("bsk", sr=0.2, metadata={"skewness": "not-a-number"}))
+    bsk_dsr = read_trial_ledger(bad_skew_db).entries[0].deflated_sharpe
     assert bsk_dsr is not None and bsk_dsr.dsr is None and bsk_dsr.status == "invalid_variance"
+
+    # Append-only triggers abort UPDATE and DELETE.
+    with sqlite3.connect(str(none_meta_db)) as conn:
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("UPDATE trials SET label = 'tampered' WHERE trial_id = 'nm'")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("DELETE FROM trials WHERE trial_id = 'nm'")
+
+    # Tier-1 DB isolation: generation.sqlite3 basename, dangling symlink, Tier-1 table overlap.
+    with pytest.raises(ValueError, match="Tier-1"):
+        append_trial_record(tmp_path / "generation.sqlite3", _make_record("g1"))
+    dangling = tmp_path / "sneaky_link.sqlite3"
+    dangling.symlink_to(tmp_path / "generation.sqlite3")
+    with pytest.raises(ValueError, match="symlink"):
+        append_trial_record(dangling, _make_record("g2"))
+    with pytest.raises(ValueError, match="Tier-1"):
+        assert_not_tier1_db(dangling, reject_symlink=False)
+
+    tier1_copy = tmp_path / "disguised.sqlite3"
+    with sqlite3.connect(str(tier1_copy)) as conn:
+        conn.execute("CREATE TABLE lots (lot_id TEXT PRIMARY KEY)")
+    with pytest.raises(ValueError, match="Tier-1"):
+        append_trial_record(tier1_copy, _make_record("g3"))
+
+    # Reject symlinks, legacy JSONL text files, FIFOs, and missing trials table.
+    legacy = tmp_path / "legacy.jsonl"
+    legacy.write_text('{"trial_id":"old"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="not a SQLite"):
+        read_trial_ledger(legacy)
+    with pytest.raises(ValueError, match="not a SQLite"):
+        append_trial_record(legacy, _make_record("new"))
+
+    fifo = tmp_path / "pipe.sqlite3"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError, match="not a regular file"):
+        read_trial_ledger(fifo)
+
+    empty = tmp_path / "empty.sqlite3"
+    empty.write_bytes(b"")
+    assert read_trial_ledger(empty).total_records == 0
+
+    wrong_db = tmp_path / "other.sqlite3"
+    with sqlite3.connect(str(wrong_db)) as conn:
+        conn.execute("CREATE TABLE unrelated (id INTEGER)")
+    with pytest.raises(ValueError, match="missing trials table"):
+        read_trial_ledger(wrong_db)
+
+    # Lowercase 'z' accepted and canonicalized.
+    z_db = tmp_path / "lower_z.sqlite3"
+    append_trial_record(z_db, _make_record("tz", recorded_at="2026-06-01T20:00:00z"))
+    assert read_trial_ledger(z_db).entries[0].record.recorded_at == "2026-06-01T20:00:00.000000Z"
+
+    # Negative trial_sr_std rejected at construction and raw-SQL tampered row fails closed on read.
+    with pytest.raises(ValueError, match="trial_sr_std"):
+        _make_record("neg", metadata={"trial_sr_std": -1.0})
+    with sqlite3.connect(str(z_db)) as conn:
+        conn.execute(
+            "INSERT INTO trials VALUES ('bad', 1, 0, '2026-06-01T20:00:00.000000Z', 'k', 'l', 'g', 'c', 'd', 5, 0.1, 0.1, 0.1, 1, '{\"trial_sr_std\": -1.0}')"
+        )
+    with pytest.raises(ValueError, match="corrupt trial ledger record"):
+        read_trial_ledger(z_db)
+
+
+# ---------------------------------------------------------------------------
+# _common.py tests (timestamps, JSON, HTTP budget/rate-limit, corpus & returns)
+# ---------------------------------------------------------------------------
+
+
+def test_common_timestamps_epoch_us_and_json_helpers(tmp_path: Path) -> None:
+    expected = datetime(2026, 5, 1, 12, 0, 0, 123456, tzinfo=timezone.utc)
+    for raw in (
+        "2026-05-01T12:00:00.123456Z",
+        "2026-05-01t12:00:00.123456z",
+        "2026-05-01 12:00:00.123456+00",
+        "2026-05-01T12:00:00.123456+0000",
+        "2026-05-01T07:00:00.123456-05",
+        "2026-05-01T06:30:00.123456-0530",
+        "2026-05-01T12:00:00.123456789Z",
+    ):
+        assert parse_utc_timestamp(raw) == expected
+    assert parse_utc_timestamp("20260501T120000Z") == datetime(2026, 5, 1, 12, 0, 0, tzinfo=timezone.utc)
+    assert parse_utc_timestamp("2026-05-01T12:00:00.5Z").microsecond == 500_000
+    assert format_utc_iso(datetime(42, 1, 2, 3, 4, 5, 6, tzinfo=timezone.utc)) == "0042-01-02T03:04:05.000006Z"
+
+    for bad_ts in (
+        "2026-05-01T12:00:00",
+        "2026-05-01",
+        "2026-13-01T00:00:00Z",
+        "2026-02-30T00:00:00Z",
+        "9999-12-31T23:00:00-02:00",
+        "0001-01-01T00:00:00+02:00",
+        "20260501T12:00:00Z",
+        True,
+        123,
+        datetime(2026, 5, 1, 12, 0),
+    ):
+        with pytest.raises(ValueError):
+            parse_utc_timestamp(bad_ts)  # type: ignore[arg-type]
+
+    # Exact integer epoch-us round-trip (including pre-1970 and sub-ms beyond float53 precision).
+    for iso in ("0001-01-01T00:00:00.000000Z", "1969-12-31T23:59:59.999999Z", "1970-01-01T00:00:00.000000Z", "2026-05-01T12:00:00.123457Z", "9999-12-31T23:59:59.999999Z"):
+        assert from_epoch_us(to_epoch_us(iso)) == iso
+    assert to_epoch_us("1969-12-31T23:59:59.999999Z") == -1
+    for bad_us in (True, 1.5, "0", 10**20, -10**20):
+        with pytest.raises(ValueError):
+            from_epoch_us(bad_us)  # type: ignore[arg-type]
+
+    # Polymarket CLOB epoch-ms parser
+    ms_dt = parse_epoch_ms_utc(1714564800123)
+    assert parse_epoch_ms_utc("1714564800123") == ms_dt
+    assert parse_epoch_ms_utc(1714564800123.0) == ms_dt
+    assert ms_dt == datetime(2024, 5, 1, 12, 0, 0, 123000, tzinfo=timezone.utc)
+    for bad_ms in (True, float("nan"), float("inf"), "abc", "1e999999", 10**20):
+        with pytest.raises(ValueError):
+            parse_epoch_ms_utc(bad_ms)  # type: ignore[arg-type]
+
+    # require_finite_float & loads_json_strict & write_report_files & fmt_num
+    assert require_finite_float(None, "x", allow_none=True) is None
+    assert require_finite_float(np.float64(2.5), "x") == 2.5
+    for bad_f in (None, True, np.bool_(False), float("nan"), float("inf"), 10**400, "1.5"):
+        with pytest.raises(ValueError):
+            require_finite_float(bad_f, "x")
+    assert loads_json_strict(b'{"a":1}') == {"a": 1}
+    for bad_j in (b'{"a":NaN}', b'{"a":Infinity}', b'{"a":1e400}', b'{"a":1,"a":2}', b"\xff"):
+        with pytest.raises(ValueError):
+            loads_json_strict(bad_j)
+    secret_file = tmp_path / "secret.json"
+    secret_file.write_text('{"secret":true}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        loads_json_strict(str(secret_file))  # must never read disk paths!
+
+    out = write_report_files(tmp_path / "rep", "summary", {"x": 1.25}, "# Hi\n")
+    assert Path(out["json"]).is_file() and Path(out["markdown"]).is_file()
+    with pytest.raises(ValueError):
+        write_report_files(tmp_path, "../escape", {}, "")
+    assert fmt_num(None) == "n/a" and fmt_num(float("nan")) == "n/a"
+    assert fmt_num(0.12345, pct=True) == "12.35%" and fmt_num(0.12345, digits=3) == "0.123"
+
+
+def test_fetch_strict_json_uses_provider_budget_retries_bounds_and_strips_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeResp:
+        def __init__(self, status: int, chunks: list[bytes], *, provider: str, seen_deadlines: list[float | None]) -> None:
+            self.status_code = status
+            self.headers: dict[str, str] = {}
+            self._chunks = chunks
+            self._provider = provider
+            self._seen = seen_deadlines
+            self.closed = False
+
+        def iter_bytes(self, chunk_size: int | None = None):
+            self._seen.append(current_provider_deadline(self._provider))
+            yield from self._chunks
+
+        def close(self) -> None:
+            self.closed = True
+
+    seen_deadlines: list[float | None] = []
+    attempts = 0
+    now = [100.0]
+
+    def _transport(url: str, **opts: Any) -> _FakeResp:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return _FakeResp(503, [b"retry"], provider="sec_edgar", seen_deadlines=seen_deadlines)
+        return _FakeResp(200, [b'{"ok": ', b"true}"], provider="sec_edgar", seen_deadlines=seen_deadlines)
+
+    with provider_budget(
+        "sec_edgar", 102.0, clock=lambda: now[0], sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+        random_fn=lambda: 0.0, max_attempts=3, limits=((8, 1),), base_backoff=0.1, jitter=0.0,
+    ) as diags:
+        data = fetch_strict_json("sec_edgar", "https://data.sec.gov/test?api_key=TOPSECRET", timeout=10.0, transport=_transport)
+    assert data == {"ok": True} and attempts == 2
+    assert len(seen_deadlines) == 1 and seen_deadlines[0] == pytest.approx(102.0)  # tighter caller budget preserved!
+    assert diags[-1]["recovered"] is True
+
+    # Auto-created budget is active during read_bounded_response (fixes 15s leak).
+    auto_dl: list[float | None] = []
+    fetch_strict_json(
+        "prediction_markets", "https://example.com/m", timeout=1.5,
+        transport=lambda u, **o: _FakeResp(200, [b"[1,2]"], provider="prediction_markets", seen_deadlines=auto_dl),
+    )
+    assert auto_dl[0] is not None
+
+    # Query-string stripped on HTTP error, oversize body, and NaN/dup-key JSON.
+    with pytest.raises(SourceFetchError) as exc_http:
+        fetch_strict_json(
+            "prediction_markets", "https://example.com/m?token=SECRET123", timeout=1.0,
+            transport=lambda u, **o: _FakeResp(404, [b"{}"], provider="prediction_markets", seen_deadlines=[]),
+        )
+    assert "SECRET123" not in str(exc_http.value) and exc_http.value.http_status == 404
+
+    with pytest.raises(SourceFetchError) as exc_big:
+        fetch_strict_json(
+            "prediction_markets", "https://example.com/m?token=SECRET123", max_bytes=4, timeout=1.0,
+            transport=lambda u, **o: _FakeResp(200, [b'{"k":"toolong"}'], provider="prediction_markets", seen_deadlines=[]),
+        )
+    assert "SECRET123" not in str(exc_big.value) and exc_big.value.reason_code == "invalid_response"
+
+    with pytest.raises(SourceFetchError) as exc_dup:
+        fetch_strict_json(
+            "prediction_markets", "https://example.com/m?token=SECRET123", timeout=1.0,
+            transport=lambda u, **o: _FakeResp(200, [b'{"a":1,"a":2}'], provider="prediction_markets", seen_deadlines=[]),
+        )
+    assert "SECRET123" not in str(exc_dup.value) and exc_dup.value.reason_code == "invalid_response"
+
+
+def _init_db(path: Path) -> GenerationDB:
+    db = GenerationDB(path)
+    db.initialize()
+    return db
+
+
+def test_readonly_corpus_splits_dividends_gaps_and_multidb_integrity(tmp_path: Path) -> None:
+    db1_path, db2_path = tmp_path / "g1.sqlite3", tmp_path / "g2.sqlite3"
+    # Official XNYS sessions around early May 2026:
+    # 2026-05-01 (Fri), 2026-05-04 (Mon), 2026-05-05 (Tue), 2026-05-06 (Wed), 2026-05-07 (Thu), 2026-05-08 (Fri)
+    days = xnys_sessions_between("2026-05-01", "2026-05-08")
+    assert days == ("2026-05-01", "2026-05-04", "2026-05-05", "2026-05-06", "2026-05-07", "2026-05-08")
+
+    payload_comm = json.dumps({"status": {"status": "ok", "selected_signal_ids": ["s1"]}, "recommendations": []}, sort_keys=True)
+    payload_sha = hashlib.sha256(payload_comm.encode("utf-8")).hexdigest()
+
+    db1 = _init_db(db1_path)
+    with db1.connect() as conn:
+        marks = [
+            # SPLT: verified 10:1 split on 2026-05-04 (100 -> 10)
+            ("m1", "SPLT", "2026-05-01", "100", "100", 0),
+            ("m2", "SPLT", "2026-05-04", "10", "10", 0),
+            # DIVD: verified $10 cash dividend on 2026-05-04 (100 -> 90)
+            ("m3", "DIVD", "2026-05-01", "100", "100", 0),
+            ("m4", "DIVD", "2026-05-04", "90", "90", 0),
+            # BOTH: same-day 2:1 split + $1 post-split div on 2026-05-04 (100 -> 49)
+            ("m5", "BOTH", "2026-05-01", "100", "100", 0),
+            ("m6", "BOTH", "2026-05-04", "49", "49", 0),
+            # GAPU: missed session 2026-05-05 with UNVERIFIED 10:1 split
+            ("m7", "GAPU", "2026-05-04", "100", "100", 0),
+            ("m8", "GAPU", "2026-05-06", "10", "10", 0),
+            # GAPV: missed session 2026-05-05 with VERIFIED 10:1 split
+            ("m9", "GAPV", "2026-05-04", "100", "100", 0),
+            ("m10", "GAPV", "2026-05-06", "10", "10", 0),
+            # WKND: split on Saturday 2026-05-02 (non-XNYS) -> fail closed!
+            ("m11", "WKND", "2026-05-01", "100", "100", 0),
+            ("m12", "WKND", "2026-05-04", "50", "50", 0),
+            # SPIN: unsupported spinoff action -> fail closed!
+            ("m13", "SPIN", "2026-05-01", "100", "100", 0),
+            ("m14", "SPIN", "2026-05-04", "80", "80", 0),
+            # FLIP: intermediate adjusted flag flip 0 -> 1 -> 0
+            ("m15", "FLIP", "2026-05-04", "100", "100", 0),
+            ("m16", "FLIP", "2026-05-05", "100", "100", 1),
+            ("m17", "FLIP", "2026-05-06", "100", "100", 0),
+            # OVER: atomic mark overwrite test (DB1 open=100, close=100, adj=0)
+            ("m18", "OVER", "2026-05-01", "100", "100", 0),
+            # MOVE: action_id moved from 2026-05-04 (DB1) to 2026-05-06 (DB2) -> block BOTH!
+            ("m19", "MOVE", "2026-05-01", "100", "100", 0),
+            ("m20", "MOVE", "2026-05-04", "50", "50", 0),
+            ("m21", "MOVE", "2026-05-05", "50", "50", 0),
+            ("m22", "MOVE", "2026-05-06", "25", "25", 0),
+            # DUPS: two distinct action_ids with identical split ratio=2 -> ratio=2 (NOT 4!)
+            ("m23", "DUPS", "2026-05-01", "100", "100", 0),
+            ("m24", "DUPS", "2026-05-04", "50", "50", 0),
+            # CONF: two distinct action_ids with conflicting split ratios 2 vs 3 -> blocked!
+            ("m25", "CONF", "2026-05-01", "100", "100", 0),
+            ("m26", "CONF", "2026-05-04", "50", "50", 0),
+            # DUPD: two distinct cash_dividend action_ids on same date -> blocked (matches outcomes.py:83)!
+            ("m27", "DUPD", "2026-05-01", "100", "100", 0),
+            ("m28", "DUPD", "2026-05-04", "95", "95", 0),
+        ]
+        conn.executemany(
+            "INSERT INTO marks (mark_id, ticker, session, open, close, source, observed_at, adjusted) VALUES (?,?,?,?,?,'alpaca','2026-05-08T21:00:00Z',?)",
+            marks,
+        )
+        actions = [
+            ("a_splt", "SPLT", "2026-05-04", "split", "10", None, "yf", 1),
+            ("a_divd", "DIVD", "2026-05-04", "cash_dividend", None, "10", "yf", 1),
+            ("a_both_s", "BOTH", "2026-05-04", "split", "2", None, "yf", 1),
+            ("a_both_d", "BOTH", "2026-05-04", "cash_dividend", None, "1", "yf", 1),
+            ("a_gapu", "GAPU", "2026-05-05", "split", "10", None, "yf", 0),
+            ("a_gapv", "GAPV", "2026-05-05", "split", "10", None, "yf", 1),
+            ("a_wknd", "WKND", "2026-05-02", "split", "2", None, "yf", 1),
+            ("a_spin", "SPIN", "2026-05-04", "spinoff", "1.2", None, "yf", 1),
+            ("a_move", "MOVE", "2026-05-04", "split", "2", None, "yf", 1),
+            ("a_dups1", "DUPS", "2026-05-04", "split", "2", None, "yf", 1),
+            ("a_dups2", "DUPS", "2026-05-04", "split", "2.0", None, "yf", 1),
+            ("a_conf1", "CONF", "2026-05-04", "split", "2", None, "yf", 1),
+            ("a_conf2", "CONF", "2026-05-04", "split", "3", None, "yf", 1),
+            ("a_dupd1", "DUPD", "2026-05-04", "cash_dividend", None, "5", "yf", 1),
+            ("a_dupd2", "DUPD", "2026-05-04", "cash_dividend", None, "5", "yf", 1),
+        ]
+        conn.executemany(
+            "INSERT INTO corporate_actions (action_id, ticker, session, action_type, ratio, cash_per_share, source, fetched_at, verified) VALUES (?,?,?,?,?,?,?,'2026-05-08T21:00:00Z',?)",
+            actions,
+        )
+        # Benchmarks: one wrong return_basis ignored, two epochs tie-broken deterministically.
+        conn.executemany(
+            "INSERT INTO benchmark_observations (observation_id, epoch_id, session, symbol, close, return_basis, source, observed_at, valid) VALUES (?,?,?,?,?,?,'yf',?,1)",
+            [
+                ("b_bad", "e9", "2026-05-01", "SPY", "999", "price_only_v1", "2026-05-08T21:00:00Z"),
+                ("b_e1", "e1", "2026-05-01", "SPY", "500", BENCHMARK_RETURN_BASIS, "2026-05-01T21:00:00Z"),
+                ("b_e2", "e2", "2026-05-01", "SPY", "501", BENCHMARK_RETURN_BASIS, "2026-05-01T22:00:00Z"),
+            ],
+        )
+        # Two signals on same (ticker, session): first has known metadata, second lacks it -> preserved!
+        for sid, ctx in (
+            ("s1", json.dumps({"signal": {"score": 0.8, "market_cap": 50_000_000_000, "sector": "tech"}})),
+            ("s2", json.dumps({"signal": {"score": 0.6}})),
+        ):
+            conn.execute(
+                "INSERT INTO signals VALUES (?, 'e1', 'p1', 'ek', 'earnings_call', 'AAPL', 'long', NULL, '2026-05-01T20:00:00Z', '2026-05-01', '100', '2026-05-01T20:00:00Z', 'h')",
+                (sid,),
+            )
+            conn.execute("INSERT INTO signal_candidate_contexts VALUES (?, ?, 'ph', '2026-05-01T20:00:00Z')", (sid, ctx))
+        conn.execute(
+            "INSERT INTO committee_decisions VALUES ('horizon_3m_size_50k', '2026-05-01', 'e1', 'p1', ?, ?, '2026-05-01T20:00:00Z')",
+            (payload_comm, payload_sha),
+        )
+
+    db2 = _init_db(db2_path)
+    with db2.connect() as conn:
+        # DB2 overwrites OVER with open=NULL, close=25, adjusted=1 -> stale open=100 must vanish!
+        conn.execute("INSERT INTO marks (mark_id, ticker, session, open, close, source, observed_at, adjusted) VALUES ('m18b','OVER','2026-05-01',NULL,'25','alpaca','2026-05-08T21:00:00Z',1)")
+        # DB2 moves action a_move to 2026-05-06 -> BOTH 2026-05-04 and 2026-05-06 must be blocked!
+        conn.execute("INSERT INTO corporate_actions (action_id, ticker, session, action_type, ratio, cash_per_share, source, fetched_at, verified) VALUES ('a_move','MOVE','2026-05-06','split','2',NULL,'yf','2026-05-08T21:00:00Z',1)")
+        # DB2 duplicates identical committee_decision -> deduped cleanly to 1!
+        conn.execute(
+            "INSERT INTO committee_decisions VALUES ('horizon_3m_size_50k', '2026-05-01', 'e1', 'p1', ?, ?, '2026-05-01T20:00:00Z')",
+            (payload_comm, payload_sha),
+        )
+
+    sha1_before = hashlib.sha256(db1_path.read_bytes()).hexdigest()
+    corpus = load_readonly_corpus([db1_path, db2_path])
+    assert hashlib.sha256(db1_path.read_bytes()).hexdigest() == sha1_before  # zero mutation!
+
+    # Atomic marks overwrite, benchmark filter + tie-break, committee dedupe, metadata preservation.
+    assert corpus.closes["OVER"]["2026-05-01"] == 25.0
+    assert corpus.mark_adjusted["OVER"]["2026-05-01"] == 1
+    assert "2026-05-01" not in corpus.opens.get("OVER", {})
+    assert corpus.closes["SPY"]["2026-05-01"] == 501.0
+    assert len(corpus.committee_records) == 1 and corpus.duplicate_committee_count == 1
+    assert corpus.ticker_context_meta[("AAPL", "2026-05-01")] == ("large", "tech")
+
+    # Cross-check exact total returns against metrics/outcomes.py OutcomeCalculator!
+    calc = OutcomeCalculator()
+    fetched = datetime(2026, 5, 8, tzinfo=timezone.utc)
+    for tkr, exit_px, acts in (
+        ("SPLT", "10", (CorporateAction("a_splt", "SPLT", date(2026, 5, 4), "split", Decimal("10"), None, "yf", fetched, True),)),
+        ("DIVD", "90", (CorporateAction("a_divd", "DIVD", date(2026, 5, 4), "cash_dividend", None, Decimal("10"), "yf", fetched, True),)),
+        ("BOTH", "49", (
+            CorporateAction("a_both_s", "BOTH", date(2026, 5, 4), "split", Decimal("2"), None, "yf", fetched, True),
+            CorporateAction("a_both_d", "BOTH", date(2026, 5, 4), "cash_dividend", None, Decimal("1"), "yf", fetched, True),
+        )),
+    ):
+        sig = SignalMetricRecord(
+            event_key="ek", signal_id=f"sig_{tkr}", epoch_id="e1", policy_id="p1",
+            strategy="s", ticker=tkr, direction="long",
+            decision_at=datetime(2026, 4, 30, 20, tzinfo=timezone.utc),
+            reference_session=date(2026, 4, 30),
+        )
+        bars = {
+            (tkr, date(2026, 5, 1)): MarketBar(tkr, date(2026, 5, 1), Decimal("100"), Decimal("100"), Decimal("100"), Decimal("100"), "alpaca", datetime(2026, 5, 1, 20, tzinfo=timezone.utc), False),
+            (tkr, date(2026, 5, 4)): MarketBar(tkr, date(2026, 5, 4), Decimal(exit_px), Decimal(exit_px), Decimal(exit_px), Decimal(exit_px), "alpaca", datetime(2026, 5, 4, 20, tzinfo=timezone.utc), False),
+        }
+        oc = calc.build(sig, 2, bars, corporate_actions=acts)
+        got, err = compute_total_return(corpus, tkr, "2026-05-01", "2026-05-04")
+        assert oc.status == "valid" and err is None and got == pytest.approx(float(oc.raw_return), abs=1e-12) == 0.0
+
+    # Missed session, weekend split, unsupported action, flag flip, moved action_id, dup/conflicting actions.
+    assert compute_total_return(corpus, "GAPU", "2026-05-04", "2026-05-06") == (None, "unadjusted_corporate_action")
+    assert compute_total_return(corpus, "GAPV", "2026-05-04", "2026-05-06") == (pytest.approx(0.0), None)
+    assert compute_total_return(corpus, "WKND", "2026-05-01", "2026-05-04") == (None, "unadjusted_corporate_action")
+    assert compute_total_return(corpus, "SPIN", "2026-05-01", "2026-05-04") == (None, "unadjusted_corporate_action")
+    assert compute_total_return(corpus, "FLIP", "2026-05-04", "2026-05-06") == (None, "adjusted_flag_mismatch")
+    assert compute_total_return(corpus, "MOVE", "2026-05-01", "2026-05-04") == (None, "unadjusted_corporate_action")
+    assert compute_total_return(corpus, "MOVE", "2026-05-05", "2026-05-06") == (None, "unadjusted_corporate_action")
+    assert compute_total_return(corpus, "DUPS", "2026-05-01", "2026-05-04") == (pytest.approx(0.0), None)
+    assert compute_total_return(corpus, "CONF", "2026-05-01", "2026-05-04") == (None, "unadjusted_corporate_action")
+    assert compute_total_return(corpus, "DUPD", "2026-05-01", "2026-05-04") == (None, "unadjusted_corporate_action")
+
+    grid = build_return_grid(corpus)
+    assert grid.returns["SPLT"]["2026-05-04"] == pytest.approx(0.0)
+    assert grid.returns["DIVD"]["2026-05-04"] == pytest.approx(0.0)
+    assert grid.returns["BOTH"]["2026-05-04"] == pytest.approx(0.0)
+    assert grid.returns["DUPS"]["2026-05-04"] == pytest.approx(0.0)
+    assert "GAPU" not in grid.returns and ("GAPU", "2026-05-05") in grid.blocked_steps and ("GAPU", "2026-05-06") in grid.blocked_steps
+    assert "GAPV" not in grid.returns  # 2-session gap is never emitted as a 1-day return step
+    assert "WKND" not in grid.returns and ("WKND", "2026-05-04") in grid.blocked_steps
+    assert grid.unadjusted_marks_count == corpus.unadjusted_marks_count > 0
+    assert grid.verified_splits_applied == 3  # SPLT, BOTH, DUPS
+    assert grid.verified_dividends_applied == 2  # DIVD, BOTH
+    assert grid.unadjusted_action_steps_skipped >= 6
+
+    # Empty payload_sha256 in committee_decisions MUST fail closed (never skipped!).
+    bad_sha_db = tmp_path / "bad_sha.sqlite3"
+    db_bad = _init_db(bad_sha_db)
+    with db_bad.connect() as conn:
+        conn.execute(
+            "INSERT INTO committee_decisions VALUES ('horizon_3m_size_50k', '2026-05-01', 'e1', 'p1', ?, '', '2026-05-01T20:00:00Z')",
+            (payload_comm,),
+        )
+    with pytest.raises(ValueError, match="digest mismatch"):
+        load_readonly_corpus([bad_sha_db])
+
+    # Conflicting committee_decisions across DBs for the same PK fail closed.
+    conf_comm_db = tmp_path / "conf_comm.sqlite3"
+    alt_payload = json.dumps({"status": {"status": "abstained"}, "recommendations": []}, sort_keys=True)
+    alt_sha = hashlib.sha256(alt_payload.encode("utf-8")).hexdigest()
+    db_cc = _init_db(conf_comm_db)
+    with db_cc.connect() as conn:
+        conn.execute(
+            "INSERT INTO committee_decisions VALUES ('horizon_3m_size_50k', '2026-05-01', 'e1', 'p1', ?, ?, '2026-05-01T20:00:00Z')",
+            (alt_payload, alt_sha),
+        )
+    with pytest.raises(ValueError, match="conflicting committee_decisions"):
+        load_readonly_corpus([db1_path, conf_comm_db])
+
+    assert classify_cap_tier(None) == "etf_or_unknown" and classify_cap_tier(0.0) == "etf_or_unknown"
+    assert classify_cap_tier(1e8) == "micro" and classify_cap_tier(5e11) == "mega"

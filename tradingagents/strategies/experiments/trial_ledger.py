@@ -1,193 +1,143 @@
-"""Append-only, file-locked JSONL experiment trial ledger.
-
-Tracks cumulative hypotheses across offline audits, ablations, and standalone
-paper labs so Deflated Sharpe Ratio (DSR) and Benjamini-Hochberg FDR are
-recomputed across the full ledger family rather than per run.
-"""
+"""Append-only 1-table SQLite experiment trial ledger."""
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
-from datetime import datetime
-import errno
-import fcntl
+from dataclasses import dataclass, field
 import json
-import math
 import os
 from pathlib import Path
-import stat
+import sqlite3
+from types import MappingProxyType
 from typing import Any, Mapping
 
+from tradingagents.strategies.experiments._common import (
+    SQLITE_MAGIC,
+    assert_not_tier1_db,
+    format_utc_iso,
+    loads_json_strict,
+    parse_utc_timestamp,
+    read_file_header,
+    require_finite_float,
+    to_epoch_us,
+)
 from tradingagents.strategies.experiments.stats import (
     DeflatedSharpeResult,
     benjamini_hochberg,
     deflated_sharpe_ratio,
 )
+from tradingagents.strategies.orchestration._io import _validate_mode, atomic_write_text, open_sqlite
 
 SCHEMA_VERSION: int = 1
-_REQUIRED_KEYS: frozenset[str] = frozenset(
-    {
-        "schema_version",
-        "trial_id",
-        "recorded_at",
-        "experiment_kind",
-        "label",
-        "git_commit",
-        "config_sha256",
-        "dataset_fingerprint",
-        "n_obs",
-        "primary_metric",
-        "sharpe",
-        "p_value",
-        "hypothesis_count",
-        "metadata",
-    }
+_FIELDS: tuple[str, ...] = (
+    "schema_version", "trial_id", "recorded_at", "experiment_kind", "label",
+    "git_commit", "config_sha256", "dataset_fingerprint", "n_obs",
+    "primary_metric", "sharpe", "p_value", "hypothesis_count", "metadata",
+)
+_REQUIRED_KEYS: frozenset[str] = frozenset(_FIELDS)
+_DDL_STATEMENTS: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS trials (
+        trial_id TEXT PRIMARY KEY,
+        schema_version INTEGER NOT NULL CHECK(schema_version = 1),
+        recorded_at_us INTEGER NOT NULL,
+        recorded_at_utc TEXT NOT NULL,
+        experiment_kind TEXT NOT NULL CHECK(length(trim(experiment_kind)) > 0),
+        label TEXT NOT NULL CHECK(length(trim(label)) > 0),
+        git_commit TEXT NOT NULL CHECK(length(trim(git_commit)) > 0),
+        config_sha256 TEXT NOT NULL CHECK(length(trim(config_sha256)) > 0),
+        dataset_fingerprint TEXT NOT NULL CHECK(length(trim(dataset_fingerprint)) > 0),
+        n_obs INTEGER NOT NULL CHECK(n_obs >= 0),
+        primary_metric REAL,
+        sharpe REAL,
+        p_value REAL CHECK(p_value IS NULL OR (p_value >= 0.0 AND p_value <= 1.0)),
+        hypothesis_count INTEGER NOT NULL CHECK(hypothesis_count >= 1),
+        metadata_json TEXT NOT NULL
+    )""",
+    "CREATE TRIGGER IF NOT EXISTS trg_trials_no_update BEFORE UPDATE ON trials BEGIN SELECT RAISE(ABORT, 'trials ledger is append-only'); END",
+    "CREATE TRIGGER IF NOT EXISTS trg_trials_no_delete BEFORE DELETE ON trials BEGIN SELECT RAISE(ABORT, 'trials ledger is append-only'); END",
 )
 
 
-def _req_str(value: Any, name: str) -> str:
-    if type(value) is not str or not value.strip():
-        raise ValueError(f"{name} must be a non-empty string")
-    return value
+def _freeze(val: Any) -> Any:
+    if isinstance(val, Mapping):
+        return MappingProxyType({k: _freeze(v) for k, v in val.items()})
+    return tuple(_freeze(v) for v in val) if isinstance(val, list) else val
 
 
-def _req_int(value: Any, name: str, minimum: int = 0) -> int:
-    if type(value) is not int or value < minimum:
-        raise ValueError(f"{name} must be an int >= {minimum}, got {value!r}")
-    return value
+def _thaw(val: Any) -> Any:
+    if isinstance(val, Mapping):
+        return {k: _thaw(v) for k, v in val.items()}
+    return [_thaw(v) for v in val] if isinstance(val, (list, tuple)) else val
 
 
-def _opt_finite_float(value: Any, name: str) -> float | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a finite number or None, got {value!r}")
-    num = float(value)
-    if not math.isfinite(num):
-        raise ValueError(f"{name} must be finite, got {value!r}")
-    return num
-
-
-def _validate_tz_iso(value: str, name: str) -> str:
-    text = _req_str(value, name)
-    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
-    try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError as exc:
-        raise ValueError(f"{name} must be a valid ISO-8601 timestamp: {text!r}") from exc
-    if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise ValueError(f"{name} must be timezone-aware: {text!r}")
-    return text
-
-
-def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for k, v in pairs:
-        if k in out:
-            raise ValueError(f"duplicate JSON key: {k!r}")
-        out[k] = v
-    return out
-
-
-def _reject_const(token: str) -> Any:
-    raise ValueError(f"invalid JSON constant: {token!r}")
-
-
-def _fsync_dir(directory: Path) -> None:
-    flags = os.O_RDONLY | (os.O_DIRECTORY if hasattr(os, "O_DIRECTORY") else 0)
-    fd = os.open(str(directory), flags)
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
-
-
-def _open_nofollow(path: Path, flags: int, mode: int = 0o600) -> int:
-    abs_path = path.absolute()
-    if abs_path.is_symlink():
-        raise ValueError(f"refusing symlink trial ledger path: {path}")
-    open_flags = flags | (os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0)
-    try:
-        fd = os.open(str(abs_path), open_flags, mode)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ValueError(f"refusing symlink trial ledger path: {path}") from exc
-        raise
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError(f"trial ledger path is not a regular file: {path}")
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
+def _validate_path(path: str | Path, *, must_exist: bool) -> tuple[Path, int]:
+    target = assert_not_tier1_db(path, reject_symlink=True)
+    if not os.path.lexists(str(target)):
+        if must_exist:
+            raise FileNotFoundError(target)
+        return target, 0
+    size, header = read_file_header(target, len(SQLITE_MAGIC), reject_symlink=True)
+    if size > 0 and header != SQLITE_MAGIC:
+        raise ValueError(f"trial ledger is not a SQLite database (non-SQLite/legacy file rejected): {target}")
+    return target, size
 
 
 @dataclass(frozen=True, kw_only=True)
 class TrialRecord:
-    """Immutable single-trial record persisted in ``trial_ledger.jsonl``."""
+    """Deeply immutable single-trial record persisted in the SQLite ``trials`` table."""
 
     schema_version: int = SCHEMA_VERSION
-    trial_id: str
-    recorded_at: str
-    experiment_kind: str
-    label: str
-    git_commit: str
-    config_sha256: str
-    dataset_fingerprint: str
-    n_obs: int
-    primary_metric: float | None
-    sharpe: float | None
-    p_value: float | None
+    trial_id: str; recorded_at: str; experiment_kind: str; label: str
+    git_commit: str; config_sha256: str; dataset_fingerprint: str; n_obs: int
+    primary_metric: float | None; sharpe: float | None; p_value: float | None
     hypothesis_count: int = 1
-    metadata: dict[str, Any] = field(default_factory=dict)
+    metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if type(self.schema_version) is not int or self.schema_version != SCHEMA_VERSION:
             raise ValueError(f"unsupported TrialRecord schema_version: {self.schema_version!r}")
         for attr in ("trial_id", "experiment_kind", "label", "git_commit", "config_sha256", "dataset_fingerprint"):
-            _req_str(getattr(self, attr), attr)
-        _validate_tz_iso(self.recorded_at, "recorded_at")
-        _req_int(self.n_obs, "n_obs", 0)
-        pm = _opt_finite_float(self.primary_metric, "primary_metric")
-        sr = _opt_finite_float(self.sharpe, "sharpe")
-        pv = _opt_finite_float(self.p_value, "p_value")
+            val = getattr(self, attr)
+            if type(val) is not str or not val.strip():
+                raise ValueError(f"{attr} must be a non-empty string")
+        rec_utc = format_utc_iso(parse_utc_timestamp(self.recorded_at, field_name="recorded_at"))
+        if type(self.n_obs) is not int or self.n_obs < 0:
+            raise ValueError(f"n_obs must be an int >= 0, got {self.n_obs!r}")
+        if type(self.hypothesis_count) is not int or self.hypothesis_count < 1:
+            raise ValueError(f"hypothesis_count must be an int >= 1, got {self.hypothesis_count!r}")
+        pm = require_finite_float(self.primary_metric, "primary_metric", allow_none=True)
+        sr = require_finite_float(self.sharpe, "sharpe", allow_none=True)
+        pv = require_finite_float(self.p_value, "p_value", allow_none=True)
         if pv is not None and not (0.0 <= pv <= 1.0):
             raise ValueError(f"p_value must be in [0, 1], got {pv}")
-        _req_int(self.hypothesis_count, "hypothesis_count", 1)
         if not isinstance(self.metadata, Mapping):
             raise ValueError("metadata must be a mapping")
-        meta_copy = json.loads(json.dumps(dict(self.metadata), allow_nan=False, sort_keys=True))
-        if "trial_sr_std" in meta_copy and meta_copy["trial_sr_std"] is not None:
-            sr_std = _opt_finite_float(meta_copy["trial_sr_std"], "metadata.trial_sr_std")
-            if sr_std is not None and sr_std < 0.0:
-                raise ValueError(f"metadata.trial_sr_std must be >= 0, got {sr_std}")
+        meta = loads_json_strict(json.dumps(_thaw(self.metadata), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False))
+        if not isinstance(meta, dict):
+            raise ValueError("metadata must serialize to a JSON object")
+        sr_std = require_finite_float(meta.get("trial_sr_std"), "metadata.trial_sr_std", allow_none=True)
+        if sr_std is not None and sr_std < 0.0:
+            raise ValueError(f"metadata.trial_sr_std must be >= 0, got {sr_std}")
+        object.__setattr__(self, "recorded_at", rec_utc)
         object.__setattr__(self, "primary_metric", pm)
         object.__setattr__(self, "sharpe", sr)
         object.__setattr__(self, "p_value", pv)
-        object.__setattr__(self, "metadata", meta_copy)
+        object.__setattr__(self, "metadata", _freeze(meta))
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {k: (_thaw(self.metadata) if k == "metadata" else getattr(self, k)) for k in _FIELDS}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> TrialRecord:
         if not isinstance(data, Mapping):
             raise ValueError("trial record must be a JSON object")
-        keys = set(data.keys())
-        missing, extra = _REQUIRED_KEYS - keys, keys - _REQUIRED_KEYS
-        if missing:
-            raise ValueError(f"trial record missing keys: {sorted(missing)}")
-        if extra:
-            raise ValueError(f"trial record has unexpected keys: {sorted(extra)}")
-        return cls(**{k: data[k] for k in _REQUIRED_KEYS})
+        missing, extra = _REQUIRED_KEYS - set(data), set(data) - _REQUIRED_KEYS
+        if missing or extra:
+            raise ValueError(f"trial record key mismatch: missing={sorted(missing)} extra={sorted(extra)}")
+        return cls(**{k: data[k] for k in _FIELDS})
 
 
 @dataclass(frozen=True)
 class TrialLedgerEntry:
-    """One ledger record enriched with family-wide DSR and BH-FDR outputs."""
-
     record: TrialRecord
     deflated_sharpe: DeflatedSharpeResult | None
     bh_q_value: float | None
@@ -204,148 +154,137 @@ class TrialLedgerEntry:
 
 @dataclass(frozen=True)
 class TrialLedgerSummary:
-    """Full trial ledger family with cumulative multiple-testing adjustments."""
-
-    path: str
-    alpha: float
-    total_records: int
-    total_trials: int
-    n_p_values: int
-    n_bh_rejected: int
-    entries: tuple[TrialLedgerEntry, ...]
+    path: str; alpha: float; total_records: int; total_trials: int
+    n_p_values: int; n_bh_rejected: int; entries: tuple[TrialLedgerEntry, ...]
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "path": self.path,
-            "alpha": self.alpha,
-            "total_records": self.total_records,
-            "total_trials": self.total_trials,
-            "n_p_values": self.n_p_values,
-            "n_bh_rejected": self.n_bh_rejected,
-            "entries": [entry.to_dict() for entry in self.entries],
+            "path": self.path, "alpha": self.alpha, "total_records": self.total_records,
+            "total_trials": self.total_trials, "n_p_values": self.n_p_values,
+            "n_bh_rejected": self.n_bh_rejected, "entries": [e.to_dict() for e in self.entries],
         }
 
 
 def append_trial_record(path: str | Path, record: TrialRecord, *, mode: int = 0o600) -> Path:
-    """Atomically append one strict JSONL record under ``fcntl.flock`` + ``fsync``."""
+    """Atomically append one ``TrialRecord`` to the append-only SQLite ledger."""
     if not isinstance(record, TrialRecord):
         raise TypeError("record must be a TrialRecord instance")
-    target = Path(path)
-    if target.is_symlink():
-        raise ValueError(f"refusing symlink trial ledger path: {target}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    existed = target.exists()
-
-    line = json.dumps(
-        record.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
-    )
-    payload = (line + "\n").encode("utf-8")
-    fd = _open_nofollow(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode)
+    mode = _validate_mode(mode)
+    target, prior_size = _validate_path(path, must_exist=False)
+    existed = os.path.lexists(str(target)) and prior_size > 0
+    rec_us = to_epoch_us(record.recorded_at, field_name="recorded_at")
+    meta_json = json.dumps(_thaw(record.metadata), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            prior_size = os.fstat(fd).st_size
-            written = 0
+        with open_sqlite(target, isolation_level=None) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             try:
-                view = memoryview(payload)
-                while written < len(payload):
-                    written += os.write(fd, view[written:])
-                os.fsync(fd)
+                for stmt in _DDL_STATEMENTS:
+                    conn.execute(stmt)
+                conn.execute(
+                    "INSERT INTO trials (trial_id, schema_version, recorded_at_us, recorded_at_utc, "
+                    "experiment_kind, label, git_commit, config_sha256, dataset_fingerprint, n_obs, "
+                    "primary_metric, sharpe, p_value, hypothesis_count, metadata_json) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        record.trial_id, record.schema_version, rec_us, record.recorded_at,
+                        record.experiment_kind, record.label, record.git_commit, record.config_sha256,
+                        record.dataset_fingerprint, record.n_obs, record.primary_metric,
+                        record.sharpe, record.p_value, record.hypothesis_count, meta_json,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                conn.execute("ROLLBACK")
+                if "UNIQUE" in str(exc).upper() or "PRIMARY KEY" in str(exc).upper():
+                    raise ValueError(f"duplicate trial_id: {record.trial_id}") from None
+                raise ValueError(f"trial ledger integrity error: {exc}") from exc
             except BaseException:
-                if written > 0:
-                    try:
-                        os.ftruncate(fd, prior_size)
-                    except OSError:
-                        pass
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+            conn.execute("COMMIT")
+    except sqlite3.DatabaseError as exc:
+        raise ValueError(f"corrupt trial ledger database {target}: {exc}") from exc
     if not existed:
-        _fsync_dir(target.parent)
+        try:
+            os.chmod(target, mode)
+        except OSError:
+            pass
     return target
 
 
 def read_trial_ledger(path: str | Path, *, alpha: float = 0.05) -> TrialLedgerSummary:
-    """Read a JSONL trial ledger fail-closed and recompute cumulative DSR + BH-FDR."""
-    alpha_f = _opt_finite_float(alpha, "alpha")
+    """Read the SQLite trial ledger fail-closed and recompute DSR + BH-FDR (``n_tests=total_trials``)."""
+    alpha_f = require_finite_float(alpha, "alpha")
     if alpha_f is None or not (0.0 < alpha_f < 1.0):
         raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
-
-    target = Path(path)
-    fd = _open_nofollow(target, os.O_RDONLY)
+    target, size = _validate_path(path, must_exist=True)
+    if size == 0:
+        return TrialLedgerSummary(str(target), alpha_f, 0, 0, 0, 0, ())
     try:
-        fcntl.flock(fd, fcntl.LOCK_SH)
-        try:
-            with os.fdopen(os.dup(fd), "rb") as handle:
-                raw_bytes = handle.read()
-        finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
-
-    try:
-        text = raw_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError(f"trial ledger is not valid UTF-8: {target}") from exc
+        with open_sqlite(target, readonly=True) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trials'").fetchone() is None:
+                raise ValueError(f"corrupt trial ledger database (missing trials table): {target}")
+            rows = conn.execute(
+                "SELECT trial_id, schema_version, recorded_at_us, recorded_at_utc, experiment_kind, "
+                "label, git_commit, config_sha256, dataset_fingerprint, n_obs, primary_metric, "
+                "sharpe, p_value, hypothesis_count, metadata_json FROM trials ORDER BY rowid ASC"
+            ).fetchall()
+    except sqlite3.DatabaseError as exc:
+        raise ValueError(f"corrupt trial ledger database {target}: {exc}") from exc
 
     records: list[TrialRecord] = []
-    if text:
-        lines = text.split("\n")
-        if lines and lines[-1] == "":
-            lines = lines[:-1]
-        for line_no, line in enumerate(lines, start=1):
-            if not line.strip():
-                raise ValueError(f"empty/blank line at {target}:{line_no} (corrupt trial ledger)")
-            try:
-                parsed = json.loads(
-                    line, object_pairs_hook=_reject_dup_keys, parse_constant=_reject_const
-                )
-                records.append(TrialRecord.from_dict(parsed))
-            except ValueError as exc:
-                raise ValueError(f"corrupt trial ledger record at {target}:{line_no}: {exc}") from exc
+    for idx, r in enumerate(rows, start=1):
+        try:
+            rec = TrialRecord(
+                schema_version=r["schema_version"], trial_id=r["trial_id"], recorded_at=r["recorded_at_utc"],
+                experiment_kind=r["experiment_kind"], label=r["label"], git_commit=r["git_commit"],
+                config_sha256=r["config_sha256"], dataset_fingerprint=r["dataset_fingerprint"],
+                n_obs=r["n_obs"], primary_metric=r["primary_metric"], sharpe=r["sharpe"],
+                p_value=r["p_value"], hypothesis_count=r["hypothesis_count"],
+                metadata=loads_json_strict(r["metadata_json"]),
+            )
+            if r["recorded_at_us"] != to_epoch_us(rec.recorded_at, field_name="recorded_at"):
+                raise ValueError("recorded_at_us mismatch with recorded_at_utc")
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"corrupt trial ledger record at {target} row {idx}: {exc}") from exc
+        records.append(rec)
 
     total_trials = sum(r.hypothesis_count for r in records)
-    p_indices = [i for i, rec in enumerate(records) if rec.p_value is not None]
-    p_vals = [float(records[i].p_value) for i in p_indices]  # type: ignore[arg-type]
-    bh = benjamini_hochberg(p_vals, alpha=alpha_f)
-    q_by_idx = {orig: bh.q_values[pos] for pos, orig in enumerate(p_indices)}
-    rej_by_idx = {orig: bh.rejected[pos] for pos, orig in enumerate(p_indices)}
+    p_idx = [i for i, rec in enumerate(records) if rec.p_value is not None]
+    p_vals = [float(records[i].p_value) for i in p_idx]  # type: ignore[arg-type]
+    bh = benjamini_hochberg(p_vals, alpha=alpha_f, n_tests=total_trials)
+    q_map = {orig: bh.q_values[pos] for pos, orig in enumerate(p_idx)}
+    rej_map = {orig: bh.rejected[pos] for pos, orig in enumerate(p_idx)}
 
     entries: list[TrialLedgerEntry] = []
-    for idx, rec in enumerate(records):
+    for i, rec in enumerate(records):
         dsr_res: DeflatedSharpeResult | None = None
         if rec.sharpe is not None and rec.n_obs >= 3:
-            meta = rec.metadata
+            m = rec.metadata
             try:
                 dsr_res = deflated_sharpe_ratio(
-                    rec.sharpe,
-                    rec.n_obs,
-                    n_trials=total_trials,
-                    skewness=meta.get("skewness", 0.0),
-                    kurtosis=meta.get("kurtosis", 3.0),
-                    benchmark_sr=meta.get("benchmark_sr", 0.0),
-                    trial_sr_std=meta.get("trial_sr_std"),
+                    rec.sharpe, rec.n_obs, n_trials=total_trials,
+                    skewness=0.0 if m.get("skewness") is None else m["skewness"],
+                    kurtosis=3.0 if m.get("kurtosis") is None else m["kurtosis"],
+                    benchmark_sr=0.0 if m.get("benchmark_sr") is None else m["benchmark_sr"],
+                    trial_sr_std=m.get("trial_sr_std"),
                 )
             except ValueError:
-                dsr_res = DeflatedSharpeResult(
-                    None, "invalid_variance", None, None, None, None, rec.sharpe, rec.n_obs, total_trials
-                )
-        entries.append(
-            TrialLedgerEntry(rec, dsr_res, q_by_idx.get(idx), rej_by_idx.get(idx))
-        )
+                dsr_res = DeflatedSharpeResult(None, "invalid_variance", None, None, None, None, rec.sharpe, rec.n_obs, total_trials)
+        entries.append(TrialLedgerEntry(rec, dsr_res, q_map.get(i), rej_map.get(i)))
+    return TrialLedgerSummary(str(target), alpha_f, len(records), total_trials, len(p_vals), bh.n_rejected, tuple(entries))
 
-    return TrialLedgerSummary(
-        str(target), alpha_f, len(records), total_trials, len(p_vals), bh.n_rejected, tuple(entries)
-    )
+
+def export_trial_ledger_jsonl(db_path: str | Path, out_path: str | Path, *, mode: int = 0o600) -> Path:
+    """Export a validated SQLite trial ledger atomically to strict JSONL."""
+    lines = [
+        json.dumps(e.record.to_dict(), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+        for e in read_trial_ledger(db_path).entries
+    ]
+    return atomic_write_text(out_path, ("\n".join(lines) + "\n") if lines else "", mode=mode)
 
 
 __all__ = [
-    "SCHEMA_VERSION",
-    "TrialLedgerEntry",
-    "TrialLedgerSummary",
-    "TrialRecord",
-    "append_trial_record",
-    "read_trial_ledger",
+    "SCHEMA_VERSION", "TrialLedgerEntry", "TrialLedgerSummary", "TrialRecord",
+    "append_trial_record", "export_trial_ledger_jsonl", "read_trial_ledger",
 ]
