@@ -90,8 +90,9 @@ python -m tradingagents.cli status --repo-root /path/to/repo --json
 # Read-only re-render of docs/reports/{session}-{gen_id}-operational-report.{json,md}
 python -m tradingagents.cli report --repo-root /path/to/repo --date 2026-07-31
 
-# Check credentials and Tier-2 source availability (read-only)
+# Check credentials and Tier-2 source availability (read-only), or run live source-drift probes
 python -m tradingagents.cli check-sources --repo-root /path/to/repo
+python -m tradingagents.cli check-sources --repo-root /path/to/repo --probe-live --include-gemini
 
 # Retire a generation while preserving generation.sqlite3
 python -m tradingagents.cli retire gen_007 --repo-root /path/to/repo --reason "superseded"

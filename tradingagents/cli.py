@@ -10,6 +10,7 @@ import fcntl
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -30,7 +31,10 @@ from tradingagents.strategies.config import (
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.orchestration._io import load_json_strict
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
-from tradingagents.strategies.orchestration.data_acquisition import check_sources
+from tradingagents.strategies.orchestration.data_acquisition import (
+    check_sources,
+    probe_live_sources,
+)
 from tradingagents.strategies.orchestration.generation_manager import (
     CircuitBreakerError,
     GenerationInfo,
@@ -494,6 +498,16 @@ def _cmd_report(args: argparse.Namespace) -> int:
 
 
 def _cmd_check_sources(args: argparse.Namespace) -> int:
+    if args.include_gemini and not args.probe_live:
+        raise ValueError("--include-gemini requires --probe-live")
+    if (
+        isinstance(args.timeout, bool)
+        or not isinstance(args.timeout, (int, float))
+        or not math.isfinite(args.timeout)
+        or args.timeout <= 0
+    ):
+        raise ValueError("--timeout must be a finite number > 0")
+
     repo_root = Path(args.repo_root).resolve()
     _load_secret_dotenv(repo_root)
     if args.config_file:
@@ -510,8 +524,17 @@ def _cmd_check_sources(args: argparse.Namespace) -> int:
                     expected_file_sha256=active[0].config_sha256,
                     allow_legacy_keys=True,
                 )
-    result = check_sources(cfg, args.date)
-    print(json.dumps(result, sort_keys=True, indent=2))
+    if args.probe_live:
+        result = probe_live_sources(
+            cfg,
+            args.date,
+            include_gemini=bool(args.include_gemini),
+            timeout_s=float(args.timeout),
+        )
+        print(json.dumps(result, sort_keys=True, indent=2, allow_nan=False))
+    else:
+        result = check_sources(cfg, args.date)
+        print(json.dumps(result, sort_keys=True, indent=2))
     return 0 if result.get("ok") else 1
 
 
@@ -721,6 +744,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_check = sub.add_parser("check-sources", parents=[common_repo], help="Check credentials and Tier-2 source health (read-only)")
     p_check.add_argument("--date", default=None, help="Session date (YYYY-MM-DD)")
     p_check.add_argument("--config-file", default=None, help="Optional GenerationConfig JSON profile")
+    p_check.add_argument("--probe-live", action="store_true", help="Run read-only live probes (Tier-1 Alpaca SIP + Tier-2 sources)")
+    p_check.add_argument("--include-gemini", action="store_true", help="Include read-only Gemini generateContent probe for frozen models (requires --probe-live)")
+    p_check.add_argument("--timeout", type=float, default=20.0, help="Per-probe timeout budget in seconds (default: 20.0)")
     p_check.set_defaults(func=_cmd_check_sources)
 
     p_audit = sub.add_parser("audit", parents=[common_exp], help="Run read-only offline diagnostic audit on SQLite DBs")
