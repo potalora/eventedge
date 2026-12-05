@@ -74,6 +74,37 @@ CORN_BELT_STATIONS: dict[str, str] = {
 # Growing season: April through September
 GROWING_SEASON = (4, 9)
 
+# Approximate 1991-2020 Corn Belt / Plains monthly climate normals across the
+# 22-station AG_STATES roster: month -> (daily mean TMAX in °F, daily PRCP in inches).
+CORN_BELT_MONTHLY_NORMALS: dict[int, tuple[float, float]] = {
+    1: (30.0, 0.04),
+    2: (35.0, 0.05),
+    3: (48.0, 0.08),
+    4: (61.0, 0.11),
+    5: (72.0, 0.14),
+    6: (82.0, 0.15),
+    7: (85.0, 0.13),
+    8: (83.0, 0.12),
+    9: (76.0, 0.10),
+    10: (63.0, 0.09),
+    11: (48.0, 0.07),
+    12: (34.0, 0.05),
+}
+
+
+def window_climate_normals(start: calendar_date, end: calendar_date) -> tuple[float, float]:
+    """Return date-weighted (normal_tmax_f, normal_daily_prcp_in) over [start, end]."""
+    days = (end - start).days + 1
+    if days <= 0:
+        return CORN_BELT_MONTHLY_NORMALS[end.month]
+    tmax_total = 0.0
+    prcp_total = 0.0
+    for offset in range(days):
+        day_tmax, day_prcp = CORN_BELT_MONTHLY_NORMALS[(start + timedelta(days=offset)).month]
+        tmax_total += day_tmax
+        prcp_total += day_prcp
+    return tmax_total / days, prcp_total / days
+
 # Crop stress thresholds
 HEAT_STRESS_F = 95  # Corn/soy stress threshold
 FROST_THRESHOLD_F = 32  # Killing frost
@@ -615,7 +646,7 @@ class NOAAYearlySource:
                     prcp.append(value)
         avg_tmax = sum(tmax) / len(tmax) if tmax else None
         avg_prcp = sum(prcp) / len(prcp) if prcp else None
-        normal_tmax, normal_prcp = (85.0, 0.12) if in_season else (45.0, 0.08)
+        normal_tmax, normal_prcp = window_climate_normals(start, selected_end)
         acquired = _now()
         summary = {
             "heat_stress_days": len(heat_dates),

@@ -357,7 +357,15 @@ class USDASource:
 
     def _dispatch_crop_progress(self, params: dict[str, Any]) -> dict[str, Any]:
         commodity = params.get("commodity", "CORN")
-        year = params.get("year", int(current_session_date()[:4]))
+        as_of = params.get("as_of") or current_session_date()
+        year = params.get("year")
+        if year is None:
+            try:
+                year = condition_scope(commodity, as_of)["reporting_year"]
+            except (TypeError, ValueError):
+                raise SourceFetchError("USDA date invalid", reason_code="invalid_response") from None
         states = params.get("states")
-        weeks = self.fetch_crop_progress(commodity, year, states, as_of=params.get("as_of"))
-        return {"weeks": weeks, "count": len(weeks), "coverage":weeks.coverage}
+        weeks = self.fetch_crop_progress(
+            commodity, year, states, as_of=as_of, vintage_as_of=params.get("vintage_as_of")
+        )
+        return {"weeks": weeks, "count": len(weeks), "coverage": weeks.coverage}

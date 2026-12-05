@@ -12,6 +12,7 @@ from contextlib import nullcontext
 from datetime import date, datetime
 import io
 import logging
+import math
 import time
 import zipfile
 import zlib
@@ -40,6 +41,12 @@ _FF_URLS = {
 }
 _MAX_FF_ZIP_BYTES = 4 * 1024 * 1024
 _MAX_FF_CSV_BYTES = 16 * 1024 * 1024
+_FF_MISSING_SENTINELS = (-99.99, -999.0, -999.99)
+
+
+def _is_ken_french_sentinel(raw_value: float) -> bool:
+    """Return True if a raw percentage value matches a Ken French missing-data sentinel."""
+    return any(math.isclose(raw_value, sentinel, rel_tol=0.0, abs_tol=1e-9) for sentinel in _FF_MISSING_SENTINELS)
 
 
 def _normalize_profile(ticker: str, info: dict[str, Any]) -> dict[str, Any]:
@@ -290,10 +297,11 @@ def _parse_ken_french_zip(raw_zip: bytes, *, model: str, acquired_at: str) -> di
     header_cols: list[str] | None = None
     records: dict[str, dict[str, float]] = {}
     months: set[tuple[int, int]] = set()
+    sentinel_months: set[tuple[int, int]] = set()
     for line in lines:
         stripped = line.strip()
         if not stripped:
-            if header_cols is not None and records:
+            if header_cols is not None and months:
                 break  # Annual section follows monthly section after blank line.
             continue
         parts = [p.strip() for p in stripped.split(",")]
@@ -303,7 +311,7 @@ def _parse_ken_french_zip(raw_zip: bytes, *, model: str, acquired_at: str) -> di
             continue
         ym = parts[0]
         if len(ym) != 6 or not ym.isdigit():
-            if records:
+            if months:
                 break
             continue
         year, month_num = int(ym[:4]), int(ym[4:])
@@ -315,23 +323,30 @@ def _parse_ken_french_zip(raw_zip: bytes, *, model: str, acquired_at: str) -> di
         if len(parts) - 1 != len(header_cols):
             raise SourceFetchError("Fama-French row schema mismatch", reason_code="invalid_response")
         row: dict[str, float] = {}
+        row_has_sentinel = False
         for col_name, raw_val in zip(header_cols, parts[1:]):
             if col_name not in required:
                 continue
             try:
-                val = float(raw_val) / 100.0
+                raw_num = float(raw_val)
             except ValueError:
                 raise SourceFetchError("Fama-French factor invalid", reason_code="invalid_response") from None
-            if not source_number(val):
+            if not source_number(raw_num):
                 raise SourceFetchError("Fama-French factor invalid", reason_code="invalid_response")
-            row[col_name] = val
+            if _is_ken_french_sentinel(raw_num):
+                row_has_sentinel = True
+                continue
+            row[col_name] = raw_num / 100.0
+        months.add(month_key)
+        if row_has_sentinel:
+            sentinel_months.add(month_key)
+            continue
         if not required <= set(row):
             raise SourceFetchError("Fama-French observations incomplete", reason_code="invalid_response")
         last_day = calendar.monthrange(year, month_num)[1]
         records[date(year, month_num, last_day).isoformat()] = row
-        months.add(month_key)
 
-    if not records:
+    if not records or max(months) in sentinel_months:
         raise SourceFetchError("Fama-French observations unavailable", reason_code="invalid_response")
     ordered = sorted(records)
     history = {day: records[day] for day in ordered[-12:]}
