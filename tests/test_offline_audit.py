@@ -9,18 +9,32 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import socket
 import sqlite3
 import subprocess
-import sys
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import pytest
 
+from tests.conftest import REPO_ROOT, assert_worktree_import, deny_live_sockets
+import tradingagents.strategies.experiments as exp_pkg
+from tradingagents.strategies.execution.cost_model import PaperCostModel
+from tradingagents.strategies.experiments._common import (
+    BENCHMARK_RETURN_BASIS,
+    CommitteeRecord,
+    SignalEvent,
+    load_readonly_corpus,
+    xnys_sessions_between,
+)
 from tradingagents.strategies.experiments.offline_audit import (
     CAP_TIERS,
+    DEFAULT_DECISION_THRESHOLDS,
+    _canonical_session_recs,
+    _noise_floor_95,
+    _parse_cohort_id,
+    _signal_is_selected,
+    _welch_ttest,
     classify_cap_tier,
     format_audit_json,
     format_audit_markdown,
@@ -28,10 +42,50 @@ from tradingagents.strategies.experiments.offline_audit import (
     run_offline_audit,
     write_audit_report,
 )
+from tradingagents.strategies.experiments.stats import student_t_critical
 from tradingagents.strategies.experiments.trial_ledger import read_trial_ledger
 from tradingagents.strategies.state.generation_db import GenerationDB
+from tradingagents.strategies.trading.portfolio_committee import PortfolioCommittee
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+# Pinned static CPython 3.10 public stdlib module names (excludes 3.11+ additions
+# such as tomllib, annotationlib, compression, etc. regardless of local Python).
+_PY310_STDLIB_MODULES: frozenset[str] = frozenset(
+    {
+        "__future__", "abc", "aifc", "antigravity", "argparse", "array", "ast",
+        "asynchat", "asyncio", "asyncore", "atexit", "audioop", "base64", "bdb",
+        "binascii", "binhex", "bisect", "builtins", "bz2", "cProfile", "calendar",
+        "cgi", "cgitb", "chunk", "cmath", "cmd", "code", "codecs", "codeop",
+        "collections", "colorsys", "compileall", "concurrent", "configparser",
+        "contextlib", "contextvars", "copy", "copyreg", "crypt", "csv", "ctypes",
+        "curses", "dataclasses", "datetime", "dbm", "decimal", "difflib", "dis",
+        "distutils", "doctest", "email", "encodings", "ensurepip", "enum", "errno",
+        "faulthandler", "fcntl", "filecmp", "fileinput", "fnmatch", "fractions",
+        "ftplib", "functools", "gc", "genericpath", "getopt", "getpass", "gettext",
+        "glob", "graphlib", "grp", "gzip", "hashlib", "heapq", "hmac", "html",
+        "http", "idlelib", "imaplib", "imghdr", "imp", "importlib", "inspect",
+        "io", "ipaddress", "itertools", "json", "keyword", "lib2to3", "linecache",
+        "locale", "logging", "lzma", "mailbox", "mailcap", "marshal", "math",
+        "mimetypes", "mmap", "modulefinder", "msilib", "msvcrt", "multiprocessing",
+        "netrc", "nis", "nntplib", "nt", "ntpath", "nturl2path", "numbers",
+        "opcode", "operator", "optparse", "os", "ossaudiodev", "pathlib", "pdb",
+        "pickle", "pickletools", "pipes", "pkgutil", "platform", "plistlib",
+        "poplib", "posix", "posixpath", "pprint", "profile", "pstats", "pty",
+        "pwd", "py_compile", "pyclbr", "pydoc", "pydoc_data", "pyexpat", "queue",
+        "quopri", "random", "re", "readline", "reprlib", "resource", "rlcompleter",
+        "runpy", "sched", "secrets", "select", "selectors", "shelve", "shlex",
+        "shutil", "signal", "site", "smtpd", "smtplib", "sndhdr", "socket",
+        "socketserver", "spwd", "sqlite3", "sre_compile", "sre_constants",
+        "sre_parse", "ssl", "stat", "statistics", "string", "stringprep", "struct",
+        "subprocess", "sunau", "symtable", "sys", "sysconfig", "syslog", "tabnanny",
+        "tarfile", "telnetlib", "tempfile", "termios", "textwrap", "this",
+        "threading", "time", "timeit", "tkinter", "token", "tokenize", "trace",
+        "traceback", "tracemalloc", "tty", "turtle", "turtledemo", "types",
+        "typing", "unicodedata", "unittest", "urllib", "uu", "uuid", "venv",
+        "warnings", "wave", "weakref", "webbrowser", "winreg", "winsound",
+        "wsgiref", "xdrlib", "xml", "xmlrpc", "zipapp", "zipfile", "zipimport",
+        "zlib", "zoneinfo",
+    }
+)
 
 # Explicit dist-name -> import-name map for locked distributions whose module differs.
 _LOCKED_DIST_IMPORT_ALIASES: dict[str, tuple[str, ...]] = {
@@ -55,19 +109,15 @@ def _locked_import_names(lock_path: Path) -> frozenset[str]:
         if stripped.startswith("["):
             in_package = False
             continue
-        if in_package:
-            match = _PKG_NAME_RE.match(stripped)
-            if match:
-                dist = match.group(1).strip().lower()
-                names.add(dist.replace("-", "_"))
-                names.update(_LOCKED_DIST_IMPORT_ALIASES.get(dist, ()))
+        if in_package and (match := _PKG_NAME_RE.match(stripped)):
+            dist = match.group(1).strip().lower()
+            names.add(dist.replace("-", "_"))
+            names.update(_LOCKED_DIST_IMPORT_ALIASES.get(dist, ()))
     return frozenset(names)
 
 
 def _check_source_imports_and_py310(
-    source: str,
-    filename: str,
-    allowed_modules: frozenset[str],
+    source: str, filename: str, allowed_modules: frozenset[str]
 ) -> list[str]:
     errors: list[str] = []
     try:
@@ -79,127 +129,122 @@ def _check_source_imports_and_py310(
             for alias in node.names:
                 root = alias.name.split(".")[0]
                 if root not in allowed_modules:
-                    errors.append(
-                        f"{filename}:{node.lineno}: unlocked import {root!r} ({alias.name})"
-                    )
+                    errors.append(f"{filename}:{node.lineno}: unlocked import {root!r} ({alias.name})")
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             root = node.module.split(".")[0]
             if root not in allowed_modules:
-                errors.append(
-                    f"{filename}:{node.lineno}: unlocked import {root!r} (from {node.module})"
-                )
+                errors.append(f"{filename}:{node.lineno}: unlocked import {root!r} (from {node.module})")
     return errors
 
 
 def _repo_python_files() -> list[Path]:
     try:
         out = subprocess.check_output(
-            [
-                "git",
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-                "tradingagents",
-                "scripts",
-                "main.py",
-            ],
+            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "tradingagents", "scripts", "main.py"],
             cwd=str(REPO_ROOT),
         )
-        paths = [
-            REPO_ROOT / raw.decode("utf-8")
-            for raw in out.split(b"\0")
-            if raw and raw.decode("utf-8").endswith(".py")
-        ]
-        return sorted(p for p in paths if p.is_file())
+        return sorted(
+            p for raw in out.split(b"\0")
+            if raw and (rel := raw.decode("utf-8")).endswith(".py") and (p := REPO_ROOT / rel).is_file()
+        )
     except (OSError, subprocess.SubprocessError):
-        found: list[Path] = []
-        for root_name in ("tradingagents", "scripts"):
-            root = REPO_ROOT / root_name
-            if root.is_dir():
-                found.extend(
-                    p for p in root.rglob("*.py") if "__pycache__" not in p.parts
-                )
-        main_py = REPO_ROOT / "main.py"
-        if main_py.is_file():
+        found = [
+            p for name in ("tradingagents", "scripts") if (root := REPO_ROOT / name).is_dir()
+            for p in root.rglob("*.py") if "__pycache__" not in p.parts
+        ]
+        if (main_py := REPO_ROOT / "main.py").is_file():
             found.append(main_py)
         return sorted(found)
 
 
-def test_worktree_import_resolution() -> None:
-    """Guard against stale editable .pth resolving tradingagents to another checkout."""
-    import tradingagents
+def _xnys_sessions(start: date, count: int) -> list[str]:
+    """Return ``count`` official XNYS trading sessions starting on/after ``start``."""
+    end = start + timedelta(days=int(count * 1.7) + 20)
+    sessions = list(xnys_sessions_between(start, end))
+    assert len(sessions) >= count
+    return sessions[:count]
 
-    assert REPO_ROOT in Path(tradingagents.__file__).resolve().parents
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def test_ast_guard_no_unlocked_imports_and_py310_compatible() -> None:
-    locked = _locked_import_names(REPO_ROOT / "uv.lock")
-    # Sanity check: stale .venv extras must never leak into the allowlist.
-    for forbidden in ("scipy", "pydantic", "jinja2", "anthropic", "edgar", "pmxt", "pyarrow", "httpx2"):
-        assert forbidden not in locked
+def _insert_bench(conn: sqlite3.Connection, idx: int, sess: str, px: float, *, basis: str = BENCHMARK_RETURN_BASIS, sym: str = "SPY") -> None:
+    conn.execute(
+        "INSERT INTO benchmark_observations (observation_id, epoch_id, session, symbol, close, return_basis, source, observed_at, valid, invalid_reason) "
+        "VALUES (?, 'ep1', ?, ?, ?, ?, 'fixture', ?, 1, '')",
+        (f"{sym.lower()}_{idx}_{basis}", sess, sym, f"{px:.12f}", basis, f"{sess}T21:00:00Z"),
+    )
 
-    stdlib = frozenset(sys.stdlib_module_names)
-    base_allowed = stdlib | locked | {"tradingagents"}
-    test_local_pkgs = {
-        p.name for p in (REPO_ROOT / "tests").iterdir() if p.is_dir() and not p.name.startswith((".", "__"))
+
+def _insert_mark(conn: sqlite3.Connection, mark_id: str, tkr: str, sess: str, close: float, *, open_px: float | None = None, adjusted: int = 1) -> None:
+    o_str = None if open_px is None else f"{open_px:.12f}"
+    c_str = f"{close:.12f}"
+    conn.execute(
+        "INSERT INTO marks (mark_id, ticker, session, open, high, low, close, source, observed_at, adjusted) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 'fixture', ?, ?)",
+        (mark_id, tkr, sess, o_str, c_str, c_str, c_str, f"{sess}T21:00:00Z", adjusted),
+    )
+
+
+def _insert_signal(
+    conn: sqlite3.Connection, sig_id: str, sess: str, strategy: str, ticker: str, direction: str,
+    *, score: float = 0.75, raw_score: float | None = None, confidence: float | None = None,
+    llm_conv: float | None = 0.85, raw_direction: str | None = None, sector: str = "technology",
+    market_cap: float | None = 50_000_000_000.0, extra_meta: dict[str, Any] | None = None,
+) -> None:
+    meta: dict[str, Any] = {"sector": sector}
+    if market_cap is not None:
+        meta["market_cap"] = market_cap
+    if llm_conv is not None:
+        meta["llm_analysis"] = {"conviction": llm_conv}
+    if raw_direction is not None:
+        meta["raw_direction"] = raw_direction
+    if extra_meta:
+        meta.update(extra_meta)
+    envelope = {
+        "__eventedge_signal_context_v2__": True,
+        "candidate_context": {
+            "signal": {
+                "ticker": ticker, "strategy": strategy, "direction": direction, "score": score,
+                "raw_signal_score": score if raw_score is None else raw_score,
+                "confidence": score if confidence is None else confidence,
+                "llm_conviction": llm_conv, "event_key": f"ev:{sess}:{ticker}:{strategy}",
+                "journal_only": False, "metadata": meta,
+            }
+        },
+        "journal_payload": {"score": score},
     }
-    scripts_allowed = base_allowed | test_local_pkgs
-
-    files = _repo_python_files()
-    assert len(files) > 50
-    violations: list[str] = []
-    for path in files:
-        rel = path.relative_to(REPO_ROOT).as_posix()
-        allowed = scripts_allowed if rel.startswith("scripts/") else base_allowed
-        src = path.read_text(encoding="utf-8")
-        violations.extend(_check_source_imports_and_py310(src, rel, allowed))
-
-    assert violations == [], "AST guard violations:\n" + "\n".join(violations)
+    ctx_json = json.dumps(envelope, sort_keys=True, separators=(",", ":"))
+    conn.execute(
+        "INSERT INTO signals (signal_id, epoch_id, policy_id, event_key, strategy, ticker, direction, "
+        "event_at, observed_at, reference_session, reference_close, decision_at, evidence_hash) "
+        "VALUES (?, 'ep1', 'pol1', ?, ?, ?, ?, ?, ?, ?, '100', ?, 'eh')",
+        (sig_id, f"ev:{sess}:{ticker}:{strategy}", strategy, ticker, direction, f"{sess}T15:00:00Z", f"{sess}T16:00:00Z", sess, f"{sess}T20:00:00Z"),
+    )
+    conn.execute("INSERT INTO signal_candidate_contexts VALUES (?, ?, ?, ?)", (sig_id, ctx_json, _sha(ctx_json), f"{sess}T20:00:00Z"))
 
 
-def test_ast_guard_helper_catches_unlocked_imports_and_py312_syntax() -> None:
-    allowed = frozenset(sys.stdlib_module_names) | _locked_import_names(REPO_ROOT / "uv.lock") | {"tradingagents"}
-    for bad_src, needle in (
-        ("import scipy.stats\n", "scipy"),
-        ("from pydantic import BaseModel\n", "pydantic"),
-        ("from jinja2 import Template\n", "jinja2"),
-        ("def f():\n    import anthropic\n", "anthropic"),
-        ("type MyAlias = list[int]\n", "py3.10 SyntaxError"),
-    ):
-        errs = _check_source_imports_and_py310(bad_src, "fake.py", allowed)
-        assert errs and needle in errs[0], (bad_src, errs)
+def _insert_comm(
+    conn: sqlite3.Connection, cohort_id: str, sess: str, recs: list[dict[str, Any]],
+    *, sel_ids: list[str] | None = None, status: str = "selected", horizon: str | None = None,
+    sha_override: str | None = None,
+) -> None:
+    st: dict[str, Any] = {"status": status}
+    if sel_ids is not None:
+        st["selected_signal_ids"] = sel_ids
+    if horizon is not None:
+        st["horizon"] = horizon
+    c_json = json.dumps({"status": st, "recommendations": recs, "policy_decisions": []}, sort_keys=True, separators=(",", ":"))
+    conn.execute(
+        "INSERT INTO committee_decisions VALUES (?, ?, 'ep1', 'pol1', ?, ?, ?)",
+        (cohort_id, sess, c_json, _sha(c_json) if sha_override is None else sha_override, f"{sess}T20:05:00Z"),
+    )
 
 
-def test_classify_cap_tier_boundaries_and_unknowns() -> None:
-    assert classify_cap_tier(299_999_999) == "micro"
-    assert classify_cap_tier(300_000_000) == "small"
-    assert classify_cap_tier(1_999_999_999) == "small"
-    assert classify_cap_tier(2_000_000_000) == "mid"
-    assert classify_cap_tier(10_000_000_000) == "large"
-    assert classify_cap_tier(200_000_000_000) == "mega"
-    for missing in (None, 0, -100, float("nan"), float("inf"), True, "bad"):
-        assert classify_cap_tier(missing) == "etf_or_unknown"  # type: ignore[arg-type]
-
-
-def _weekdays(start: date, count: int) -> list[str]:
-    days: list[str] = []
-    cur = start
-    while len(days) < count:
-        if cur.weekday() < 5:
-            days.append(cur.isoformat())
-        cur += timedelta(days=1)
-    return days
-
-
-def _build_synthetic_audit_db(
-    db_path: Path,
-    *,
-    downgrade_to_v2: bool = False,
-) -> tuple[list[str], dict[str, dict[str, float]]]:
-    """Create a compact deterministic generation DB covering all 6 audit sections."""
-    sessions = _weekdays(date(2025, 1, 2), 85)
+def _build_synthetic_audit_db(db_path: Path, *, downgrade_to_v2: bool = False) -> tuple[list[str], dict[str, dict[str, float]]]:
+    """Create a deterministic XNYS-aligned generation DB covering all 6 audit sections."""
+    sessions = _xnys_sessions(date(2025, 1, 2), 85)
     rng = np.random.default_rng(123)
     n = len(sessions)
 
@@ -221,201 +266,60 @@ def _build_synthetic_audit_db(
         "LOSR": (60.0, 1.0, "technology", 15_000_000_000.0),
         "SHRT": (70.0, 1.0, "energy", 8_000_000_000.0),
     }
+    tkr_rets = {t: beta * spy_ret + 0.3 * smb - 0.2 * hml + rng.normal(0.0, 0.002, size=n) for t, (_, beta, _, _) in tickers.items()}
 
-    tkr_rets: dict[str, np.ndarray] = {}
-    for tkr, (_, beta, _, _) in tickers.items():
-        tkr_rets[tkr] = beta * spy_ret + 0.3 * smb - 0.2 * hml + rng.normal(0.0, 0.002, size=n)
-
-    # Event days spaced by 8 (> k=5 + 2) so prior events do not spill into next NVDA prev.
+    # Spaced by 8 (> k=5 + 2 and > primary_h=5) so holds release before next session.
     event_indices = [46, 54, 62, 70]
     for ei in event_indices:
-        # Inject strong T+1..T+5 positive abnormal drift on selected winners.
         tkr_rets["AAPL"][ei + 1 : ei + 6] += 0.012
         tkr_rets["BRKX"][ei + 1 : ei + 6] += 0.010
-        # Inject negative drift on rejected LOSR so PM spread > 0.
         tkr_rets["LOSR"][ei + 1 : ei + 6] -= 0.010
-        # Short signal SHRT falls -> positive signed CAR.
         tkr_rets["SHRT"][ei + 1 : ei + 6] -= 0.008
-    # Inject a huge T+0 same-day jump on ACME at ei=46 to verify T+1 entry ignores T+0!
+    # Huge T+0 same-day jump on ACME at ei=46 proves T+1 entry ignores T+0.
     tkr_rets["ACME"][46] += 0.25
 
-    def _to_prices(start_px: float, rets: np.ndarray) -> np.ndarray:
-        px = np.empty(n, dtype=float)
-        px[0] = start_px
-        for i in range(1, n):
-            px[i] = px[i - 1] * (1.0 + rets[i])
-        return px
+    def _to_px(p0: float, rets: np.ndarray) -> np.ndarray:
+        return np.cumprod(np.concatenate([[p0], 1.0 + rets[1:]]))
 
-    spy_px = _to_prices(500.0, spy_ret)
-    xlk_px = _to_prices(200.0, xlk_ret)
-
+    spy_px, xlk_px = _to_px(500.0, spy_ret), _to_px(200.0, xlk_ret)
     db = GenerationDB(db_path, readonly=False)
     with db.transaction() as conn:
         for i, sess in enumerate(sessions):
-            conn.execute(
-                """INSERT INTO benchmark_observations
-                   (observation_id, epoch_id, session, symbol, close, return_basis, source, observed_at, valid, invalid_reason)
-                   VALUES (?, 'ep1', ?, 'SPY', ?, 'close', 'fixture', ?, 1, '')""",
-                (f"spy_{i}", sess, f"{spy_px[i]:.6f}", f"{sess}T21:00:00Z"),
-            )
-            conn.execute(
-                """INSERT INTO marks (mark_id, ticker, session, open, high, low, close, source, observed_at, adjusted)
-                   VALUES (?, 'XLK', ?, ?, ?, ?, ?, 'fixture', ?, 1)""",
-                (f"xlk_{i}", sess, f"{xlk_px[i]:.6f}", f"{xlk_px[i]:.6f}", f"{xlk_px[i]:.6f}", f"{xlk_px[i]:.6f}", f"{sess}T21:00:00Z"),
-            )
+            _insert_bench(conn, i, sess, float(spy_px[i]))
+            _insert_mark(conn, f"xlk_{i}", "XLK", sess, float(xlk_px[i]), open_px=float(xlk_px[i]))
         for tkr, (p0, _, _, _) in tickers.items():
-            px = _to_prices(p0, tkr_rets[tkr])
+            px = _to_px(p0, tkr_rets[tkr])
             for i, sess in enumerate(sessions):
-                open_px = px[i - 1] if i > 0 else px[i]
+                opx = float(px[i - 1]) if i > 0 else float(px[i])
                 if tkr == "GAPX" and (i - 1) in event_indices:
-                    # +9% overnight open gap triggers 5% open-chase rejection.
-                    open_px = px[i - 1] * 1.09
-                conn.execute(
-                    """INSERT INTO marks (mark_id, ticker, session, open, high, low, close, source, observed_at, adjusted)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, 'fixture', ?, 1)""",
-                    (f"{tkr}_{i}", tkr, sess, f"{open_px:.6f}", f"{px[i]:.6f}", f"{px[i]:.6f}", f"{px[i]:.6f}", f"{sess}T21:00:00Z"),
-                )
+                    opx = float(px[i - 1]) * 1.09
+                _insert_mark(conn, f"{tkr}_{i}", tkr, sess, float(px[i]), open_px=opx)
 
-        def _insert_sig(
-            sig_id: str,
-            sess: str,
-            strategy: str,
-            ticker: str,
-            direction: str,
-            *,
-            score: float = 0.75,
-            llm_conv: float | None = 0.85,
-            raw_direction: str | None = None,
-            include_mcap: bool = True,
-        ) -> None:
-            _, _, sector, mcap = tickers[ticker]
-            meta: dict[str, Any] = {"sector": sector}
-            if include_mcap:
-                meta["market_cap"] = mcap
-            if llm_conv is not None:
-                meta["llm_analysis"] = {"conviction": llm_conv}
-            if raw_direction is not None:
-                meta["raw_direction"] = raw_direction
-            envelope = {
-                "__eventedge_signal_context_v2__": True,
-                "candidate_context": {
-                    "signal": {
-                        "ticker": ticker,
-                        "strategy": strategy,
-                        "direction": direction,
-                        "score": score,
-                        "raw_signal_score": score,
-                        "confidence": score,
-                        "llm_conviction": llm_conv,
-                        "event_key": f"ev:{sess}:{ticker}:{strategy}",
-                        "journal_only": False,
-                        "metadata": meta,
-                    }
-                },
-                "journal_payload": {"score": score},
-            }
-            ctx_json = json.dumps(envelope, sort_keys=True, separators=(",", ":"))
-            conn.execute(
-                """INSERT INTO signals
-                   (signal_id, epoch_id, policy_id, event_key, strategy, ticker, direction,
-                    event_at, observed_at, reference_session, reference_close, decision_at, evidence_hash)
-                   VALUES (?, 'ep1', 'pol1', ?, ?, ?, ?, ?, ?, ?, '100', ?, 'eh')""",
-                (
-                    sig_id,
-                    f"ev:{sess}:{ticker}:{strategy}",
-                    strategy,
-                    ticker,
-                    direction,
-                    f"{sess}T15:00:00Z",
-                    f"{sess}T16:00:00Z",
-                    sess,
-                    f"{sess}T20:00:00Z",
-                ),
-            )
-            conn.execute(
-                "INSERT INTO signal_candidate_contexts VALUES (?, ?, ?, ?)",
-                (sig_id, ctx_json, hashlib.sha256(ctx_json.encode()).hexdigest(), f"{sess}T20:00:00Z"),
-            )
-
-        for idx_num, ei in enumerate(event_indices):
+        for idx, ei in enumerate(event_indices):
             sess = sessions[ei]
-            # Same-session k=0 co-occurrence on AAPL (2 feeders)
-            _insert_sig(f"s_aapl_ec_{idx_num}", sess, "earnings_call", "AAPL", "long", score=0.80)
-            _insert_sig(f"s_aapl_sc_{idx_num}", sess, "supply_chain", "AAPL", "long", score=0.72)
-            # Single feeder winner BRKX (high price $1800 -> zero shares on $5k!)
-            _insert_sig(f"s_brkx_{idx_num}", sess, "govt_contracts", "BRKX", "long", score=0.78, llm_conv=None)
-            # GAPX (9% open gap -> open-chase rejection in budget sweep)
-            _insert_sig(f"s_gapx_{idx_num}", sess, "earnings_call", "GAPX", "long", score=0.70)
-            # Rejected LOSR (low raw score 0.40 so rule-only ignores too)
-            _insert_sig(f"s_losr_{idx_num}", sess, "supply_chain", "LOSR", "long", score=0.40, llm_conv=0.30)
-            # Short SHRT without market_cap in context -> tests etf_or_unknown fallback
-            _insert_sig(
-                f"s_shrt_{idx_num}",
-                sess,
-                "commodity_macro",
-                "SHRT",
-                "short",
-                score=0.55,
-                llm_conv=0.75,
-                include_mcap=False,
-            )
+            _insert_signal(conn, f"s_aapl_ec_{idx}", sess, "earnings_call", "AAPL", "long", score=0.80, sector="technology", market_cap=250e9)
+            _insert_signal(conn, f"s_aapl_sc_{idx}", sess, "supply_chain", "AAPL", "long", score=0.72, sector="technology", market_cap=250e9)
+            _insert_signal(conn, f"s_brkx_{idx}", sess, "govt_contracts", "BRKX", "long", score=0.78, llm_conv=None, sector="financials", market_cap=120e9)
+            _insert_signal(conn, f"s_gapx_{idx}", sess, "earnings_call", "GAPX", "long", score=0.70, sector="technology", market_cap=5e9)
+            _insert_signal(conn, f"s_losr_{idx}", sess, "supply_chain", "LOSR", "long", score=0.40, llm_conv=0.30, sector="technology", market_cap=15e9)
+            _insert_signal(conn, f"s_shrt_{idx}", sess, "commodity_macro", "SHRT", "short", score=0.55, llm_conv=0.75, sector="energy", market_cap=None)
+            _insert_signal(conn, f"s_nvda_prev_{idx}", sessions[ei - 2], "earnings_call", "NVDA", "long", score=0.50, llm_conv=0.50, sector="technology", market_cap=50e9)
+            _insert_signal(conn, f"s_nvda_cur_{idx}", sess, "supply_chain", "NVDA", "long", score=0.50, llm_conv=0.50, sector="technology", market_cap=50e9)
 
-            # Trailing k=5 causal co-occurrence: NVDA fires on ei-2 (feeder 1) and ei (feeder 2).
-            _insert_sig(f"s_nvda_prev_{idx_num}", sessions[ei - 2], "earnings_call", "NVDA", "long", score=0.50, llm_conv=0.50)
-            _insert_sig(f"s_nvda_cur_{idx_num}", sess, "supply_chain", "NVDA", "long", score=0.50, llm_conv=0.50)
-
-            reg_payload = json.dumps({"overall_regime": "normal", "session": sess}, sort_keys=True)
-            conn.execute(
-                "INSERT INTO regime_snapshots VALUES (?, 'ep1', 'normal', '16', ?, ?, ?)",
-                (sess, reg_payload, hashlib.sha256(reg_payload.encode()).hexdigest(), f"{sess}T20:00:00Z"),
-            )
-
-            comm_payload = {
-                "status": {
-                    "status": "selected",
-                    "selected_signal_ids": [
-                        f"s_aapl_ec_{idx_num}",
-                        f"s_aapl_sc_{idx_num}",
-                        f"s_brkx_{idx_num}",
-                        f"s_gapx_{idx_num}",
-                    ],
-                },
-                "recommendations": [
-                    {
-                        "ticker": "AAPL",
-                        "direction": "long",
-                        "confidence": 0.90,
-                        "contributing_strategies": ["earnings_call", "supply_chain"],
-                        "event_key": f"ev:{sess}:AAPL:earnings_call",
-                    },
-                    {
-                        "ticker": "BRKX",
-                        "direction": "long",
-                        "confidence": 0.80,
-                        "contributing_strategies": ["govt_contracts"],
-                        "event_key": f"ev:{sess}:BRKX:govt_contracts",
-                    },
-                    {
-                        "ticker": "GAPX",
-                        "direction": "long",
-                        "confidence": 0.75,
-                        "contributing_strategies": ["earnings_call"],
-                        "event_key": f"ev:{sess}:GAPX:earnings_call",
-                    },
+            reg_json = json.dumps({"overall_regime": "normal", "session": sess}, sort_keys=True)
+            conn.execute("INSERT INTO regime_snapshots VALUES (?, 'ep1', 'normal', '16', ?, ?, ?)", (sess, reg_json, _sha(reg_json), f"{sess}T20:00:00Z"))
+            _insert_comm(
+                conn, "horizon_3m_size_100k", sess,
+                [
+                    {"ticker": "AAPL", "direction": "long", "confidence": 0.90, "contributing_strategies": ["earnings_call", "supply_chain"], "event_key": f"ev:{sess}:AAPL:earnings_call"},
+                    {"ticker": "BRKX", "direction": "long", "confidence": 0.80, "contributing_strategies": ["govt_contracts"], "event_key": f"ev:{sess}:BRKX:govt_contracts"},
+                    {"ticker": "GAPX", "direction": "long", "confidence": 0.75, "contributing_strategies": ["earnings_call"], "event_key": f"ev:{sess}:GAPX:earnings_call"},
                 ],
-                "policy_decisions": [],
-            }
-            c_json = json.dumps(comm_payload, sort_keys=True, separators=(",", ":"))
-            conn.execute(
-                "INSERT INTO committee_decisions VALUES ('horizon_3m_size_100k', ?, 'ep1', 'pol1', ?, ?, ?)",
-                (sess, c_json, hashlib.sha256(c_json.encode()).hexdigest(), f"{sess}T20:05:00Z"),
+                sel_ids=[f"s_aapl_ec_{idx}", f"s_aapl_sc_{idx}", f"s_brkx_{idx}", f"s_gapx_{idx}"],
             )
-
-        # Standalone ACME signal on ei=46 (has +25% T+0 jump) and a FUTURE second feeder at ei=48!
-        # Proves k=5 causal co-occurrence on ei=46 does NOT look ahead to ei=48.
-        _insert_sig("s_acme_t0", sessions[46], "weather_ag", "ACME", "long", score=0.45, llm_conv=None)
-        _insert_sig("s_acme_future", sessions[48], "govt_contracts", "ACME", "long", score=0.45, llm_conv=None)
-
+        # Future second ACME feeder at ei=48 must NOT leak into k=5 co-occurrence at ei=46.
+        _insert_signal(conn, "s_acme_t0", sessions[46], "weather_ag", "ACME", "long", score=0.45, llm_conv=None, sector="industrials", market_cap=1.2e9)
+        _insert_signal(conn, "s_acme_future", sessions[48], "govt_contracts", "ACME", "long", score=0.45, llm_conv=None, sector="industrials", market_cap=1.2e9)
     db.close()
 
     with closing(sqlite3.connect(db_path)) as conn:
@@ -430,344 +334,597 @@ def _build_synthetic_audit_db(
 
     ff_map = {
         sessions[i]: {
-            "Mkt-RF": float(spy_ret[i] - rf[i]),
-            "SMB": float(smb[i]),
-            "HML": float(hml[i]),
-            "RMW": float(rmw[i]),
-            "CMA": float(cma[i]),
-            "RF": float(rf[i]),
+            "Mkt-RF": float(spy_ret[i] - rf[i]), "SMB": float(smb[i]), "HML": float(hml[i]),
+            "RMW": float(rmw[i]), "CMA": float(cma[i]), "RF": float(rf[i]),
         }
         for i in range(n)
     }
     return sessions, ff_map
 
 
-def test_offline_audit_end_to_end_readonly_and_zero_network(
+def test_worktree_import_and_package_exports() -> None:
+    """Guard against stale editable .pth and confirm locked package re-exports."""
+    assert_worktree_import()
+    for name in (
+        "CAP_TIERS", "DEFAULT_DECISION_THRESHOLDS", "classify_cap_tier",
+        "format_audit_json", "format_audit_markdown", "load_daily_ff_factors",
+        "run_offline_audit", "write_audit_report", "student_t_critical",
+        "summarize_sample", "export_trial_ledger_jsonl",
+    ):
+        assert hasattr(exp_pkg, name), name
+    assert DEFAULT_DECISION_THRESHOLDS["causal_car"] > 0
+
+
+def test_ast_guard_no_unlocked_imports_and_py310_stdlib_pinned() -> None:
+    locked = _locked_import_names(REPO_ROOT / "uv.lock")
+    for forbidden in ("scipy", "pydantic", "jinja2", "anthropic", "edgar", "pmxt", "pyarrow", "httpx2"):
+        assert forbidden not in locked
+    # Static Python 3.10 stdlib set must exclude 3.11+ additions even on Python 3.13!
+    for py311_plus in ("tomllib", "annotationlib", "compression", "typing_extensions"):
+        assert py311_plus not in _PY310_STDLIB_MODULES
+    assert "wsgiref" in _PY310_STDLIB_MODULES
+
+    base_allowed = _PY310_STDLIB_MODULES | locked | {"tradingagents"}
+    test_local_pkgs = {p.name for p in (REPO_ROOT / "tests").iterdir() if p.is_dir() and not p.name.startswith((".", "__"))}
+    scripts_allowed = base_allowed | test_local_pkgs
+
+    files = _repo_python_files()
+    assert len(files) > 50
+    violations: list[str] = []
+    for path in files:
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        allowed = scripts_allowed if rel.startswith("scripts/") else base_allowed
+        violations.extend(_check_source_imports_and_py310(path.read_text(encoding="utf-8"), rel, allowed))
+    assert violations == [], "AST guard violations:\n" + "\n".join(violations)
+
+
+def test_ast_guard_helper_catches_unlocked_py311_stdlib_and_py312_syntax() -> None:
+    allowed = _PY310_STDLIB_MODULES | _locked_import_names(REPO_ROOT / "uv.lock") | {"tradingagents"}
+    for bad_src, needle in (
+        ("import scipy.stats\n", "scipy"),
+        ("import tomllib\n", "tomllib"),
+        ("from annotationlib import get_annotations\n", "annotationlib"),
+        ("from pydantic import BaseModel\n", "pydantic"),
+        ("from jinja2 import Template\n", "jinja2"),
+        ("def f():\n    import anthropic\n", "anthropic"),
+        ("type MyAlias = list[int]\n", "py3.10 SyntaxError"),
+    ):
+        errs = _check_source_imports_and_py310(bad_src, "fake.py", allowed)
+        assert errs and needle in errs[0], (bad_src, errs)
+
+
+def test_classify_cap_tier_boundaries_and_unknowns() -> None:
+    assert classify_cap_tier(299_999_999) == "micro"
+    assert classify_cap_tier(300_000_000) == "small"
+    assert classify_cap_tier(1_999_999_999) == "small"
+    assert classify_cap_tier(2_000_000_000) == "mid"
+    assert classify_cap_tier(10_000_000_000) == "large"
+    assert classify_cap_tier(200_000_000_000) == "mega"
+    for missing in (None, 0, -100, float("nan"), float("inf"), True, "bad"):
+        assert classify_cap_tier(missing) == "etf_or_unknown"  # type: ignore[arg-type]
+
+
+def test_offline_audit_end_to_end_readonly_zero_network_and_unique_ledger_ids(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db_path = tmp_path / "generation.sqlite3"
     sessions, ff_map = _build_synthetic_audit_db(db_path)
     before_bytes = db_path.read_bytes()
+    deny_live_sockets(monkeypatch)
 
-    def _deny_network(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("live network call attempted during offline audit")
-
-    monkeypatch.setattr(socket, "socket", _deny_network)
-    monkeypatch.setattr(socket, "create_connection", _deny_network)
-
-    ledger_path = tmp_path / "ledger.jsonl"
+    ledger_path = tmp_path / "trial_ledger.sqlite3"
     report = run_offline_audit(
-        [db_path],
-        horizons=(5, 10),
-        est_window=40,
-        est_gap=3,
-        min_est_obs=20,
-        null_draws=200,
-        seed=42,
-        sector_etf_map={"technology": "XLK"},
-        daily_ff_factors=None,
-        ledger_path=ledger_path,
-        ledger_label="baseline_audit",
-        git_commit="6d4fdee6",
+        [db_path], horizons=(5, 10), est_window=40, est_gap=3, min_est_obs=20,
+        null_draws=200, seed=42, sector_etf_map={"technology": "XLK"},
+        daily_ff_factors=None, ledger_path=ledger_path, ledger_label="baseline_audit", git_commit="05cace9c",
     )
-
-    # DB strictly unmutated byte-for-byte.
     assert db_path.read_bytes() == before_bytes
 
-    # Every section obeys explain-the-number envelope.
     required_keys = {"status", "n", "spread", "decision_threshold", "noise_floor", "limiter"}
     for sec_name, sec in report["sections"].items():
         assert required_keys.issubset(sec.keys()), sec_name
 
-    # 1. Causal CAR: missing daily FF factors emits exact unavailable contract.
     ff_h5 = report["sections"]["causal_car"]["models"]["fama_french"]["5"]
-    assert ff_h5["status"] == "unavailable"
-    assert ff_h5["limiter"] == "daily_ff_factors_not_provided"
-
+    assert ff_h5["status"] == "unavailable" and ff_h5["limiter"] == "daily_ff_factors_not_provided"
     mkt_h5 = report["sections"]["causal_car"]["models"]["market"]["5"]
-    assert mkt_h5["status"] == "ok" and mkt_h5["n"] > 10
-    assert mkt_h5["spread"] is not None and mkt_h5["spread"] > 0.01
+    assert mkt_h5["status"] == "ok" and mkt_h5["n"] > 10 and mkt_h5["spread"] > 0.01
     sec_h5 = report["sections"]["causal_car"]["models"]["sector_etf"]["5"]
     assert sec_h5["status"] == "ok" and sec_h5["n"] >= 8
 
-    # T+1 entry check: ACME had +25% jump on T+0 (sessions[50]); weather_ag mean CAR must stay tiny!
+    # T+1 entry check: ACME +25% jump on T+0 ignored.
     weather_row = report["sections"]["track1_breakdown"]["by_feeder"]["5"]["weather_ag"]
-    assert weather_row["n"] == 1
-    assert abs(weather_row["mean"]) < 0.05
+    assert weather_row["n"] == 1 and abs(weather_row["mean"]) < 0.05
 
-    # 2. Matched random null runs deterministically with fallback disclosure fields.
+    # Matched null deterministic with fallback disclosure.
     null_h5 = report["sections"]["matched_random_null"]["by_horizon"]["5"]
-    assert null_h5["n_draws"] == 200
-    assert "fallback_count" in null_h5 and "skipped_count" in null_h5
+    assert null_h5["n_draws"] == 200 and "fallback_count" in null_h5 and "skipped_count" in null_h5
 
-    # 3. Track 1 breakdown: co-occurrence k=5 catches NVDA trailing pair without leaking future ACME.
+    # Track 1 causal co-occurrence: k=0 has 4 AAPL, k=5 adds 4 NVDA cur + 1 ACME future = 9 (NOT ACME t0).
     co_k0 = report["sections"]["track1_breakdown"]["co_occurrence"]["5"]["k0"]
     co_k5 = report["sections"]["track1_breakdown"]["co_occurrence"]["5"]["k5"]
-    # k=0: only 4 AAPL events have 2 same-day feeders; k=5 adds 4 NVDA cur events + 1 ACME at t=52 = 9 (NOT ACME at t=50!).
-    assert co_k0["multi_feeder"]["n"] == 4
-    assert co_k5["multi_feeder"]["n"] == 9
-    assert set(report["sections"]["track1_breakdown"]["by_cap_tier"]["5"].keys()) == set(CAP_TIERS)
-    # SHRT lacked market_cap -> lands in etf_or_unknown (never imputed 0 -> micro!).
+    assert co_k0["multi_feeder"]["n"] == 4 and co_k5["multi_feeder"]["n"] == 9
+    assert set(report["sections"]["track1_breakdown"]["by_cap_tier"]["5"]) == set(CAP_TIERS)
     assert report["sections"]["track1_breakdown"]["by_cap_tier"]["5"]["etf_or_unknown"]["n"] == 4
     assert report["sections"]["track1_breakdown"]["by_cap_tier"]["5"]["micro"]["n"] == 0
 
-    # 4. PM selection spread: paired same-session selected - rejected > 0.
+    # PM selection spread & rule-only replay.
     pm_h5 = report["sections"]["pm_selection_spread"]["by_horizon"]["5"]
-    assert pm_h5["status"] == "ok"
-    assert pm_h5["n_paired_sessions"] == 4
-    assert pm_h5["paired_spread"] is not None and pm_h5["paired_spread"] > 0.02
-
-    # 5. Rule-only replay (enabled=False): AAPL, BRKX, GAPX all clear >=0.65 raw score -> exact Jaccard 1.0!
+    assert pm_h5["status"] == "ok" and pm_h5["n_paired_sessions"] == 4 and pm_h5["paired_spread"] > 0.02
     replay = report["sections"]["rule_only_replay"]
-    assert replay["status"] == "ok"
-    assert replay["mean_jaccard_active"] == pytest.approx(1.0)
+    assert replay["status"] == "ok" and replay["mean_jaccard_active"] == pytest.approx(1.0)
+    assert replay["comparison_basis"] == "recorded_post_policy_vs_replayed_pre_policy"
 
-    # 6. Budget sweep: $5k truncates $1,800 BRKX to 0 shares; all tiers reject +9% gap GAPX.
-    tiers = report["sections"]["budget_sweep"]["tiers"]
-    assert tiers["5k"]["zero_share_truncations"] == 4
-    assert tiers["100k"]["zero_share_truncations"] == 0
-    for tier_name in ("5k", "10k", "50k", "100k"):
-        assert tiers[tier_name]["open_chase_rejections"] == 4
-    assert tiers["5k"]["paired_diff_vs_100k"]["n"] == 4
+    # Budget sweep: $5k truncates $1800 BRKX to 0 shares; all tiers reject +9% gap GAPX.
+    sweep = report["sections"]["budget_sweep"]
+    assert sweep["accounting_basis"] == "overlapping_hold_fixed_capital"
+    assert sweep["tiers"]["5k"]["zero_share_truncations"] == 4
+    assert sweep["tiers"]["100k"]["zero_share_truncations"] == 0
+    for tn in ("5k", "10k", "50k", "100k"):
+        assert sweep["tiers"][tn]["open_chase_rejections"] == 4
+    assert sweep["tiers"]["5k"]["paired_diff_vs_100k"]["n"] == 4
 
-    # Trial ledger recorded per-period SR and parses cleanly.
+    # Rapid second append within 1s must produce a unique deterministic trial_id (no SQLite PK collision).
+    report2 = run_offline_audit(
+        [db_path], horizons=(5, 10), est_window=40, est_gap=3, min_est_obs=20,
+        null_draws=20, seed=42, ledger_path=ledger_path, ledger_label="baseline_audit", git_commit="05cace9c",
+    )
+    t1, t2 = report["ledger_record"]["trial_id"], report2["ledger_record"]["trial_id"]
+    assert t1 != t2 and report["config_sha256"][:8] in t1 and report["dataset_fingerprint"][:8] in t1 and "_h5_" in t1
     ledger_summary = read_trial_ledger(ledger_path)
-    assert ledger_summary.total_records == 1
-    assert ledger_summary.entries[0].record.label == "baseline_audit"
+    assert ledger_summary.total_records == 2
 
-    # Strict JSON (allow_nan=False), Markdown, and atomic file export.
+    # Strict JSON, Markdown, and atomic export via _common.write_report_files.
     written = write_audit_report(report, tmp_path / "out")
     assert json.loads(written["json"].read_text(encoding="utf-8"))["schema_version"] == 1
-    md = format_audit_markdown(report)
-    assert "# Offline Diagnostic Audit" in md and "budget_sweep" in md
+    assert "# Offline Diagnostic Audit" in format_audit_markdown(report)
     assert json.loads(format_audit_json(report))["config_sha256"] == report["config_sha256"]
 
-    # Daily FF5 factors accepted and evaluated cleanly (both mapping & CSV).
-    report_ff = run_offline_audit(
-        [db_path],
-        horizons=(5,),
-        est_window=40,
-        est_gap=3,
-        min_est_obs=20,
-        null_draws=50,
-        seed=0,
-        daily_ff_factors=ff_map,
-        historical_market_caps={sessions[46]: {"SHRT": 150_000_000.0}},
+    # Default ff_values_in_percent=True matches ff_values_in_percent=False on 100x-scaled map.
+    ff_pct = {s: {k: v * 100.0 for k, v in row.items()} for s, row in ff_map.items()}
+    rep_dec = run_offline_audit([db_path], horizons=(5,), est_window=40, est_gap=3, min_est_obs=20, null_draws=50, seed=0, daily_ff_factors=ff_map, ff_values_in_percent=False, historical_market_caps={sessions[46]: {"SHRT": 150e6}})
+    rep_pct = run_offline_audit([db_path], horizons=(5,), est_window=40, est_gap=3, min_est_obs=20, null_draws=50, seed=0, daily_ff_factors=ff_pct, historical_market_caps={sessions[46]: {"SHRT": 150e6}})
+    assert rep_pct["sections"]["causal_car"]["models"]["fama_french"]["5"]["factor_set"] == "ff5"
+    assert rep_pct["sections"]["causal_car"]["models"]["fama_french"]["5"]["mean"] == pytest.approx(rep_dec["sections"]["causal_car"]["models"]["fama_french"]["5"]["mean"], abs=1e-12)
+    assert rep_pct["config_sha256"] != rep_dec["config_sha256"]
+    assert rep_dec["sections"]["track1_breakdown"]["by_cap_tier"]["5"]["micro"]["n"] == 1
+    assert rep_dec["sections"]["track1_breakdown"]["by_cap_tier"]["5"]["etf_or_unknown"]["n"] == 3
+
+
+def test_ken_french_daily_csv_all_five_real_world_quirks(tmp_path: Path) -> None:
+    """P0-5: percent default, missing sentinels, preamble prose, blank-line cutoff, latin-1 copyright byte."""
+    raw_bytes = (
+        b"This file was created by Kenneth R. French \xa9 2025.\n"
+        b"Preamble mentioning Mkt-RF, SMB, HML, and RF should NOT hijack header search.\n"
+        b"\n"
+        b" , Mkt-RF , SMB , HML , RF \n"
+        b"20250102,  0.50,  0.10, -0.20,  0.01\n"
+        b"20250103, -99.99,  0.05,  0.10,  0.01\n"
+        b"20250106,  0.20, -999,   0.05,  0.01\n"
+        b"20250107,  0.15,  0.02, -99.990, 0.01\n"
+        b"20250108,  0.25,  0.04,  0.03, -999.0\n"
+        b"20250109, -0.30,  0.05,  0.10,  0.01\n"
+        b"\n"
+        b"Equal-Weighted Daily Factors:\n"
+        b",Mkt-RF,SMB,HML,RF\n"
+        b"20250102,  9.99,  9.99,  9.99,  0.01\n"
+        b"\n"
+        b"Monthly Factors:\n"
+        b",Mkt-RF,SMB,HML,RF\n"
+        b"202501, 1.20, 0.30, -0.40, 0.30\n"
     )
-    ff_res = report_ff["sections"]["causal_car"]["models"]["fama_french"]["5"]
-    assert ff_res["status"] == "ok" and ff_res["factor_set"] == "ff5"
-    # Explicit point-in-time historical cap moves only sessions[46] SHRT into micro.
-    assert report_ff["sections"]["track1_breakdown"]["by_cap_tier"]["5"]["micro"]["n"] == 1
-    assert report_ff["sections"]["track1_breakdown"]["by_cap_tier"]["5"]["etf_or_unknown"]["n"] == 3
+    kf_path = tmp_path / "kf_real.csv"
+    kf_path.write_bytes(raw_bytes)
 
+    # Default values_in_percent=True on both file path and raw bytes!
+    for src in (kf_path, raw_bytes):
+        tbl, cols = load_daily_ff_factors(src)
+        assert cols == ("mkt_rf", "smb", "hml")
+        assert sorted(tbl.keys()) == ["2025-01-02", "2025-01-09"]
+        # 0.50% -> 0.005, and NOT overwritten by trailing equal-weighted 9.99%!
+        assert tbl["2025-01-02"]["mkt_rf"] == pytest.approx(0.005)
+        assert tbl["2025-01-09"]["mkt_rf"] == pytest.approx(-0.003)
 
-def test_offline_audit_rejects_monthly_ff_factors_and_undated_market_caps(tmp_path: Path) -> None:
+    # Decimal mode exact sentinels {-99.99, -999.0} dropped; non-sentinel 0.50 kept unscaled.
+    tbl_dec, _ = load_daily_ff_factors(
+        {
+            "2025-01-02": {"Mkt-RF": 0.005, "SMB": 0.001, "HML": -0.002},
+            "2025-01-03": {"Mkt-RF": -99.99, "SMB": 0.001, "HML": 0.0},
+            "2025-01-06": {"Mkt-RF": 0.002, "SMB": -999.0, "HML": 0.0},
+        },
+        values_in_percent=False,
+    )
+    assert list(tbl_dec.keys()) == ["2025-01-02"]
+    assert tbl_dec["2025-01-02"]["mkt_rf"] == pytest.approx(0.005)
+
+    # Sentinel row skip count disclosed in run_offline_audit report.
+    db_path = tmp_path / "gen.sqlite3"
+    sessions, ff_map = _build_synthetic_audit_db(db_path)
+    ff_pct = {s: {k: v * 100.0 for k, v in row.items()} for s, row in ff_map.items()}
+    ff_pct[sessions[10]]["SMB"] = -99.99
+    ff_pct[sessions[11]]["HML"] = -999.0
+    rep = run_offline_audit([db_path], horizons=(5,), est_window=40, est_gap=3, min_est_obs=20, null_draws=10, seed=0, daily_ff_factors=ff_pct)
+    assert rep["corpus_summary"]["ff_sentinel_rows_skipped"] == 2
+    assert rep["sections"]["causal_car"]["models"]["fama_french"]["5"]["sentinel_rows_skipped"] == 2
+
+    # Reject monthly, weekly, invalid calendar dates, and undated market caps.
     monthly_csv = tmp_path / "ff_monthly.csv"
-    monthly_csv.write_text(
-        "Ken French header\n,Mkt-RF,SMB,HML,RF\n202501,1.2,0.3,-0.4,0.3\n202502,-0.5,0.1,0.2,0.3\n",
-        encoding="utf-8",
-    )
+    monthly_csv.write_text("Ken French header\n,Mkt-RF,SMB,HML,RF\n202501,1.2,0.3,-0.4,0.3\n", encoding="utf-8")
     with pytest.raises(ValueError, match="monthly"):
-        load_daily_ff_factors(monthly_csv, values_in_percent=True)
-
-    sparse_df = pd.DataFrame(
-        {
-            "date": ["2025-01-31", "2025-02-28", "2025-03-31"],
-            "Mkt-RF": [0.01, -0.02, 0.015],
-            "SMB": [0.002, 0.001, -0.003],
-            "HML": [-0.001, 0.004, 0.002],
-        }
-    )
-    with pytest.raises(ValueError, match="monthly|low-frequency"):
-        load_daily_ff_factors(sparse_df)
-
-    # Weekly (7-day spacing) factor table must also be rejected.
-    weekly_df = pd.DataFrame(
-        {
-            "date": ["2025-01-03", "2025-01-10", "2025-01-17", "2025-01-24"],
-            "Mkt-RF": [0.01, -0.01, 0.005, 0.002],
-            "SMB": [0.001, 0.002, -0.001, 0.0],
-            "HML": [0.0, -0.001, 0.002, 0.001],
-        }
-    )
-    with pytest.raises(ValueError, match="weekly|low-frequency"):
-        load_daily_ff_factors(weekly_df)
-
-    # Invalid calendar dates (compact & ISO) must be rejected fail-closed.
-    for bad_date in ("20269999", "2026-02-30"):
+        load_daily_ff_factors(monthly_csv)
+    for bad_dates, pat in (
+        (["2025-01-31", "2025-02-28", "2025-03-31"], "monthly|low-frequency"),
+        (["2025-01-03", "2025-01-10", "2025-01-17", "2025-01-24"], "weekly|low-frequency"),
+    ):
+        df = pd.DataFrame({"date": bad_dates, "Mkt-RF": [0.1] * len(bad_dates), "SMB": [0.0] * len(bad_dates), "HML": [0.0] * len(bad_dates)})
+        with pytest.raises(ValueError, match=pat):
+            load_daily_ff_factors(df)
+    for bad_d in ("20269999", "2026-02-30"):
         with pytest.raises(ValueError, match="invalid calendar date"):
-            load_daily_ff_factors({bad_date: {"Mkt-RF": 0.01, "SMB": 0.0, "HML": 0.0}})
-
-    daily_csv = tmp_path / "ff_daily.csv"
-    daily_csv.write_text(
-        "Copyright note\n,Mkt-RF,SMB,HML,RF\n20250102,0.50,0.10,-0.20,0.01\n20250103,-0.30,0.05,0.10,0.01\nAnnual Factors:\n2025,10,1,2,4\n",
-        encoding="utf-8",
-    )
-    tbl, cols = load_daily_ff_factors(daily_csv, values_in_percent=True)
-    assert cols == ("mkt_rf", "smb", "hml")
-    assert tbl["2025-01-02"]["mkt_rf"] == pytest.approx(0.005)
-    assert len(tbl) == 2
-
-    db_path = tmp_path / "generation.sqlite3"
-    _build_synthetic_audit_db(db_path)
+            load_daily_ff_factors({bad_d: {"Mkt-RF": 0.1, "SMB": 0.0, "HML": 0.0}})
     with pytest.raises(ValueError, match="undated"):
-        run_offline_audit(
-            [db_path],
-            horizons=(5,),
-            est_window=40,
-            est_gap=3,
-            null_draws=10,
-            historical_market_caps={"AAPL": 3_000_000_000_000.0},
-        )
+        run_offline_audit([db_path], horizons=(5,), est_window=40, est_gap=3, null_draws=10, historical_market_caps={"AAPL": 3e12})
 
 
-def test_offline_audit_reads_v2_and_deduplicates_multi_db(tmp_path: Path) -> None:
+def test_outage_splits_cash_dividends_and_unsupported_actions(tmp_path: Path) -> None:
+    """P0-3 & P0-4: verified splits/dividends adjust cleanly; unverified/outage/unsupported fail closed."""
+    sessions = _xnys_sessions(date(2025, 1, 2), 60)
+    rng = np.random.default_rng(9)
+    spy_ret = rng.normal(0.0003, 0.008, size=len(sessions))
+    spy_px = np.cumprod(np.concatenate([[500.0], 1.0 + spy_ret[1:]]))
+    base_px = np.cumprod(np.concatenate([[100.0], 1.0 + spy_ret[1:]]))
+
+    def _run_case(name: str, *, action_type: str, verified: int, ratio: str | None = None, cash: str | None = None, drop_action_day: bool = False, div_drop: float = 0.0, split_div: float = 1.0) -> dict[str, Any]:
+        db_path = tmp_path / f"{name}.sqlite3"
+        db = GenerationDB(db_path, readonly=False)
+        with db.transaction() as conn:
+            for i, sess in enumerate(sessions):
+                _insert_bench(conn, i, sess, float(spy_px[i]))
+                if drop_action_day and i == 45:
+                    continue
+                raw = float(base_px[i]) / split_div if i >= 45 else float(base_px[i])
+                if div_drop > 0.0 and i >= 45:
+                    # Ex-div drop on session 45; subsequent returns track SPY from post-div base.
+                    if i == 45:
+                        raw = float(base_px[44]) * (1.0 + float(spy_ret[45])) - div_drop
+                    else:
+                        prev_post = float(base_px[44]) * (1.0 + float(spy_ret[45])) - div_drop
+                        raw = prev_post * float(np.prod(1.0 + spy_ret[46 : i + 1]))
+                _insert_mark(conn, f"m_{i}", "SPLT", sess, raw, open_px=raw, adjusted=0)
+            conn.execute(
+                "INSERT INTO corporate_actions VALUES ('act_1', 'SPLT', ?, ?, ?, ?, NULL, NULL, 'fix', ?, ?)",
+                (sessions[45], action_type, ratio, cash, f"{sessions[45]}T12:00:00Z", verified),
+            )
+            _insert_signal(conn, "sig_1", sessions[43], "govt_contracts", "SPLT", "long", score=0.8)
+            _insert_comm(conn, "horizon_3m_size_100k", sessions[43], [{"ticker": "SPLT", "direction": "long", "confidence": 0.8, "contributing_strategies": ["govt_contracts"]}], sel_ids=["sig_1"])
+        db.close()
+        return run_offline_audit([db_path], horizons=(5,), est_window=35, est_gap=2, min_est_obs=20, null_draws=20, seed=0)
+
+    # 1. Verified 10:1 split adjusts to ~0 CAR.
+    rep_sv = _run_case("split_v1", action_type="split", verified=1, ratio="10", split_div=10.0)
+    assert rep_sv["corpus_summary"]["verified_splits_applied"] == 1
+    assert rep_sv["corpus_summary"]["unadjusted_action_steps_skipped"] == 0
+    assert abs(rep_sv["sections"]["causal_car"]["models"]["market"]["5"]["mean"]) < 1e-9
+    assert rep_sv["sections"]["budget_sweep"]["tiers"]["100k"]["split_rejections"] == 0
+
+    # 2. Unverified 10:1 split fails closed.
+    rep_su = _run_case("split_v0", action_type="split", verified=0, ratio="10", split_div=10.0)
+    assert rep_su["corpus_summary"]["unadjusted_action_steps_skipped"] == 1
+    assert rep_su["sections"]["causal_car"]["models"]["market"]["5"]["skipped"].get("unadjusted_corporate_action") == 1
+    assert rep_su["sections"]["budget_sweep"]["tiers"]["100k"]["split_rejections"] == 1
+
+    # 3. Unverified 10:1 split on MISSING/OUTAGE session 45 fails closed (never emits -90% CAR!).
+    rep_out = _run_case("split_outage", action_type="split", verified=0, ratio="10", split_div=10.0, drop_action_day=True)
+    assert rep_out["corpus_summary"]["unadjusted_action_steps_skipped"] >= 1
+    assert rep_out["sections"]["causal_car"]["models"]["market"]["5"]["n"] == 0
+    assert rep_out["sections"]["causal_car"]["models"]["market"]["5"]["skipped"].get("unadjusted_corporate_action") == 1
+    assert rep_out["sections"]["budget_sweep"]["tiers"]["100k"]["split_rejections"] == 1
+
+    # 4. Verified $10 special cash dividend on raw marks adjusts to ~0 CAR (NOT -10%!).
+    rep_dv = _run_case("div_v1", action_type="cash_dividend", verified=1, cash="10", div_drop=10.0)
+    assert rep_dv["corpus_summary"]["verified_dividends_applied"] == 1
+    assert abs(rep_dv["sections"]["causal_car"]["models"]["market"]["5"]["mean"]) < 1e-9
+    assert abs(rep_dv["sections"]["budget_sweep"]["tiers"]["100k"]["mean_deployed_return"]) < 0.05
+
+    # 5. Unverified cash_dividend and unsupported spinoff action fail closed.
+    for case_name, atype, cash_arg in (("div_v0", "cash_dividend", "10"), ("spinoff_v1", "spinoff", None)):
+        rep_bad = _run_case(case_name, action_type=atype, verified=0 if atype == "cash_dividend" else 1, cash=cash_arg)
+        assert rep_bad["corpus_summary"]["unadjusted_action_steps_skipped"] == 1
+        assert rep_bad["sections"]["causal_car"]["models"]["market"]["5"]["n"] == 0
+        assert rep_bad["sections"]["budget_sweep"]["tiers"]["100k"]["split_rejections"] == 1
+
+
+def test_multi_db_dedup_strict_digest_return_basis_and_atomic_marks(tmp_path: Path) -> None:
     db_v2 = tmp_path / "gen_v2.sqlite3"
     db_v3 = tmp_path / "gen_v3.sqlite3"
     _build_synthetic_audit_db(db_v2, downgrade_to_v2=True)
     _build_synthetic_audit_db(db_v3, downgrade_to_v2=False)
     v2_before = db_v2.read_bytes()
 
-    report = run_offline_audit(
-        [db_v2, db_v3],
-        horizons=(5,),
-        est_window=40,
-        est_gap=3,
-        min_est_obs=20,
-        null_draws=50,
-        seed=0,
-    )
+    report = run_offline_audit([db_v2, db_v3], horizons=(5,), est_window=40, est_gap=3, min_est_obs=20, null_draws=50, seed=0)
     assert db_v2.read_bytes() == v2_before
     assert [m["schema_version"] for m in report["databases"]] == [2, 3]
     assert report["corpus_summary"]["duplicate_signals_deduped"] == report["corpus_summary"]["total_unique_signals"]
+    assert report["corpus_summary"]["committee_decision_rows"] == 4
+    assert report["corpus_summary"]["duplicate_committee_count"] == 4
     assert report["sections"]["causal_car"]["status"] == "ok"
 
+    # Empty payload_sha256 fails closed.
+    bad_sha_db = tmp_path / "bad_sha.sqlite3"
+    db = GenerationDB(bad_sha_db, readonly=False)
+    with db.transaction() as conn:
+        _insert_comm(conn, "horizon_3m_size_100k", "2025-02-03", [], sha_override="")
+    db.close()
+    with pytest.raises(ValueError, match="digest mismatch"):
+        run_offline_audit([bad_sha_db], horizons=(5,), est_window=10, est_gap=2, min_est_obs=3, null_draws=10)
 
-def test_offline_audit_preserves_zero_confidence_and_explicit_none_conviction(tmp_path: Path) -> None:
-    """Valid 0.0 confidence/score must not be overwritten; conviction=None falls back to score."""
-    from tradingagents.strategies.experiments.offline_audit import (
-        _canonical_session_recs,
-        _load_readonly_corpus,
-    )
+    # Atomic marks overwrite clears stale open from DB1; return_basis='close' ignored; known ctx preserved.
+    db1, db2 = tmp_path / "m1.sqlite3", tmp_path / "m2.sqlite3"
+    d1, d2 = GenerationDB(db1, readonly=False), GenerationDB(db2, readonly=False)
+    with d1.transaction() as conn:
+        _insert_mark(conn, "a1", "AAA", "2025-02-03", 100.0, open_px=100.0, adjusted=0)
+        _insert_bench(conn, 0, "2025-02-03", 500.0, basis="close")
+        _insert_signal(conn, "s1", "2025-02-03", "earnings_call", "AAA", "long", sector="energy", market_cap=5e9)
+    with d2.transaction() as conn:
+        _insert_mark(conn, "a2", "AAA", "2025-02-03", 25.0, open_px=None, adjusted=1)
+        _insert_signal(conn, "s2", "2025-02-03", "supply_chain", "AAA", "long", sector="unknown", market_cap=None)
+    d1.close(); d2.close()
+    corpus = load_readonly_corpus([db1, db2])
+    assert corpus.closes["AAA"]["2025-02-03"] == 25.0
+    assert "2025-02-03" not in corpus.opens.get("AAA", {})
+    assert "SPY" not in corpus.closes
+    assert corpus.ticker_context_meta[("AAA", "2025-02-03")] == ("mid", "energy")
 
+
+def test_preserves_zero_confidence_and_explicit_none_conviction(tmp_path: Path) -> None:
+    """Valid 0.0 confidence/score preserved; conviction=None falls back to score."""
     db_path = tmp_path / "falsy.sqlite3"
     db = GenerationDB(db_path, readonly=False)
-    envelope = {
-        "__eventedge_signal_context_v2__": True,
-        "candidate_context": {
-            "signal": {
-                "ticker": "ZERO",
-                "strategy": "earnings_call",
-                "direction": "long",
-                "score": 0.7,
-                "raw_signal_score": 0.0,
-                "confidence": 0.0,
-                "metadata": {"llm_analysis": {"conviction": None, "score": 0.8}},
-            }
-        },
-        "journal_payload": {"score": 0.7},
-    }
-    ctx_json = json.dumps(envelope, sort_keys=True)
-    comm_json = json.dumps(
-        {
-            "status": {"status": "selected", "selected_signal_ids": ["s0"]},
-            "recommendations": [
-                {"ticker": "ZERO", "direction": "long", "confidence": 0.0, "contributing_strategies": ["earnings_call"]}
-            ],
-        },
-        sort_keys=True,
-    )
     with db.transaction() as conn:
-        conn.execute(
-            """INSERT INTO signals VALUES
-               ('s0', 'ep1', 'pol1', 'ev0', 'earnings_call', 'ZERO', 'long',
-                '2025-02-03T15:00:00Z', '2025-02-03T16:00:00Z', '2025-02-03', '10',
-                '2025-02-03T20:00:00Z', 'eh')"""
+        _insert_signal(
+            conn, "s0", "2025-02-03", "earnings_call", "ZERO", "long",
+            score=0.7, raw_score=0.0, confidence=0.0, llm_conv=None,
+            extra_meta={"llm_analysis": {"conviction": None, "score": 0.8}},
         )
-        conn.execute(
-            "INSERT INTO signal_candidate_contexts VALUES ('s0', ?, ?, '2025-02-03T20:00:00Z')",
-            (ctx_json, hashlib.sha256(ctx_json.encode()).hexdigest()),
-        )
-        conn.execute(
-            "INSERT INTO committee_decisions VALUES ('horizon_3m_size_100k', '2025-02-03', 'ep1', 'pol1', ?, ?, '2025-02-03T20:05:00Z')",
-            (comm_json, hashlib.sha256(comm_json.encode()).hexdigest()),
-        )
+        _insert_comm(conn, "horizon_3m_size_100k", "2025-02-03", [{"ticker": "ZERO", "direction": "long", "confidence": 0.0, "contributing_strategies": ["earnings_call"]}], sel_ids=["s0"])
     db.close()
 
-    corpus = _load_readonly_corpus([db_path], {}, None)
+    corpus = load_readonly_corpus([db_path])
     sig = corpus.signals[0]
-    assert sig.raw_signal_score == 0.0
-    assert sig.confidence == 0.0
-    assert sig.llm_conviction == pytest.approx(0.8)
+    assert sig.raw_signal_score == 0.0 and sig.confidence == 0.0 and sig.llm_conviction == pytest.approx(0.8)
     canon, _ = _canonical_session_recs(corpus.committee_records, {})
     assert canon["2025-02-03"][0].confidence == 0.0
 
 
-def test_offline_audit_handles_unadjusted_splits_verified_and_unverified(tmp_path: Path) -> None:
-    """Verified 10:1 split on raw (adjusted=0) marks adjusts cleanly; unverified fails closed."""
-    sessions = _weekdays(date(2025, 1, 2), 60)
-    rng = np.random.default_rng(9)
-    spy_ret = rng.normal(0.0003, 0.008, size=len(sessions))
-    spy_px = np.cumprod(np.concatenate([[500.0], 1.0 + spy_ret[1:]]))
-    # Underlying stock tracks SPY 1:1 with zero abnormal return; 10:1 split on session 45 (in T+1..T+5 of event at 43).
-    base_px = np.cumprod(np.concatenate([[100.0], 1.0 + spy_ret[1:]]))
+def test_welch_continuous_df_and_small_n_noise_floor() -> None:
+    """P1: Welch passes continuous float df (no int floor) and noise floor uses student_t_critical."""
+    spread, t_stat, p_val, df = _welch_ttest([0.0, 1.0], [4.0, 4.9])
+    assert spread == pytest.approx(-3.95)
+    expected_df = (0.4525 ** 2) / (0.25 ** 2 + 0.2025 ** 2)
+    assert t_stat is not None and df == pytest.approx(expected_df, rel=1e-12)
+    # Exact scipy.stats.ttest_ind([0,1],[4,4.9], equal_var=False).pvalue == 0.028513... (NOT 0.107386!)
+    assert p_val == pytest.approx(0.02851303, abs=1e-5)
+    nf_3 = _noise_floor_95(1.0, 3)
+    assert nf_3 == pytest.approx(student_t_critical(0.05, 2) / np.sqrt(3.0), rel=1e-12)
+    assert nf_3 is not None and nf_3 > 2.4  # Not 1.96/sqrt(3) ~= 1.13!
 
-    def _run_with_verified(verified_flag: int) -> dict[str, Any]:
-        db_path = tmp_path / f"split_v{verified_flag}.sqlite3"
-        db = GenerationDB(db_path, readonly=False)
-        with db.transaction() as conn:
-            for i, sess in enumerate(sessions):
-                conn.execute(
-                    """INSERT INTO benchmark_observations VALUES
-                       (?, 'ep1', ?, 'SPY', ?, 'close', 'fix', ?, 1, '')""",
-                    (f"spy_{i}", sess, f"{spy_px[i]:.12f}", f"{sess}T21:00:00Z"),
-                )
-                raw_px = base_px[i] / 10.0 if i >= 45 else base_px[i]
-                conn.execute(
-                    """INSERT INTO marks VALUES (?, 'SPLT', ?, ?, ?, ?, ?, 'fix', ?, 0)""",
-                    (f"splt_{i}", sess, f"{raw_px:.12f}", f"{raw_px:.12f}", f"{raw_px:.12f}", f"{raw_px:.12f}", f"{sess}T21:00:00Z"),
-                )
-            conn.execute(
-                """INSERT INTO corporate_actions VALUES
-                   ('act_split', 'SPLT', ?, 'split', '10', NULL, NULL, NULL, 'fix', ?, ?)""",
-                (sessions[45], f"{sessions[45]}T12:00:00Z", verified_flag),
-            )
-            conn.execute(
-                """INSERT INTO signals VALUES
-                   ('sig_splt', 'ep1', 'pol1', 'ev_splt', 'govt_contracts', 'SPLT', 'long',
-                    ?, ?, ?, '100', ?, 'eh')""",
-                (f"{sessions[43]}T15:00:00Z", f"{sessions[43]}T16:00:00Z", sessions[43], f"{sessions[43]}T20:00:00Z"),
-            )
-            c_json = json.dumps(
-                {
-                    "status": {"status": "selected", "selected_signal_ids": ["sig_splt"]},
-                    "recommendations": [
-                        {"ticker": "SPLT", "direction": "long", "confidence": 0.8, "contributing_strategies": ["govt_contracts"]}
-                    ],
-                },
-                sort_keys=True,
-            )
-            conn.execute(
-                "INSERT INTO committee_decisions VALUES ('horizon_3m_size_100k', ?, 'ep1', 'pol1', ?, ?, ?)",
-                (sessions[43], c_json, hashlib.sha256(c_json.encode()).hexdigest(), f"{sessions[43]}T20:05:00Z"),
-            )
-        db.close()
-        return run_offline_audit(
-            [db_path], horizons=(5,), est_window=35, est_gap=2, min_est_obs=20, null_draws=20, seed=0
+
+def test_budget_sweep_edge_cases_short_margin_commodity_costs_vol_fallback_overlap(tmp_path: Path) -> None:
+    """P1: empty budgets, dynamic diff key, short margin buffer/cap, commodity allowlist, PaperCostModel, partial vol, fallback open-chase, overlapping holds."""
+    sessions = _xnys_sessions(date(2025, 1, 2), 65)
+    rng = np.random.default_rng(77)
+    n = len(sessions)
+    spy_px = np.cumprod(np.concatenate([[500.0], 1.0 + rng.normal(0.0002, 0.006, size=n - 1)]))
+
+    # Build DB exercising:
+    # - USO (commodity_macro): disallowed on 5k & 10k, allowed on 50k & 100k.
+    # - GLD (commodity_macro): disallowed on 5k, allowed on 10k+.
+    # - FALL (open=NULL, next close jumps +12%): must NOT trigger open-chase rejection!
+    # - NOVOL (only 2 marks -> 1 return obs): fails closed with volatility_rejections!
+    # - SHRT (short on 50k/100k with borrow fee & commissions).
+    # - OVER (appears at t0=45 and overlapping t0=47 with primary_h=5 -> second rejected as duplicate_ticker!).
+    db_path = tmp_path / "sweep.sqlite3"
+    db = GenerationDB(db_path, readonly=False)
+    with db.transaction() as conn:
+        for i, sess in enumerate(sessions):
+            _insert_bench(conn, i, sess, float(spy_px[i]))
+            for tkr, base in (("USO", 70.0), ("GLD", 200.0), ("OVER", 50.0), ("SHRT", 40.0)):
+                px = base * (1.0 + 0.001 * ((i % 5) - 2))
+                if tkr == "SHRT" and i >= 46:
+                    px = base * 0.95
+                _insert_mark(conn, f"{tkr}_{i}", tkr, sess, px, open_px=px)
+            # FALL has open=NULL on entry session 46 and close jumps +12% from 50 -> 56!
+            f_px = 50.0 * (1.0 + 0.001 * ((i % 3) - 1)) if i <= 45 else 56.0
+            _insert_mark(conn, f"FALL_{i}", "FALL", sess, f_px, open_px=None if i == 46 else f_px)
+        # NOVOL has marks only on sessions 44, 45 (1 return obs < 2) plus exit 50.
+        for i in (44, 45, 46, 50):
+            _insert_mark(conn, f"NOVOL_{i}", "NOVOL", sessions[i], 30.0, open_px=30.0)
+
+        _insert_signal(conn, "s_shrt", sessions[45], "earnings_call", "SHRT", "short", score=0.8, sector="energy", extra_meta={"borrow_rate": 0.12})
+        _insert_comm(
+            conn, "horizon_3m_size_100k", sessions[45],
+            [
+                {"ticker": "USO", "direction": "long", "confidence": 0.8, "contributing_strategies": ["commodity_macro"]},
+                {"ticker": "GLD", "direction": "long", "confidence": 0.8, "contributing_strategies": ["commodity_macro"]},
+                {"ticker": "FALL", "direction": "long", "confidence": 0.8, "contributing_strategies": ["earnings_call"]},
+                {"ticker": "NOVOL", "direction": "long", "confidence": 0.8, "contributing_strategies": ["earnings_call"]},
+                {"ticker": "OVER", "direction": "long", "confidence": 0.8, "contributing_strategies": ["supply_chain"]},
+                {"ticker": "SHRT", "direction": "short", "confidence": 0.8, "contributing_strategies": ["earnings_call"]},
+            ],
         )
+        # Overlapping session 47 (exit of session 45 is 50 > 47!): OVER is still held!
+        _insert_comm(conn, "horizon_3m_size_100k", sessions[47], [{"ticker": "OVER", "direction": "long", "confidence": 0.8, "contributing_strategies": ["supply_chain"]}])
+    db.close()
 
-    rep_ok = _run_with_verified(1)
-    assert rep_ok["corpus_summary"]["unadjusted_marks_count"] == len(sessions)
-    assert rep_ok["corpus_summary"]["verified_splits_applied"] == 1
-    assert rep_ok["corpus_summary"]["unadjusted_split_steps_skipped"] == 0
-    mkt_ok = rep_ok["sections"]["causal_car"]["models"]["market"]["5"]
-    assert mkt_ok["n"] == 1 and abs(mkt_ok["mean"]) < 1e-9
-    t100 = rep_ok["sections"]["budget_sweep"]["tiers"]["100k"]
-    assert t100["executed_trades"] == 1 and t100["split_rejections"] == 0
-    assert abs(t100["mean_deployed_return"]) < 0.15  # Not -90%!
+    # Empty budgets=() never raises IndexError.
+    rep_empty = run_offline_audit([db_path], horizons=(5,), est_window=30, est_gap=2, min_est_obs=10, null_draws=10, budgets=())
+    assert rep_empty["sections"]["budget_sweep"]["status"] == "unavailable"
+    assert rep_empty["sections"]["budget_sweep"]["limiter"] == "no_budgets_specified"
 
-    rep_bad = _run_with_verified(0)
-    assert rep_bad["corpus_summary"]["unadjusted_split_steps_skipped"] == 1
-    mkt_bad = rep_bad["sections"]["causal_car"]["models"]["market"]["5"]
-    assert mkt_bad["n"] == 0 and mkt_bad["skipped"].get("unadjusted_split") == 1
-    assert rep_bad["sections"]["budget_sweep"]["tiers"]["100k"]["split_rejections"] == 1
+    # Non-100k ref tier uses dynamic paired_diff_vs_10k key and updates Markdown.
+    rep_sub = run_offline_audit([db_path], horizons=(5,), est_window=30, est_gap=2, min_est_obs=10, null_draws=10, budgets=("5k", "10k"))
+    sw_sub = rep_sub["sections"]["budget_sweep"]
+    assert sw_sub["reference_tier"] == "10k" and sw_sub["paired_diff_key"] == "paired_diff_vs_10k"
+    assert "paired_diff_vs_10k" in sw_sub["tiers"]["5k"] and "paired_diff_vs_100k" not in sw_sub["tiers"]["5k"]
+    assert "Diff vs 10k" in format_audit_markdown(rep_sub)
+
+    # Full sweep with commissions + other fees via PaperCostModel.
+    zero_cost = PaperCostModel({"slippage_bps": "0", "commission_per_fill": "0", "other_fee_per_fill": "0"})
+    high_cost = PaperCostModel({"slippage_bps": "10", "commission_per_fill": "5.00", "other_fee_per_fill": "1.25"})
+    rep_zc = run_offline_audit([db_path], horizons=(5,), est_window=30, est_gap=2, min_est_obs=10, null_draws=10, cost_model=zero_cost)
+    rep_hc = run_offline_audit([db_path], horizons=(5,), est_window=30, est_gap=2, min_est_obs=10, null_draws=10, cost_model=high_cost)
+
+    t5, t10, t50 = rep_hc["sections"]["budget_sweep"]["tiers"]["5k"], rep_hc["sections"]["budget_sweep"]["tiers"]["10k"], rep_hc["sections"]["budget_sweep"]["tiers"]["50k"]
+    assert t5["commodity_rejections"] == 2  # Both USO and GLD rejected on 5k
+    assert t10["commodity_rejections"] == 1  # USO rejected, GLD allowed on 10k
+    assert t50["commodity_rejections"] == 0  # Both allowed on 50k
+    assert t50["volatility_rejections"] == 1  # NOVOL rejected (<2 return obs)
+    assert t50["open_chase_rejections"] == 0 and t50["entry_price_basis"]["next_close_fallback"] == 1
+    # Session 47 OVER rejected as duplicate_ticker because session 45 OVER is still open!
+    assert t50["policy_rejections"] >= 1
+    assert t50["total_execution_costs"] > rep_zc["sections"]["budget_sweep"]["tiers"]["50k"]["total_execution_costs"]
+    assert t50["mean_return"] < rep_zc["sections"]["budget_sweep"]["tiers"]["50k"]["mean_return"]
+
+    # Explicit short sizing test on 50k tier (cash_reserve_pct=0.15 -> $7.5k, margin_cash_buffer_pct=0.20 -> $10k):
+    # Case A: 8 longs at $5,000 exact = $40,000 locked -> cash = $10,000 == margin_buffer -> short SHX blocked!
+    # (Buggy code using cash_reserve_pct=0.15 would see $2,500 free cash and execute short!)
+    # Case B: 7 longs at $5,000 + 1 long at $4,000 = $39,000 locked -> cash = $11,000 -> free_margin = $1,000
+    # -> short notional cap = $1,000 / (1.50 - 1.0) = $2,000 (20 shares @ $100, drops to $90 -> +$200 PnL = +0.4%!).
+    # (Old buggy code capped notional at free_margin = $1,000 -> 10 shares -> +$100 PnL = +0.2%!)
+    def _run_short_margin(tag: str, eighth_conf: float) -> dict[str, Any]:
+        s_db = tmp_path / f"short_margin_{tag}.sqlite3"
+        sd = GenerationDB(s_db, readonly=False)
+        with sd.transaction() as conn:
+            for i, sess in enumerate(sessions):
+                _insert_bench(conn, i, sess, float(spy_px[i]))
+                for k in range(8):
+                    # Flat $100 marks (std=0 -> floored to 0.15) so target weight == max_position_pct * conf exact!
+                    _insert_mark(conn, f"L{k}_{i}", f"L{k}", sess, 100.0, open_px=100.0)
+                spx = 100.0 if i <= 47 else 90.0
+                _insert_mark(conn, f"S_{i}", "SHX", sess, spx, open_px=100.0)
+            long_recs = [
+                {"ticker": f"L{k}", "direction": "long", "confidence": eighth_conf if k == 7 else 1.0,
+                 "contributing_strategies": [f"st{k % 5}"], "event_key": f"ek_l{k}"}
+                for k in range(8)
+            ]
+            for k in range(8):
+                _insert_signal(conn, f"sl_{k}", sessions[45], f"st{k % 5}", f"L{k}", "long", sector=f"sec{k}")
+            _insert_comm(conn, "horizon_3m_size_50k", sessions[45], long_recs)
+            _insert_signal(conn, "ss_x", sessions[46], "st0", "SHX", "short", sector="sec_short")
+            _insert_comm(conn, "horizon_3m_size_50k", sessions[46], [{"ticker": "SHX", "direction": "short", "confidence": 1.0, "contributing_strategies": ["st0"], "event_key": "ek_s"}])
+        sd.close()
+        return run_offline_audit([s_db], horizons=(5,), est_window=30, est_gap=2, min_est_obs=10, null_draws=10, budgets=("50k",), cost_model=zero_cost)["sections"]["budget_sweep"]["tiers"]["50k"]
+
+    t50_blocked = _run_short_margin("blocked", 1.0)
+    assert t50_blocked["executed_trades"] == 8 and t50_blocked["policy_rejections"] >= 1
+    t50_levered = _run_short_margin("levered", 0.8)
+    assert t50_levered["executed_trades"] == 9
+    # Session 45 PnL=0, session 46 PnL = 20 * ($100 - $90) = +$200 -> mean_return = ($200 / $50,000) / 2 = 0.002!
+    assert t50_levered["mean_return"] == pytest.approx(200.0 / 50_000.0 / 2.0, rel=1e-9)
+
+
+def test_audit_logic_selection_rule_replay_degenerate_var_self_bench_cohorts_and_fingerprints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1: strict selected_signal_ids, rule replay fixes, degenerate_variance, self_benchmark, iso_* cohorts, dataset fingerprint."""
+    # 1. Strict _signal_is_selected when selected_signal_ids is non-empty.
+    sig1 = SignalEvent("sig_1", "2025-02-03", "earnings_call", "AAPL", "long", "long", "e1", 0.8, 0.8, 0.8, 0.8, False, "tech", 1e11, "signal_context", "large", (), (), {})
+    sig2 = SignalEvent("sig_2", "2025-02-03", "earnings_call", "AAPL", "long", "long", "e2", 0.8, 0.8, 0.8, 0.8, False, "tech", 1e11, "signal_context", "large", (), (), {})
+    rec_strict = CommitteeRecord("horizon_3m_size_100k", "3m", "100k", "2025-02-03", "ep1", "pol1", "selected", ({"ticker": "AAPL", "direction": "long", "contributing_strategies": ["earnings_call"]},), frozenset({"sig_1"}))
+    assert _signal_is_selected(sig1, rec_strict) is True
+    assert _signal_is_selected(sig2, rec_strict) is False
+    rec_legacy = CommitteeRecord("horizon_3m_size_100k", "3m", "100k", "2025-02-03", "ep1", "pol1", "selected", ({"ticker": "AAPL", "direction": "long", "contributing_strategies": ["earnings_call"]},), frozenset())
+    assert _signal_is_selected(sig2, rec_legacy) is True
+
+    # 2. _COHORT_RE parses matrix and iso_* cohorts cleanly.
+    assert _parse_cohort_id("horizon_6m_size_50k") == {"layout": "matrix", "horizon": "6m", "size_profile": "50k", "role": "matrix"}
+    assert _parse_cohort_id("iso_src_earnings_call", fallback_horizon="6m") == {"layout": "isolated", "horizon": "6m", "size_profile": "100k", "role": "src_earnings_call"}
+    assert _parse_cohort_id("iso_full_ai_pm") == {"layout": "isolated", "horizon": "3m", "size_profile": "100k", "role": "full_ai_pm"}
+
+    # 3. Rule replay (strips model_deadline_exhausted, includes neutralized, excludes failed rows, passes actual horizon) + self_benchmark + degenerate_variance.
+    sessions = _xnys_sessions(date(2025, 1, 2), 65)
+    rng = np.random.default_rng(5)
+    n = len(sessions)
+    spy_ret = rng.normal(0.0003, 0.008, size=n)
+    xlk_ret = 1.05 * spy_ret + rng.normal(0.0, 0.003, size=n)
+    spy_px = np.cumprod(np.concatenate([[500.0], 1.0 + spy_ret[1:]]))
+    xlk_px = np.cumprod(np.concatenate([[200.0], 1.0 + xlk_ret[1:]]))
+
+    # Exact zero-variance CAR across 2 sessions (WIN & LOSE share identical SPY price path -> exact paired diff 0.0).
+    win_px = spy_px.copy()
+    lose_px = spy_px.copy()
+
+    db_path = tmp_path / "logic.sqlite3"
+    db = GenerationDB(db_path, readonly=False)
+    with db.transaction() as conn:
+        for i, sess in enumerate(sessions):
+            _insert_bench(conn, i, sess, float(spy_px[i]))
+            _insert_mark(conn, f"xlk_{i}", "XLK", sess, float(xlk_px[i]), open_px=float(xlk_px[i]))
+            _insert_mark(conn, f"w_{i}", "WIN", sess, float(win_px[i]), open_px=float(win_px[i]))
+            _insert_mark(conn, f"l_{i}", "LOSE", sess, float(lose_px[i]), open_px=float(lose_px[i]))
+        # Self-benchmark signals on SPY and XLK (placed on session 45 without committee row) must be skipped!
+        _insert_signal(conn, "s_spy", sessions[45], "commodity_macro", "SPY", "long", score=0.4)
+        _insert_signal(conn, "s_xlk", sessions[45], "earnings_call", "XLK", "long", score=0.4, sector="technology")
+        for idx, ei in enumerate((42, 50)):
+            sess = sessions[ei]
+            # Multi-feeder WIN (2 feeders) with model_deadline_exhausted metadata on feeder 1!
+            _insert_signal(conn, f"sw1_{idx}", sess, "earnings_call", "WIN", "long", score=0.80, extra_meta={"analysis_failure_reason": "model_deadline_exhausted", "non_actionable_reason": "model_sample_incomplete"})
+            _insert_signal(conn, f"sw2_{idx}", sess, "supply_chain", "WIN", "long", score=0.75)
+            # Single-feeder LOSE (identical CAR=0.0 across both sessions -> zero variance!).
+            _insert_signal(conn, f"sl_{idx}", sess, "govt_contracts", "LOSE", "long", score=0.35, llm_conv=None)
+            _insert_comm(conn, "horizon_30d_size_100k", sess, [{"ticker": "WIN", "direction": "long", "confidence": 0.9, "contributing_strategies": ["earnings_call", "supply_chain"]}], sel_ids=[f"sw1_{idx}", f"sw2_{idx}"])
+        # LLM-neutralized signal at session 54 (raw_direction='long', direction='neutral') + iso_push_formula 6m + failed committee row.
+        _insert_signal(conn, "s_neut", sessions[54], "earnings_call", "WIN", "neutral", score=0.85, raw_direction="long", llm_conv=0.2)
+        _insert_comm(conn, "iso_push_formula", sessions[54], [{"ticker": "WIN", "direction": "long", "confidence": 0.85, "contributing_strategies": ["earnings_call"]}], sel_ids=["s_neut"], horizon="6m")
+        _insert_comm(conn, "horizon_6m_size_100k", sessions[56], [], sel_ids=[], status="failed")
+    db.close()
+
+    seen_horizons: list[str] = []
+    orig_synth = PortfolioCommittee.synthesize_horizon
+
+    def _spy_synth(self: PortfolioCommittee, horizon: str, *args: Any, **kwargs: Any) -> Any:
+        seen_horizons.append(horizon)
+        return orig_synth(self, horizon, *args, **kwargs)
+
+    monkeypatch.setattr(PortfolioCommittee, "synthesize_horizon", _spy_synth)
+    rep = run_offline_audit([db_path], horizons=(3,), est_window=30, est_gap=2, min_est_obs=15, null_draws=20, seed=0, sector_etf_map={"technology": "XLK"})
+
+    assert rep["sections"]["causal_car"]["models"]["market"]["3"]["skipped"].get("self_benchmark") == 1
+    assert rep["sections"]["causal_car"]["models"]["sector_etf"]["3"]["skipped"].get("self_benchmark") == 2
+    assert rep["sections"]["pm_selection_spread"]["by_horizon"]["3"]["status"] == "degenerate_variance"
+    assert rep["sections"]["pm_selection_spread"]["by_horizon"]["3"]["limiter"] == "degenerate_variance"
+    # Direct constant non-zero co-occurrence check (exact zero variance across n>=2 multi & single).
+    from tradingagents.strategies.experiments.offline_audit import _track1_section
+    from tradingagents.strategies.experiments._common import ReturnGrid
+    const_sigs = [
+        SignalEvent("c1", sessions[42], "earnings_call", "A", "long", "long", "e1", 0.8, 0.8, 0.8, None, False, "tech", 1e10, "signal_context", "large", (), (), {}),
+        SignalEvent("c2", sessions[42], "supply_chain", "A", "long", "long", "e2", 0.8, 0.8, 0.8, None, False, "tech", 1e10, "signal_context", "large", (), (), {}),
+        SignalEvent("c3", sessions[50], "earnings_call", "A", "long", "long", "e3", 0.8, 0.8, 0.8, None, False, "tech", 1e10, "signal_context", "large", (), (), {}),
+        SignalEvent("c4", sessions[50], "supply_chain", "A", "long", "long", "e4", 0.8, 0.8, 0.8, None, False, "tech", 1e10, "signal_context", "large", (), (), {}),
+        SignalEvent("c5", sessions[42], "govt_contracts", "B", "long", "long", "e5", 0.8, 0.8, 0.8, None, False, "tech", 1e10, "signal_context", "large", (), (), {}),
+        SignalEvent("c6", sessions[50], "govt_contracts", "B", "long", "long", "e6", 0.8, 0.8, 0.8, None, False, "tech", 1e10, "signal_context", "large", (), (), {}),
+    ]
+    const_grid = ReturnGrid(tuple(sessions), {s: i for i, s in enumerate(sessions)}, {}, set(), 0, 0, 0, 0)
+    const_t1 = _track1_section(
+        const_sigs, horizons=(3,),
+        market_signed={3: {"c1": 0.05, "c2": 0.05, "c3": 0.05, "c4": 0.05, "c5": 0.01, "c6": 0.01}},
+        primary_car={"status": "ok", "n": 6, "limiter": "none"},
+        grid=const_grid, null_draws=10, seed=0, threshold=0.005, co_threshold=0.005,
+    )
+    assert const_t1["co_occurrence"]["3"]["k0"]["status"] == "degenerate_variance"
+    assert const_t1["co_occurrence"]["3"]["k0"]["limiter"] == "degenerate_variance"
+
+    replay = rep["sections"]["rule_only_replay"]
+    assert replay["status"] == "ok" and replay["mean_jaccard_active"] == pytest.approx(1.0)
+    assert replay["neutralized_signals_included"] == 1
+    assert replay["failed_committee_rows_excluded"] == 1
+    assert replay["both_abstained_sessions"] == 0
+    assert replay["horizons_replayed"] == ["30d", "6m"]
+    assert "30d" in seen_horizons and "6m" in seen_horizons
+    assert rep["corpus_summary"]["cohorts"]["iso_push_formula"] == {"layout": "isolated", "horizon": "6m", "size_profile": "100k", "role": "push_formula"}
+
+    # 4. dataset_fingerprint changes on ff_table, external_prices, and historical_market_caps.
+    base_fp = rep["dataset_fingerprint"]
+    rep_ext = run_offline_audit([db_path], horizons=(3,), est_window=30, est_gap=2, min_est_obs=15, null_draws=10, external_prices={"QQQ": {sessions[0]: 400.0}})
+    rep_cap = run_offline_audit([db_path], horizons=(3,), est_window=30, est_gap=2, min_est_obs=15, null_draws=10, historical_market_caps={sessions[42]: {"WIN": 9e9}})
+    rep_ff = run_offline_audit([db_path], horizons=(3,), est_window=30, est_gap=2, min_est_obs=15, null_draws=10, daily_ff_factors={sessions[0]: {"Mkt-RF": 0.1, "SMB": 0.0, "HML": 0.0}, sessions[1]: {"Mkt-RF": 0.2, "SMB": 0.0, "HML": 0.0}})
+    assert len({base_fp, rep_ext["dataset_fingerprint"], rep_cap["dataset_fingerprint"], rep_ff["dataset_fingerprint"]}) == 4
