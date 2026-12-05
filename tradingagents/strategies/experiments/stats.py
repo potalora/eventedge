@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 import math
-from statistics import NormalDist
+from statistics import NormalDist, StatisticsError
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
@@ -19,8 +19,12 @@ _BETACF_EPS: float = 1e-14
 _BETACF_FPMIN: float = 1e-300
 _RANK_TOL: float = 1e-12
 _NORMAL_DF_CUTOFF: float = 1e8
-_SCALE_HI: float = 1e150
-_SCALE_LO: float = 1e-150
+_SCALE_HI: float = 1e100
+_SCALE_LO: float = 1e-100
+_T_ASYMP_HI: float = 1e150
+_TINY_DF_LIMIT: float = 1e-25
+_UNKNOWN_CAP_TIER: str = "etf_or_unknown"
+_UNKNOWN_SECTOR: str = "unknown"
 _MATCH_LEVELS: tuple[tuple[str | None, Callable[[str, str, str, str], tuple[str, ...]]], ...] = (
     (None, lambda s, c, sec, d: (s, c, sec, d)),
     ("session_cap_tier_direction", lambda s, c, sec, d: (s, c, d)),
@@ -42,6 +46,8 @@ def _as_finite_array(values: Any, name: str, *, ndim: int = 1) -> np.ndarray:
     raw = np.asarray(values)
     if raw.dtype == bool or (raw.dtype == object and any(isinstance(v, (bool, np.bool_)) for v in raw.flat)):
         raise ValueError(f"{name} must contain real numbers, not booleans")
+    if np.iscomplexobj(raw) or (raw.dtype == object and any(isinstance(v, (complex, np.complexfloating)) for v in raw.flat)):
+        raise ValueError(f"{name} must contain real numbers, not complex values")
     try:
         arr = np.asarray(raw, dtype=float)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -212,13 +218,19 @@ def student_t_two_sided_p(t_stat: float, df: float) -> float:
     abs_t = abs(t_val)
     if df_f is None:
         return max(0.0, min(1.0, 2.0 * _STD_NORMAL.cdf(-abs_t)))
-    if abs_t > _SCALE_HI:
-        a = 0.5 * df_f
-        log_bt = math.lgamma(a + 0.5) - math.lgamma(a) - math.lgamma(0.5) + a * (math.log(df_f) - 2.0 * math.log(abs_t))
-        return 0.0 if log_bt < -745.0 else max(0.0, min(1.0, math.exp(log_bt) / a))
+    a = 0.5 * df_f
+    if a <= 0.0 or df_f < _TINY_DF_LIMIT:
+        return 1.0
+    if abs_t > _T_ASYMP_HI:
+        log_p = math.lgamma(a + 0.5) - math.lgamma(a + 1.0) - math.lgamma(0.5) + a * (math.log(df_f) - 2.0 * math.log(abs_t))
+        return 0.0 if log_p < -745.0 else max(0.0, min(1.0, math.exp(log_p)))
     t2 = abs_t * abs_t
     denom = df_f + t2
-    return _regularized_incomplete_beta(0.5 * df_f, 0.5, df_f / denom, one_minus_x=t2 / denom)
+    x = df_f / denom
+    if x < 1e-300 and abs_t >= 1.0:
+        log_p = math.lgamma(a + 0.5) - math.lgamma(a + 1.0) - math.lgamma(0.5) + a * (math.log(df_f) - 2.0 * math.log(abs_t))
+        return 0.0 if log_p < -745.0 else max(0.0, min(1.0, math.exp(log_p)))
+    return _regularized_incomplete_beta(a, 0.5, x, one_minus_x=t2 / denom)
 
 
 def student_t_critical(alpha: float, df: float) -> float:
@@ -227,12 +239,20 @@ def student_t_critical(alpha: float, df: float) -> float:
     if not (0.0 < alpha_f < 1.0):
         raise ValueError(f"alpha must lie in (0, 1), got {alpha_f}")
     df_f = _parse_df(df)
-    z = float(_STD_NORMAL.inv_cdf(1.0 - alpha_f / 2.0))
+    half_alpha = alpha_f / 2.0
+    if half_alpha <= 0.0:
+        raise ValueError(f"alpha underflowed float64 half-tail: {alpha_f}")
+    try:
+        z = float(-_STD_NORMAL.inv_cdf(half_alpha))
+    except (StatisticsError, ValueError, OverflowError) as exc:
+        raise ValueError(f"alpha out of normal inverse-CDF range: {alpha_f}") from exc
+    if not math.isfinite(z):
+        raise ValueError(f"alpha out of normal inverse-CDF range: {alpha_f}")
     if df_f is None:
         return z
     lo, hi = 0.0, max(1.0, z)
     while student_t_two_sided_p(hi, df_f) > alpha_f:
-        if hi > _SCALE_HI:
+        if hi > _T_ASYMP_HI:
             raise ValueError(f"student_t_critical overflow for alpha={alpha_f}, df={df_f}")
         lo, hi = hi, hi * 2.0
     for _ in range(96):
@@ -362,6 +382,16 @@ def _extract_stratum(item: Mapping[str, Any], label: str) -> tuple[str, str, str
     return rs.strip(), cap, sec, rd.strip().lower(), tkr, _req_float(item.get("value"), f"{label}.value")
 
 
+def _stratum_level_allowed(level: str | None, cap: str, sec: str) -> bool:
+    if level is None:
+        return cap != _UNKNOWN_CAP_TIER and sec != _UNKNOWN_SECTOR
+    if level == "session_cap_tier_direction":
+        return cap != _UNKNOWN_CAP_TIER
+    if level == "session_sector_direction":
+        return sec != _UNKNOWN_SECTOR
+    return True
+
+
 def matched_random_null(
     events: Sequence[Mapping[str, Any]],
     peer_pool: Sequence[Mapping[str, Any]],
@@ -377,8 +407,9 @@ def matched_random_null(
     raw_b: list[dict[tuple[str, ...], list[tuple[float, str | None]]]] = [defaultdict(list) for _ in levels]
     for peer in peer_pool:
         s, cap, sec, d, tkr, val = _extract_stratum(peer, "peer_pool")
-        for bmap, (_, kfn) in zip(raw_b, levels):
-            bmap[kfn(s, cap, sec, d)].append((val, tkr))
+        for bmap, (lvl, kfn) in zip(raw_b, levels):
+            if _stratum_level_allowed(lvl, cap, sec):
+                bmap[kfn(s, cap, sec, d)].append((val, tkr))
     buckets = [
         {
             k: (
@@ -389,7 +420,7 @@ def matched_random_null(
         }
         for bmap in raw_b
     ]
-    exact_matched = skipped = 0
+    exact_matched = skipped = unknown_strata_fb = 0
     fb_breakdown: dict[str, int] = {}
     matched_vals: list[float] = []
     matched_pools: list[np.ndarray] = []
@@ -397,6 +428,8 @@ def matched_random_null(
     for s, cap, sec, d, tkr, val in parsed_events:
         chosen = None
         for bmap, (lvl, kfn) in zip(buckets, levels):
+            if not _stratum_level_allowed(lvl, cap, sec):
+                continue
             entry = bmap.get(kfn(s, cap, sec, d))
             if entry is None:
                 continue
@@ -412,26 +445,48 @@ def matched_random_null(
             exact_matched += 1
         else:
             fb_breakdown[chosen[0]] = fb_breakdown.get(chosen[0], 0) + 1
+            if cap == _UNKNOWN_CAP_TIER or sec == _UNKNOWN_SECTOR:
+                unknown_strata_fb += 1
         matched_vals.append(val)
         matched_pools.append(chosen[1])
 
     fb_count, n_in, n_m = sum(fb_breakdown.values()), len(parsed_events), len(matched_vals)
     if n_m == 0:
         return MatchedNullResult("insufficient_data", n_in, 0, 0, 0, {}, skipped, draws, seed_i, None, None, None, None, None, None, None, "no_events" if n_in == 0 else "no_stratum_with_min_peers")
+    obs_arr = np.asarray(matched_vals, dtype=float)
+    peak = max(float(np.max(np.abs(obs_arr))), max(float(np.max(np.abs(p))) for p in matched_pools))
+    scale = _extreme_scale(np.array([peak], dtype=float))
+    scaled_obs = obs_arr / scale if scale != 1.0 else obs_arr
+    scaled_pools = [p / scale for p in matched_pools] if scale != 1.0 else matched_pools
     rng = np.random.default_rng(seed_i)
     draw_sums = np.zeros(draws, dtype=float)
-    for pool_arr in matched_pools:
+    for pool_arr in scaled_pools:
         draw_sums += pool_arr[rng.integers(0, pool_arr.size, size=draws)]
-    null_means = draw_sums / float(n_m)
-    obs_mean, null_mean = float(np.mean(matched_vals)), float(np.mean(null_means))
-    null_std = float(np.std(null_means, ddof=1)) if draws >= 2 else 0.0
-    spread = obs_mean - null_mean
-    exceed = int(np.sum(np.abs(null_means - null_mean) >= abs(spread) - 1e-15))
-    parts = ([f"fallback_pooled={fb_count}"] if fb_count else []) + ([f"skipped_lt_{min_peers}_peers={skipped}"] if skipped else [])
+    null_means_s = draw_sums / float(n_m)
+    obs_mean_s, null_mean_s = float(np.mean(scaled_obs)), float(np.mean(null_means_s))
+    null_std_s = (0.0 if np.all(null_means_s == null_means_s[0]) else float(np.std(null_means_s - null_means_s[0], ddof=1))) if draws >= 2 else 0.0
+    spread_s = obs_mean_s - null_mean_s
+    tol_s = 1e-15 if scale == 1.0 else 1e-15 * max(1.0, abs(spread_s), abs(null_mean_s))
+    exceed = int(np.sum(np.abs(null_means_s - null_mean_s) >= abs(spread_s) - tol_s))
+    raw_out = (
+        obs_mean_s * scale,
+        null_mean_s * scale,
+        null_std_s * scale,
+        float(np.quantile(null_means_s, 0.025)) * scale,
+        float(np.quantile(null_means_s, 0.975)) * scale,
+        spread_s * scale,
+    )
+    obs_mean, null_mean, null_std, ci_lo, ci_hi, spread = (v if math.isfinite(v) else None for v in raw_out)
+    overflowed = any(v is None for v in (obs_mean, null_mean, null_std, ci_lo, ci_hi, spread))
+    parts = (
+        ([f"fallback_pooled={fb_count}"] if fb_count else [])
+        + ([f"unknown_strata_fallback={unknown_strata_fb}"] if unknown_strata_fb else [])
+        + ([f"skipped_lt_{min_peers}_peers={skipped}"] if skipped else [])
+        + (["numeric_overflow"] if overflowed else [])
+    )
     return MatchedNullResult(
         "ok_with_fallback" if parts else "ok", n_in, n_m, exact_matched, fb_count, dict(sorted(fb_breakdown.items())),
-        skipped, draws, seed_i, obs_mean, null_mean, null_std,
-        float(np.quantile(null_means, 0.025)), float(np.quantile(null_means, 0.975)),
+        skipped, draws, seed_i, obs_mean, null_mean, null_std, ci_lo, ci_hi,
         spread, float((exceed + 1) / (draws + 1)), ",".join(parts) if parts else "none",
     )
 

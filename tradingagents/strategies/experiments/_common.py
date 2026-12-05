@@ -35,7 +35,6 @@ from tradingagents.strategies.data_sources.request_policy import (
 )
 from tradingagents.strategies.http_client import httpx_request, strip_url_query
 from tradingagents.strategies.orchestration._io import (
-    _assert_finite_numbers,
     _reject_duplicate_keys,
     _reject_nonstandard_constant,
     atomic_write_json,
@@ -61,7 +60,10 @@ _COHORT_RE = re.compile(r"^horizon_([^_]+)_size_([^_]+)$")
 
 BENCHMARK_RETURN_BASIS = "paired_total_return_index_v2"
 SQLITE_MAGIC = b"SQLite format 3\x00"
-FORBIDDEN_DB_BASENAMES: frozenset[str] = frozenset({"generation.sqlite3"})
+_SQLITE_SIDECAR_SUFFIXES: tuple[str, ...] = ("-wal", "-shm", "-journal")
+FORBIDDEN_DB_BASENAMES: frozenset[str] = frozenset(
+    {"generation.sqlite3", *(f"generation.sqlite3{sfx}" for sfx in _SQLITE_SIDECAR_SUFFIXES)}
+)
 TIER1_FORBIDDEN_TABLES: frozenset[str] = frozenset({"lots", "fills", "order_intents", "account_snapshots"})
 CAP_TIERS: tuple[str, ...] = ("micro", "small", "mid", "large", "mega", "etf_or_unknown")
 
@@ -174,8 +176,22 @@ def require_finite_float(value: Any, name: str, *, allow_none: bool = False) -> 
     return float(value)
 
 
+def _assert_finite_numbers(root: Any) -> None:
+    """Iteratively validate that parsed JSON containers hold only finite floats."""
+    stack: list[Any] = [root]
+    while stack:
+        cur = stack.pop()
+        if type(cur) is float:
+            if not math.isfinite(cur):
+                raise ValueError("non-finite JSON number")
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
 def loads_json_strict(raw: bytes | str, *, max_bytes: int = 16 * 1024 * 1024) -> Any:
-    """Parse raw UTF-8 JSON bytes/str, rejecting NaN/Infinity, overflow, and duplicate keys."""
+    """Parse raw UTF-8 JSON bytes/str, rejecting NaN/Infinity, overflow, deep recursion, and duplicate keys."""
     if type(max_bytes) is not int or max_bytes <= 0:
         raise ValueError("max_bytes must be a positive int")
     if isinstance(raw, (bytes, bytearray, memoryview)):
@@ -192,7 +208,10 @@ def loads_json_strict(raw: bytes | str, *, max_bytes: int = 16 * 1024 * 1024) ->
         text = raw
     else:
         raise TypeError(f"expected bytes or str, got {type(raw).__name__}")
-    parsed = json.loads(text, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_nonstandard_constant)
+    try:
+        parsed = json.loads(text, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_nonstandard_constant)
+    except RecursionError as exc:
+        raise ValueError("JSON payload exceeds maximum nesting depth") from exc
     _assert_finite_numbers(parsed)
     return parsed
 
@@ -216,8 +235,41 @@ def read_file_header(path: Path, n_bytes: int = 16, *, reject_symlink: bool = Tr
         return info.st_size, handle.read(n_bytes)
 
 
+def _strip_sidecar_suffix(name: str) -> str:
+    base = name
+    while True:
+        low = base.lower()
+        for sfx in _SQLITE_SIDECAR_SUFFIXES:
+            if low.endswith(sfx):
+                base = base[: -len(sfx)]
+                break
+        else:
+            return base
+
+
+def _inspect_sqlite_tier1_tables(
+    target: Path, display: Path, *, header_path: Path | None = None, reject_symlink: bool, sidecar: bool = False
+) -> None:
+    if not os.path.lexists(str(target)):
+        return
+    size, header = read_file_header(header_path or target, len(SQLITE_MAGIC), reject_symlink=reject_symlink)
+    if size > 0 and header == SQLITE_MAGIC:
+        try:
+            with open_sqlite(target, readonly=True) as conn:
+                names = {str(r["name"]).lower() for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")}
+        except sqlite3.DatabaseError as exc:
+            raise ValueError(f"corrupt SQLite database {display}: {exc}") from exc
+        overlap = sorted(names & TIER1_FORBIDDEN_TABLES)
+        if overlap:
+            if sidecar:
+                raise ValueError(
+                    f"refusing Tier-1 database sidecar for {target.name!r} containing Tier-1 equity tables {overlap}: {display}"
+                )
+            raise ValueError(f"refusing database containing Tier-1 equity tables {overlap}: {display}")
+
+
 def assert_not_tier1_db(path: str | Path, *, reject_symlink: bool = True) -> Path:
-    """Reject ``generation.sqlite3`` (raw/resolved/dangling symlink) and Tier-1 equity tables."""
+    """Reject ``generation.sqlite3``, SQLite sidecars (``-wal``/``-shm``/``-journal``), and Tier-1 equity tables."""
     text = str(path).strip()
     if not text or text == ":memory:" or text.startswith("file:"):
         raise ValueError(f"expected a regular file path, got {path!r}")
@@ -232,17 +284,35 @@ def assert_not_tier1_db(path: str | Path, *, reject_symlink: bool = True) -> Pat
         raise ValueError(f"cannot resolve database path {raw}: {exc}") from exc
     if resolved.name.lower() in FORBIDDEN_DB_BASENAMES:
         raise ValueError(f"refusing Tier-1 database filename {resolved.name!r}: {raw}")
-    if os.path.lexists(str(resolved)):
-        size, header = read_file_header(raw if reject_symlink else resolved, len(SQLITE_MAGIC), reject_symlink=reject_symlink)
-        if size > 0 and header == SQLITE_MAGIC:
+    raw_base, res_base = _strip_sidecar_suffix(raw.name), _strip_sidecar_suffix(resolved.name)
+    if raw_base != raw.name or res_base != resolved.name:
+        seen_cands: set[Path] = set()
+        for parent, base_name in ((raw.parent, raw_base), (resolved.parent, res_base)):
+            if not base_name:
+                continue
+            cand = parent / base_name
+            if cand.name.lower() in FORBIDDEN_DB_BASENAMES:
+                raise ValueError(f"refusing Tier-1 database sidecar {raw.name!r}: {raw}")
             try:
-                with open_sqlite(resolved, readonly=True) as conn:
-                    names = {str(r["name"]).lower() for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")}
-            except sqlite3.DatabaseError as exc:
-                raise ValueError(f"corrupt SQLite database {raw}: {exc}") from exc
-            overlap = sorted(names & TIER1_FORBIDDEN_TABLES)
-            if overlap:
-                raise ValueError(f"refusing database containing Tier-1 equity tables {overlap}: {raw}")
+                cand_res = cand.resolve(strict=False)
+            except OSError:
+                continue
+            if cand_res.name.lower() in FORBIDDEN_DB_BASENAMES:
+                raise ValueError(f"refusing Tier-1 database sidecar {raw.name!r}: {raw}")
+            if cand_res in seen_cands:
+                continue
+            seen_cands.add(cand_res)
+            try:
+                _inspect_sqlite_tier1_tables(cand_res, raw, reject_symlink=False, sidecar=True)
+            except ValueError as exc:
+                if "Tier-1" in str(exc):
+                    raise
+            except OSError:
+                pass
+        raise ValueError(f"refusing SQLite sidecar path {raw.name!r}: {raw}")
+    _inspect_sqlite_tier1_tables(
+        resolved, raw, header_path=raw if reject_symlink else resolved, reject_symlink=reject_symlink
+    )
     return raw
 
 
@@ -293,29 +363,34 @@ def fetch_strict_json(
         scope = nullcontext()
     safe_url = strip_url_query(url)
     req_transport = transport or (lambda u, **opts: httpx_request("GET", u, stream=True, client=client, **opts))
+    captured: list[bytes] = []
+
+    def _read_bounded(response: Any) -> None:
+        captured.clear()
+        captured.append(read_bounded_response(response, provider=provider, max_bytes=max_bytes))
+
     try:
         with scope:
             resp = provider_request(
                 provider, "GET", url, operation=operation, transport=req_transport,
-                headers=dict(headers) if headers else None, params=dict(params) if params else None, timeout=req_timeout,
+                headers=dict(headers) if headers else None, params=dict(params) if params else None,
+                timeout=req_timeout, response_validator=_read_bounded,
             )
-            try:
-                body = read_bounded_response(resp, provider=provider, max_bytes=max_bytes)
-            finally:
-                close = getattr(resp, "close", None)
-                if callable(close):
-                    try:
-                        close()
-                    except Exception:
-                        pass
+            close = getattr(resp, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
     except SourceFetchError as exc:
         raise SourceFetchError(
             strip_url_query(f"{provider} request failed ({safe_url})"),
             reason_code=exc.reason_code, http_status=exc.http_status, attempts=exc.attempts,
         ) from None
+    body = captured[0] if captured else b""
     try:
         return loads_json_strict(body, max_bytes=max_bytes)
-    except (UnicodeDecodeError, ValueError, TypeError):
+    except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
         raise SourceFetchError(strip_url_query(f"{provider} JSON invalid ({safe_url})"), reason_code="invalid_response") from None
 
 
@@ -364,6 +439,10 @@ class CommitteeRecord:
     cohort_id: str; horizon: str; size_profile: str; session: str
     epoch_id: str; policy_id: str; status: str
     recommendations: tuple[dict[str, Any], ...]; selected_signal_ids: frozenset[str]
+    degraded: bool = False
+
+
+_AdjIndexEntry = tuple[int, int | None, tuple[str, ...] | None, tuple[int, ...], tuple[str, ...]]
 
 
 @dataclass
@@ -377,6 +456,10 @@ class AuditCorpus:
     duplicate_committee_count: int; ticker_context_meta: dict[tuple[str, str], tuple[str, str]]
     _splits_dec: dict[tuple[str, str], Decimal] = field(default_factory=dict, repr=False)
     _divs_dec: dict[tuple[str, str], Decimal] = field(default_factory=dict, repr=False)
+    _adj_index: dict[str, _AdjIndexEntry] = field(default_factory=dict, repr=False)
+    _committee_sha: dict[tuple[str, str, str, str], str] = field(default_factory=dict, repr=False)
+    _actions_sha256: str = field(default="", repr=False)
+    _benchmarks_sha256: str = field(default="", repr=False)
 
 
 @dataclass
@@ -440,6 +523,7 @@ def load_readonly_corpus(
     mark_keys: set[tuple[str, str]] = set()
     bench_best: dict[tuple[str, str], tuple[tuple[str, str, str], float]] = {}
     seen_actions: dict[str, tuple[Any, ...]] = {}
+    raw_action_digests: set[tuple[str, str, str, str, str, str, str, int]] = set()
     splits_dec: dict[tuple[str, str], Decimal] = {}
     divs_dec: dict[tuple[str, str], Decimal] = {}
     blocked_actions: set[tuple[str, str]] = set()
@@ -503,6 +587,12 @@ def load_readonly_corpus(
             aid, tkr, sess = str(r["action_id"]), str(r["ticker"]).strip().upper(), str(r["session"]).strip()
             atype, source, verified = str(r["action_type"] or "").strip(), str(r["source"] or "").strip(), int(r["verified"])
             r_dec, c_dec = _parse_decimal(r["ratio"]), _parse_decimal(r["cash_per_share"])
+            raw_action_digests.add((
+                aid, tkr, sess, atype,
+                "" if r["ratio"] is None else str(r["ratio"]),
+                "" if r["cash_per_share"] is None else str(r["cash_per_share"]),
+                source, verified,
+            ))
             sig_tup = (tkr, sess, atype, r_dec if r_dec is not None else r["ratio"], c_dec if c_dec is not None else r["cash_per_share"], source, verified)
             if tkr and sess:
                 action_dates[tkr].add(sess)
@@ -553,7 +643,13 @@ def load_readonly_corpus(
             meta = dict(sb["metadata"]) if isinstance(sb.get("metadata"), Mapping) else {}
             raw_dir = str(meta.get("raw_direction") or direction).strip().lower()
             raw_dir = raw_dir if raw_dir in {"long", "short"} else direction
-            mcap, mcap_src = (ctx_mcap, "signal_context") if ctx_mcap is not None else ((hist_mcap[(tkr, sess)], "historical_mapping") if (tkr, sess) in hist_mcap else (None, "missing"))
+            hist_val = _parse_text_float(hist_mcap.get((tkr, sess)), positive=True)
+            if ctx_mcap is not None:
+                mcap, mcap_src = ctx_mcap, "signal_context"
+            elif hist_val is not None:
+                mcap, mcap_src = hist_val, "historical_mapping"
+            else:
+                mcap, mcap_src = None, "missing"
             cap_tier = classify_cap_tier(mcap)
             prev_cap, prev_sec = ticker_ctx_meta.get((tkr, sess), ("etf_or_unknown", "unknown"))
             ticker_ctx_meta[(tkr, sess)] = (cap_tier if cap_tier != "etf_or_unknown" else prev_cap, sector if sector != "unknown" else prev_sec)
@@ -596,6 +692,7 @@ def load_readonly_corpus(
                 cid, m.group(1) if m else str(sobj.get("horizon") or payload.get("horizon") or "unknown"),
                 m.group(2) if m else str(sobj.get("size_profile") or payload.get("size_profile") or "unknown"),
                 sess, eid, pid, str(sobj.get("status") or payload.get("status_label") or ""), recs, sel_ids,
+                bool(sobj.get("degraded", payload.get("degraded", False))),
             ))
 
     for (sym, sess), (_, c_val) in sorted(bench_best.items()):
@@ -610,25 +707,88 @@ def load_readonly_corpus(
     for bkey in blocked_actions:
         splits_dec.pop(bkey, None); divs_dec.pop(bkey, None)
 
+    act_hasher = hashlib.sha256()
+    for row_t in sorted(raw_action_digests):
+        act_hasher.update(json.dumps(row_t, separators=(",", ":"), ensure_ascii=True).encode("utf-8"))
+        act_hasher.update(b"\n")
+    bench_hasher = hashlib.sha256()
+    for (sym, sess), (tie, c_val) in sorted(bench_best.items()):
+        bench_hasher.update(json.dumps((sym, sess, tie, c_val), separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8"))
+        bench_hasher.update(b"\n")
+    mark_adj_dict = dict(mark_adj)
+    adj_index = {t: _build_adj_index_entry(sm) for t, sm in mark_adj_dict.items()}
+
     return AuditCorpus(
         db_meta, sorted(signals_by_id.values(), key=lambda e: (e.session, e.signal_id)), dup_signals,
-        dict(closes), dict(opens), dict(mark_adj),
-        sum(1 for sm in mark_adj.values() for f in sm.values() if f == 0),
+        dict(closes), dict(opens), mark_adj_dict,
+        sum(1 for sm in mark_adj_dict.values() for f in sm.values() if f == 0),
         {k: float(v) for k, v in splits_dec.items()}, {k: float(v) for k, v in divs_dec.items()},
         blocked_actions, {t: tuple(sorted(ds)) for t, ds in action_dates.items()},
         regimes, committee_records, dup_comm, ticker_ctx_meta, splits_dec, divs_dec,
+        adj_index, seen_comm_sha, act_hasher.hexdigest(), bench_hasher.hexdigest(),
     )
 
 
-def _eval_total_return(corpus: AuditCorpus, ticker: str, entry_s: str, exit_s: str, entry_px: float, exit_px: float) -> tuple[float | None, str | None, int, int]:
+def _build_adj_index_entry(adj_map: Mapping[str, int]) -> _AdjIndexEntry:
+    n = len(adj_map)
+    if n == 0:
+        return (0, None, (), (), ())
+    vals = set(adj_map.values())
+    if len(vals) == 1:
+        return (n, next(iter(vals)), None, (), ())
+    items = sorted(adj_map.items())
+    dates = tuple(s for s, _ in items)
+    flags = tuple(f for _, f in items)
+    transitions = tuple(dates[i] for i in range(1, n) if flags[i] != flags[i - 1])
+    return (n, None, dates, flags, transitions)
+
+
+def _get_adj_index(corpus: AuditCorpus, ticker: str, adj_map: Mapping[str, int]) -> _AdjIndexEntry:
+    entry = corpus._adj_index.get(ticker)
+    if entry is None or entry[0] != len(adj_map):
+        entry = _build_adj_index_entry(adj_map)
+        corpus._adj_index[ticker] = entry
+    return entry
+
+
+def _has_adj_mismatch(corpus: AuditCorpus, ticker: str, entry_s: str, exit_s: str, e_adj: int, x_adj: int) -> bool:
+    if e_adj != x_adj:
+        return True
+    if exit_s <= entry_s:
+        return False
+    adj_map = corpus.mark_adjusted.get(ticker)
+    if not adj_map:
+        return False
+    n, only_flag, dates, flags, transitions = _get_adj_index(corpus, ticker, adj_map)
+    if only_flag is not None:
+        if only_flag == e_adj:
+            return False
+        if dates is None:
+            dates = tuple(sorted(adj_map))
+            corpus._adj_index[ticker] = (n, only_flag, dates, (), ())
+        i0 = bisect_right(dates, entry_s)
+        return i0 < len(dates) and dates[i0] < exit_s
+    assert dates is not None
+    i0 = bisect_right(dates, entry_s)
+    if i0 >= len(dates) or dates[i0] >= exit_s:
+        return False
+    if flags[i0] != e_adj:
+        return True
+    ti = bisect_right(transitions, dates[i0])
+    return ti < len(transitions) and transitions[ti] < exit_s
+
+
+def _eval_total_return(
+    corpus: AuditCorpus, ticker: str, entry_s: str, exit_s: str, entry_px: float, exit_px: float
+) -> tuple[float | None, Decimal | None, Decimal | None, str | None, int, int]:
     if not (source_number(entry_px) and source_number(exit_px) and float(entry_px) > 0.0 and float(exit_px) > 0.0):
-        return None, "invalid_mark", 0, 0
+        return None, None, None, "invalid_mark", 0, 0
     if exit_s < entry_s:
-        return None, "invalid_session_order", 0, 0
+        return None, None, None, "invalid_session_order", 0, 0
     adj_map = corpus.mark_adjusted.get(ticker, {})
     e_adj, x_adj = adj_map.get(entry_s, 1), adj_map.get(exit_s, 1)
-    if e_adj != x_adj or any(flag != e_adj for s, flag in adj_map.items() if entry_s < s < exit_s):
-        return None, "adjusted_flag_mismatch", 0, 0
+    if _has_adj_mismatch(corpus, ticker, entry_s, exit_s, e_adj, x_adj):
+        return None, None, None, "adjusted_flag_mismatch", 0, 0
     shares, dist, ns, nd = Decimal(1), Decimal(0), 0, 0
     try:
         if e_adj == 0 and exit_s > entry_s:
@@ -638,7 +798,7 @@ def _eval_total_return(corpus: AuditCorpus, ticker: str, entry_s: str, exit_s: s
                 key = (ticker, dates[pos])
                 pos += 1
                 if key in corpus.blocked_actions:
-                    return None, "unadjusted_corporate_action", 0, 0
+                    return None, None, None, "unadjusted_corporate_action", 0, 0
                 if (sr := corpus._splits_dec.get(key)) is not None:
                     shares *= sr
                     ns += 1
@@ -653,9 +813,29 @@ def _eval_total_return(corpus: AuditCorpus, ticker: str, entry_s: str, exit_s: s
                     nd += 1
         e_dec, x_dec = Decimal(str(float(entry_px))), Decimal(str(float(exit_px)))
         ret = float((x_dec * shares + dist - e_dec) / e_dec)
+        sh_f, dist_f = float(shares), float(dist)
     except (DecimalException, OverflowError):
-        return None, "invalid_mark", 0, 0
-    return (ret, None, ns, nd) if math.isfinite(ret) else (None, "invalid_mark", 0, 0)
+        return None, None, None, "invalid_mark", 0, 0
+    if not (math.isfinite(ret) and math.isfinite(sh_f) and math.isfinite(dist_f)):
+        return None, None, None, "invalid_mark", 0, 0
+    return ret, shares, dist, None, ns, nd
+
+
+def compute_total_return_components(
+    corpus: AuditCorpus, ticker: str, entry_session: str, exit_session: str,
+    *, entry_price: float | None = None, exit_price: float | None = None,
+) -> tuple[float | None, float | None, float | None, str | None]:
+    """Return ``(total_ret, share_factor, cash_dist_per_entry_share, skip_reason)`` over ``(entry_session, exit_session]``."""
+    tkr = ticker.strip().upper()
+    series = corpus.closes.get(tkr, {})
+    e_px = series.get(entry_session) if entry_price is None else entry_price
+    x_px = series.get(exit_session) if exit_price is None else exit_price
+    if e_px is None or x_px is None:
+        return None, None, None, "missing_mark"
+    ret, shares, dist, reason, _, _ = _eval_total_return(corpus, tkr, entry_session, exit_session, e_px, x_px)
+    if reason is not None or ret is None or shares is None or dist is None:
+        return None, None, None, reason
+    return ret, float(shares), float(dist), None
 
 
 def compute_total_return(
@@ -669,7 +849,7 @@ def compute_total_return(
     x_px = series.get(exit_session) if exit_price is None else exit_price
     if e_px is None or x_px is None:
         return None, "missing_mark"
-    ret, reason, _, _ = _eval_total_return(corpus, tkr, entry_session, exit_session, e_px, x_px)
+    ret, _, _, reason, _, _ = _eval_total_return(corpus, tkr, entry_session, exit_session, e_px, x_px)
     return ret, reason
 
 
@@ -689,7 +869,7 @@ def build_return_grid(corpus: AuditCorpus, *, calendar: XNYSCalendar | None = No
         ordered = sorted(s for s in series if s in sess_idx)
         tkr_ret: dict[str, float] = {}
         for prev_s, cur_s in zip(ordered, ordered[1:]):
-            ret, reason, ns, nd = _eval_total_return(corpus, tkr, prev_s, cur_s, series[prev_s], series[cur_s])
+            ret, _, _, reason, ns, nd = _eval_total_return(corpus, tkr, prev_s, cur_s, series[prev_s], series[cur_s])
             if reason is not None:
                 blocked_steps.add((tkr, cur_s)); skipped += 1
             elif sess_idx[cur_s] - sess_idx[prev_s] == 1 and ret is not None:
@@ -701,7 +881,10 @@ def build_return_grid(corpus: AuditCorpus, *, calendar: XNYSCalendar | None = No
         first_s, last_s = cal_sessions[0], cal_sessions[-1]
         for tkr, ex_date in corpus.blocked_actions:
             adj_map = corpus.mark_adjusted.get(tkr, {})
-            if not any(flag == 0 for flag in adj_map.values()):
+            if not adj_map:
+                continue
+            _, only_flag, _, flags, _ = _get_adj_index(corpus, tkr, adj_map)
+            if (only_flag is not None and only_flag != 0) or (only_flag is None and 0 not in flags):
                 continue
             target_s = ex_date if ex_date in sess_idx else None
             if target_s is None and first_s < ex_date <= last_s:
@@ -719,8 +902,8 @@ def build_return_grid(corpus: AuditCorpus, *, calendar: XNYSCalendar | None = No
 __all__ = [
     "AuditCorpus", "BENCHMARK_RETURN_BASIS", "CAP_TIERS", "CommitteeRecord", "FORBIDDEN_DB_BASENAMES",
     "ReturnGrid", "SQLITE_MAGIC", "SignalEvent", "TIER1_FORBIDDEN_TABLES", "assert_not_tier1_db",
-    "build_return_grid", "classify_cap_tier", "compute_total_return", "fetch_strict_json", "fmt_num",
-    "format_utc_iso", "from_epoch_us", "load_readonly_corpus", "loads_json_strict",
-    "parse_epoch_ms_utc", "parse_utc_timestamp", "read_file_header", "require_finite_float",
-    "to_epoch_us", "write_report_files", "xnys_sessions_between",
+    "build_return_grid", "classify_cap_tier", "compute_total_return", "compute_total_return_components",
+    "fetch_strict_json", "fmt_num", "format_utc_iso", "from_epoch_us", "load_readonly_corpus",
+    "loads_json_strict", "parse_epoch_ms_utc", "parse_utc_timestamp", "read_file_header",
+    "require_finite_float", "to_epoch_us", "write_report_files", "xnys_sessions_between",
 ]

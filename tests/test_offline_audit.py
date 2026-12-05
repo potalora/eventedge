@@ -47,43 +47,42 @@ from tradingagents.strategies.experiments.trial_ledger import read_trial_ledger
 from tradingagents.strategies.state.generation_db import GenerationDB
 from tradingagents.strategies.trading.portfolio_committee import PortfolioCommittee
 
-# Pinned static CPython 3.10 public stdlib module names (excludes 3.11+ additions
-# such as tomllib, annotationlib, compression, etc. regardless of local Python).
+# Pinned static Python 3.10-3.13 intersection of public stdlib module names:
+# excludes 3.11+ additions (tomllib, annotationlib, compression) AND modules
+# removed in 3.11 (binhex), 3.12 (asynchat, asyncore, distutils, imp, smtpd),
+# and 3.13 (lib2to3 + 19 PEP-594 modules).
 _PY310_STDLIB_MODULES: frozenset[str] = frozenset(
     {
-        "__future__", "abc", "aifc", "antigravity", "argparse", "array", "ast",
-        "asynchat", "asyncio", "asyncore", "atexit", "audioop", "base64", "bdb",
-        "binascii", "binhex", "bisect", "builtins", "bz2", "cProfile", "calendar",
-        "cgi", "cgitb", "chunk", "cmath", "cmd", "code", "codecs", "codeop",
+        "__future__", "abc", "antigravity", "argparse", "array", "ast", "asyncio",
+        "atexit", "base64", "bdb", "binascii", "bisect", "builtins", "bz2",
+        "cProfile", "calendar", "cmath", "cmd", "code", "codecs", "codeop",
         "collections", "colorsys", "compileall", "concurrent", "configparser",
-        "contextlib", "contextvars", "copy", "copyreg", "crypt", "csv", "ctypes",
-        "curses", "dataclasses", "datetime", "dbm", "decimal", "difflib", "dis",
-        "distutils", "doctest", "email", "encodings", "ensurepip", "enum", "errno",
-        "faulthandler", "fcntl", "filecmp", "fileinput", "fnmatch", "fractions",
-        "ftplib", "functools", "gc", "genericpath", "getopt", "getpass", "gettext",
-        "glob", "graphlib", "grp", "gzip", "hashlib", "heapq", "hmac", "html",
-        "http", "idlelib", "imaplib", "imghdr", "imp", "importlib", "inspect",
-        "io", "ipaddress", "itertools", "json", "keyword", "lib2to3", "linecache",
-        "locale", "logging", "lzma", "mailbox", "mailcap", "marshal", "math",
-        "mimetypes", "mmap", "modulefinder", "msilib", "msvcrt", "multiprocessing",
-        "netrc", "nis", "nntplib", "nt", "ntpath", "nturl2path", "numbers",
-        "opcode", "operator", "optparse", "os", "ossaudiodev", "pathlib", "pdb",
-        "pickle", "pickletools", "pipes", "pkgutil", "platform", "plistlib",
-        "poplib", "posix", "posixpath", "pprint", "profile", "pstats", "pty",
-        "pwd", "py_compile", "pyclbr", "pydoc", "pydoc_data", "pyexpat", "queue",
-        "quopri", "random", "re", "readline", "reprlib", "resource", "rlcompleter",
-        "runpy", "sched", "secrets", "select", "selectors", "shelve", "shlex",
-        "shutil", "signal", "site", "smtpd", "smtplib", "sndhdr", "socket",
-        "socketserver", "spwd", "sqlite3", "sre_compile", "sre_constants",
-        "sre_parse", "ssl", "stat", "statistics", "string", "stringprep", "struct",
-        "subprocess", "sunau", "symtable", "sys", "sysconfig", "syslog", "tabnanny",
-        "tarfile", "telnetlib", "tempfile", "termios", "textwrap", "this",
-        "threading", "time", "timeit", "tkinter", "token", "tokenize", "trace",
-        "traceback", "tracemalloc", "tty", "turtle", "turtledemo", "types",
-        "typing", "unicodedata", "unittest", "urllib", "uu", "uuid", "venv",
-        "warnings", "wave", "weakref", "webbrowser", "winreg", "winsound",
-        "wsgiref", "xdrlib", "xml", "xmlrpc", "zipapp", "zipfile", "zipimport",
-        "zlib", "zoneinfo",
+        "contextlib", "contextvars", "copy", "copyreg", "csv", "ctypes", "curses",
+        "dataclasses", "datetime", "dbm", "decimal", "difflib", "dis", "doctest",
+        "email", "encodings", "ensurepip", "enum", "errno", "faulthandler",
+        "fcntl", "filecmp", "fileinput", "fnmatch", "fractions", "ftplib",
+        "functools", "gc", "genericpath", "getopt", "getpass", "gettext", "glob",
+        "graphlib", "grp", "gzip", "hashlib", "heapq", "hmac", "html", "http",
+        "idlelib", "imaplib", "importlib", "inspect", "io", "ipaddress",
+        "itertools", "json", "keyword", "linecache", "locale", "logging", "lzma",
+        "mailbox", "marshal", "math", "mimetypes", "mmap", "modulefinder",
+        "msvcrt", "multiprocessing", "netrc", "nt", "ntpath", "nturl2path",
+        "numbers", "opcode", "operator", "optparse", "os", "pathlib", "pdb",
+        "pickle", "pickletools", "pkgutil", "platform", "plistlib", "poplib",
+        "posix", "posixpath", "pprint", "profile", "pstats", "pty", "pwd",
+        "py_compile", "pyclbr", "pydoc", "pydoc_data", "pyexpat", "queue",
+        "quopri", "random", "re", "readline", "reprlib", "resource",
+        "rlcompleter", "runpy", "sched", "secrets", "select", "selectors",
+        "shelve", "shlex", "shutil", "signal", "site", "smtplib", "socket",
+        "socketserver", "sqlite3", "sre_compile", "sre_constants", "sre_parse",
+        "ssl", "stat", "statistics", "string", "stringprep", "struct",
+        "subprocess", "symtable", "sys", "sysconfig", "syslog", "tabnanny",
+        "tarfile", "tempfile", "termios", "textwrap", "this", "threading",
+        "time", "timeit", "tkinter", "token", "tokenize", "trace", "traceback",
+        "tracemalloc", "tty", "turtle", "turtledemo", "types", "typing",
+        "unicodedata", "unittest", "urllib", "uuid", "venv", "warnings", "wave",
+        "weakref", "webbrowser", "winreg", "winsound", "wsgiref", "xml",
+        "xmlrpc", "zipapp", "zipfile", "zipimport", "zlib", "zoneinfo",
     }
 )
 
@@ -191,7 +190,8 @@ def _insert_signal(
     conn: sqlite3.Connection, sig_id: str, sess: str, strategy: str, ticker: str, direction: str,
     *, score: float = 0.75, raw_score: float | None = None, confidence: float | None = None,
     llm_conv: float | None = 0.85, raw_direction: str | None = None, sector: str = "technology",
-    market_cap: float | None = 50_000_000_000.0, extra_meta: dict[str, Any] | None = None,
+    market_cap: float | None = 50_000_000_000.0, journal_only: bool = False,
+    extra_meta: dict[str, Any] | None = None,
 ) -> None:
     meta: dict[str, Any] = {"sector": sector}
     if market_cap is not None:
@@ -210,7 +210,7 @@ def _insert_signal(
                 "raw_signal_score": score if raw_score is None else raw_score,
                 "confidence": score if confidence is None else confidence,
                 "llm_conviction": llm_conv, "event_key": f"ev:{sess}:{ticker}:{strategy}",
-                "journal_only": False, "metadata": meta,
+                "journal_only": journal_only, "metadata": meta,
             }
         },
         "journal_payload": {"score": score},
@@ -228,13 +228,15 @@ def _insert_signal(
 def _insert_comm(
     conn: sqlite3.Connection, cohort_id: str, sess: str, recs: list[dict[str, Any]],
     *, sel_ids: list[str] | None = None, status: str = "selected", horizon: str | None = None,
-    sha_override: str | None = None,
+    degraded: bool | None = None, sha_override: str | None = None,
 ) -> None:
     st: dict[str, Any] = {"status": status}
     if sel_ids is not None:
         st["selected_signal_ids"] = sel_ids
     if horizon is not None:
         st["horizon"] = horizon
+    if degraded is not None:
+        st["degraded"] = degraded
     c_json = json.dumps({"status": st, "recommendations": recs, "policy_decisions": []}, sort_keys=True, separators=(",", ":"))
     conn.execute(
         "INSERT INTO committee_decisions VALUES (?, ?, 'ep1', 'pol1', ?, ?, ?)",
@@ -359,9 +361,15 @@ def test_ast_guard_no_unlocked_imports_and_py310_stdlib_pinned() -> None:
     locked = _locked_import_names(REPO_ROOT / "uv.lock")
     for forbidden in ("scipy", "pydantic", "jinja2", "anthropic", "edgar", "pmxt", "pyarrow", "httpx2"):
         assert forbidden not in locked
-    # Static Python 3.10 stdlib set must exclude 3.11+ additions even on Python 3.13!
-    for py311_plus in ("tomllib", "annotationlib", "compression", "typing_extensions"):
-        assert py311_plus not in _PY310_STDLIB_MODULES
+    # Static Python 3.10-3.13 intersection excludes 3.11+ additions and 3.11-3.13 removals!
+    for excluded in (
+        "tomllib", "annotationlib", "compression", "typing_extensions",
+        "binhex", "asynchat", "asyncore", "distutils", "imp", "smtpd",
+        "aifc", "audioop", "cgi", "cgitb", "chunk", "crypt", "imghdr", "lib2to3",
+        "mailcap", "msilib", "nis", "nntplib", "ossaudiodev", "pipes", "sndhdr",
+        "spwd", "sunau", "telnetlib", "uu", "xdrlib",
+    ):
+        assert excluded not in _PY310_STDLIB_MODULES
     assert "wsgiref" in _PY310_STDLIB_MODULES
 
     base_allowed = _PY310_STDLIB_MODULES | locked | {"tradingagents"}
@@ -383,6 +391,9 @@ def test_ast_guard_helper_catches_unlocked_py311_stdlib_and_py312_syntax() -> No
     for bad_src, needle in (
         ("import scipy.stats\n", "scipy"),
         ("import tomllib\n", "tomllib"),
+        ("import binhex\n", "binhex"),
+        ("import distutils\n", "distutils"),
+        ("import cgi\n", "cgi"),
         ("from annotationlib import get_annotations\n", "annotationlib"),
         ("from pydantic import BaseModel\n", "pydantic"),
         ("from jinja2 import Template\n", "jinja2"),
@@ -928,3 +939,302 @@ def test_audit_logic_selection_rule_replay_degenerate_var_self_bench_cohorts_and
     rep_cap = run_offline_audit([db_path], horizons=(3,), est_window=30, est_gap=2, min_est_obs=15, null_draws=10, historical_market_caps={sessions[42]: {"WIN": 9e9}})
     rep_ff = run_offline_audit([db_path], horizons=(3,), est_window=30, est_gap=2, min_est_obs=15, null_draws=10, daily_ff_factors={sessions[0]: {"Mkt-RF": 0.1, "SMB": 0.0, "HML": 0.0}, sessions[1]: {"Mkt-RF": 0.2, "SMB": 0.0, "HML": 0.0}})
     assert len({base_fp, rep_ext["dataset_fingerprint"], rep_cap["dataset_fingerprint"], rep_ff["dataset_fingerprint"]}) == 4
+
+
+def test_r2_ff_dataframe_int64_yyyymmdd_and_duplicate_dates() -> None:
+    import io
+
+    df_date = pd.read_csv(io.StringIO("date,Mkt-RF,SMB,HML,RF\n20250102,0.5,0.1,-0.2,0.01\n20250103,-0.2,0.0,0.1,0.01\n"))
+    assert df_date["date"].dtype == np.int64
+    tbl, cols = load_daily_ff_factors(df_date)
+    assert cols == ("mkt_rf", "smb", "hml")
+    assert sorted(tbl) == ["2025-01-02", "2025-01-03"]
+    assert tbl["2025-01-02"]["mkt_rf"] == pytest.approx(0.005)
+
+    df_ymd = pd.read_csv(io.StringIO("YYYYMMDD,Mkt-RF,SMB,HML,RF\n20250102,0.4,0.1,-0.1,0.01\n"))
+    tbl_y, _ = load_daily_ff_factors(df_ymd)
+    assert tbl_y["2025-01-02"]["mkt_rf"] == pytest.approx(0.004)
+
+    # Duplicate dates rejected fail-closed across CSV bytes, DataFrame, and Mapping.
+    dup_csv = b",Mkt-RF,SMB,HML,RF\n20250102,0.5,0.1,-0.2,0.01\n20250102,0.9,0.1,-0.2,0.01\n"
+    with pytest.raises(ValueError, match="duplicate"):
+        load_daily_ff_factors(dup_csv)
+    dup_df = pd.DataFrame({"date": [20250102, 20250102], "Mkt-RF": [0.5, 0.5], "SMB": [0.0, 0.0], "HML": [0.0, 0.0]})
+    with pytest.raises(ValueError, match="duplicate"):
+        load_daily_ff_factors(dup_df)
+    with pytest.raises(ValueError, match="duplicate"):
+        load_daily_ff_factors({
+            "20250102": {"Mkt-RF": 0.5, "SMB": 0.0, "HML": 0.0},
+            "2025-01-02": {"Mkt-RF": 0.5, "SMB": 0.0, "HML": 0.0},
+        })
+
+
+def test_r2_llm_failed_journal_only_replay_horizons_validation_and_research_hold(tmp_path: Path) -> None:
+    sessions = _xnys_sessions(date(2025, 1, 2), 60)
+    rng = np.random.default_rng(19)
+    n = len(sessions)
+    spy_ret = rng.normal(0.0002, 0.007, size=n)
+    spy_px = np.cumprod(np.concatenate([[500.0], 1.0 + spy_ret[1:]]))
+    aaa_ret = spy_ret.copy(); aaa_ret[43:48] += 0.01
+    bbb_ret = spy_ret.copy(); bbb_ret[45:50] -= 0.01
+    aaa_px = np.cumprod(np.concatenate([[100.0], 1.0 + aaa_ret[1:]]))
+    bbb_px = np.cumprod(np.concatenate([[100.0], 1.0 + bbb_ret[1:]]))
+
+    db_path = tmp_path / "r2_replay_hold.sqlite3"
+    db = GenerationDB(db_path, readonly=False)
+    with db.transaction() as conn:
+        for i, sess in enumerate(sessions):
+            _insert_bench(conn, i, sess, float(spy_px[i]))
+            _insert_mark(conn, f"a_{i}", "AAA", sess, float(aaa_px[i]), open_px=float(aaa_px[i]))
+            _insert_mark(conn, f"b_{i}", "BBB", sess, float(bbb_px[i]), open_px=float(bbb_px[i]))
+        # Bug #2: production LLM-failed signals have journal_only=True + _LLM_NON_ACTIONABLE reason.
+        _insert_signal(
+            conn, "s_llm_inc", sessions[42], "earnings_call", "AAA", "long",
+            score=0.85, journal_only=True,
+            extra_meta={"analysis_status": "failed", "analysis_failure_reason": "model_deadline_exhausted", "non_actionable_reason": "model_sample_incomplete"},
+        )
+        _insert_signal(
+            conn, "s_llm_req", sessions[42], "supply_chain", "AAA", "long",
+            score=0.80, journal_only=True,
+            extra_meta={"analysis_status": "failed", "analysis_failure_reason": "timeout", "non_actionable_reason": "required_analysis_failed"},
+        )
+        # Non-LLM journal_only signal MUST stay excluded from rule-only replay!
+        _insert_signal(
+            conn, "s_non_llm", sessions[42], "govt_contracts", "BBB", "long",
+            score=0.95, journal_only=True,
+            extra_meta={"non_actionable_reason": "missing_reference_bar"},
+        )
+        _insert_comm(conn, "horizon_3m_size_100k", sessions[42], [], sel_ids=[], status="abstained")
+
+        # Bug #11: 1 selected session + 1 research_hold session + 1 custom degraded non-decision session.
+        _insert_signal(conn, "s_sel", sessions[44], "govt_contracts", "AAA", "long", score=0.85)
+        _insert_comm(
+            conn, "horizon_3m_size_100k", sessions[44],
+            [{"ticker": "AAA", "direction": "long", "confidence": 0.85, "contributing_strategies": ["govt_contracts"]}],
+            sel_ids=["s_sel"], status="selected",
+        )
+        _insert_signal(conn, "s_hold", sessions[45], "govt_contracts", "BBB", "long", score=0.85)
+        _insert_comm(conn, "horizon_3m_size_100k", sessions[45], [], sel_ids=[], status="research_hold", degraded=True)
+        _insert_signal(conn, "s_deg", sessions[46], "govt_contracts", "BBB", "long", score=0.85)
+        _insert_comm(conn, "horizon_3m_size_100k", sessions[46], [], sel_ids=[], status="stale_data", degraded=True)
+    db.close()
+
+    # Bug #10: reject bool, non-int, and duplicate horizons.
+    for bad_h in ((True,), (False,), (np.bool_(True),), (5.5,), (5, 10, 10)):
+        with pytest.raises(ValueError, match="horizons"):
+            run_offline_audit([db_path], horizons=bad_h, est_window=30, est_gap=2, min_est_obs=15, null_draws=10)  # type: ignore[arg-type]
+
+    rep = run_offline_audit([db_path], horizons=(3,), est_window=30, est_gap=2, min_est_obs=15, null_draws=20, seed=0)
+    # Bug #2 assertions: AAA replayed on session 42 (not both_abstained!), BBB non-LLM stayed excluded!
+    replay = rep["sections"]["rule_only_replay"]
+    assert replay["replayed_sessions"] >= 2
+    assert replay["both_abstained_sessions"] == 0
+    assert replay["replayed_total_picks"] == 2  # AAA on sess 42 + AAA on sess 44 (BBB excluded!)
+    assert replay["research_hold_rows_excluded"] == 1
+    assert replay["degraded_non_decision_rows_excluded"] == 1
+
+    # Bug #11 assertions: research_hold & degraded non-decision sessions NOT miscounted as PM rejections!
+    pm_h3 = rep["sections"]["pm_selection_spread"]["by_horizon"]["3"]
+    assert pm_h3["selected"]["n"] == 1
+    assert pm_h3["rejected"]["n"] == 0
+    assert pm_h3["research_hold_rows_excluded"] == 1
+    assert pm_h3["degraded_non_decision_rows_excluded"] == 1
+    assert pm_h3["excluded_committee_rows"] == 2
+
+    # All-research_hold DB discloses held limiter.
+    hold_db = tmp_path / "all_hold.sqlite3"
+    hd = GenerationDB(hold_db, readonly=False)
+    with hd.transaction() as conn:
+        _insert_comm(conn, "horizon_3m_size_100k", sessions[45], [], sel_ids=[], status="research_hold")
+    hd.close()
+    rep_hold = run_offline_audit([hold_db], horizons=(3,), est_window=10, est_gap=2, min_est_obs=3, null_draws=10)
+    assert rep_hold["sections"]["pm_selection_spread"]["limiter"] == "all_committee_decisions_failed_or_held"
+
+
+def test_r2_config_sha_margin_and_content_dataset_fingerprint(tmp_path: Path) -> None:
+    import shutil
+
+    db_base = tmp_path / "fp.sqlite3"
+    sessions, _ = _build_synthetic_audit_db(db_base)
+    kw: dict[str, Any] = dict(horizons=(5,), est_window=40, est_gap=3, min_est_obs=20, null_draws=10, seed=0)
+
+    # margin_requirement alters config_sha256.
+    r1 = run_offline_audit([db_base], cost_model=PaperCostModel({"margin_requirement": "1.50"}), **kw)
+    r1_repeat = run_offline_audit([db_base], cost_model=PaperCostModel({"margin_requirement": "1.50"}), **kw)
+    r2 = run_offline_audit([db_base], cost_model=PaperCostModel({"margin_requirement": "2.00"}), **kw)
+    assert r1["config_sha256"] == r1_repeat["config_sha256"]
+    assert r1["dataset_fingerprint"] == r1_repeat["dataset_fingerprint"]
+    assert r1["config_sha256"] != r2["config_sha256"]
+    assert r1["parameters"]["margin_requirement"] == 1.5 and r2["parameters"]["margin_requirement"] == 2.0
+
+    # Add a corporate action baseline to mutate ratio/verified.
+    with closing(sqlite3.connect(db_base)) as conn:
+        with conn:
+            conn.execute(
+                "INSERT INTO corporate_actions VALUES ('ca1', 'AAPL', ?, 'split', '2', NULL, NULL, NULL, 'yf', ?, 0)",
+                (sessions[5], f"{sessions[5]}T12:00:00Z"),
+            )
+    base_fp = run_offline_audit([db_base], **kw)["dataset_fingerprint"]
+
+    def _mutated_fp(tag: str, sql_fn: Any) -> str:
+        sub = tmp_path / tag
+        sub.mkdir()
+        copy_p = sub / "fp.sqlite3"  # Same basename so only content differs!
+        shutil.copy2(db_base, copy_p)
+        with closing(sqlite3.connect(copy_p)) as c:
+            with c:
+                sql_fn(c)
+        return run_offline_audit([copy_p], **kw)["dataset_fingerprint"]
+
+    fps = {
+        "base": base_fp,
+        "mark_close": _mutated_fp("m_close", lambda c: c.execute("UPDATE marks SET close='50' WHERE ticker='AAPL' AND session=?", (sessions[10],))),
+        "mark_open": _mutated_fp("m_open", lambda c: c.execute("UPDATE marks SET open='51' WHERE ticker='AAPL' AND session=?", (sessions[10],))),
+        "mark_adj": _mutated_fp("m_adj", lambda c: c.execute("UPDATE marks SET adjusted=0 WHERE ticker='AAPL' AND session=?", (sessions[10],))),
+        "ca_ratio": _mutated_fp("ca_ratio", lambda c: c.execute("UPDATE corporate_actions SET ratio='3' WHERE action_id='ca1'")),
+        "ca_verified": _mutated_fp("ca_ver", lambda c: c.execute("UPDATE corporate_actions SET verified=1 WHERE action_id='ca1'")),
+        "bench": _mutated_fp("bench", lambda c: c.execute("UPDATE benchmark_observations SET close='555.0' WHERE session=?", (sessions[10],))),
+        "regime": _mutated_fp("regime", lambda c: c.execute("UPDATE regime_snapshots SET payload_json=? WHERE session=?", (json.dumps({"overall_regime": "high_vol"}), sessions[46]))),
+        "signal_ctx": _mutated_fp("sig_ctx", lambda c: c.execute("UPDATE signals SET direction='short' WHERE signal_id='s_acme_t0'")),
+    }
+    alt_comm = json.dumps({"status": {"status": "abstained"}, "recommendations": [], "policy_decisions": []}, sort_keys=True)
+    fps["committee"] = _mutated_fp(
+        "comm",
+        lambda c: c.execute(
+            "UPDATE committee_decisions SET payload_json=?, payload_sha256=? WHERE session=?",
+            (alt_comm, _sha(alt_comm), sessions[46]),
+        ),
+    )
+    assert len(set(fps.values())) == len(fps), fps
+
+
+def test_r2_dividend_not_slipped_and_borrow_rate_precedence(tmp_path: Path) -> None:
+    sessions = _xnys_sessions(date(2025, 1, 2), 60)
+    db_path = tmp_path / "div_slip.sqlite3"
+    db = GenerationDB(db_path, readonly=False)
+    with db.transaction() as conn:
+        for i, sess in enumerate(sessions):
+            _insert_bench(conn, i, sess, 500.0 + 0.1 * i)
+            # Flat $100 until session 47, then $50 ex-div with verified $50 cash dividend (0% total return).
+            px = 100.0 if i < 47 else 50.0
+            _insert_mark(conn, f"d_{i}", "DIVX", sess, px, open_px=px, adjusted=0)
+            _insert_mark(conn, f"s_{i}", "SHRX", sess, 100.0, open_px=100.0, adjusted=1)
+        conn.execute(
+            "INSERT INTO corporate_actions VALUES ('div50', 'DIVX', ?, 'cash_dividend', NULL, '50', NULL, NULL, 'yf', ?, 1)",
+            (sessions[47], f"{sessions[47]}T12:00:00Z"),
+        )
+        _insert_signal(conn, "sd", sessions[45], "govt_contracts", "DIVX", "long", score=1.0)
+        _insert_comm(
+            conn, "horizon_3m_size_100k", sessions[45],
+            [{"ticker": "DIVX", "direction": "long", "confidence": 1.0, "contributing_strategies": ["govt_contracts"]}],
+            sel_ids=["sd"],
+        )
+    db.close()
+
+    cm = PaperCostModel({"slippage_bps": "10", "commission_per_fill": "0", "other_fee_per_fill": "0"})
+    rep = run_offline_audit([db_path], horizons=(5,), est_window=30, est_gap=2, min_est_obs=10, null_draws=10, budgets=("100k",), cost_model=cm)
+    t100 = rep["sections"]["budget_sweep"]["tiers"]["100k"]
+    assert t100["executed_trades"] == 1
+    # 100k tier, max_position_pct=0.08, conf=1.0 -> target=$8000, entry fill=$100.10 -> qty=79 shares.
+    # Entry slip = 79 * $0.10 = $7.90; exit slip on $50 shares ONLY = 79 * $0.05 = $3.95 -> total=$11.85 (NOT $15.80!).
+    assert t100["total_execution_costs"] == pytest.approx(11.85, abs=1e-9)
+    assert t100["mean_return"] == pytest.approx(-11.85 / 100_000.0, rel=1e-9)
+
+    # Short side also charges exit slippage strictly on $50 closing shares, NOT $50 dividend.
+    short_div_db = tmp_path / "div_slip_short.sqlite3"
+    sdb = GenerationDB(short_div_db, readonly=False)
+    with sdb.transaction() as conn:
+        for i, sess in enumerate(sessions):
+            _insert_bench(conn, i, sess, 500.0 + 0.1 * i)
+            px = 100.0 if i < 47 else 50.0
+            _insert_mark(conn, f"d_{i}", "DIVX", sess, px, open_px=px, adjusted=0)
+        conn.execute(
+            "INSERT INTO corporate_actions VALUES ('div50s', 'DIVX', ?, 'cash_dividend', NULL, '50', NULL, NULL, 'yf', ?, 1)",
+            (sessions[47], f"{sessions[47]}T12:00:00Z"),
+        )
+        _insert_signal(conn, "sds", sessions[45], "govt_contracts", "DIVX", "short", score=1.0)
+        _insert_comm(
+            conn, "horizon_3m_size_100k", sessions[45],
+            [{"ticker": "DIVX", "direction": "short", "confidence": 1.0, "contributing_strategies": ["govt_contracts"]}],
+            sel_ids=["sds"],
+        )
+    sdb.close()
+    rep_s = run_offline_audit([short_div_db], horizons=(5,), est_window=30, est_gap=2, min_est_obs=10, null_draws=10, budgets=("100k",), cost_model=cm)
+    ts100 = rep_s["sections"]["budget_sweep"]["tiers"]["100k"]
+    # 100k max_short_position_pct=0.05 -> target=$5000, short entry fill=$99.90 -> qty=50 shares;
+    # slip = 50 * ($0.10 + $0.05) = $7.50 (NOT 50 * $0.20 = $10.00!).
+    assert ts100["total_execution_costs"] == pytest.approx(7.50, abs=1e-9)
+    assert ts100["mean_return"] == pytest.approx(-7.50 / 100_000.0, rel=1e-9)
+
+    # Borrow rate precedence: annual_borrow_rate takes priority over borrow_rate (single & multi-signal, incl. 0.0).
+    def _run_borrow(tag: str, sigs: list[dict[str, Any]]) -> float:
+        bp = tmp_path / f"borrow_{tag}.sqlite3"
+        bd = GenerationDB(bp, readonly=False)
+        with bd.transaction() as conn:
+            for i, sess in enumerate(sessions):
+                _insert_bench(conn, i, sess, 500.0 + 0.1 * i)
+                _insert_mark(conn, f"s_{i}", "SHRX", sess, 100.0, open_px=100.0, adjusted=1)
+            for idx, meta in enumerate(sigs):
+                _insert_signal(conn, f"ss_{idx}", sessions[45], f"st{idx}", "SHRX", "short", score=0.8, extra_meta=meta)
+            _insert_comm(
+                conn, "horizon_3m_size_100k", sessions[45],
+                [{"ticker": "SHRX", "direction": "short", "confidence": 0.8, "contributing_strategies": ["st0"]}],
+            )
+        bd.close()
+        zero_slip = PaperCostModel({"slippage_bps": "0", "commission_per_fill": "0", "other_fee_per_fill": "0"})
+        r = run_offline_audit([bp], horizons=(5,), est_window=30, est_gap=2, min_est_obs=10, null_draws=10, budgets=("100k",), cost_model=zero_slip, short_borrow_rate=0.01)
+        return float(r["sections"]["budget_sweep"]["tiers"]["100k"]["total_execution_costs"])
+
+    cost_high = _run_borrow("ann_wins", [{"annual_borrow_rate": 0.25, "borrow_rate": 0.05}])
+    cost_only_ann = _run_borrow("only_ann", [{"annual_borrow_rate": 0.25}])
+    cost_only_low = _run_borrow("only_low", [{"borrow_rate": 0.05}])
+    cost_multi = _run_borrow("multi", [{"annual_borrow_rate": 0.25}, {"borrow_rate": 0.05}])
+    cost_zero_ann = _run_borrow("zero_ann", [{"annual_borrow_rate": 0.0, "borrow_rate": 0.25}])
+    assert cost_high == pytest.approx(cost_only_ann) and cost_high > cost_only_low * 3.0
+    assert cost_multi == pytest.approx(cost_only_ann)
+    assert cost_zero_ann == 0.0
+
+
+def test_r2_isolated_cohorts_not_unioned_in_rule_replay(tmp_path: Path) -> None:
+    sessions = _xnys_sessions(date(2025, 1, 2), 60)
+    rng = np.random.default_rng(31)
+    spy_px = np.cumprod(np.concatenate([[500.0], 1.0 + rng.normal(0.0002, 0.006, size=len(sessions) - 1)]))
+    db_path = tmp_path / "iso.sqlite3"
+    db = GenerationDB(db_path, readonly=False)
+    with db.transaction() as conn:
+        for i, sess in enumerate(sessions):
+            _insert_bench(conn, i, sess, float(spy_px[i]))
+            for tkr in ("RULE", "ALTX", "ALTY"):
+                _insert_mark(conn, f"{tkr}_{i}", tkr, sess, 100.0 + 0.05 * i, open_px=100.0 + 0.05 * i)
+        # Rule replay picks RULE (strong 2-feeder signal), not ALTX/ALTY.
+        _insert_signal(conn, "sr1", sessions[45], "earnings_call", "RULE", "long", score=0.90)
+        _insert_signal(conn, "sr2", sessions[45], "supply_chain", "RULE", "long", score=0.85)
+        # Non-comparable isolated cohorts that pick RULE (would falsely inflate Jaccard if unioned!).
+        _insert_comm(conn, "iso_src_earnings_call", sessions[45], [{"ticker": "RULE", "direction": "long", "confidence": 0.9, "contributing_strategies": ["earnings_call"]}])
+        _insert_comm(conn, "iso_src_supply_chain", sessions[45], [{"ticker": "RULE", "direction": "long", "confidence": 0.85, "contributing_strategies": ["supply_chain"]}])
+        _insert_comm(conn, "iso_rule_baseline", sessions[45], [{"ticker": "RULE", "direction": "long", "confidence": 0.9, "contributing_strategies": ["earnings_call", "supply_chain"]}])
+        # Comparable full-source cohorts picking disjoint ALTX vs matching RULE (must NOT be unioned together!).
+        _insert_comm(conn, "iso_full_ai_pm", sessions[45], [{"ticker": "ALTX", "direction": "long", "confidence": 0.8, "contributing_strategies": ["earnings_call"]}])
+        _insert_comm(conn, "iso_push_formula", sessions[45], [{"ticker": "RULE", "direction": "long", "confidence": 0.9, "contributing_strategies": ["earnings_call", "supply_chain"]}])
+    db.close()
+
+    rep = run_offline_audit([db_path], horizons=(3,), est_window=30, est_gap=2, min_est_obs=15, null_draws=10, seed=0)
+    replay = rep["sections"]["rule_only_replay"]
+    assert replay["scope_mode"] == "session_horizon_cohort_isolated"
+    assert replay["isolated_non_comparable_rows_excluded"] == 3
+    assert replay["isolated_cohorts_compared"] == ["iso_full_ai_pm", "iso_push_formula"]
+    assert replay["n_scopes_total"] == 2
+    # iso_full_ai_pm Jaccard = 0.0 ({ALTX} vs {RULE}); iso_push_formula Jaccard = 1.0 ({RULE} vs {RULE}) -> mean 0.5!
+    assert replay["mean_jaccard_active"] == pytest.approx(0.5)
+
+    # DB containing ONLY iso_src_* and iso_rule_baseline fails closed as unavailable.
+    only_nc = tmp_path / "iso_nc.sqlite3"
+    nd = GenerationDB(only_nc, readonly=False)
+    with nd.transaction() as conn:
+        _insert_comm(conn, "iso_src_earnings_call", sessions[45], [{"ticker": "RULE", "direction": "long"}])
+        _insert_comm(conn, "iso_rule_baseline", sessions[45], [{"ticker": "RULE", "direction": "long"}])
+    nd.close()
+    rep_nc = run_offline_audit([only_nc], horizons=(3,), est_window=10, est_gap=2, min_est_obs=3, null_draws=10)
+    assert rep_nc["sections"]["rule_only_replay"]["status"] == "unavailable"
+    assert rep_nc["sections"]["rule_only_replay"]["limiter"] == "no_comparable_full_source_cohorts"
+    assert rep_nc["sections"]["rule_only_replay"]["isolated_non_comparable_rows_excluded"] == 2
