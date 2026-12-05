@@ -1,0 +1,71 @@
+"""Offline experiment analytics, statistical primitives, and trial ledger."""
+
+from __future__ import annotations
+
+from tradingagents.strategies.experiments.offline_audit import (
+    CAP_TIERS,
+    DEFAULT_DECISION_THRESHOLDS,
+    classify_cap_tier,
+    format_audit_json,
+    format_audit_markdown,
+    load_daily_ff_factors,
+    run_offline_audit,
+    write_audit_report,
+)
+from tradingagents.strategies.experiments.stats import (
+    BenjaminiHochbergResult,
+    BootstrapCI,
+    DeflatedSharpeResult,
+    MatchedNullResult,
+    OlsFactorModel,
+    TTestResult,
+    benjamini_hochberg,
+    bootstrap_ci,
+    compute_abnormal_returns,
+    deflated_sharpe_ratio,
+    fit_ols_factor_model,
+    matched_random_null,
+    student_t_two_sided_p,
+    sum_car,
+    ttest_1samp,
+)
+from tradingagents.strategies.experiments.trial_ledger import (
+    SCHEMA_VERSION as TRIAL_LEDGER_SCHEMA_VERSION,
+    TrialLedgerEntry,
+    TrialLedgerSummary,
+    TrialRecord,
+    append_trial_record,
+    read_trial_ledger,
+)
+
+__all__ = [
+    "BenjaminiHochbergResult",
+    "BootstrapCI",
+    "CAP_TIERS",
+    "DEFAULT_DECISION_THRESHOLDS",
+    "DeflatedSharpeResult",
+    "MatchedNullResult",
+    "OlsFactorModel",
+    "TRIAL_LEDGER_SCHEMA_VERSION",
+    "TTestResult",
+    "TrialLedgerEntry",
+    "TrialLedgerSummary",
+    "TrialRecord",
+    "append_trial_record",
+    "benjamini_hochberg",
+    "bootstrap_ci",
+    "classify_cap_tier",
+    "compute_abnormal_returns",
+    "deflated_sharpe_ratio",
+    "fit_ols_factor_model",
+    "format_audit_json",
+    "format_audit_markdown",
+    "load_daily_ff_factors",
+    "matched_random_null",
+    "read_trial_ledger",
+    "run_offline_audit",
+    "student_t_two_sided_p",
+    "sum_car",
+    "ttest_1samp",
+    "write_audit_report",
+]
