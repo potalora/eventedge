@@ -592,3 +592,249 @@ def test_error_propagation_partial_and_total_503_outage_and_default_observed_at(
     assert res_explicit_obs["by_ticker"]["SPY"][0]["observed_at"] == "2026-08-12T15:30:00.000000Z"
     assert set(res_default_obs.keys()) == {"by_ticker", "macro", "meta"}
     assert res_default_obs["meta"] == {"rejected_count": 0, "venues": ["kalshi"], "errors": {}}
+
+
+def test_kalshi_scalar_and_never_traded_sentinel_rejection() -> None:
+    # Bug #4: reject non-binary market_type; allow binary / None / absent.
+    for bad_type in ("scalar", "SCALAR", "categorical", 123, True):
+        with pytest.raises(ValueError, match="market_type"):
+            normalize_kalshi_market({
+                "ticker": "KXGDP-SCALAR",
+                "market_type": bad_type,
+                "yes_bid": 44,
+                "yes_ask": 46,
+                "updated_time": "2026-05-01T12:00:00Z",
+            })
+    for ok_type in ("binary", "BINARY", None, ""):
+        q = normalize_kalshi_market({
+            "ticker": "KXGDP-BIN",
+            "market_type": ok_type,
+            "yes_bid": 44,
+            "yes_ask": 46,
+            "updated_time": "2026-05-01T12:00:00Z",
+        })
+        assert q.yes_mid == 0.45
+
+    # Bug #4: never-traded Kalshi v2 0/100 sentinel with last_price=0 and no volume must reject (not yield 0.0).
+    for unpriced in (
+        {"ticker": "KXFED-NEVER", "yes_bid": 0, "yes_ask": 100, "last_price": 0, "volume": 0, "updated_time": "2026-05-01T12:00:00Z"},
+        {"ticker": "KXFED-NEVER-NOVOL", "yes_bid": 0, "yes_ask": 100, "last_price": 0, "updated_time": "2026-05-01T12:00:00Z"},
+        {
+            "ticker": "KXFED-NEVER-FP",
+            "yes_bid_dollars": "0.0000",
+            "yes_ask_dollars": "1.0000",
+            "last_price_dollars": "0.0000",
+            "volume_fp": "0.00",
+            "updated_time": "2026-05-01T12:00:00Z",
+        },
+    ):
+        with pytest.raises(ValueError, match="never-traded"):
+            normalize_kalshi_market(unpriced)
+
+    # Traded 0/100 sentinel with volume > 0 or last_price in (0, 1) remains accepted.
+    traded_zero = normalize_kalshi_market({
+        "ticker": "KXFED-TRADED-0",
+        "yes_bid": 0,
+        "yes_ask": 100,
+        "last_price": 0,
+        "volume": 25,
+        "updated_time": "2026-05-01T12:00:00Z",
+    })
+    assert (traded_zero.yes_bid, traded_zero.yes_ask, traded_zero.yes_mid, traded_zero.volume) == (None, None, 0.0, 25.0)
+    traded_mid = normalize_kalshi_market({
+        "ticker": "KXFED-TRADED-MID",
+        "yes_bid": 0,
+        "yes_ask": 100,
+        "last_price": 55,
+        "volume": 0,
+        "updated_time": "2026-05-01T12:00:00Z",
+    })
+    assert traded_mid.yes_mid == 0.55
+
+
+def test_polymarket_reversed_outcomes_gamma_inversion() -> None:
+    # Bug #5: reversed ["No", "Yes"] inverts Gamma bestBid/bestAsk/lastTradePrice to YES basis.
+    rev = normalize_polymarket_market({
+        "conditionId": "pm-rev",
+        "outcomes": '["No","Yes"]',
+        "bestBid": "0.37",
+        "bestAsk": "0.39",
+        "lastTradePrice": "0.38",
+        "outcomePrices": '["0.38","0.62"]',
+        "updatedAt": "2026-05-01T12:00:00Z",
+    })
+    assert (rev.yes_bid, rev.yes_ask, rev.yes_mid, rev.spread, rev.last_price) == (0.61, 0.63, 0.62, 0.02, 0.62)
+
+    # One-sided reversed Gamma swaps bid/ask properly.
+    rev_bid_only = normalize_polymarket_market({
+        "conditionId": "pm-rev-b",
+        "outcomes": ["No", "Yes"],
+        "bestBid": "0.37",
+        "updatedAt": "2026-05-01T12:00:00Z",
+    })
+    assert (rev_bid_only.yes_bid, rev_bid_only.yes_ask, rev_bid_only.yes_mid) == (None, 0.63, 0.63)
+    rev_ask_only = normalize_polymarket_market({
+        "conditionId": "pm-rev-a",
+        "outcomes": ["No", "Yes"],
+        "bestAsk": "0.39",
+        "updatedAt": "2026-05-01T12:00:00Z",
+    })
+    assert (rev_ask_only.yes_bid, rev_ask_only.yes_ask, rev_ask_only.yes_mid) == (0.61, None, 0.61)
+
+    # With YES-token CLOB book provided, book stays un-inverted while Gamma lastTradePrice is inverted.
+    rev_clob = normalize_polymarket_market(
+        {
+            "conditionId": "pm-rev-clob",
+            "outcomes": '["No","Yes"]',
+            "lastTradePrice": "0.38",
+            "updatedAt": "2026-05-01T12:00:00Z",
+        },
+        book={"bids": [{"price": "0.60"}], "asks": [{"price": "0.64"}], "timestamp": "2026-05-01T12:00:00Z"},
+    )
+    assert (rev_clob.yes_bid, rev_clob.yes_ask, rev_clob.yes_mid, rev_clob.last_price) == (0.60, 0.64, 0.62, 0.62)
+
+    # Pre-normalized yes_bid/yes_ask/last_price and normal ["Yes", "No"] are not inverted.
+    rev_explicit = normalize_polymarket_market({
+        "conditionId": "pm-rev-exp",
+        "outcomes": ["No", "Yes"],
+        "yes_bid": 0.61,
+        "yes_ask": 0.63,
+        "last_price": 0.62,
+        "updatedAt": "2026-05-01T12:00:00Z",
+    })
+    assert (rev_explicit.yes_bid, rev_explicit.yes_ask, rev_explicit.yes_mid, rev_explicit.last_price) == (0.61, 0.63, 0.62, 0.62)
+
+    normal = normalize_polymarket_market({
+        "conditionId": "pm-norm",
+        "outcomes": ["Yes", "No"],
+        "bestBid": "0.37",
+        "bestAsk": "0.39",
+        "lastTradePrice": "0.38",
+        "updatedAt": "2026-05-01T12:00:00Z",
+    })
+    assert (normal.yes_bid, normal.yes_ask, normal.yes_mid, normal.last_price) == (0.37, 0.39, 0.38, 0.38)
+
+    # Crossed NO book stays crossed after inversion.
+    with pytest.raises(ValueError, match="crossed"):
+        normalize_polymarket_market({
+            "conditionId": "pm-rev-crossed",
+            "outcomes": ["No", "Yes"],
+            "bestBid": "0.45",
+            "bestAsk": "0.40",
+            "updatedAt": "2026-05-01T12:00:00Z",
+        })
+
+
+def test_polymarket_midpoint_404_fallback_and_one_sided_validation() -> None:
+    # Bug #11a: one-sided & empty CLOB books gracefully fall back when /midpoint returns 404.
+    gamma_rows = [
+        {
+            "conditionId": "pm-1side-bid",
+            "eventSlug": "gold-price",
+            "outcomes": ["Yes", "No"],
+            "clobTokenIds": ["tok-bid", "tok-no-1"],
+            "updatedAt": "2026-05-01T12:00:00Z",
+        },
+        {
+            "conditionId": "pm-1side-last",
+            "eventSlug": "gold-price",
+            "outcomes": ["Yes", "No"],
+            "clobTokenIds": ["tok-last", "tok-no-2"],
+            "lastTradePrice": "0.63",
+            "updatedAt": "2026-05-01T12:00:00Z",
+        },
+        {
+            "conditionId": "pm-1side-stale-last",
+            "eventSlug": "gold-price",
+            "outcomes": ["Yes", "No"],
+            "clobTokenIds": ["tok-stale", "tok-no-3"],
+            "lastTradePrice": "0.50",
+            "updatedAt": "2026-05-01T12:00:00Z",
+        },
+        {
+            "conditionId": "pm-empty-op",
+            "eventSlug": "gold-price",
+            "outcomes": ["No", "Yes"],
+            "clobTokenIds": ["tok-no-4", "tok-empty"],
+            "outcomePrices": ["0.38", "0.62"],
+            "updatedAt": "2026-05-01T12:00:00Z",
+        },
+        {
+            "conditionId": "pm-mid-503",
+            "eventSlug": "gold-price",
+            "outcomes": ["Yes", "No"],
+            "clobTokenIds": ["tok-503", "tok-no-5"],
+            "updatedAt": "2026-05-01T12:00:00Z",
+        },
+    ]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if url.startswith(POLYMARKET_GAMMA_MARKETS_URL):
+            return httpx.Response(200, json=gamma_rows)
+        if url.startswith(POLYMARKET_CLOB_BOOK_URL):
+            tok = request.url.params["token_id"]
+            if tok == "tok-empty":
+                return httpx.Response(200, json={"bids": [], "asks": [], "timestamp": "2026-05-01T12:00:00Z"})
+            return httpx.Response(200, json={"bids": [{"price": "0.60"}], "asks": [], "timestamp": "2026-05-01T12:00:00Z"})
+        if url.startswith(POLYMARKET_CLOB_MIDPOINT_URL):
+            if request.url.params["token_id"] == "tok-503":
+                return httpx.Response(503, text="unavailable")
+            return httpx.Response(404, json={"error": "No midpoint"})
+        return httpx.Response(404)
+
+    with provider_budget("prediction_markets", time.monotonic() + 5.0, max_attempts=1, sleep=lambda _: None):
+        with _mock_client(_handler) as client:
+            batch = fetch_polymarket_markets(client=client)
+
+    by_id = {q.market_id: q for q in batch.quotes}
+    assert set(by_id) == {"pm-1side-bid", "pm-1side-last", "pm-1side-stale-last", "pm-empty-op"}
+    assert by_id["pm-1side-bid"].yes_mid == 0.60
+    assert by_id["pm-1side-last"].yes_mid == 0.63
+    assert by_id["pm-1side-stale-last"].yes_mid == 0.60  # stale 0.50 below live bid 0.60 skipped
+    assert by_id["pm-empty-op"].yes_mid == 0.62
+    assert len(batch.errors) == 1 and batch.errors[0]["market_id"] == "pm-mid-503"
+    assert "[http_error; http_status=503]" in batch.errors[0]["error"]
+
+    # One-sided explicit midpoint consistency in _build_validated_book.
+    with pytest.raises(ValueError, match="below yes_bid"):
+        normalize_polymarket_market({"conditionId": "x1", "updatedAt": "2026-05-01T12:00:00Z"}, book={"yes_bid": 0.70, "yes_ask": None}, midpoint=0.20)
+    with pytest.raises(ValueError, match="above yes_ask"):
+        normalize_polymarket_market({"conditionId": "x2", "updatedAt": "2026-05-01T12:00:00Z"}, book={"yes_bid": None, "yes_ask": 0.30}, midpoint=0.80)
+    assert normalize_polymarket_market({"conditionId": "x3", "updatedAt": "2026-05-01T12:00:00Z"}, book={"yes_bid": 0.70, "yes_ask": None}, midpoint=0.70).yes_mid == 0.70
+    assert normalize_polymarket_market({"conditionId": "x4", "updatedAt": "2026-05-01T12:00:00Z"}, book={"yes_bid": None, "yes_ask": 0.30}, midpoint=0.30).yes_mid == 0.30
+
+
+def test_tightened_kalshi_prefixes_hyphen_suffixes_and_max_per_ticker_guard() -> None:
+    # Material #3: legacy broad FED-/CPI- removed; hyphen-only suffixes rejected.
+    for removed in (("kalshi", "FED"), ("kalshi", "FED-"), ("kalshi", "CPI"), ("kalshi", "CPI-")):
+        assert removed not in STATIC_MARKET_TOPIC_MAP
+    for venue, key in (
+        ("kalshi", "FED-CHAIR-2026"),
+        ("kalshi", "CPI-UK-26MAY"),
+        ("kalshi", "FED-26SEP-CUT"),
+        ("kalshi", "CPI-26MAY"),
+        ("kalshi", "KXFED--"),
+        ("kalshi", "KXFED----"),
+        ("kalshi", "KXFED- -"),
+        ("polymarket", "fed-decision--"),
+    ):
+        assert resolve_static_mapping(venue, key) == (None, (), False)
+    assert resolve_static_mapping("kalshi", "KXCPI-26MAY-T30") == ("us_cpi", ("TLT", "GLD", "SPY"), True)
+
+    # Custom hyphen-only prefix cannot match.
+    bad_custom = {("kalshi", "---"): TopicMapping("fed_rates", ("SPY",), is_macro=True)}
+    assert resolve_static_mapping("kalshi", "---abc", custom_map=bad_custom) == (None, (), False)
+
+    # max_per_ticker <= 0 must NOT insert empty [] lists via setdefault.
+    quote = normalize_kalshi_market({
+        "ticker": "KXFED-26SEP",
+        "yes_bid": 44,
+        "yes_ask": 48,
+        "updated_time": "2026-05-01T12:00:00Z",
+    })
+    for cap in (0, -1):
+        enr = build_prediction_market_enrichment([quote], max_per_ticker=cap, max_macro=1)
+        assert enr["by_ticker"] == {}
+        assert len(enr["macro"]) == 1
+    assert build_prediction_market_enrichment([quote], max_per_ticker=0, max_macro=0)["macro"] == []

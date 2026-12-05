@@ -63,8 +63,8 @@ STATIC_MACRO_TOPICS: frozenset[str] = frozenset(
     {"fed_rates", "us_cpi", "us_recession", "us_gdp", "us_shutdown", "tariff_policy"}
 )
 _STATIC_KEY_TOPICS: tuple[tuple[str, str, str], ...] = (
-    ("kalshi", "KXFED", "fed_rates"), ("kalshi", "FED", "fed_rates"),
-    ("kalshi", "KXCPI", "us_cpi"), ("kalshi", "CPI", "us_cpi"),
+    ("kalshi", "KXFED", "fed_rates"),
+    ("kalshi", "KXCPI", "us_cpi"),
     ("kalshi", "KXGDP", "us_gdp"), ("kalshi", "KXRECSSN", "us_recession"),
     ("kalshi", "KXSHUTDOWN", "us_shutdown"), ("kalshi", "KXDEFENSE", "defense_budget"),
     ("kalshi", "KXWTI", "crude_oil"), ("kalshi", "KXGOLD", "gold_price"),
@@ -85,7 +85,11 @@ for _v, _k, _t in _STATIC_KEY_TOPICS:
 
 
 def _sorted_prefixes(table: Mapping[tuple[str, str], TopicMapping], venue: str) -> tuple[tuple[str, TopicMapping], ...]:
-    pairs = [(k.lower(), tm) for (v, k), tm in table.items() if v == venue and k.endswith("-") and len(k) > 1]
+    pairs = [
+        (k.lower(), tm)
+        for (v, k), tm in table.items()
+        if v == venue and k.endswith("-") and bool(k.strip("-").strip())
+    ]
     return tuple(sorted(pairs, key=lambda item: (-len(item[0]), item[0])))
 
 
@@ -229,7 +233,22 @@ def _build_validated_book(
             raise ValueError(f"midpoint ({midpoint}) outside [yes_bid={yes_bid}, yes_ask={yes_ask}]")
         mid = round((yes_bid + yes_ask) / 2.0, _PRICE_DIGITS) if midpoint is None else midpoint
         return yes_bid, yes_ask, mid, round(yes_ask - yes_bid, _PRICE_DIGITS)
-    for fallback in (midpoint, last_price, yes_bid, yes_ask):
+    if midpoint is not None:
+        if yes_bid is not None and midpoint < yes_bid:
+            raise ValueError(f"midpoint ({midpoint}) below yes_bid ({yes_bid})")
+        if yes_ask is not None and midpoint > yes_ask:
+            raise ValueError(f"midpoint ({midpoint}) above yes_ask ({yes_ask})")
+        return yes_bid, yes_ask, midpoint, None
+    consistent_last = (
+        last_price
+        if (
+            last_price is not None
+            and (yes_bid is None or last_price >= yes_bid)
+            and (yes_ask is None or last_price <= yes_ask)
+        )
+        else None
+    )
+    for fallback in (consistent_last, yes_bid, yes_ask):
         if fallback is not None:
             return yes_bid, yes_ask, fallback, None
     raise ValueError("missing book prices and midpoint")
@@ -255,7 +274,7 @@ def resolve_static_mapping(
         for clean in candidates:
             low = clean.lower()
             for prefix, mapped in prefixes:
-                if len(low) > len(prefix) and low.startswith(prefix):
+                if low.startswith(prefix) and low[len(prefix):].strip("-").strip():
                     return mapped.topic, tuple(t.strip().upper() for t in mapped.tickers if t.strip()), bool(mapped.is_macro)
     if topic and (tk := topic.strip().lower()) and (tk in STATIC_TOPIC_TICKERS or tk in STATIC_MACRO_TOPICS):
         return tk, STATIC_TOPIC_TICKERS.get(tk, ()), tk in STATIC_MACRO_TOPICS
@@ -290,10 +309,11 @@ def _yes_outcome_index(raw: Mapping[str, Any], length: int | None = None) -> int
     return norm.index("yes")
 
 
-def _check_optional_outcomes(raw: Mapping[str, Any]) -> None:
+def _check_optional_outcomes(raw: Mapping[str, Any]) -> int | None:
     val = raw.get("outcomes")
     if val is not None and not (isinstance(val, str) and not val.strip()):
-        _yes_outcome_index(raw)
+        return _yes_outcome_index(raw)
+    return None
 
 
 def _extract_polymarket_yes_token(raw: Mapping[str, Any]) -> str | None:
@@ -348,10 +368,22 @@ def normalize_kalshi_market(
     market_id = _clean_text(raw.get("ticker")) or _clean_text(raw.get("market_id"))
     if not market_id:
         raise ValueError("missing Kalshi market ticker")
+    raw_mtype = raw.get("market_type")
+    if raw_mtype is not None:
+        if not isinstance(raw_mtype, str):
+            raise ValueError(f"non-binary Kalshi market_type rejected: {raw_mtype!r}")
+        mtype = raw_mtype.strip().lower()
+        if mtype and mtype != "binary":
+            raise ValueError(f"non-binary Kalshi market_type rejected (expected 'binary'): {raw_mtype!r}")
+    volume = _parse_num(_first_present(raw, ("volume_fp", "volume")), "volume", nonneg=True)
+    open_interest = _parse_num(_first_present(raw, ("open_interest_fp", "open_interest")), "open_interest", nonneg=True)
     raw_bid, raw_ask = _kalshi_price(raw, "yes_bid", "yes_bid_dollars"), _kalshi_price(raw, "yes_ask", "yes_ask_dollars")
+    last_price = _kalshi_price(raw, "last_price", "last_price_dollars")
     if raw_bid == 0.0 and raw_ask == 1.0:  # Kalshi empty/unquoted book sentinel
         raw_bid, raw_ask = None, None
-    last_price = _kalshi_price(raw, "last_price", "last_price_dollars")
+        has_volume = volume is not None and volume > 0.0
+        if last_price == 0.0 and not has_volume:
+            raise ValueError("unpriced never-traded Kalshi sentinel book (0/100 with zero last_price and no volume)")
     bid, ask, mid, spread = _build_validated_book(raw_bid, raw_ask, last_price=last_price)
     observed_at = _extract_observed_at(raw, ("observed_at", "updated_time", "updated_at", "timestamp"), default_obs)
     raw_close = _first_present(raw, ("close_time", "expiration_time"))
@@ -363,8 +395,8 @@ def normalize_kalshi_market(
         venue="kalshi", market_id=market_id, title=_clean_text(raw.get("title")) or _clean_text(raw.get("subtitle")) or market_id,
         topic=topic, yes_bid=bid, yes_ask=ask, yes_mid=mid, spread=spread, observed_at=observed_at,
         close_time=_normalize_close_time(raw_close) if raw_close is not None else None, last_price=last_price,
-        volume=_parse_num(_first_present(raw, ("volume_fp", "volume")), "volume", nonneg=True),
-        open_interest=_parse_num(_first_present(raw, ("open_interest_fp", "open_interest")), "open_interest", nonneg=True),
+        volume=volume,
+        open_interest=open_interest,
         status=(_clean_text(raw.get("status")) or "open").lower(), tickers=tickers, is_macro=is_macro,
     )
 
@@ -381,7 +413,8 @@ def normalize_polymarket_market(
     market_id = _clean_text(_first_present(raw, ("conditionId", "id", "market_id", "slug")))
     if not market_id:
         raise ValueError("missing Polymarket market identifier")
-    _check_optional_outcomes(raw)
+    opt_yes_idx = _check_optional_outcomes(raw)
+    invert_gamma = opt_yes_idx == 1
     if book is not None and ("bids" in book or "asks" in book):
         pb = _parse_clob_book(book)
         yes_bid, yes_ask, book_obs = pb["yes_bid"], pb["yes_ask"], pb["observed_at"]
@@ -390,11 +423,34 @@ def normalize_polymarket_market(
         yes_ask = _parse_prob(book.get("yes_ask"), field_name="book.yes_ask")
         book_obs = _parse_book_timestamp(book.get("observed_at"), field_name="book.observed_at")
     else:
-        yes_bid = _parse_prob(_first_present(raw, ("yes_bid", "bestBid")), field_name="bestBid")
-        yes_ask = _parse_prob(_first_present(raw, ("yes_ask", "bestAsk")), field_name="bestAsk")
+        raw_yes_bid = _parse_prob(raw.get("yes_bid"), field_name="yes_bid")
+        raw_yes_ask = _parse_prob(raw.get("yes_ask"), field_name="yes_ask")
+        if invert_gamma:
+            if raw_yes_bid is None:
+                raw_best_ask = _parse_prob(raw.get("bestAsk"), field_name="bestAsk")
+                yes_bid = None if raw_best_ask is None else round(1.0 - raw_best_ask, _PRICE_DIGITS)
+            else:
+                yes_bid = raw_yes_bid
+            if raw_yes_ask is None:
+                raw_best_bid = _parse_prob(raw.get("bestBid"), field_name="bestBid")
+                yes_ask = None if raw_best_bid is None else round(1.0 - raw_best_bid, _PRICE_DIGITS)
+            else:
+                yes_ask = raw_yes_ask
+        else:
+            yes_bid = raw_yes_bid if raw_yes_bid is not None else _parse_prob(raw.get("bestBid"), field_name="bestBid")
+            yes_ask = raw_yes_ask if raw_yes_ask is not None else _parse_prob(raw.get("bestAsk"), field_name="bestAsk")
         book_obs = None
     mid_val = _parse_prob(midpoint, field_name="midpoint") if midpoint is not None else None
-    last_price = _parse_prob(_first_present(raw, ("last_price", "lastTradePrice")), field_name="lastTradePrice")
+    raw_yes_last = _parse_prob(raw.get("last_price"), field_name="last_price")
+    if raw_yes_last is not None:
+        last_price = raw_yes_last
+    else:
+        raw_gamma_last = _parse_prob(raw.get("lastTradePrice"), field_name="lastTradePrice")
+        last_price = (
+            None
+            if raw_gamma_last is None
+            else (round(1.0 - raw_gamma_last, _PRICE_DIGITS) if invert_gamma else raw_gamma_last)
+        )
     if mid_val is None and yes_bid is None and yes_ask is None and last_price is None:
         op = _parse_json_list_field(raw.get("outcomePrices"), "outcomePrices")
         if op:
@@ -532,7 +588,15 @@ def fetch_polymarket_markets(
                 ob_on = item.get("enableOrderBook") is not False and item.get("enable_order_book") is not False
                 tok = _extract_polymarket_yes_token(item) if (enrich_clob and ob_on) else None
                 book = fetch_polymarket_book(tok, timeout=timeout, max_bytes=max_bytes, client=client, url=book_url) if tok else None
-                mid = fetch_polymarket_midpoint(tok, timeout=timeout, max_bytes=max_bytes, client=client, url=midpoint_url) if tok and book is not None and (book["yes_bid"] is None or book["yes_ask"] is None) else None
+                mid: float | None = None
+                if tok and book is not None and (book["yes_bid"] is None or book["yes_ask"] is None):
+                    try:
+                        mid = fetch_polymarket_midpoint(tok, timeout=timeout, max_bytes=max_bytes, client=client, url=midpoint_url)
+                    except SourceFetchError as exc:
+                        if exc.reason_code == "http_error" and exc.http_status == 404:
+                            mid = None
+                        else:
+                            raise
                 quotes.append(normalize_polymarket_market(item, book=book, midpoint=mid, default_observed_at=default_obs, custom_map=custom_map))
             except ValueError as exc:
                 rejections.append({"venue": "polymarket", "market_id": mid_label, "reason": strip_url_query(str(exc))})
@@ -622,9 +686,15 @@ def build_prediction_market_enrichment(
     macro: list[dict[str, Any]] = []
     for q in sorted(latest.values(), key=lambda x: (x.venue, x.market_id)):
         item = quote_to_enrichment_item(q)
-        for sym in dict.fromkeys(t.strip().upper() for t in q.tickers if t.strip()):
-            if (allowed is None or sym in allowed) and len(bucket := by_ticker.setdefault(sym, [])) < max_per_ticker:
-                bucket.append(item)
+        if max_per_ticker > 0:
+            for sym in dict.fromkeys(t.strip().upper() for t in q.tickers if t.strip()):
+                if allowed is not None and sym not in allowed:
+                    continue
+                bucket = by_ticker.get(sym)
+                if bucket is None:
+                    by_ticker[sym] = [item]
+                elif len(bucket) < max_per_ticker:
+                    bucket.append(item)
         if q.is_macro and len(macro) < max_macro:
             macro.append(item)
     payload: dict[str, Any] = {

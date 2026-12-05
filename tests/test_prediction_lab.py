@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import math
 from pathlib import Path
@@ -518,3 +519,269 @@ def test_empty_uninitialized_db_zero_baseline_and_live_mock_fetch(tmp_path: Path
     assert snap_res["inserted_count"] == 1 and snap_res["rejected_count"] == 1
     assert src_res["meta"] == {"rejected_count": 1, "venues": ["kalshi"], "errors": {}}
     assert src_res["by_ticker"]["SPY"][0]["market_id"] == "KXFED-MOCK"
+
+
+def test_atomic_init_rollback_and_unrelated_db_guard(tmp_path: Path) -> None:
+    # Bug #1: failed first snapshot_markets batch must NOT leave schema_version=None.
+    fresh_snap = tmp_path / "fresh_snap.sqlite3"
+    q1 = _sample_quote(market_id="M1", yes_bid=0.40, yes_ask=0.44, observed_at="2026-05-01T12:00:00Z")
+    q1_conflict = _sample_quote(market_id="M1", yes_bid=0.50, yes_ask=0.54, observed_at="2026-05-01T12:00:00Z")
+    with pytest.raises(ValueError, match="conflicting duplicate snapshot"):
+        snapshot_markets(fresh_snap, [q1, q1_conflict])
+    with closing(sqlite3.connect(str(fresh_snap))) as conn:
+        assert conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == []
+    rep = score_prediction_lab(fresh_snap)
+    assert rep["status"] == "no_data" and "uninitialized_lab_db" in rep["limiters"]
+    init_prediction_lab_db(fresh_snap)
+    assert snapshot_markets(fresh_snap, [q1])["inserted_count"] == 1
+
+    # Failed first record_forecast / record_clv on fresh DB must also roll back cleanly.
+    fresh_fc = tmp_path / "fresh_fc.sqlite3"
+    with pytest.raises(ValueError, match="unknown snapshot_id"):
+        record_forecast(fresh_fc, snapshot_id=1, model_id="m1", side="yes", p_model=0.6, created_at="2026-05-01T12:00:00Z")
+    assert score_prediction_lab(fresh_fc)["status"] == "no_data"
+    assert snapshot_markets(fresh_fc, [q1])["inserted_count"] == 1
+
+    fresh_clv = tmp_path / "fresh_clv.sqlite3"
+    with pytest.raises(ValueError, match="unknown forecast_id"):
+        record_clv(fresh_clv, forecast_id=1, ref_snapshot_id=2, horizon_hours=1)
+    assert score_prediction_lab(fresh_clv)["status"] == "no_data"
+    init_prediction_lab_db(fresh_clv)
+
+    # Unrelated SQLite DB (e.g. trial_ledger.sqlite3's trials table) rejected without mutation.
+    trial_db = tmp_path / "trial_ledger.sqlite3"
+    with closing(sqlite3.connect(str(trial_db))) as conn:
+        conn.execute("CREATE TABLE trials (trial_id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO trials (trial_id) VALUES ('t1')")
+        conn.commit()
+    for fn in (
+        lambda: init_prediction_lab_db(trial_db),
+        lambda: snapshot_markets(trial_db, [q1]),
+        lambda: score_prediction_lab(trial_db),
+    ):
+        with pytest.raises(ValueError, match="unexpected.*trials"):
+            fn()
+    with closing(sqlite3.connect(str(trial_db))) as conn:
+        assert {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")} == {"trials"}
+        assert conn.execute("SELECT trial_id FROM trials").fetchall() == [("t1",)]
+
+    # Valid lab DB with an extra table or view rejected; SQLite internal sqlite_stat1 allowed.
+    extra_tbl = tmp_path / "extra_tbl.sqlite3"
+    init_prediction_lab_db(extra_tbl)
+    with closing(sqlite3.connect(str(extra_tbl))) as conn:
+        conn.execute("CREATE TABLE trials (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    with pytest.raises(ValueError, match="unexpected.*trials"):
+        init_prediction_lab_db(extra_tbl)
+    with pytest.raises(ValueError, match="unexpected.*trials"):
+        score_prediction_lab(extra_tbl)
+
+    extra_view = tmp_path / "extra_view.sqlite3"
+    init_prediction_lab_db(extra_view)
+    with closing(sqlite3.connect(str(extra_view))) as conn:
+        conn.execute("CREATE VIEW rogue_view AS SELECT 1 AS x")
+        conn.commit()
+    with pytest.raises(ValueError, match="unexpected.*rogue_view"):
+        score_prediction_lab(extra_view)
+
+    analyzed = tmp_path / "analyzed.sqlite3"
+    snapshot_markets(analyzed, [q1])
+    with closing(sqlite3.connect(str(analyzed))) as conn:
+        conn.execute("ANALYZE")
+        conn.commit()
+        assert any(r[0].startswith("sqlite_stat") for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"))
+    assert score_prediction_lab(analyzed)["counts"]["snapshots"] == 1
+
+
+def test_insert_or_replace_blocked_with_pragmas_off_and_finite_checks(tmp_path: Path) -> None:
+    db = tmp_path / "immutable.sqlite3"
+    sids = snapshot_markets(
+        db,
+        [
+            _sample_quote(market_id="M1", yes_bid=0.40, yes_ask=0.44, observed_at="2026-05-01T12:00:00Z", close_time="2026-05-05T12:00:00Z"),
+            _sample_quote(market_id="M1", yes_bid=0.50, yes_ask=0.54, observed_at="2026-05-01T13:00:00Z", close_time="2026-05-05T12:00:00Z"),
+            _sample_quote(market_id="M-UNREF", yes_bid=0.30, yes_ask=0.34, observed_at="2026-05-01T12:00:00Z", close_time="2026-05-05T12:00:00Z"),
+        ],
+    )["snapshot_ids"]
+    s0, s1, s_unref = sids
+    fc_ref = record_forecast(db, snapshot_id=s0, model_id="m1", side="yes", p_model=0.80, created_at="2026-05-01T12:00:00Z")
+    fc_unref = record_forecast(db, snapshot_id=s0, model_id="m2", side="yes", p_model=0.90, created_at="2026-05-01T12:00:00Z")
+    clv = record_clv(db, forecast_id=fc_ref["forecast_id"], ref_snapshot_id=s1, horizon_hours=1)
+    res = record_resolution(db, venue="kalshi", market_id="M1", outcome=1, resolved_at="2026-05-05T13:00:00Z")
+
+    # _open_lab_db enables PRAGMA recursive_triggers=ON on opened connections.
+    with pl._open_lab_db(db, readonly=False) as lab_conn:
+        assert lab_conn.execute("PRAGMA recursive_triggers").fetchone()[0] == 1
+
+    # Duplicate API calls still raise plain ValueError (not ForwardOnlyViolationError).
+    with pytest.raises(ValueError, match="duplicate forecast") as fc_dup:
+        record_forecast(db, snapshot_id=s0, model_id="m1", side="yes", p_model=0.75, created_at="2026-05-01T12:10:00Z")
+    assert type(fc_dup.value) is ValueError
+    with pytest.raises(ValueError, match="already recorded") as clv_dup:
+        record_clv(db, forecast_id=fc_ref["forecast_id"], ref_snapshot_id=s1, horizon_hours=1)
+    assert type(clv_dup.value) is ValueError
+    with pytest.raises(ValueError, match="already recorded") as res_dup:
+        record_resolution(db, venue="kalshi", market_id="M1", outcome=0, resolved_at="2026-05-05T14:00:00Z")
+    assert type(res_dup.value) is ValueError
+
+    t0 = to_epoch_us("2026-05-01T12:00:00Z")
+    t1 = to_epoch_us("2026-05-01T13:00:00Z")
+    t_close = to_epoch_us("2026-05-05T12:00:00Z")
+    t_res = to_epoch_us("2026-05-05T13:00:00Z")
+
+    with closing(sqlite3.connect(str(db))) as conn:
+        conn.execute("PRAGMA recursive_triggers = OFF")
+        conn.execute("PRAGMA foreign_keys = OFF")
+        assert conn.execute("PRAGMA recursive_triggers").fetchone()[0] == 0
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 0
+
+        # Bug #2: INSERT OR REPLACE blocked on resolutions, clv_observations, forecasts, market_snapshots.
+        replace_attacks = [
+            # resolutions by UNIQUE (venue, market_id) and by PK resolution_id
+            ("INSERT OR REPLACE INTO resolutions (venue, market_id, outcome, resolved_at_us) VALUES ('kalshi', 'M1', 0, ?)", (t_res,)),
+            ("INSERT OR REPLACE INTO resolutions (resolution_id, venue, market_id, outcome, resolved_at_us) VALUES (?, 'kalshi', 'M-NEW', 0, ?)", (res["resolution_id"], t_res)),
+            # clv_observations by UNIQUE (forecast_id, horizon_hours) and by PK clv_id
+            (
+                "INSERT OR REPLACE INTO clv_observations (forecast_id, ref_snapshot_id, horizon_hours, forecast_created_at_us, "
+                "ref_observed_at_us, entry_yes_mid, ref_yes_mid, entry_book_price, clv_vs_mid, clv_vs_book) "
+                "VALUES (?, ?, 1, ?, ?, 0.42, 0.52, 0.44, 0.99, 0.99)",
+                (fc_ref["forecast_id"], s1, t0, t1),
+            ),
+            (
+                "INSERT OR REPLACE INTO clv_observations (clv_id, forecast_id, ref_snapshot_id, horizon_hours, forecast_created_at_us, "
+                "ref_observed_at_us, entry_yes_mid, ref_yes_mid, entry_book_price, clv_vs_mid, clv_vs_book) "
+                "VALUES (?, ?, ?, 1, ?, ?, 0.42, 0.52, 0.44, 0.99, 0.99)",
+                (clv["clv_id"], fc_unref["forecast_id"], s1, t0, t1),
+            ),
+            # forecasts (unreferenced and referenced) by UNIQUE (snapshot_id, model_id, side) and by PK forecast_id
+            (
+                "INSERT OR REPLACE INTO forecasts (snapshot_id, venue, market_id, model_id, side, p_model, yes_bid, yes_ask, yes_mid, "
+                "edge_vs_book, edge_vs_mid, snapshot_observed_at_us, close_time_us, created_at_us) "
+                "VALUES (?, 'kalshi', 'M1', 'm2', 'yes', 0.0, 0.40, 0.44, 0.42, -0.44, -0.42, ?, ?, ?)",
+                (s0, t0, t_close, t0),
+            ),
+            (
+                "INSERT OR REPLACE INTO forecasts (forecast_id, snapshot_id, venue, market_id, model_id, side, p_model, yes_bid, yes_ask, yes_mid, "
+                "edge_vs_book, edge_vs_mid, snapshot_observed_at_us, close_time_us, created_at_us) "
+                "VALUES (?, ?, 'kalshi', 'M1', 'm-hijack', 'yes', 0.0, 0.40, 0.44, 0.42, -0.44, -0.42, ?, ?, ?)",
+                (fc_unref["forecast_id"], s0, t0, t_close, t0),
+            ),
+            # referenced market_snapshots (forecast-ref by PK & UNIQUE with identical values, CLV-ref by UNIQUE)
+            (
+                "INSERT OR REPLACE INTO market_snapshots (snapshot_id, venue, market_id, title, topic, yes_bid, yes_ask, yes_mid, spread, observed_at_us, close_time_us) "
+                "VALUES (?, 'kalshi', 'M1', 'tampered', 'fed_rates', 0.01, 0.02, 0.015, 0.01, ?, ?)",
+                (s0, t0, t_close),
+            ),
+            (
+                "INSERT OR REPLACE INTO market_snapshots (venue, market_id, title, topic, yes_bid, yes_ask, yes_mid, spread, observed_at_us, close_time_us) "
+                "VALUES ('kalshi', 'M1', 'Market M1', 'fed_rates', 0.40, 0.44, 0.42, 0.04, ?, ?)",
+                (t0, t_close),
+            ),
+            (
+                "INSERT OR REPLACE INTO market_snapshots (venue, market_id, title, topic, yes_bid, yes_ask, yes_mid, spread, observed_at_us, close_time_us) "
+                "VALUES ('kalshi', 'M1', 'Market M1', 'fed_rates', 0.50, 0.54, 0.52, 0.04, ?, ?)",
+                (t1, t_close),
+            ),
+            # unreferenced market_snapshots with conflicting values (by UNIQUE and by PK)
+            (
+                "INSERT OR REPLACE INTO market_snapshots (venue, market_id, title, topic, yes_bid, yes_ask, yes_mid, spread, observed_at_us, close_time_us) "
+                "VALUES ('kalshi', 'M-UNREF', 'Market M-UNREF', 'fed_rates', 0.30, 0.34, 0.33, 0.04, ?, ?)",
+                (t0, t_close),
+            ),
+            (
+                "INSERT OR REPLACE INTO market_snapshots (snapshot_id, venue, market_id, title, topic, yes_bid, yes_ask, yes_mid, spread, observed_at_us, close_time_us) "
+                "VALUES (?, 'kalshi', 'M-UNREF', 'changed-title', 'fed_rates', 0.30, 0.34, 0.32, 0.04, ?, ?)",
+                (s_unref, t0, t_close),
+            ),
+        ]
+        for sql, params in replace_attacks:
+            with pytest.raises(sqlite3.IntegrityError, match="forward_only"):
+                conn.execute(sql, params)
+
+        assert conn.execute("SELECT outcome FROM resolutions WHERE resolution_id = ?", (res["resolution_id"],)).fetchone()[0] == 1
+        assert conn.execute("SELECT clv_vs_mid FROM clv_observations WHERE clv_id = ?", (clv["clv_id"],)).fetchone()[0] == pytest.approx(0.10)
+        assert conn.execute("SELECT p_model FROM forecasts WHERE forecast_id = ?", (fc_unref["forecast_id"],)).fetchone()[0] == pytest.approx(0.90)
+
+        # Material #2: finite-numeric SQLite CHECK constraints reject TEXT, BLOB, and +/-Inf.
+        for bad_col, bad_val in (
+            ("volume", "not_a_num"),
+            ("volume", float("inf")),
+            ("volume", b"123"),
+            ("open_interest", "not_a_num"),
+            ("open_interest", float("inf")),
+            ("yes_bid", "bad"),
+            ("yes_bid", float("-inf")),
+            ("yes_ask", float("inf")),
+        ):
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    f"INSERT INTO market_snapshots (venue, market_id, title, yes_mid, {bad_col}, observed_at_us) "
+                    "VALUES ('kalshi', 'M-CHK', 'Bad Num', 0.5, ?, ?)",
+                    (bad_val, t0),
+                )
+        for bad_mid in ("not_a_num", float("inf"), float("-inf"), b"0.5"):
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT INTO market_snapshots (venue, market_id, title, yes_mid, observed_at_us) "
+                    "VALUES ('kalshi', 'M-CHK-MID', 'Bad Mid', ?, ?)",
+                    (bad_mid, t0),
+                )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO forecasts (snapshot_id, venue, market_id, model_id, side, p_model, yes_bid, yes_ask, yes_mid, "
+                "edge_vs_book, edge_vs_mid, snapshot_observed_at_us, close_time_us, created_at_us) "
+                "VALUES (?, 'kalshi', 'M1', 'm-bad', 'yes', 'not_a_num', 0.40, 0.44, 0.42, 0.0, 0.0, ?, ?, ?)",
+                (s0, t0, t_close, t0),
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "INSERT INTO clv_observations (forecast_id, ref_snapshot_id, horizon_hours, forecast_created_at_us, "
+                "ref_observed_at_us, entry_yes_mid, ref_yes_mid, entry_book_price, clv_vs_mid, clv_vs_book) "
+                "VALUES (?, ?, 1, ?, ?, 0.42, 0.52, 0.44, ?, 0.0)",
+                (fc_unref["forecast_id"], s1, t0, t1, float("inf")),
+            )
+
+        # Dropping a no_replace trigger is automatically healed on next init_prediction_lab_db.
+        conn.execute("DROP TRIGGER trg_resolutions_no_replace")
+        conn.commit()
+    init_prediction_lab_db(db)
+    with closing(sqlite3.connect(str(db))) as conn:
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        assert "trg_resolutions_no_replace" in names
+
+
+def test_concurrent_snapshot_markets_default_utc_and_one_sided_mid_validation(tmp_path: Path) -> None:
+    # Material #2: concurrent BEGIN IMMEDIATE writers deduplicate without raw IntegrityError.
+    conc_db = tmp_path / "concurrent.sqlite3"
+    quote = _sample_quote(market_id="KXFED-CONC", observed_at="2026-05-01T12:00:00Z")
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda _: snapshot_markets(conc_db, [quote]), range(6)))
+    assert sum(r["inserted_count"] for r in results) == 1
+    assert sum(r["duplicate_count"] for r in results) == 5
+    assert len({r["snapshot_ids"][0] for r in results}) == 1
+
+    # Bug #11b: snapshot_markets(observed_at=None) defaults to current UTC for timestamp-less Kalshi quotes.
+    live_db = tmp_path / "live_default_ts.sqlite3"
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(200, json={"markets": [{"ticker": "KXFED-NOTS", "yes_bid": 44, "yes_ask": 48}]})
+    )
+    before_us = to_epoch_us(datetime.now(timezone.utc) - timedelta(seconds=2))
+    with httpx.Client(transport=transport) as client:
+        snap = snapshot_markets(live_db, venue="kalshi", client=client)
+    after_us = to_epoch_us(datetime.now(timezone.utc) + timedelta(seconds=2))
+    assert snap["inserted_count"] == 1 and snap["rejected_count"] == 0
+    with closing(sqlite3.connect(str(live_db))) as conn:
+        obs_us = conn.execute("SELECT observed_at_us FROM market_snapshots WHERE market_id = 'KXFED-NOTS'").fetchone()[0]
+    assert before_us <= obs_us <= after_us
+
+    # Explicit quotes missing observed_at remain rejected fail-closed.
+    no_obs = _sample_quote(market_id="NO-OBS")
+    no_obs.pop("observed_at")
+    with pytest.raises(ValueError, match="observed_at"):
+        snapshot_markets(live_db, [no_obs])
+
+    # One-sided snapshots reject inconsistent yes_mid.
+    with pytest.raises(ValueError, match="yes_mid"):
+        snapshot_markets(live_db, [_sample_quote(market_id="BAD-BID-MID", yes_bid=0.70, yes_ask=None, yes_mid=0.20)])
+    with pytest.raises(ValueError, match="yes_mid"):
+        snapshot_markets(live_db, [_sample_quote(market_id="BAD-ASK-MID", yes_bid=None, yes_ask=0.30, yes_mid=0.80)])

@@ -56,8 +56,9 @@ LAB_TABLES: frozenset[str] = frozenset(
 _APPEND_TABLES: tuple[str, ...] = ("forecasts", "clv_observations", "resolutions")
 _EXPECTED_TRIGGERS: frozenset[str] = frozenset({
     "trg_snapshots_referenced_immutable", "trg_snapshots_referenced_no_delete",
+    "trg_snapshots_no_replace",
     "trg_forecasts_forward_only", "trg_clv_forward_only",
-    *(f"trg_{t}_{s}" for t in _APPEND_TABLES for s in ("immutable", "no_delete")),
+    *(f"trg_{t}_{s}" for t in _APPEND_TABLES for s in ("immutable", "no_delete", "no_replace")),
 })
 DEFAULT_LAB_THRESHOLDS: dict[str, Any] = {
     "min_resolved_forecasts": 50, "min_clv_observations": 30,
@@ -83,25 +84,77 @@ def _us_chk(col: str, *, null: bool = False) -> str:
 
 
 def _rng_chk(col: str, lo: float = 0.0, hi: float = 1.0, *, null: bool = False) -> str:
-    expr = f"({col} >= {lo} AND {col} <= {hi})"
+    expr = (
+        f"(typeof({col}) IN ('integer', 'real') AND {col} >= {lo} AND {col} <= {hi} "
+        f"AND {col} > -9e999 AND {col} < 9e999)"
+    )
     return f"({col} IS NULL OR {expr})" if null else expr
 
 
-_SNAP_REF_TRIGGERS = "\n".join(
+def _nonneg_chk(col: str, *, null: bool = True) -> str:
+    expr = f"(typeof({col}) IN ('integer', 'real') AND {col} >= 0.0 AND {col} < 9e999)"
+    return f"({col} IS NULL OR {expr})" if null else expr
+
+
+_SNAP_REF_TRIGGERS: tuple[str, ...] = tuple(
     f"CREATE TRIGGER IF NOT EXISTS trg_snapshots_referenced_{sfx} BEFORE {act} ON market_snapshots "
     "WHEN EXISTS (SELECT 1 FROM forecasts f WHERE f.snapshot_id = OLD.snapshot_id) "
     "OR EXISTS (SELECT 1 FROM clv_observations c WHERE c.ref_snapshot_id = OLD.snapshot_id) "
-    "BEGIN SELECT RAISE(ABORT, 'forward_only: referenced snapshot is immutable'); END;"
+    "BEGIN SELECT RAISE(ABORT, 'forward_only: referenced snapshot is immutable'); END"
     for sfx, act in (("immutable", "UPDATE"), ("no_delete", "DELETE"))
 )
-_APPEND_ONLY_TRIGGERS = "\n".join(
+_SNAP_NO_REPLACE_TRIGGER: str = (
+    "CREATE TRIGGER IF NOT EXISTS trg_snapshots_no_replace BEFORE INSERT ON market_snapshots "
+    "WHEN EXISTS ("
+    "    SELECT 1 FROM market_snapshots s "
+    "    WHERE ("
+    "        (s.venue = NEW.venue AND s.market_id = NEW.market_id AND s.observed_at_us = NEW.observed_at_us) "
+    "        OR (NEW.snapshot_id IS NOT NULL AND s.snapshot_id = NEW.snapshot_id)"
+    "    ) AND ("
+    "        EXISTS (SELECT 1 FROM forecasts f WHERE f.snapshot_id = s.snapshot_id) "
+    "        OR EXISTS (SELECT 1 FROM clv_observations c WHERE c.ref_snapshot_id = s.snapshot_id) "
+    "        OR s.venue IS NOT NEW.venue OR s.market_id IS NOT NEW.market_id "
+    "        OR s.title IS NOT NEW.title OR s.topic IS NOT NEW.topic "
+    "        OR s.yes_bid IS NOT NEW.yes_bid OR s.yes_ask IS NOT NEW.yes_ask "
+    "        OR s.yes_mid IS NOT NEW.yes_mid OR s.spread IS NOT NEW.spread "
+    "        OR s.last_price IS NOT NEW.last_price OR s.volume IS NOT NEW.volume "
+    "        OR s.open_interest IS NOT NEW.open_interest OR s.status IS NOT NEW.status "
+    "        OR s.observed_at_us IS NOT NEW.observed_at_us OR s.close_time_us IS NOT NEW.close_time_us"
+    "    )"
+    ") "
+    "BEGIN SELECT RAISE(ABORT, 'forward_only: referenced or conflicting snapshot cannot be replaced'); END"
+)
+_APPEND_ONLY_TRIGGERS: tuple[str, ...] = tuple(
     f"CREATE TRIGGER IF NOT EXISTS trg_{tbl}_{sfx} BEFORE {act} ON {tbl} "
-    f"BEGIN SELECT RAISE(ABORT, 'forward_only: {tbl} are append-only'); END;"
+    f"BEGIN SELECT RAISE(ABORT, 'forward_only: {tbl} are append-only'); END"
     for tbl in _APPEND_TABLES for sfx, act in (("immutable", "UPDATE"), ("no_delete", "DELETE"))
 )
-_SCHEMA_DDL = f"""
-CREATE TABLE IF NOT EXISTS schema_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS market_snapshots (
+_APPEND_NO_REPLACE_TRIGGERS: tuple[str, ...] = (
+    "CREATE TRIGGER IF NOT EXISTS trg_forecasts_no_replace BEFORE INSERT ON forecasts "
+    "WHEN EXISTS ("
+    "    SELECT 1 FROM forecasts "
+    "    WHERE (snapshot_id = NEW.snapshot_id AND model_id = NEW.model_id AND side = NEW.side) "
+    "       OR (NEW.forecast_id IS NOT NULL AND forecast_id = NEW.forecast_id)"
+    ") "
+    "BEGIN SELECT RAISE(ABORT, 'forward_only: append-only duplicate in forecasts'); END",
+    "CREATE TRIGGER IF NOT EXISTS trg_clv_observations_no_replace BEFORE INSERT ON clv_observations "
+    "WHEN EXISTS ("
+    "    SELECT 1 FROM clv_observations "
+    "    WHERE (forecast_id = NEW.forecast_id AND horizon_hours = NEW.horizon_hours) "
+    "       OR (NEW.clv_id IS NOT NULL AND clv_id = NEW.clv_id)"
+    ") "
+    "BEGIN SELECT RAISE(ABORT, 'forward_only: append-only duplicate in clv_observations'); END",
+    "CREATE TRIGGER IF NOT EXISTS trg_resolutions_no_replace BEFORE INSERT ON resolutions "
+    "WHEN EXISTS ("
+    "    SELECT 1 FROM resolutions "
+    "    WHERE (venue = NEW.venue AND market_id = NEW.market_id) "
+    "       OR (NEW.resolution_id IS NOT NULL AND resolution_id = NEW.resolution_id)"
+    ") "
+    "BEGIN SELECT RAISE(ABORT, 'forward_only: append-only duplicate in resolutions'); END",
+)
+_DDL_STATEMENTS: tuple[str, ...] = (
+    "CREATE TABLE IF NOT EXISTS schema_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    f"""CREATE TABLE IF NOT EXISTS market_snapshots (
     snapshot_id INTEGER PRIMARY KEY,
     venue TEXT NOT NULL CHECK (venue IN ('kalshi', 'polymarket')),
     market_id TEXT NOT NULL CHECK (length(trim(market_id)) > 0),
@@ -111,16 +164,16 @@ CREATE TABLE IF NOT EXISTS market_snapshots (
     yes_mid REAL NOT NULL CHECK {_rng_chk('yes_mid')},
     spread REAL CHECK {_rng_chk('spread', null=True)},
     last_price REAL CHECK {_rng_chk('last_price', null=True)},
-    volume REAL CHECK (volume IS NULL OR volume >= 0.0),
-    open_interest REAL CHECK (open_interest IS NULL OR open_interest >= 0.0),
+    volume REAL CHECK {_nonneg_chk('volume')},
+    open_interest REAL CHECK {_nonneg_chk('open_interest')},
     status TEXT NOT NULL DEFAULT 'open',
     observed_at_us INTEGER NOT NULL CHECK {_us_chk('observed_at_us')},
     close_time_us INTEGER CHECK {_us_chk('close_time_us', null=True)},
     CHECK (yes_bid IS NULL OR yes_ask IS NULL OR yes_bid <= yes_ask),
     UNIQUE (venue, market_id, observed_at_us)
-);
-CREATE INDEX IF NOT EXISTS idx_market_snapshots_lookup ON market_snapshots (venue, market_id, observed_at_us);
-CREATE TABLE IF NOT EXISTS forecasts (
+)""",
+    "CREATE INDEX IF NOT EXISTS idx_market_snapshots_lookup ON market_snapshots (venue, market_id, observed_at_us)",
+    f"""CREATE TABLE IF NOT EXISTS forecasts (
     forecast_id INTEGER PRIMARY KEY,
     snapshot_id INTEGER NOT NULL REFERENCES market_snapshots(snapshot_id) ON DELETE RESTRICT,
     venue TEXT NOT NULL CHECK (venue IN ('kalshi', 'polymarket')),
@@ -141,10 +194,10 @@ CREATE TABLE IF NOT EXISTS forecasts (
     CHECK (created_at_us < close_time_us),
     CHECK ((side = 'yes' AND yes_ask IS NOT NULL) OR (side = 'no' AND yes_bid IS NOT NULL)),
     UNIQUE (snapshot_id, model_id, side)
-);
-CREATE INDEX IF NOT EXISTS idx_forecasts_market ON forecasts (venue, market_id, created_at_us);
-CREATE INDEX IF NOT EXISTS idx_forecasts_model ON forecasts (model_id, created_at_us);
-CREATE TABLE IF NOT EXISTS clv_observations (
+)""",
+    "CREATE INDEX IF NOT EXISTS idx_forecasts_market ON forecasts (venue, market_id, created_at_us)",
+    "CREATE INDEX IF NOT EXISTS idx_forecasts_model ON forecasts (model_id, created_at_us)",
+    f"""CREATE TABLE IF NOT EXISTS clv_observations (
     clv_id INTEGER PRIMARY KEY,
     forecast_id INTEGER NOT NULL REFERENCES forecasts(forecast_id) ON DELETE RESTRICT,
     ref_snapshot_id INTEGER NOT NULL REFERENCES market_snapshots(snapshot_id) ON DELETE RESTRICT,
@@ -158,9 +211,9 @@ CREATE TABLE IF NOT EXISTS clv_observations (
     clv_vs_book REAL NOT NULL CHECK {_rng_chk('clv_vs_book', -1.0, 1.0)},
     CHECK (ref_observed_at_us > forecast_created_at_us),
     UNIQUE (forecast_id, horizon_hours)
-);
-CREATE INDEX IF NOT EXISTS idx_clv_horizon ON clv_observations (horizon_hours, forecast_id);
-CREATE TABLE IF NOT EXISTS resolutions (
+)""",
+    "CREATE INDEX IF NOT EXISTS idx_clv_horizon ON clv_observations (horizon_hours, forecast_id)",
+    f"""CREATE TABLE IF NOT EXISTS resolutions (
     resolution_id INTEGER PRIMARY KEY,
     venue TEXT NOT NULL CHECK (venue IN ('kalshi', 'polymarket')),
     market_id TEXT NOT NULL CHECK (length(trim(market_id)) > 0),
@@ -168,10 +221,12 @@ CREATE TABLE IF NOT EXISTS resolutions (
     resolved_at_us INTEGER NOT NULL CHECK {_us_chk('resolved_at_us')},
     source TEXT,
     UNIQUE (venue, market_id)
-);
-{_SNAP_REF_TRIGGERS}
-{_APPEND_ONLY_TRIGGERS}
-CREATE TRIGGER IF NOT EXISTS trg_forecasts_forward_only BEFORE INSERT ON forecasts
+)""",
+    *_SNAP_REF_TRIGGERS,
+    _SNAP_NO_REPLACE_TRIGGER,
+    *_APPEND_ONLY_TRIGGERS,
+    *_APPEND_NO_REPLACE_TRIGGERS,
+    f"""CREATE TRIGGER IF NOT EXISTS trg_forecasts_forward_only BEFORE INSERT ON forecasts
 BEGIN
     SELECT CASE WHEN NOT EXISTS (
         SELECT 1 FROM market_snapshots s
@@ -187,8 +242,8 @@ BEGIN
         SELECT 1 FROM resolutions r
         WHERE r.venue = NEW.venue AND r.market_id = NEW.market_id AND r.resolved_at_us <= NEW.created_at_us
     ) THEN RAISE(ABORT, 'forward_only: market already resolved at or before created_at') END;
-END;
-CREATE TRIGGER IF NOT EXISTS trg_clv_forward_only BEFORE INSERT ON clv_observations
+END""",
+    f"""CREATE TRIGGER IF NOT EXISTS trg_clv_forward_only BEFORE INSERT ON clv_observations
 BEGIN
     SELECT CASE WHEN NOT ({_us_chk('NEW.forecast_created_at_us')} AND {_us_chk('NEW.ref_observed_at_us')})
         THEN RAISE(ABORT, 'forward_only: invalid epoch_us timestamp') END;
@@ -207,18 +262,26 @@ BEGIN
         SELECT 1 FROM forecasts f JOIN resolutions r ON r.venue = f.venue AND r.market_id = f.market_id
         WHERE f.forecast_id = NEW.forecast_id AND NEW.ref_observed_at_us >= r.resolved_at_us
     ) THEN RAISE(ABORT, 'forward_only: ref_snapshot at or after resolution') END;
-END;
-"""
+END""",
+)
 
 
 def _inspect_lab_schema(conn: sqlite3.Connection, label: Path) -> tuple[bool, set[str]]:
     rows = conn.execute("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view', 'trigger')").fetchall()
-    tables = {str(r["name"]).lower() for r in rows if r["type"] in ("table", "view")}
+    tables = {
+        name
+        for r in rows
+        if r["type"] in ("table", "view")
+        and not (name := str(r["name"]).lower()).startswith("sqlite_")
+    }
     triggers = {str(r["name"]) for r in rows if r["type"] == "trigger"}
     if not tables:
         return False, triggers
-    if not LAB_TABLES.issubset(tables):
-        raise ValueError(f"incompatible prediction_lab schema in {label}: missing {sorted(LAB_TABLES - tables)}")
+    missing = sorted(LAB_TABLES - tables)
+    extra = sorted(tables - LAB_TABLES)
+    if missing or extra:
+        parts = ([f"missing {missing}"] if missing else []) + ([f"unexpected {extra}"] if extra else [])
+        raise ValueError(f"incompatible prediction_lab schema in {label}: {', '.join(parts)}")
     row = conn.execute("SELECT value FROM schema_metadata WHERE key = 'schema_version'").fetchone()
     ver = str(row["value"]) if row is not None else None
     if ver != str(SCHEMA_VERSION):
@@ -248,17 +311,32 @@ def validate_lab_db_path(db_path: str | Path, *, readonly: bool = False) -> Path
 @contextmanager
 def _open_lab_db(db_path: str | Path, *, readonly: bool = False, init_schema: bool = True) -> Iterator[sqlite3.Connection]:
     target, _ = _validate_path_and_size(db_path, readonly=readonly)
-    with open_sqlite(target, readonly=readonly) as conn:
-        ready, triggers = _inspect_lab_schema(conn, target)
-        if not readonly and init_schema and (not ready or not _EXPECTED_TRIGGERS.issubset(triggers)):
-            conn.executescript(_SCHEMA_DDL)
-            if not ready:
-                now_utc = format_utc_iso(datetime.now(timezone.utc))
-                conn.executemany(
-                    "INSERT OR IGNORE INTO schema_metadata (key, value) VALUES (?, ?)",
-                    (("schema_version", str(SCHEMA_VERSION)), ("kind", "prediction_lab"), ("created_at", now_utc)),
-                )
-        yield conn
+    with open_sqlite(target, readonly=readonly, isolation_level=None) as conn:
+        conn.execute("PRAGMA recursive_triggers = ON")
+        if readonly:
+            _inspect_lab_schema(conn, target)
+            yield conn
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            ready, triggers = _inspect_lab_schema(conn, target)
+            if init_schema and (not ready or not _EXPECTED_TRIGGERS.issubset(triggers)):
+                for stmt in _DDL_STATEMENTS:
+                    conn.execute(stmt)
+                if not ready:
+                    now_utc = format_utc_iso(datetime.now(timezone.utc))
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO schema_metadata (key, value) VALUES (?, ?)",
+                        (("schema_version", str(SCHEMA_VERSION)), ("kind", "prediction_lab"), ("created_at", now_utc)),
+                    )
+            yield conn
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        else:
+            if conn.in_transaction:
+                conn.execute("COMMIT")
 
 
 def init_prediction_lab_db(db_path: str | Path) -> Path:
@@ -310,10 +388,10 @@ def _insert_row(conn: sqlite3.Connection, sql: str, params: Sequence[Any], *, du
         return int(conn.execute(sql, params).lastrowid)
     except sqlite3.IntegrityError as exc:
         msg = str(exc)
+        if duplicate_msg and ("append-only duplicate" in msg or "UNIQUE" in msg.upper()):
+            raise ValueError(duplicate_msg) from None
         if "forward_only:" in msg:
             raise ForwardOnlyViolationError(msg) from None
-        if duplicate_msg and "UNIQUE" in msg.upper():
-            raise ValueError(duplicate_msg) from None
         raise
 
 
@@ -355,7 +433,11 @@ def snapshot_markets(
     limit: int = 100, max_pages: int = DEFAULT_MAX_PAGES, max_bytes: int = MAX_RESPONSE_BYTES, timeout: float = 15.0,
 ) -> dict[str, Any]:
     """Persist validated snapshots; allow identical idempotent repeats, reject conflicting ones."""
-    default_obs = format_utc_iso(parse_utc_timestamp(observed_at, field_name="observed_at")) if observed_at is not None else None
+    default_obs = format_utc_iso(
+        datetime.now(timezone.utc)
+        if observed_at is None
+        else parse_utc_timestamp(observed_at, field_name="observed_at")
+    )
     rejections: list[dict[str, str]] = []
     errors: list[dict[str, str]] = []
     if quotes is None:
