@@ -18,6 +18,7 @@ import errno
 import hashlib
 import json
 import math
+import numbers
 import os
 from pathlib import Path
 import re
@@ -66,6 +67,15 @@ FORBIDDEN_DB_BASENAMES: frozenset[str] = frozenset(
 )
 TIER1_FORBIDDEN_TABLES: frozenset[str] = frozenset({"lots", "fills", "order_intents", "account_snapshots"})
 CAP_TIERS: tuple[str, ...] = ("micro", "small", "mid", "large", "mega", "etf_or_unknown")
+_SQLITE_CORRUPT_CODES: frozenset[int] = frozenset({11, 26})  # SQLITE_CORRUPT, SQLITE_NOTADB
+_SQLITE_LOCK_CODES: frozenset[int] = frozenset({5, 6})  # SQLITE_BUSY, SQLITE_LOCKED
+_SQLITE_ACCESS_CODES: frozenset[int] = frozenset({3, 7, 8, 9, 10, 13, 14, 15, 22, 23})
+_SQLITE_CORRUPT_TOKENS: tuple[str, ...] = ("malformed", "not a database", "file is encrypted", "corrupt")
+_SQLITE_LOCK_TOKENS: tuple[str, ...] = ("locked", "busy")
+_SQLITE_ACCESS_TOKENS: tuple[str, ...] = (
+    "readonly", "unable to open database file", "unable to open",
+    "disk i/o", "permission", "disk is full", "authorization denied", "locking protocol",
+)
 
 
 def parse_utc_timestamp(value: str | datetime, *, field_name: str = "timestamp") -> datetime:
@@ -247,6 +257,44 @@ def _strip_sidecar_suffix(name: str) -> str:
             return base
 
 
+def classify_sqlite_error(
+    exc: sqlite3.DatabaseError, target: Path, *, label: str = "SQLite database"
+) -> Exception:
+    """Classify a SQLite ``DatabaseError`` into corruption ``ValueError`` vs operational error.
+
+    Lock/busy/readonly/permission/open/IO ``OperationalError`` instances are returned as
+    ``sqlite3.OperationalError`` with accurate context instead of being mislabeled corrupt.
+    """
+    raw = str(exc)
+    busy_prefix = f"{label} busy/locked ({target}):"
+    access_prefix = f"cannot access {label} ({target}):"
+    if isinstance(exc, sqlite3.OperationalError) and raw.startswith((busy_prefix, access_prefix)):
+        return sqlite3.OperationalError(raw)
+    low = raw.lower()
+    code = getattr(exc, "sqlite_errorcode", None)
+    primary = (code & 0xFF) if isinstance(code, int) else None
+    is_corrupt = primary in _SQLITE_CORRUPT_CODES or any(tok in low for tok in _SQLITE_CORRUPT_TOKENS)
+    if isinstance(exc, sqlite3.OperationalError) and not is_corrupt:
+        if primary in _SQLITE_LOCK_CODES or any(tok in low for tok in _SQLITE_LOCK_TOKENS):
+            return sqlite3.OperationalError(f"{busy_prefix} {raw}")
+        if primary in _SQLITE_ACCESS_CODES or any(tok in low for tok in _SQLITE_ACCESS_TOKENS):
+            return sqlite3.OperationalError(f"{access_prefix} {raw}")
+    return ValueError(f"corrupt {label} {target}: {raw}")
+
+
+def assert_sqlite_quick_check(
+    conn: sqlite3.Connection, target: Path, *, label: str = "SQLite database"
+) -> None:
+    """Run ``PRAGMA quick_check(1)``, raising ``ValueError`` on corruption or ``OperationalError`` on lock/IO."""
+    try:
+        row = conn.execute("PRAGMA quick_check(1)").fetchone()
+    except sqlite3.DatabaseError as exc:
+        raise classify_sqlite_error(exc, target, label=label) from exc
+    if row is None or str(row[0]).lower() != "ok":
+        detail = row[0] if row is not None else "empty quick_check result"
+        raise ValueError(f"corrupt {label} {target}: {detail}")
+
+
 def _inspect_sqlite_tier1_tables(
     target: Path, display: Path, *, header_path: Path | None = None, reject_symlink: bool, sidecar: bool = False
 ) -> None:
@@ -258,7 +306,7 @@ def _inspect_sqlite_tier1_tables(
             with open_sqlite(target, readonly=True, immutable=effective_immutable(target.resolve(), True)) as conn:
                 names = {str(r["name"]).lower() for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")}
         except sqlite3.DatabaseError as exc:
-            raise ValueError(f"corrupt SQLite database {display}: {exc}") from exc
+            raise classify_sqlite_error(exc, display, label="SQLite database") from exc
         overlap = sorted(names & TIER1_FORBIDDEN_TABLES)
         if overlap:
             if sidecar:
@@ -405,7 +453,7 @@ def fetch_strict_json(
 
 
 def _parse_text_float(value: Any, *, positive: bool = False) -> float | None:
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, bool) or not isinstance(value, (str, bytes, bytearray, Decimal, numbers.Real)):
         return None
     try:
         num = float(value)
@@ -914,7 +962,8 @@ def build_return_grid(corpus: AuditCorpus, *, calendar: XNYSCalendar | None = No
 __all__ = [
     "AuditCorpus", "BENCHMARK_RETURN_BASIS", "CAP_TIERS", "CommitteeRecord", "FORBIDDEN_DB_BASENAMES",
     "ReturnGrid", "SQLITE_MAGIC", "SignalEvent", "TIER1_FORBIDDEN_TABLES", "assert_not_tier1_db",
-    "build_return_grid", "classify_cap_tier", "compute_total_return", "compute_total_return_components",
+    "assert_sqlite_quick_check", "build_return_grid", "classify_cap_tier", "classify_sqlite_error",
+    "compute_total_return", "compute_total_return_components",
     "fetch_strict_json", "fmt_num", "format_utc_iso", "from_epoch_us", "load_readonly_corpus",
     "loads_json_strict", "parse_epoch_ms_utc", "parse_utc_timestamp", "read_file_header",
     "require_finite_float", "to_epoch_us", "write_report_files", "xnys_sessions_between",

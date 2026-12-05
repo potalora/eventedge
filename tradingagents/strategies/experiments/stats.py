@@ -339,7 +339,7 @@ def bootstrap_ci(
     alpha_f = _req_float(alpha, "alpha")
     if not (0.0 < alpha_f < 1.0):
         raise ValueError(f"alpha must lie in (0, 1), got {alpha_f}")
-    seed_i = _as_int(seed, "seed")
+    seed_i = _as_int(seed, "seed", minimum=0)
     n = int(arr.size)
     if n == 1 or np.all(arr == arr[0]):
         v = float(arr[0])
@@ -406,7 +406,7 @@ def matched_random_null(
     min_bucket_size: int = 2,
 ) -> MatchedNullResult:
     """Stratified Monte Carlo null matching ``session x cap_tier/sector x direction`` (self-excluding)."""
-    draws, seed_i, min_peers = _as_int(n_draws, "n_draws", minimum=1), _as_int(seed, "seed"), _as_int(min_bucket_size, "min_bucket_size", minimum=2)
+    draws, seed_i, min_peers = _as_int(n_draws, "n_draws", minimum=1), _as_int(seed, "seed", minimum=0), _as_int(min_bucket_size, "min_bucket_size", minimum=2)
     levels = _MATCH_LEVELS if allow_fallback else _MATCH_LEVELS[:1]
     raw_b: list[dict[tuple[str, ...], list[tuple[float, str | None]]]] = [defaultdict(list) for _ in levels]
     for peer in peer_pool:
@@ -611,7 +611,7 @@ def summarize_sample(
     alpha_f = _req_float(alpha, "alpha")
     if not (0.0 < alpha_f < 1.0):
         raise ValueError(f"alpha must lie in (0, 1), got {alpha_f}")
-    seed_i, resamples = _as_int(seed, "seed"), _as_int(n_resamples, "n_resamples", minimum=1)
+    seed_i, resamples = _as_int(seed, "seed", minimum=0), _as_int(n_resamples, "n_resamples", minimum=1)
     arr = _as_finite_array(values, "values", ndim=1)
     n = int(arr.size)
     if n == 0:
@@ -624,7 +624,9 @@ def summarize_sample(
     try:
         ci = bootstrap_ci(arr, n_resamples=resamples, alpha=alpha_f, seed=seed_i)
         ci_dict: dict[str, float] | None = {"lower": ci.lower, "upper": ci.upper, "std_error": ci.std_error}
-    except ValueError:
+    except ValueError as exc:
+        if "overflow" not in str(exc):
+            raise
         ci_dict = None
     med = float(np.median(arr))
     sharpe = float(tt.mean / tt.std) if (tt.mean is not None and tt.std is not None and tt.std > 0.0 and math.isfinite(tt.mean / tt.std)) else None

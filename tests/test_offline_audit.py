@@ -9,9 +9,13 @@ import hashlib
 import json
 import math
 from pathlib import Path
-import re
 import sqlite3
 import subprocess
+import sys
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback (pytest installs tomli)
+    import tomli as tomllib  # type: ignore[no-redef]
 from typing import Any
 
 import numpy as np
@@ -96,41 +100,6 @@ _LOCKED_DIST_IMPORT_ALIASES: dict[str, tuple[str, ...]] = {
     "python-dateutil": ("dateutil",),
     "python-dotenv": ("dotenv",),
 }
-_PKG_NAME_RE = re.compile(r'^name\s*=\s*"([^"]+)"\s*$')
-_PKG_VER_RE = re.compile(r'^version\s*=\s*"([^"]+)"\s*$')
-_DEP_FIELD_RE = re.compile(r'\b(name|version|marker)\s*=\s*"([^"]*)"')
-_QUOTED_STR_RE = re.compile(r'"([^"]+)"')
-
-
-def _iter_top_level_inline_tables(text: str) -> list[str]:
-    """Extract top-level ``{ ... }`` inline TOML tables, preserving nested ``source = { ... }``."""
-    out: list[str] = []
-    depth = 0
-    start = -1
-    in_quote: str | None = None
-    escaped = False
-    for idx, ch in enumerate(text):
-        if escaped:
-            escaped = False
-            continue
-        if in_quote is not None:
-            if ch == "\\" and in_quote == '"':
-                escaped = True
-            elif ch == in_quote:
-                in_quote = None
-            continue
-        if ch in ('"', "'"):
-            in_quote = ch
-        elif ch == "{":
-            if depth == 0:
-                start = idx + 1
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0 and start >= 0:
-                out.append(text[start:idx])
-                start = -1
-    return out
 _LOCK_TARGET_ENVS: tuple[dict[str, str], ...] = tuple(
     {
         "python_full_version": py_ver,
@@ -144,58 +113,22 @@ _LOCK_TARGET_ENVS: tuple[dict[str, str], ...] = tuple(
 
 
 def _parse_uv_lock_packages(lock_path: Path) -> list[dict[str, Any]]:
-    """Parse ``[[package]]`` entries (name, version, dependencies, resolution-markers) py3.10-safely."""
-    packages: list[dict[str, Any]] = []
-    cur: dict[str, Any] | None = None
-    in_pkg_header = False
-    active_list: str | None = None
-
-    def _consume_list(kind: str, text: str) -> None:
-        assert cur is not None
-        if kind == "dependencies":
-            for body in _iter_top_level_inline_tables(text):
-                fields = dict(_DEP_FIELD_RE.findall(body))
-                if "name" in fields:
-                    cur["dependencies"].append(
-                        (fields["name"].strip().lower(), fields.get("version"), fields.get("marker"))
-                    )
-        elif kind == "resolution_markers":
-            cur["resolution_markers"].extend(_QUOTED_STR_RE.findall(text))
-
-    for raw_line in lock_path.read_text(encoding="utf-8").splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if active_list is not None:
-            _consume_list(active_list, stripped)
-            if "]" in stripped:
-                active_list = None
-            continue
-        if stripped == "[[package]]":
-            cur = {"name": "", "version": "", "dependencies": [], "resolution_markers": []}
-            packages.append(cur)
-            in_pkg_header = True
-            continue
-        if stripped.startswith("["):
-            in_pkg_header = False
-            continue
-        if not in_pkg_header or cur is None:
-            continue
-        if m_name := _PKG_NAME_RE.match(stripped):
-            cur["name"] = m_name.group(1).strip().lower()
-        elif m_ver := _PKG_VER_RE.match(stripped):
-            cur["version"] = m_ver.group(1).strip()
-        elif stripped.startswith("dependencies = ["):
-            after = stripped.split("[", 1)[1]
-            _consume_list("dependencies", after)
-            if "]" not in after:
-                active_list = "dependencies"
-        elif stripped.startswith("resolution-markers = ["):
-            after = stripped.split("[", 1)[1]
-            _consume_list("resolution_markers", after)
-            if "]" not in after:
-                active_list = "resolution_markers"
-    return [p for p in packages if p["name"]]
+    """Parse ``[[package]]`` entries (name, version, dependencies, resolution-markers) via ``tomllib``."""
+    data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    return [
+        {
+            "name": name,
+            "version": str(pkg.get("version", "")).strip(),
+            "dependencies": [
+                (str(dep["name"]).strip().lower(), dep.get("version"), dep.get("marker"))
+                for dep in pkg.get("dependencies", ())
+                if isinstance(dep, dict) and "name" in dep
+            ],
+            "resolution_markers": [str(m) for m in pkg.get("resolution-markers", ())],
+        }
+        for pkg in data.get("package", ())
+        if isinstance(pkg, dict) and (name := str(pkg.get("name", "")).strip().lower())
+    ]
 
 
 def _locked_import_names(lock_path: Path, *, root_package: str = "eventedge") -> frozenset[str]:
@@ -210,6 +143,7 @@ def _locked_import_names(lock_path: Path, *, root_package: str = "eventedge") ->
     per_env: list[set[str]] = []
     for env in _LOCK_TARGET_ENVS:
         visited: set[tuple[str, str | None]] = set()
+        matched: set[str] = set()
         stack: list[tuple[str, str | None]] = [(root, None)]
         while stack:
             dist, ver = stack.pop()
@@ -222,11 +156,12 @@ def _locked_import_names(lock_path: Path, *, root_package: str = "eventedge") ->
                 res_markers = pkg["resolution_markers"]
                 if res_markers and not any(Marker(rm).evaluate(env) for rm in res_markers):
                     continue
+                matched.add(dist)
                 for dep_name, dep_ver, dep_marker in pkg["dependencies"]:
                     if dep_marker and not Marker(dep_marker).evaluate(env):
                         continue
                     stack.append((dep_name, dep_ver))
-        per_env.append({dist for dist, _ in visited})
+        per_env.append(matched)
 
     names: set[str] = set()
     for dist in set.intersection(*per_env):
@@ -1376,6 +1311,8 @@ def test_r3_uv_lock_marker_filtering_excludes_version_and_platform_gated_deps(tm
         'dependencies = [\n'
         '    { name = "py310-only", marker = "python_full_version < \'3.11\'" },\n'
         '    { name = "win-only", marker = "sys_platform == \'win32\'" },\n'
+        '    { name = "win-sq-only", marker = \'sys_platform == "win32"\' },\n'
+        '    { name = "win-sq-res" },\n'
         '    { name = "split-pkg", version = "1.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < \'3.11\'" },\n'
         '    { name = "split-pkg", version = "2.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= \'3.11\'" },\n'
         '    { name = "always-dep" },\n'
@@ -1384,6 +1321,8 @@ def test_r3_uv_lock_marker_filtering_excludes_version_and_platform_gated_deps(tm
         'dependencies = [{ name = "py310-trans" }]\n\n'
         '[[package]]\nname = "py310-trans"\nversion = "1.0"\n\n'
         '[[package]]\nname = "win-only"\nversion = "1.0"\n\n'
+        '[[package]]\nname = "win-sq-only"\nversion = "1.0"\n\n'
+        '[[package]]\nname = "win-sq-res"\nversion = "1.0"\nresolution-markers = [\'sys_platform == "win32"\']\n\n'
         '[[package]]\nname = "split-pkg"\nversion = "1.0"\nresolution-markers = ["python_full_version < \'3.11\'"]\n\n'
         '[[package]]\nname = "split-pkg"\nversion = "2.0"\nresolution-markers = ["python_full_version >= \'3.11\'"]\n\n'
         '[[package]]\nname = "always-dep"\nversion = "1.0"\n',
@@ -1391,7 +1330,7 @@ def test_r3_uv_lock_marker_filtering_excludes_version_and_platform_gated_deps(tm
     )
     allowed = _locked_import_names(synth_lock)
     assert {"eventedge", "tradingagents", "split_pkg", "always_dep"} == allowed
-    for gated in ("py310_only", "py310_trans", "win_only"):
+    for gated in ("py310_only", "py310_trans", "win_only", "win_sq_only", "win_sq_res"):
         assert gated not in allowed
 
 
@@ -1599,3 +1538,145 @@ def test_r3_welch_extreme_scale_track1_hypot_ff_dup_aliases_and_materials(tmp_pa
     bd.close()
     with pytest.raises(ValueError, match="annual_borrow_rate"):
         run_offline_audit([borrow_db], horizons=(5,), est_window=30, est_gap=2, min_est_obs=10, null_draws=10, budgets=("100k",))
+
+
+# ---------------------------------------------------------------------------
+# Round 4 regression tests (#99 Bugs #2-#6 + #97 Bug #10 cross-process parity)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_isolated_canonical_abstain_fail_rule_replay_limiter_seed_slippage_np_bool_and_trial_id(
+    tmp_path: Path,
+) -> None:
+    assert_worktree_import()
+    sessions = _xnys_sessions(date(2025, 1, 2), 70)
+
+    # P1 #2: isolated _canonical_session_recs ranks ALL arms first — never splices lower/single-source arms!
+    iso_db = tmp_path / "iso_abstain_fail.sqlite3"
+    db = GenerationDB(iso_db, readonly=False)
+    with db.transaction() as conn:
+        for i, sess in enumerate(sessions):
+            _insert_bench(conn, i, sess, 500.0 + 0.1 * i)
+            aapl_px = 110.0 if i >= 47 else 100.0
+            corn_px = 50.0 if i >= 55 else 100.0
+            losr_px = 50.0 if i >= 61 else 100.0
+            _insert_mark(conn, f"a_{i}", "AAPL", sess, aapl_px, open_px=aapl_px)
+            _insert_mark(conn, f"c_{i}", "CORN", sess, corn_px, open_px=corn_px)
+            _insert_mark(conn, f"l_{i}", "LOSR", sess, losr_px, open_px=losr_px)
+        _insert_signal(conn, "sa", sessions[44], "earnings_call", "AAPL", "long", score=0.9)
+        _insert_signal(conn, "sc", sessions[52], "weather_ag", "CORN", "long", score=0.6)
+        _insert_signal(conn, "sl", sessions[58], "govt_contracts", "LOSR", "long", score=0.6)
+        _insert_signal(conn, "sh", sessions[60], "supply_chain", "LOSR", "long", score=0.6)
+        _insert_signal(conn, "sd", sessions[62], "weather_ag", "CORN", "long", score=0.6)
+
+        _insert_comm(conn, "iso_full_ai_pm", sessions[44], [{"ticker": "AAPL", "direction": "long", "confidence": 0.9}], sel_ids=["sa"])
+        _insert_comm(conn, "iso_src_weather_ag", sessions[44], [{"ticker": "CORN", "direction": "long", "confidence": 0.8}])
+
+        _insert_comm(conn, "iso_full_ai_pm", sessions[52], [], sel_ids=[], status="abstained")
+        _insert_comm(conn, "iso_src_weather_ag", sessions[52], [{"ticker": "CORN", "direction": "long", "confidence": 0.8}], sel_ids=["sc"])
+
+        _insert_comm(conn, "iso_full_ai_pm", sessions[58], [], sel_ids=[], status="failed")
+        _insert_comm(conn, "iso_rule_baseline", sessions[58], [{"ticker": "LOSR", "direction": "long", "confidence": 0.8}], sel_ids=["sl"])
+
+        _insert_comm(conn, "iso_full_ai_pm", sessions[60], [], sel_ids=[], status="research_hold")
+        _insert_comm(conn, "iso_push_formula", sessions[60], [{"ticker": "LOSR", "direction": "long", "confidence": 0.8}], sel_ids=["sh"])
+
+        _insert_comm(conn, "iso_full_ai_pm", sessions[62], [], sel_ids=[], status="stale_data", degraded=True)
+        _insert_comm(conn, "iso_src_weather_ag", sessions[62], [{"ticker": "CORN", "direction": "long", "confidence": 0.8}], sel_ids=["sd"])
+    db.close()
+
+    corpus = load_readonly_corpus([iso_db])
+    canon, src = _canonical_session_recs(corpus.committee_records, {})
+    assert src == "recorded_committee_decisions"
+    assert sorted(canon.keys()) == [sessions[44], sessions[52]]
+    assert [(r.ticker, r.direction) for r in canon[sessions[44]]] == [("AAPL", "long")]
+    assert canon[sessions[52]] == []
+
+    rep_iso = run_offline_audit(
+        [iso_db], horizons=(3,), est_window=20, est_gap=2, min_est_obs=10,
+        null_draws=10, seed=0, budgets=("100k",), cost_model=PaperCostModel({"slippage_bps": "0"}),
+    )
+    t100 = rep_iso["sections"]["budget_sweep"]["tiers"]["100k"]
+    assert rep_iso["sections"]["budget_sweep"]["recommendation_source"] == "recorded_committee_decisions"
+    assert t100["n_sessions"] == 2
+    assert t100["executed_trades"] == 1
+    assert t100["mean_return"] is not None and t100["mean_return"] > 0.0
+    assert t100["mean_deployed_return"] == pytest.approx(0.10, abs=1e-6)
+
+    # All-abstained canonical arm stays recorded_committee_decisions (cash); all-failed falls back explicitly.
+    only_abs = [r for r in corpus.committee_records if r.session == sessions[52]]
+    c_abs, s_abs = _canonical_session_recs(only_abs, {})
+    assert s_abs == "recorded_committee_decisions" and c_abs == {sessions[52]: []}
+    only_fail = [r for r in corpus.committee_records if r.session == sessions[58]]
+    c_fail, s_fail = _canonical_session_recs(only_fail, {})
+    assert s_fail == "rule_replay_fallback" and c_fail == {}
+
+    # P2 #3: _rule_replay_section matches _pm_spread_section limiter during LLM outage.
+    for status_pair, expected_lim in (
+        (("failed", "failed"), "all_committee_decisions_failed"),
+        (("degraded", "research_hold"), "all_committee_decisions_failed_or_held"),
+    ):
+        outage_db = tmp_path / f"outage_{status_pair[0]}.sqlite3"
+        odb = GenerationDB(outage_db, readonly=False)
+        with odb.transaction() as conn:
+            _insert_comm(conn, "iso_full_ai_pm", sessions[44], [], status=status_pair[0])
+            _insert_comm(conn, "iso_push_formula", sessions[44], [], status=status_pair[1])
+            _insert_comm(conn, "iso_rule_baseline", sessions[44], [{"ticker": "AAPL", "direction": "long"}])
+            _insert_comm(conn, "iso_src_govt_contracts", sessions[44], [{"ticker": "CORN", "direction": "long"}])
+        odb.close()
+        rep_out = run_offline_audit([outage_db], horizons=(3,), est_window=10, est_gap=2, min_est_obs=3, null_draws=10)
+        assert rep_out["sections"]["pm_selection_spread"]["limiter"] == expected_lim
+        assert rep_out["sections"]["rule_only_replay"]["limiter"] == expected_lim
+
+    # P2 #4: negative seed rejected in run_offline_audit.
+    with pytest.raises(ValueError, match="seed must be >= 0"):
+        run_offline_audit([iso_db], horizons=(3,), est_window=20, est_gap=2, min_est_obs=10, null_draws=10, seed=-10)
+
+    # P2 #5: slippage_bps >= 10_000 rejected (both kwarg and cost_model).
+    for bad_slip in (10_000.0, 20_000.0):
+        with pytest.raises(ValueError, match="slippage_bps"):
+            run_offline_audit([iso_db], horizons=(3,), est_window=20, est_gap=2, min_est_obs=10, null_draws=10, slippage_bps=bad_slip)
+    for bad_cm_slip in ("10000", "20000"):
+        with pytest.raises(ValueError, match="slippage_bps"):
+            run_offline_audit(
+                [iso_db], horizons=(3,), est_window=20, est_gap=2, min_est_obs=10, null_draws=10,
+                cost_model=PaperCostModel({"slippage_bps": bad_cm_slip}),
+            )
+
+    # P2 #6: np.bool_ rejected in FF factor loading, confidence, and market caps (reusing _common._parse_text_float).
+    with pytest.raises(ValueError, match="non-finite FF factor"):
+        load_daily_ff_factors({"2025-01-02": {"Mkt-RF": np.bool_(True), "SMB": np.bool_(False), "HML": np.bool_(False)}})  # type: ignore[dict-item]
+    bool_conf_rec = CommitteeRecord(
+        "iso_full_ai_pm", "3m", "100k", sessions[44], "ep1", "pol1", "selected",
+        ({"ticker": "AAPL", "direction": "long", "confidence": np.bool_(True)},),
+        frozenset(),
+    )
+    parsed_bc, _ = _canonical_session_recs([bool_conf_rec], {})
+    assert parsed_bc[sessions[44]][0].confidence == pytest.approx(0.5)
+
+    # Cross-process unique trial_id parity even when two subprocesses freeze identical UTC timestamp.
+    shared_ledger = tmp_path / "xproc_ledger.sqlite3"
+    snippet = (
+        "import datetime as dt, sys\n"
+        "from tests.conftest import assert_worktree_import\n"
+        "import tradingagents.strategies.experiments.offline_audit as oa\n"
+        "assert_worktree_import(oa)\n"
+        "class _FixedDT(dt.datetime):\n"
+        "    @classmethod\n"
+        "    def now(cls, tz=None):\n"
+        "        return dt.datetime(2026, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc)\n"
+        "oa.datetime = _FixedDT\n"
+        "rep = oa.run_offline_audit([sys.argv[1]], horizons=(3,), est_window=20, est_gap=2, "
+        "min_est_obs=10, null_draws=10, seed=0, budgets=('100k',), ledger_path=sys.argv[2])\n"
+        "print(rep['ledger_record']['trial_id'])\n"
+    )
+    tids: list[str] = []
+    for _ in range(2):
+        proc = subprocess.run(
+            [sys.executable, "-c", snippet, str(iso_db), str(shared_ledger)],
+            cwd=str(REPO_ROOT), capture_output=True, text=True, check=True,
+        )
+        tids.append(proc.stdout.strip())
+    assert len(set(tids)) == 2
+    assert all(t.startswith("audit_causal_car_h3_") for t in tids)
+    assert read_trial_ledger(shared_ledger).total_records == 2

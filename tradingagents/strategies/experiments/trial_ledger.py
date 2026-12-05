@@ -13,6 +13,8 @@ from typing import Any, Mapping
 from tradingagents.strategies.experiments._common import (
     SQLITE_MAGIC,
     assert_not_tier1_db,
+    assert_sqlite_quick_check,
+    classify_sqlite_error,
     format_utc_iso,
     loads_json_strict,
     parse_utc_timestamp,
@@ -191,13 +193,6 @@ def _assert_no_foreign_tables(conn: sqlite3.Connection, target: Path, *, require
     return has_trials
 
 
-def _assert_sqlite_quick_check(conn: sqlite3.Connection, target: Path) -> None:
-    row = conn.execute("PRAGMA quick_check(1)").fetchone()
-    if row is None or str(row[0]).lower() != "ok":
-        detail = row[0] if row is not None else "empty quick_check result"
-        raise ValueError(f"corrupt trial ledger database {target}: {detail}")
-
-
 def append_trial_record(path: str | Path, record: TrialRecord, *, mode: int = 0o600) -> Path:
     """Atomically append one ``TrialRecord`` to the append-only SQLite ledger."""
     if not isinstance(record, TrialRecord):
@@ -211,7 +206,7 @@ def append_trial_record(path: str | Path, record: TrialRecord, *, mode: int = 0o
         if existed:
             with open_sqlite(target, readonly=True, immutable=effective_immutable(target.resolve(), True)) as ro_conn:
                 _assert_no_foreign_tables(ro_conn, target)
-                _assert_sqlite_quick_check(ro_conn, target)
+                assert_sqlite_quick_check(ro_conn, target, label="trial ledger database")
         with open_sqlite(target, isolation_level=None) as conn:
             conn.execute("PRAGMA recursive_triggers = ON")
             conn.execute("BEGIN IMMEDIATE")
@@ -244,7 +239,7 @@ def append_trial_record(path: str | Path, record: TrialRecord, *, mode: int = 0o
                 raise
             conn.execute("COMMIT")
     except sqlite3.DatabaseError as exc:
-        raise ValueError(f"corrupt trial ledger database {target}: {exc}") from exc
+        raise classify_sqlite_error(exc, target, label="trial ledger database") from exc
     if not existed:
         try:
             os.chmod(target, mode)
@@ -264,14 +259,14 @@ def read_trial_ledger(path: str | Path, *, alpha: float = 0.05) -> TrialLedgerSu
     try:
         with open_sqlite(target, readonly=True, immutable=effective_immutable(target.resolve(), True)) as conn:
             _assert_no_foreign_tables(conn, target, require_trials=True)
-            _assert_sqlite_quick_check(conn, target)
+            assert_sqlite_quick_check(conn, target, label="trial ledger database")
             rows = conn.execute(
                 "SELECT trial_id, schema_version, recorded_at_us, recorded_at_utc, experiment_kind, "
                 "label, git_commit, config_sha256, dataset_fingerprint, n_obs, primary_metric, "
                 "sharpe, p_value, hypothesis_count, metadata_json FROM trials ORDER BY rowid ASC"
             ).fetchall()
     except sqlite3.DatabaseError as exc:
-        raise ValueError(f"corrupt trial ledger database {target}: {exc}") from exc
+        raise classify_sqlite_error(exc, target, label="trial ledger database") from exc
 
     records: list[TrialRecord] = []
     for idx, r in enumerate(rows, start=1):

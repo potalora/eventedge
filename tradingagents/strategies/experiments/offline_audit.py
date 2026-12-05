@@ -16,8 +16,10 @@ import hashlib
 import itertools
 import json
 import math
+import os
 from pathlib import Path
 import re
+import secrets
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
@@ -28,7 +30,7 @@ from tradingagents.strategies.execution.cost_model import PaperCostModel, quanti
 from tradingagents.strategies.execution.ids import sha256_canonical
 from tradingagents.strategies.experiments._common import (
     AuditCorpus, CAP_TIERS, CommitteeRecord, ReturnGrid, SignalEvent,
-    build_return_grid, classify_cap_tier, compute_total_return,
+    _parse_text_float, build_return_grid, classify_cap_tier, compute_total_return,
     compute_total_return_components, fmt_num, format_utc_iso,
     load_readonly_corpus, require_finite_float, write_report_files,
 )
@@ -66,16 +68,6 @@ _MAX_BORROW_RATE: float = 1e12
 _SIZE_RANK: dict[str, int] = {"100k": 4, "50k": 3, "10k": 2, "5k": 1}
 _TRIAL_SEQ = itertools.count(1)
 _FFSource = str | Path | bytes | bytearray | pd.DataFrame | Mapping[str, Mapping[str, float]]
-
-
-def _opt_float(value: Any, *, positive: bool = False) -> float | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        num = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return num if (math.isfinite(num) and (not positive or num > 0.0)) else None
 
 
 def _parse_cohort_id(cohort_id: str, *, fallback_horizon: str = "unknown", fallback_size: str = "unknown") -> dict[str, str]:
@@ -164,7 +156,7 @@ def _canon_ff_pairs(pairs: Sequence[tuple[str, Any]], *, values_in_percent: bool
         if canon in seen_canon:
             raise ValueError(f"duplicate canonical FF factor column {canon!r} (from {key!r})")
         seen_canon.add(canon)
-        if (num := _opt_float(val)) is None:
+        if (num := _parse_text_float(val)) is None:
             raise ValueError(f"non-finite FF factor value for {key!r}: {val!r}")
         if (values_in_percent and abs(num) >= 99.0) or math.isclose(num, -99.99, rel_tol=0.0, abs_tol=1e-9) or math.isclose(num, -999.0, rel_tol=0.0, abs_tol=1e-9):
             has_sentinel = True
@@ -279,13 +271,13 @@ def _normalize_historical_market_caps(raw: Mapping[Any, Any] | None) -> dict[tup
     out: dict[tuple[str, str], float] = {}
     for key, val in (raw or {}).items():
         if isinstance(key, tuple) and len(key) == 2:
-            tkr, sess, mcap = str(key[0]).strip().upper(), _normalize_date_str(key[1]), _opt_float(val, positive=True)
+            tkr, sess, mcap = str(key[0]).strip().upper(), _normalize_date_str(key[1]), _parse_text_float(val, positive=True)
             if tkr and mcap is not None:
                 out[(tkr, sess)] = mcap
         elif isinstance(key, str) and isinstance(val, Mapping):
             sess = _normalize_date_str(key)
             for rt, rm in val.items():
-                tkr, mcap = str(rt).strip().upper(), _opt_float(rm, positive=True)
+                tkr, mcap = str(rt).strip().upper(), _parse_text_float(rm, positive=True)
                 if tkr and mcap is not None:
                     out[(tkr, sess)] = mcap
         else:
@@ -828,7 +820,7 @@ def _rule_replay_section(
     if not recorded_by_scope:
         lim = (
             "no_committee_decisions_recorded" if not committee_records
-            else "no_comparable_full_source_cohorts" if iso_excluded > 0
+            else "no_comparable_full_source_cohorts" if (iso_excluded > 0 and failed_excluded == 0 and hold_excluded == 0 and degraded_excluded == 0)
             else "all_committee_decisions_failed" if (hold_excluded == 0 and degraded_excluded == 0)
             else "all_committee_decisions_failed_or_held"
         )
@@ -887,19 +879,42 @@ def _canonical_session_recs(
 ) -> tuple[dict[str, list[TradeRecommendation]], str]:
     by_sess: dict[str, list[tuple[CommitteeRecord, dict[str, str]]]] = defaultdict(list)
     for rec in committee_records:
-        if rec.recommendations and not _is_non_decision_committee(rec):
-            by_sess[rec.session].append((rec, _parse_cohort_id(rec.cohort_id, fallback_horizon=rec.horizon, fallback_size=rec.size_profile)))
+        by_sess[rec.session].append((rec, _parse_cohort_id(rec.cohort_id, fallback_horizon=rec.horizon, fallback_size=rec.size_profile)))
     out: dict[str, list[TradeRecommendation]] = {}
     for sess in sorted(by_sess):
-        best, _ = max(
-            by_sess[sess],
-            key=lambda p: (_SIZE_RANK.get(p[1]["size_profile"], 0), _cohort_role_rank(p[1]), len(p[0].recommendations), p[0].cohort_id),
-        )
+        sess_recs = by_sess[sess]
+        non_iso = [p for p in sess_recs if p[1]["layout"] != "isolated"]
+        if non_iso:
+            valid_non_iso = [p for p in non_iso if p[0].recommendations and not _is_non_decision_committee(p[0])]
+            if not valid_non_iso:
+                continue
+            best, _ = max(
+                valid_non_iso,
+                key=lambda p: (_SIZE_RANK.get(p[1]["size_profile"], 0), _cohort_role_rank(p[1]), len(p[0].recommendations), p[0].cohort_id),
+            )
+        else:
+            # Isolated layout: rank across ALL cohort records (including abstained/failed/hold/degraded)
+            # by role rank first so abstentions stay cash and outages skip without splicing lower arms.
+            best, _ = max(
+                sess_recs,
+                key=lambda p: (
+                    _cohort_role_rank(p[1]),
+                    _SIZE_RANK.get(p[1]["size_profile"], 0),
+                    int(not _is_non_decision_committee(p[0])),
+                    len(p[0].recommendations),
+                    p[0].cohort_id,
+                ),
+            )
+            if _is_non_decision_committee(best):
+                continue
+            if best.status.strip().lower() == "abstained":
+                out[sess] = []
+                continue
         parsed: list[TradeRecommendation] = []
         for it in best.recommendations:
             tkr, d = str(it.get("ticker", "")).strip().upper(), str(it.get("direction", "")).strip().lower()
             if tkr and d in {"long", "short"}:
-                cv = _opt_float(it.get("confidence"))
+                cv = _parse_text_float(it.get("confidence"))
                 raw_contribs = it.get("contributing_strategies")
                 contribs = [str(c) for c in raw_contribs] if isinstance(raw_contribs, (list, tuple)) else []
                 raw_st, raw_rt = it.get("strategy_tags"), it.get("risk_tags")
@@ -968,14 +983,19 @@ def _budget_sweep_section(
             continue
         key = (s.session, s.ticker)
         for prio, bk in ((2, "annual_borrow_rate"), (1, "borrow_rate")):
-            if (bv := _opt_float(s.metadata.get(bk))) is not None and bv >= 0.0:
+            if (bv := _parse_text_float(s.metadata.get(bk))) is not None and bv >= 0.0:
                 if bv > _MAX_BORROW_RATE:
                     raise ValueError(f"extreme {bk} for {s.ticker} on {s.session}: {bv!r}")
                 if prio >= signal_borrow_prio.get(key, 0):
                     signal_borrow[key] = bv
                     signal_borrow_prio[key] = prio
                 break
-    policy, slip_frac = PortfolioPolicy(), cost_model.slippage_bps / Decimal("10000")
+    if not cost_model.slippage_bps.is_finite() or cost_model.slippage_bps < Decimal("0") or cost_model.slippage_bps >= Decimal("10000"):
+        raise ValueError(f"cost_model.slippage_bps must be in [0, 10000), got {cost_model.slippage_bps!r}")
+    slip_frac = cost_model.slippage_bps / Decimal("10000")
+    if slip_frac >= Decimal("1"):
+        raise ValueError(f"cost_model.slippage_bps must be strictly below 10000, got {cost_model.slippage_bps!r}")
+    policy = PortfolioPolicy()
     try:
         fill_fee = float(quantize_cash(cost_model.commission_per_fill) + quantize_cash(cost_model.other_fee_per_fill))
     except (DecimalException, OverflowError) as exc:
@@ -1238,26 +1258,28 @@ def run_offline_audit(
     est_gap_i = _as_int(est_gap, "est_gap", minimum=1)
     min_est_obs_i = _as_int(min_est_obs, "min_est_obs", minimum=3)
     null_draws_i = _as_int(null_draws, "null_draws", minimum=1)
-    seed_i = _as_int(seed, "seed")
+    seed_i = _as_int(seed, "seed", minimum=0)
     if est_window_i <= est_gap_i:
         raise ValueError("invalid causal estimation parameters or null_draws")
     slip_val = require_finite_float(slippage_bps, "slippage_bps")
     chase_val = require_finite_float(max_open_chase_pct, "max_open_chase_pct")
     borrow_val = require_finite_float(short_borrow_rate, "short_borrow_rate")
     assert slip_val is not None and chase_val is not None and borrow_val is not None
-    if slip_val < 0.0 or not (0.0 < chase_val <= 0.50) or borrow_val < 0.0 or borrow_val > _MAX_BORROW_RATE:
+    if not (0.0 <= slip_val < 10_000.0) or not (0.0 < chase_val <= 0.50) or borrow_val < 0.0 or borrow_val > _MAX_BORROW_RATE:
         raise ValueError("invalid slippage_bps, max_open_chase_pct, or short_borrow_rate")
     norm_budgets = tuple(str(b) for b in budgets)
     if bad_b := [b for b in norm_budgets if b not in SIZE_PROFILES]:
         raise ValueError(f"unknown budget profile(s): {bad_b}")
 
     eff_cost = cost_model if cost_model is not None else PaperCostModel({"slippage_bps": str(slip_val)})
+    if not eff_cost.slippage_bps.is_finite() or eff_cost.slippage_bps < Decimal("0") or eff_cost.slippage_bps >= Decimal("10000"):
+        raise ValueError(f"cost_model.slippage_bps must be in [0, 10000), got {eff_cost.slippage_bps!r}")
     thresholds = {**DEFAULT_DECISION_THRESHOLDS, **{str(k): float(require_finite_float(v, f"decision_thresholds[{k!r}]")) for k, v in (decision_thresholds or {}).items()}}  # type: ignore[arg-type]
     mkt_sym = str(market_symbol).strip().upper()
     norm_sec = {str(k).strip().lower(): str(v).strip().upper() for k, v in (sector_etf_map or {}).items() if str(k).strip() and str(v).strip()}
     ff_table, ff_cols, ff_sentinels = _load_daily_ff_factors_with_meta(daily_ff_factors, values_in_percent=ff_values_in_percent) if daily_ff_factors is not None else (None, (), 0)
     hist_mcap = _normalize_historical_market_caps(historical_market_caps)
-    norm_ext = {t: dict(sorted(c.items())) for rt, ser in (external_prices or {}).items() if (t := str(rt).strip().upper()) and (c := {_normalize_date_str(rs): px for rs, rp in ser.items() if (px := _opt_float(rp, positive=True)) is not None})}
+    norm_ext = {t: dict(sorted(c.items())) for rt, ser in (external_prices or {}).items() if (t := str(rt).strip().upper()) and (c := {_normalize_date_str(rs): px for rs, rp in ser.items() if (px := _parse_text_float(rp, positive=True)) is not None})}
     corpus = load_readonly_corpus(db_paths, historical_market_caps=hist_mcap, external_prices=norm_ext or None)
     grid = build_return_grid(corpus)
 
@@ -1333,9 +1355,9 @@ def run_offline_audit(
     if ledger_path is not None:
         pm, pn = p_car["mean"], int(p_car["n"])
         sr = p_car.get("sharpe") if pn >= 3 else None
-        _, sfx = sha256_canonical((ledger_label, cfg_sha, ds_fp, p_h, "causal_car", generated_at, next(_TRIAL_SEQ)))
+        _, sfx = sha256_canonical((ledger_label, cfg_sha, ds_fp, p_h, "causal_car", generated_at, next(_TRIAL_SEQ), os.getpid(), secrets.token_hex(8)))
         rec = TrialRecord(
-            trial_id=f"audit_causal_car_h{p_h}_{cfg_sha[:8]}_{ds_fp[:8]}_{sfx[:8]}", recorded_at=generated_at,
+            trial_id=f"audit_causal_car_h{p_h}_{cfg_sha[:8]}_{ds_fp[:8]}_{sfx[:16]}", recorded_at=generated_at,
             experiment_kind="offline_audit", label=ledger_label, git_commit=git_commit, config_sha256=cfg_sha,
             dataset_fingerprint=ds_fp, n_obs=pn, primary_metric=pm, sharpe=sr, p_value=p_car["p_value"],
             hypothesis_count=max(1, sum(1 for r in bh_car if r.get("p_value") is not None)),
