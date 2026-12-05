@@ -10,7 +10,6 @@ import fcntl
 import json
 import logging
 from logging.handlers import RotatingFileHandler
-import math
 import os
 from pathlib import Path
 import subprocess
@@ -500,13 +499,6 @@ def _cmd_report(args: argparse.Namespace) -> int:
 def _cmd_check_sources(args: argparse.Namespace) -> int:
     if args.include_gemini and not args.probe_live:
         raise ValueError("--include-gemini requires --probe-live")
-    if (
-        isinstance(args.timeout, bool)
-        or not isinstance(args.timeout, (int, float))
-        or not math.isfinite(args.timeout)
-        or args.timeout <= 0
-    ):
-        raise ValueError("--timeout must be a finite number > 0")
 
     repo_root = Path(args.repo_root).resolve()
     _load_secret_dotenv(repo_root)

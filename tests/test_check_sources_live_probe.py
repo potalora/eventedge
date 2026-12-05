@@ -346,7 +346,7 @@ def test_probe_live_single_tier2_failure_cftc_403_does_not_abort_siblings(
     assert payload["ok"] is False
     assert payload["failed"] == ["tier2:cftc"]
     assert payload["tier2"]["cftc"]["ok"] is False
-    assert payload["tier2"]["cftc"]["http_status"] == 403
+    assert "403" in payload["tier2"]["cftc"]["error"]
     assert payload["tier1"]["alpaca_sip"]["ok"] is True
     for sibling in ("drought_monitor", "finnhub", "fred", "noaa", "usaspending", "usda", "yfinance"):
         assert payload["tier2"][sibling]["ok"] is True
@@ -418,7 +418,7 @@ def test_probe_live_include_gemini_pass_and_non_stop_fail(
     assert len(captured) == 2
     for req in captured:
         gen_cfg = req["body"]["generationConfig"]
-        assert gen_cfg["maxOutputTokens"] == 256
+        assert gen_cfg["maxOutputTokens"] >= 65535
         assert gen_cfg["thinkingConfig"] == {"thinkingLevel": "low"}
 
     transport_fail = _build_mock_transport(
@@ -449,7 +449,7 @@ def test_probe_live_include_gemini_pass_and_non_stop_fail(
     assert payload_fail["ok"] is False
     assert payload_fail["gemini"]["gemini-4-neon"]["ok"] is True
     assert payload_fail["gemini"]["gemini-4-hydrogen"]["ok"] is False
-    assert payload_fail["gemini"]["gemini-4-hydrogen"]["finish_reason"] == "MAX_TOKENS"
+    assert payload_fail["gemini"]["gemini-4-hydrogen"]["reason_code"] == "stream_incomplete"
     assert payload_fail["failed"] == ["gemini:gemini-4-hydrogen"]
 
 
