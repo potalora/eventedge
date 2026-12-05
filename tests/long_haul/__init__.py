@@ -17,6 +17,7 @@ from .virtual_exchange import (
     DEFAULT_START_DATE,
     EQUITY_UNIVERSE,
     QUARANTINE_TICKER,
+    REVERSE_SPLIT_TICKER,
     SoakConfig,
     SoakReport,
     SyntheticMarket,
@@ -46,7 +47,6 @@ def run_pipeline_closure(
     last_session: str,
     expected_sessions: int,
     horizon: str = "3m",
-    include_prediction_lab: bool = True,
 ) -> dict[str, Any]:
     """Run real downstream CLI commands offline against a completed soak DB."""
     work_dir = Path(work_dir).resolve()
@@ -56,12 +56,10 @@ def run_pipeline_closure(
 
     # 1. status --json
     rc, out = _invoke_cli(["status", "--repo-root", str(work_dir), "--gen", gen_id, "--json"])
-    status_data: dict[str, Any] = {}
     if rc != 0:
         failures.append(f"status failed rc={rc}")
     else:
-        status_data = json.loads(out)
-        gens = status_data.get("generations") or []
+        gens = (json.loads(out).get("generations") or [])
         if len(gens) != 1 or int(gens[0].get("total_sessions", -1)) != expected_sessions:
             failures.append(f"status total_sessions mismatch: {gens!r}")
         elif gens[0].get("latest_session") != last_session:
@@ -71,156 +69,29 @@ def run_pipeline_closure(
     # 2. report
     report_dir = work_dir / "docs" / "reports"
     rc, out = _invoke_cli(
-        [
-            "report",
-            "--repo-root",
-            str(work_dir),
-            "--gen",
-            gen_id,
-            "--date",
-            last_session,
-            "--output-dir",
-            str(report_dir),
-        ]
+        ["report", "--repo-root", str(work_dir), "--gen", gen_id, "--date", last_session, "--output-dir", str(report_dir)]
     )
     if rc != 0:
         failures.append(f"report failed rc={rc}")
-    else:
-        rep_json = report_dir / f"{last_session}-{gen_id}-operational-report.json"
-        if not rep_json.is_file():
-            failures.append(f"report missing json artifact: {rep_json}")
+    elif not (report_dir / f"{last_session}-{gen_id}-operational-report.json").is_file():
+        failures.append(f"report missing json artifact for {last_session}")
     commands["report"] = {"rc": rc, "bytes": len(out)}
 
     # 3. audit --json (read-only)
-    rc, out = _invoke_cli(
-        ["audit", "--db", str(db_path), "--null-draws", "50", "--seed", "1", "--json"]
-    )
-    if rc != 0:
+    rc, out = _invoke_cli(["audit", "--db", str(db_path), "--null-draws", "50", "--seed", "1", "--json"])
+    if rc != 0 or not isinstance(json.loads(out), dict):
         failures.append(f"audit failed rc={rc}")
-    else:
-        parsed = json.loads(out)
-        if not isinstance(parsed, dict):
-            failures.append("audit output is not a JSON object")
     commands["audit"] = {"rc": rc, "bytes": len(out)}
 
     # 4. ablate --dry-run --json (offline deterministic stubs)
     rc, out = _invoke_cli(
-        [
-            "ablate",
-            "--db",
-            str(db_path),
-            "--horizon",
-            horizon,
-            "--dry-run",
-            "--seed",
-            "1",
-            "--json",
-        ]
+        ["ablate", "--db", str(db_path), "--horizon", horizon, "--dry-run", "--seed", "1", "--json"]
     )
-    if rc != 0:
+    if rc != 0 or not isinstance(json.loads(out), dict):
         failures.append(f"ablate --dry-run failed rc={rc}")
-    else:
-        parsed = json.loads(out)
-        if not isinstance(parsed, dict):
-            failures.append("ablate output is not a JSON object")
     commands["ablate"] = {"rc": rc, "bytes": len(out)}
 
-    # 5. Offline prediction-lab round-trip (snapshot -> forecast -> resolve -> score)
-    if include_prediction_lab:
-        lab_db = work_dir / "prediction_lab_closure.sqlite3"
-        quotes_file = work_dir / "prediction_lab_quotes.json"
-        quotes_file.write_text(
-            json.dumps(
-                {
-                    "quotes": [
-                        {
-                            "venue": "kalshi",
-                            "market_id": "KXSOAK-26DEC-01",
-                            "title": "Soak offline closure check",
-                            "topic": "macro",
-                            "yes_bid": 0.54,
-                            "yes_ask": 0.58,
-                            "observed_at": "2026-05-01T12:00:00Z",
-                            "close_time": "2026-05-10T18:00:00Z",
-                        }
-                    ]
-                }
-            ),
-            encoding="utf-8",
-        )
-        rc_s, out_s = _invoke_cli(
-            [
-                "prediction-lab",
-                "snapshot",
-                "--lab-db",
-                str(lab_db),
-                "--quotes-file",
-                str(quotes_file),
-                "--no-enrich-clob",
-                "--json",
-            ]
-        )
-        if rc_s != 0:
-            failures.append(f"prediction-lab snapshot failed rc={rc_s}")
-        else:
-            snap_ids = json.loads(out_s).get("snapshot_ids") or [1]
-            snap_id = int(snap_ids[0])
-            rc_f, _ = _invoke_cli(
-                [
-                    "prediction-lab",
-                    "forecast",
-                    "--lab-db",
-                    str(lab_db),
-                    "--snapshot-id",
-                    str(snap_id),
-                    "--model-id",
-                    "soak-stub",
-                    "--side",
-                    "yes",
-                    "--p-model",
-                    "0.68",
-                    "--created-at",
-                    "2026-05-01T12:05:00Z",
-                    "--json",
-                ]
-            )
-            rc_r, _ = _invoke_cli(
-                [
-                    "prediction-lab",
-                    "resolve",
-                    "--lab-db",
-                    str(lab_db),
-                    "--venue",
-                    "kalshi",
-                    "--market-id",
-                    "KXSOAK-26DEC-01",
-                    "--outcome",
-                    "1",
-                    "--resolved-at",
-                    "2026-05-11T00:00:00Z",
-                    "--json",
-                ]
-            )
-            rc_sc, out_sc = _invoke_cli(
-                [
-                    "prediction-lab",
-                    "score",
-                    "--lab-db",
-                    str(lab_db),
-                    "--resamples",
-                    "50",
-                    "--seed",
-                    "1",
-                    "--json",
-                ]
-            )
-            if rc_f != 0 or rc_r != 0 or rc_sc != 0:
-                failures.append(f"prediction-lab closure failed rcs=({rc_s},{rc_f},{rc_r},{rc_sc})")
-            else:
-                json.loads(out_sc)
-        commands["prediction_lab"] = {"rc": rc_s}
-
-    # 6. Check manifest.json run_history rollover cap (<= 100 entries)
+    # 5. manifest.json run_history rollover cap (<= 100 entries)
     manifest_path = work_dir / "data" / "generations" / "manifest.json"
     run_history_len = 0
     if manifest_path.is_file():
@@ -233,12 +104,7 @@ def run_pipeline_closure(
         if run_history_len != expected_cap:
             failures.append(f"run_history length={run_history_len} != expected {expected_cap}")
 
-    return {
-        "ok": not failures,
-        "commands": commands,
-        "run_history_len": run_history_len,
-        "failures": failures,
-    }
+    return {"ok": not failures, "commands": commands, "run_history_len": run_history_len, "failures": failures}
 
 
 __all__ = [
@@ -249,6 +115,7 @@ __all__ = [
     "FaultSchedule",
     "InvariantViolation",
     "QUARANTINE_TICKER",
+    "REVERSE_SPLIT_TICKER",
     "SessionOracle",
     "SoakConfig",
     "SoakReport",

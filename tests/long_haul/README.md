@@ -4,7 +4,7 @@ Offline, deterministic, zero-new-dependency simulation infrastructure that exerc
 
 ## What It Exercises
 
-- **Real production code**: `DailyRunner`, `SessionExecutor`, `PortfolioLedger`, `GenerationDB` (SQLite v3 WAL), `GenerationManager` (`run_history` rollover past 100 sessions), `LLMAnalyzer`, `PortfolioCommittee`, `operational_report`, and downstream CLI commands (`status`, `report`, `audit`, `ablate --dry-run`, `prediction-lab`).
+- **Real production code**: `DailyRunner`, `SessionExecutor`, `PortfolioLedger`, `GenerationDB` (SQLite v3 WAL), `GenerationManager` (`run_history` rollover past 100 sessions), `LLMAnalyzer`, `PortfolioCommittee`, `operational_report`, and downstream CLI commands (`status`, `report`, `audit`, `ablate --dry-run`).
 - **Boundary-only virtual adapters**:
   - `virtual_exchange.py`: real `exchange_calendars` (`XNYS`) calendar spanning holidays, 13:00 ET half-days, DST flips, growing-season boundaries, and 2026->2027 year rollover; multi-regime OHLCV (rally, VIX>25 drawdown + flash dips hitting resting stops, >5% open-gap chase triggers, 2:1 splits, ex->pay cash dividends); realistic payloads for all 5 active strategies; deterministic Gemini 4 `httpx.MockTransport` exercising thought-part filtering, structured JSON, and HTTP 503 retries.
   - `faults.py`: declarative fault schedule (Tier-2 single-source outage + recovery, HTTP 429 rate-limit burst, mid-P0 crash rollback atomicity + clean retry, byte-identical idempotent replay of SQLite + `-wal`, post-close `cutoff-late` carry-forward, and candidate-only missing-bar quarantine).
