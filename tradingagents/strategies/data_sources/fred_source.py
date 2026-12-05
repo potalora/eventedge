@@ -214,21 +214,32 @@ class FREDSource:
         data.attrs.update(observation_records=records, **self._capture_metadata())
         return data
 
-    @staticmethod
-    def _has_explicit_trailing_placeholder(data: pd.Series) -> bool:
-        """Return True only when a trailing NA comes from an explicit FRED '.' record."""
+    _MAX_TRAILING_PLACEHOLDERS = 3
+
+    @classmethod
+    def _has_explicit_trailing_placeholder(cls, data: pd.Series) -> bool:
+        """Return True only when <= 3 trailing NAs come from explicit FRED '.' records."""
         if data.empty or not pd.isna(data.iloc[-1]):
             return False
         records = data.attrs.get("observation_records")
         if not isinstance(records, list) or len(records) != len(data):
             return False
-        last = records[-1]
-        if not isinstance(last, dict) or last.get("value") is not None:
-            return False
-        try:
-            return last.get("observation_date") == pd.Timestamp(data.index[-1]).date().isoformat()
-        except (TypeError, ValueError):
-            return False
+        trailing = 0
+        for idx in range(len(data) - 1, -1, -1):
+            if not pd.isna(data.iloc[idx]):
+                break
+            trailing += 1
+            if trailing > cls._MAX_TRAILING_PLACEHOLDERS:
+                return False
+            rec = records[idx]
+            if not isinstance(rec, dict) or rec.get("value") is not None:
+                return False
+            try:
+                if rec.get("observation_date") != pd.Timestamp(data.index[idx]).date().isoformat():
+                    return False
+            except (TypeError, ValueError):
+                return False
+        return trailing > 0
 
     def fetch_series(
         self, series_id: str, start: str, end: str, *, as_of: str | None = None

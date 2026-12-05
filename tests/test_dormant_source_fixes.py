@@ -204,6 +204,31 @@ def test_fred_unverified_trailing_nan_without_dot_record_still_fails_closed(
     assert not src._cache
 
 
+def test_fred_trailing_dot_cap_allows_three_and_rejects_four(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _payload(dot_count: int) -> dict[str, object]:
+        rows = [_fred_row("2027-10-08", "3.45", "2027-10-15")]
+        for i in range(dot_count):
+            day = (date(2027, 10, 11) + timedelta(days=i)).isoformat()
+            rows.append(_fred_row(day, ".", "2027-10-15"))
+        return {"count": len(rows), "offset": 0, "limit": 100000, "observations": rows}
+
+    # 3 consecutive trailing '.' rows still pass (<= cap)
+    monkeypatch.setattr(http_client, "httpx_request", lambda *_a, **_kw: httpx.Response(200, json=_payload(3)))
+    src = fred_source.FREDSource("offline")
+    ok = src.fetch_series("BAMLH0A0HYM2", "2027-10-08", "2027-10-15", as_of="2027-10-15")
+    assert len(ok) == 4
+    assert _latest_value(ok) == pytest.approx(3.45)
+
+    # 4 consecutive trailing '.' rows fail closed (stale / discontinued series)
+    src.clear_cache()
+    monkeypatch.setattr(http_client, "httpx_request", lambda *_a, **_kw: httpx.Response(200, json=_payload(4)))
+    with pytest.raises(SourceFetchError) as exc:
+        src.fetch_series("BAMLH0A0HYM2", "2027-10-08", "2027-10-15", as_of="2027-10-15")
+    assert exc.value.reason_code == "invalid_response"
+    assert exc.value.partial_data["BAMLH0A0HYM2"].tolist() == [3.45]
+    assert not src._cache
+
+
 # ---------------------------------------------------------------------------
 # Bug #8: Ken French missing-data sentinels (-99.99 / -999 / -999.0)
 # ---------------------------------------------------------------------------
@@ -436,3 +461,12 @@ def test_usda_dispatch_defaults_other_crops_and_respects_explicit_year(monkeypat
     explicit_res = src.fetch({"method": "crop_progress", "commodity": "WHEAT", "year": 2026, "as_of": "2026-11-20"})
     assert "error" not in explicit_res
     assert seen[-1] == ("WHEAT", "2026")
+
+    # Empty-string year falls back to condition_scope reporting_year (2027 for Nov WHEAT)
+    src.clear_cache()
+    empty_year_res = src.fetch({"method": "crop_progress", "commodity": "CORN", "year": "", "as_of": "2026-11-20"})
+    assert "error" not in empty_year_res
+    assert seen[-1] == ("CORN", "2026")
+    wheat_empty_year = src.fetch({"method": "crop_progress", "commodity": "WHEAT", "year": "", "as_of": "2026-11-20"})
+    assert seen[-1] == ("WHEAT", "2027")
+    assert wheat_empty_year["coverage"]["requested_reporting_year"] == 2027

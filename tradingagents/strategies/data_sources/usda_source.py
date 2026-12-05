@@ -358,7 +358,8 @@ class USDASource:
     def _dispatch_crop_progress(self, params: dict[str, Any]) -> dict[str, Any]:
         commodity = params.get("commodity", "CORN")
         as_of = params.get("as_of") or current_session_date()
-        year = params.get("year")
+        raw_year = params.get("year")
+        year = None if raw_year in (None, "") else raw_year
         if year is None:
             try:
                 year = condition_scope(commodity, as_of)["reporting_year"]
