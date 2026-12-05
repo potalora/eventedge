@@ -28,6 +28,8 @@ from tradingagents.strategies.execution.price_source import (
     PriceSource,
     SIPPriceError,
     SIP_PRICING_VERSION,
+    _accepts_session_kwarg,
+    _is_late_payment_observation,
     paired_adjusted_closes,
     resolve_governed_bars,
     validate_adjusted_closes,
@@ -255,6 +257,58 @@ class SessionExecutor:
             ],
         ] | None = None
 
+    def _bar_max_age(self) -> timedelta:
+        return timedelta(hours=float(self.ledger_config.get("bar_max_age_hours", 24)))
+
+    @staticmethod
+    def _same_action_economics(left: CorporateAction, right: CorporateAction) -> bool:
+        return (
+            left.ticker,
+            left.session,
+            left.action_type,
+            left.ratio,
+            left.cash_per_share,
+            left.source,
+            left.verified,
+        ) == (
+            right.ticker,
+            right.session,
+            right.action_type,
+            right.ratio,
+            right.cash_per_share,
+            right.source,
+            right.verified,
+        )
+
+    def _has_verified_held_action_coverage(
+        self, ticker: str, action_session: date
+    ) -> bool:
+        """Whether a valid completed session run held *ticker* entering *action_session*."""
+        session_iso = action_session.isoformat()
+        row = self.ledger.connection.execute(
+            """SELECT 1
+               FROM lots l
+               JOIN session_runs sr
+                 ON sr.cohort_id = l.cohort_id
+                AND sr.session = ?
+                AND sr.valid = 1
+               WHERE l.ticker = ?
+                 AND l.opened_session < ?
+                 AND (
+                     l.open_qty > 0
+                     OR EXISTS (
+                         SELECT 1
+                         FROM lot_closures c
+                         JOIN fills f ON f.fill_id = c.fill_id
+                         WHERE c.lot_id = l.lot_id
+                           AND f.session >= ?
+                     )
+                 )
+               LIMIT 1""",
+            (session_iso, ticker, session_iso, session_iso),
+        ).fetchone()
+        return row is not None
+
     def _resolve_staged_volatility_evidence(
         self, session: date, epoch_id: str
     ) -> dict[str, float]:
@@ -410,6 +464,9 @@ class SessionExecutor:
         current_actions: Iterable[CorporateAction] = (),
         fetched_bars_cache: dict[tuple[str, date], MarketBar | None] | None = None,
         fetched_errors_cache: dict[tuple[str, date], str] | None = None,
+        fetched_actions_cache: dict[tuple[str, date], tuple[CorporateAction, ...] | None]
+        | None = None,
+        fetched_action_errors_cache: dict[tuple[str, date], str] | None = None,
     ) -> int:
         """Persist due diagnostic outcomes from marks, corporate_actions, raw_bars, and best-effort fetch."""
         written = 0
@@ -417,6 +474,15 @@ class SessionExecutor:
         marks_cache: dict[date, dict[str, MarketBar]] = {}
         bars_cache = fetched_bars_cache if fetched_bars_cache is not None else {}
         errors_cache = fetched_errors_cache if fetched_errors_cache is not None else {}
+        actions_cache = (
+            fetched_actions_cache if fetched_actions_cache is not None else {}
+        )
+        action_errors_cache = (
+            fetched_action_errors_cache
+            if fetched_action_errors_cache is not None
+            else {}
+        )
+        held_coverage_cache: dict[tuple[str, date], bool] = {}
         extra_actions = tuple(current_actions)
         for signal, window in self.due_outcome_signals(session, epoch_id):
             outcome_id = self.outcome_calculator.outcome_id(signal, window)
@@ -488,7 +554,86 @@ class SessionExecutor:
                     action.ticker == signal.ticker
                     and entry_session < action.session <= exit_session
                 ):
-                    actions_by_id.setdefault(action.action_id, action)
+                    existing_action = actions_by_id.get(action.action_id)
+                    if existing_action is None:
+                        actions_by_id[action.action_id] = action
+                    elif not self._same_action_economics(existing_action, action):
+                        fetch_reason = fetch_reason or "conflicting_corporate_action"
+            if (
+                allow_fetch
+                and not forced_reasons.get(signal.ticker)
+                and not fetch_reason
+                and (signal.ticker, entry_session) in bars
+                and (signal.ticker, exit_session) in bars
+            ):
+                action_session = self.outcome_calculator.calendar.next_session(
+                    entry_session
+                )
+                while action_session <= exit_session:
+                    act_key = (signal.ticker, action_session)
+                    covered = held_coverage_cache.get(act_key)
+                    if covered is None:
+                        covered = self._has_verified_held_action_coverage(
+                            signal.ticker, action_session
+                        )
+                        held_coverage_cache[act_key] = covered
+                    if not covered:
+                        if act_key not in actions_cache:
+                            try:
+                                fetched_actions = tuple(
+                                    price_source.get_corporate_actions(
+                                        [signal.ticker], action_session
+                                    )
+                                )
+                                cutoff = session_close(action_session)
+                                relevant: list[CorporateAction] = []
+                                bad_reason = ""
+                                for act in fetched_actions:
+                                    if (
+                                        act.ticker != signal.ticker
+                                        or act.session != action_session
+                                    ):
+                                        continue
+                                    if (
+                                        act.fetched_at.tzinfo is None
+                                        or act.fetched_at.utcoffset() is None
+                                    ):
+                                        bad_reason = (
+                                            "unavailable_actions:naive_timestamp"
+                                        )
+                                        break
+                                    if act.fetched_at < cutoff:
+                                        bad_reason = "unavailable_actions:pre_close"
+                                        break
+                                    relevant.append(act)
+                                if bad_reason:
+                                    actions_cache[act_key] = None
+                                    action_errors_cache[act_key] = bad_reason
+                                else:
+                                    actions_cache[act_key] = tuple(relevant)
+                            except Exception as exc:
+                                actions_cache[act_key] = None
+                                action_errors_cache[act_key] = (
+                                    f"unavailable_actions:{type(exc).__name__}"
+                                )
+                        cached_actions = actions_cache[act_key]
+                        if cached_actions is None:
+                            fetch_reason = action_errors_cache.get(
+                                act_key, "unavailable_actions"
+                            )
+                            break
+                        for act in cached_actions:
+                            existing_action = actions_by_id.get(act.action_id)
+                            if existing_action is None:
+                                actions_by_id[act.action_id] = act
+                            elif not self._same_action_economics(existing_action, act):
+                                fetch_reason = "conflicting_corporate_action"
+                                break
+                        if fetch_reason:
+                            break
+                    action_session = self.outcome_calculator.calendar.next_session(
+                        action_session
+                    )
             outcome = self.outcome_calculator.build(
                 signal, window, bars, corporate_actions=tuple(actions_by_id.values())
             )
@@ -537,9 +682,7 @@ class SessionExecutor:
         }
         valid: dict[tuple[str, date], MarketBar] = {}
         invalid: dict[str, str] = {}
-        max_age = timedelta(
-            hours=float(self.ledger_config.get("bar_max_age_hours", 24))
-        )
+        max_age = self._bar_max_age()
         for ticker in sorted(due_tickers):
             key = (ticker, session)
             bar = raw_bars.get(key)
@@ -580,6 +723,7 @@ class SessionExecutor:
         persist: bool = True,
         continuity_requirements: Mapping[date, tuple[str, ...]] | None = None,
         dividend_actions: tuple[CorporateAction, ...] = (),
+        max_fetch_age: timedelta | None = None,
     ) -> SessionInputBundle:
         """Fetch the raw/action/adjusted set once for any number of cohorts."""
         routing_fields = (
@@ -596,9 +740,18 @@ class SessionExecutor:
             raise ValueError("incomplete governed market-data governance context")
         if governed_context and tickers:
             try:
-                resolved_bars = resolve_governed_bars(
-                    price_source, tickers, session, now=processed_at
-                )
+                if max_fetch_age is not None:
+                    resolved_bars = resolve_governed_bars(
+                        price_source,
+                        tickers,
+                        session,
+                        now=processed_at,
+                        max_age=max_fetch_age,
+                    )
+                else:
+                    resolved_bars = resolve_governed_bars(
+                        price_source, tickers, session, now=processed_at
+                    )
                 bars = {(ticker, session): bar for ticker, bar in resolved_bars.items()}
                 failure_map = {}
             except GovernedMarketDataError as exc:
@@ -681,9 +834,21 @@ class SessionExecutor:
                         for symbol in benchmark_symbols
                     }
                 )
-        benchmark_validation_at = (
-            max(processed_at, _utc_now()) if processed_at is not None else None
+        effective_max_age = (
+            max_fetch_age if max_fetch_age is not None else timedelta(hours=24)
         )
+        if processed_at is None:
+            benchmark_validation_at = None
+        elif processed_at.tzinfo is not None and processed_at.utcoffset() is not None:
+            after_fetch = _utc_now()
+            benchmark_validation_at = (
+                after_fetch
+                if processed_at <= after_fetch
+                and after_fetch - processed_at <= effective_max_age
+                else processed_at
+            )
+        else:
+            benchmark_validation_at = processed_at
         for symbol in benchmark_symbols:
             if (symbol, session) not in benchmarks:
                 failure_map[symbol] = (
@@ -697,6 +862,7 @@ class SessionExecutor:
                         {symbol},
                         session,
                         benchmark_validation_at,
+                        effective_max_age,
                     )
                     if benchmarks[(symbol, session)].fetched_at < session_close(
                         session
@@ -707,7 +873,20 @@ class SessionExecutor:
                         f"invalid_benchmark {symbol}/{session.isoformat()}"
                     )
         enrich = getattr(price_source, "enrich_dividend_payment_terms", None)
-        payment_actions = tuple(a for a in enrich(dividend_actions) if a.payment_date is not None) if enrich and dividend_actions else ()
+        if enrich and dividend_actions:
+            refreshed = (
+                enrich(dividend_actions, session=session)
+                if _accepts_session_kwarg(enrich)
+                else enrich(dividend_actions)
+            )
+            payment_actions = tuple(
+                a
+                for a in refreshed
+                if a.payment_date is not None
+                and not _is_late_payment_observation(a.payment_observed_at, session)
+            )
+        else:
+            payment_actions = ()
         return SessionInputBundle(
             session,
             tuple(sorted(tickers)),
@@ -810,6 +989,7 @@ class SessionExecutor:
                     continuity_requirements=self.ledger.inventory_action_requirements(
                         session
                     ),
+                    max_fetch_age=self._bar_max_age(),
                 )
             bars, actions, benchmarks = self._validate_bundle(
                 bundle, required, session, processed_at
@@ -886,6 +1066,7 @@ class SessionExecutor:
                         processed_at,
                         carried_calendar=True,
                         validated_at=market_validated_at,
+                        max_fetch_age=self._bar_max_age(),
                     ),
                 )
                 _run_step(
@@ -950,11 +1131,7 @@ class SessionExecutor:
                         processed_at,
                         validated_at=market_validated_at,
                         persist_all=True,
-                        max_fetch_age=timedelta(
-                            hours=float(
-                                self.ledger_config.get("bar_max_age_hours", 24)
-                            )
-                        ),
+                        max_fetch_age=self._bar_max_age(),
                     ),
                 )
                 _run_step(
@@ -1040,6 +1217,7 @@ class SessionExecutor:
         *,
         annualized_volatility_evidence: Mapping[str, float] | None = None,
         candidate_ticker: str | None = None,
+        candidate_sector: object | None = None,
     ) -> PortfolioRiskContext:
         """Rebuild the prospective view after each prior fill/rejection."""
         if self.portfolio_policy_config is None:
@@ -1058,6 +1236,26 @@ class SessionExecutor:
                 for row in current + pending
             }
         )
+        resolved_ticker = candidate_ticker
+        if resolved_ticker is None:
+            intent_signals = self.ledger.signals_for_intent(intent_id)
+            signal_tickers = {sig.ticker for sig in intent_signals}
+            if len(signal_tickers) == 1:
+                resolved_ticker = next(iter(signal_tickers))
+        if resolved_ticker:
+            raw_sector = (
+                candidate_sector
+                if candidate_sector is not None
+                else self.ledger.intent_meta(intent_id).get("sector")
+            )
+            meta_sector = str(raw_sector).strip() if raw_sector is not None else ""
+            existing_sector = sectors.get(resolved_ticker)
+            if meta_sector and (
+                meta_sector.lower() != "unknown" or not existing_sector
+            ):
+                sectors[resolved_ticker] = meta_sector
+            else:
+                sectors[resolved_ticker] = existing_sector or "Unknown"
         borrow_available = {
             str(row["ticker"]): borrow_rates.get(str(row["ticker"])) is not None
             for row in pending
@@ -1160,6 +1358,7 @@ class SessionExecutor:
                     portfolio_context,
                     annualized_volatility_evidence=annualized_volatility_evidence,
                     candidate_ticker=ticker,
+                    candidate_sector=meta.get("sector"),
                 )
                 intent_context = replace(
                     intent_context,
@@ -1193,6 +1392,7 @@ class SessionExecutor:
                 {
                     "processing_at": processed_at,
                     "bar_validation_at": market_validated_at,
+                    "bar_max_age": self._bar_max_age(),
                     "opening_prices": opening_prices,
                     "intraday": intraday,
                     "borrow_rate": borrow_rates.get(ticker),
@@ -1296,9 +1496,7 @@ class SessionExecutor:
             raise GovernedMarketDataError(bundle.governed_failure_map)
         if not set(required).issubset(bundle.tickers):
             raise BarValidationError("input bundle does not cover every required ticker")
-        max_age = timedelta(
-            hours=float(self.ledger_config.get("bar_max_age_hours", 24))
-        )
+        max_age = self._bar_max_age()
         validation_at = processed_at
         self.validate_shared_action_response(bundle.actions, bundle.tickers, session)
         actions = tuple(
@@ -1410,7 +1608,10 @@ class SessionExecutor:
     ) -> None:
         seen: dict[str, CorporateAction] = {}
         errors: list[str] = []
+        session_valid = is_session(session)
         for action in actions:
+            if not session_valid:
+                errors.append(f"non-session corporate action {action.action_id}")
             if action.action_id in seen and seen[action.action_id] != action:
                 errors.append(f"conflicting corporate action {action.action_id}")
             seen[action.action_id] = action
@@ -1428,7 +1629,7 @@ class SessionExecutor:
             else:
                 if action.fetched_at > processed_at:
                     errors.append(f"future corporate action {action.action_id}")
-                if action.fetched_at < session_close(session):
+                if session_valid and action.fetched_at < session_close(session):
                     errors.append(f"pre-close corporate action {action.action_id}")
                 if processed_at - action.fetched_at > max_age:
                     errors.append(f"stale corporate action {action.action_id}")
@@ -1477,10 +1678,27 @@ def ensure_reference_bars(
     """Bulk fetch and validate exact-D raw closes for new candidate identities."""
     if not tickers:
         return {}
+    before_fetch = _utc_now()
     bars = price_source.get_daily_bars(
         sorted(tickers), session, session, adjusted=False
     )
-    validation_at = max(processed_at, datetime.now(timezone.utc))
+    after_fetch = _utc_now()
+    if (
+        processed_at.tzinfo is not None
+        and processed_at.utcoffset() is not None
+        and processed_at <= after_fetch
+        and after_fetch - processed_at <= max_age
+        and bars
+        and all(
+            bar.fetched_at.tzinfo is not None
+            and bar.fetched_at.utcoffset() is not None
+            and before_fetch <= bar.fetched_at <= after_fetch
+            for bar in bars.values()
+        )
+    ):
+        validation_at = max(processed_at, after_fetch)
+    else:
+        validation_at = processed_at
     validate_required_bars(bars, tickers, session, validation_at, max_age)
     cutoff = session_close(session)
     for ticker in sorted(tickers):

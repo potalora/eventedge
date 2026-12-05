@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from functools import wraps
+import inspect
 import json
 import os
 import time
@@ -33,6 +34,7 @@ from tradingagents.strategies.execution.alpaca_daily_bar import (
 from tradingagents.strategies.execution.ids import stable_id
 from tradingagents.strategies.execution.models import CorporateAction, MarketBar
 from tradingagents.strategies.orchestration.trading_calendar import (
+    exchange_date,
     is_session,
     next_session,
     previous_session,
@@ -112,6 +114,25 @@ class GovernedMarketDataError(RuntimeError):
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _is_late_payment_observation(observed: datetime | None, session: date) -> bool:
+    return (
+        observed is not None
+        and observed.tzinfo is not None
+        and observed.utcoffset() is not None
+        and exchange_date(observed) > session
+    )
+
+
+def _accepts_session_kwarg(fn: Callable[..., object]) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "session" in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
 
 
 def resolve_governed_bars(
@@ -400,7 +421,7 @@ class YahooActionsBenchmarksSource:
                         verified=True,
                     )
                 )
-        return self.enrich_dividend_payment_terms(actions)
+        return self.enrich_dividend_payment_terms(actions, session=session)
 
     @staticmethod
     def _payment_terms_get(url: str, **options) -> dict:
@@ -421,7 +442,10 @@ class YahooActionsBenchmarksSource:
         return json.loads(body)
 
     def enrich_dividend_payment_terms(
-        self, actions: list[CorporateAction] | tuple[CorporateAction, ...]
+        self,
+        actions: list[CorporateAction] | tuple[CorporateAction, ...],
+        *,
+        session: date | None = None,
     ) -> list[CorporateAction]:
         """Enrich the payable date of an exact, unambiguous existing dividend.
 
@@ -441,6 +465,8 @@ class YahooActionsBenchmarksSource:
         if not unknown or not key or not secret:
             return list(actions)
         observed = self._now()
+        if session is not None and _is_late_payment_observation(observed, session):
+            return list(actions)
         params: dict[str, object] = {
             "symbols": ",".join(sorted({a.ticker for a in unknown})),
             "types": "cash_dividend",
@@ -481,6 +507,8 @@ class YahooActionsBenchmarksSource:
         except (TimeoutError, OSError, RuntimeError, ValueError, KeyError, TypeError):
             return list(actions)
         observed = self._now()
+        if session is not None and _is_late_payment_observation(observed, session):
+            return list(actions)
         enriched: list[CorporateAction] = []
         for action in actions:
             candidates = [
@@ -925,10 +953,17 @@ class AlpacaSIPPriceSource:
         return self._actions_source.get_corporate_actions(tickers, session)
 
     def enrich_dividend_payment_terms(
-        self, actions: list[CorporateAction] | tuple[CorporateAction, ...]
+        self,
+        actions: list[CorporateAction] | tuple[CorporateAction, ...],
+        *,
+        session: date | None = None,
     ) -> list[CorporateAction]:
         enrich = getattr(self._actions_source, "enrich_dividend_payment_terms", None)
-        return enrich(actions) if enrich else list(actions)
+        if not enrich:
+            return list(actions)
+        if session is not None and _accepts_session_kwarg(enrich):
+            return enrich(actions, session=session)
+        return enrich(actions)
 
     def get_total_return_closes(
         self,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_FLOOR
 import sqlite3
 from zoneinfo import ZoneInfo
 
@@ -15,12 +15,14 @@ from tradingagents.strategies.execution import (
 )
 from tradingagents.strategies.execution.cost_model import quantize_cash
 from tradingagents.strategies.orchestration.trading_calendar import (
+    is_session,
     next_session,
     session_close,
     session_open,
 )
 
 from .connection import (
+    _canonical_json,
     _date,
     _decimal,
     _encode,
@@ -306,6 +308,9 @@ class CorporateActionsMixin:
             if action.action_id in seen and seen[action.action_id] != action:
                 errors.append(f"conflicting corporate action {action.action_id}")
             seen[action.action_id] = action
+            action_is_session = is_session(action.session)
+            if not action_is_session:
+                errors.append(f"non-session corporate action {action.action_id}")
             if action.session > session or (
                 action.session != session and not allow_prior
             ):
@@ -321,7 +326,7 @@ class CorporateActionsMixin:
                 errors.append(f"naive corporate action {action.action_id}")
             elif action.fetched_at > processed_at:
                 errors.append(f"future corporate action {action.action_id}")
-            elif action.fetched_at < session_close(action.session):
+            elif action_is_session and action.fetched_at < session_close(action.session):
                 errors.append(f"pre-close corporate action {action.action_id}")
             if action.action_type == "split":
                 if (
@@ -601,6 +606,11 @@ class CorporateActionsMixin:
             )
         return int(scaled)
 
+    @staticmethod
+    def _scale_entry_floor_int(quantity: int, ratio: Decimal) -> int:
+        scaled = Decimal(quantity) * ratio
+        return int(scaled.to_integral_value(rounding=ROUND_FLOOR))
+
     def _exit_intent_lot_rows(self, intent_id: str) -> list[sqlite3.Row]:
         return self._connection.execute(
             """SELECT eil.lot_id, eil.quantity, l.opened_session
@@ -620,6 +630,13 @@ class CorporateActionsMixin:
     ) -> list[LedgerEvent]:
         assert action.ratio is not None
         prior_split = run_session is not None and action.session < run_session
+        pending_entries = [
+            (row, intent_signals)
+            for row in self._pending_entry_rows_for_ticker(action.ticker)
+            for intent_signals in (self.signals_for_intent(str(row["intent_id"])),)
+            if intent_signals
+            and all(sig.reference_session < action.session for sig in intent_signals)
+        ]
         if prior_split:
             lots = self._connection.execute(
                 """SELECT * FROM lots WHERE cohort_id = ? AND ticker = ? AND open_qty > 0
@@ -627,7 +644,7 @@ class CorporateActionsMixin:
                    ORDER BY opened_session, lot_id""",
                 (self.cohort_id, action.ticker, _encode(action.session)),
             ).fetchall()
-            if not lots:
+            if not lots and not pending_entries:
                 return []
         else:
             lots = self._connection.execute(
@@ -727,6 +744,63 @@ class CorporateActionsMixin:
                     new_qty,
                     _encode(old_stop) if old_stop is not None else None,
                     _encode(new_stop) if new_stop is not None else None,
+                    _encode(processed_at),
+                ),
+            )
+        for row, intent_signals in pending_entries:
+            intent_id = str(row["intent_id"])
+            old_qty = int(row["requested_qty"])
+            new_qty = self._scale_entry_floor_int(old_qty, action.ratio)
+            meta = self.intent_meta(intent_id)
+            raw_prev_ratio = meta.get("split_adjustment_ratio")
+            prev_ratio = (
+                _decimal(str(raw_prev_ratio))
+                if raw_prev_ratio is not None
+                else Decimal("1")
+            )
+            if not prev_ratio.is_finite() or prev_ratio <= 0:
+                raise ValueError(
+                    f"invalid split_adjustment_ratio on intent {intent_id}"
+                )
+            new_ratio = prev_ratio * action.ratio
+            meta["split_adjustment_ratio"] = _encode(new_ratio)
+            ref_closes = {sig.reference_close for sig in intent_signals}
+            if len(ref_closes) == 1:
+                base_ref_close = next(iter(ref_closes))
+                meta["signal_ref_close"] = _encode(base_ref_close / new_ratio)
+            has_meta_col = "meta_json" in row.keys()
+            if new_qty <= 0:
+                if has_meta_col:
+                    self._connection.execute(
+                        "UPDATE order_intents SET meta_json = ? WHERE intent_id = ?",
+                        (_canonical_json(meta), intent_id),
+                    )
+                self.reject_intent(
+                    intent_id,
+                    processed_at,
+                    f"reverse_split_below_one_share: {old_qty} * {format(action.ratio, 'f')} < 1",
+                )
+            elif has_meta_col:
+                self._connection.execute(
+                    "UPDATE order_intents SET requested_qty = ?, meta_json = ? WHERE intent_id = ?",
+                    (new_qty, _canonical_json(meta), intent_id),
+                )
+            else:
+                self._connection.execute(
+                    "UPDATE order_intents SET requested_qty = ? WHERE intent_id = ?",
+                    (new_qty, intent_id),
+                )
+            self._connection.execute(
+                "INSERT INTO intent_action_adjustments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    stable_id("intent_action", action.action_id, intent_id),
+                    action.action_id,
+                    intent_id,
+                    self._next_adjustment_sequence(intent_id),
+                    old_qty,
+                    new_qty,
+                    None,
+                    None,
                     _encode(processed_at),
                 ),
             )
@@ -922,7 +996,10 @@ class CorporateActionsMixin:
                 if row["adjusted_stop_price"] is not None
                 else None
             )
-        return quantity == stored.requested_qty and stop == stored.stop_price
+        return (
+            quantity == stored.requested_qty
+            or (quantity == 0 and stored.status == "rejected")
+        ) and stop == stored.stop_price
 
     def _matches_split_adjusted_exit_lots(
         self, intent_id: str, lot_quantities: tuple[tuple[str, int], ...]
@@ -985,6 +1062,21 @@ class CorporateActionsMixin:
                JOIN signals s ON s.signal_id = isg.signal_id
                WHERE i.cohort_id = ? AND i.status = 'pending'
                  AND i.side IN ('sell', 'cover') AND s.ticker = ?
+                 AND NOT EXISTS (
+                    SELECT 1 FROM intent_signals other_isg
+                    JOIN signals other_s ON other_s.signal_id = other_isg.signal_id
+                    WHERE other_isg.intent_id = i.intent_id AND other_s.ticker != ?
+                 ) ORDER BY i.intent_id""",
+            (self.cohort_id, ticker, ticker),
+        ).fetchall()
+
+    def _pending_entry_rows_for_ticker(self, ticker: str) -> list[sqlite3.Row]:
+        return self._connection.execute(
+            """SELECT DISTINCT i.* FROM order_intents i
+               JOIN intent_signals isg ON isg.intent_id = i.intent_id
+               JOIN signals s ON s.signal_id = isg.signal_id
+               WHERE i.cohort_id = ? AND i.status = 'pending'
+                 AND i.side IN ('buy', 'short') AND s.ticker = ?
                  AND NOT EXISTS (
                     SELECT 1 FROM intent_signals other_isg
                     JOIN signals other_s ON other_s.signal_id = other_isg.signal_id

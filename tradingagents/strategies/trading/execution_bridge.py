@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping
 
@@ -83,6 +83,14 @@ class ExecutionBridge:
                     "max_open_chase_pct", 0.05
                 )
             )
+            raw_bar_max_age = (
+                ar.get("paper_ledger", {}) if isinstance(ar, Mapping) else {}
+            )
+            raw_bar_max_age = (
+                raw_bar_max_age.get("bar_max_age_hours", 24)
+                if isinstance(raw_bar_max_age, Mapping)
+                else 24
+            )
         else:
             mode = getattr(config, "execution_mode", "paper")
             raw_borrow = config.short_selling.borrow_cost_reject_above
@@ -90,9 +98,23 @@ class ExecutionBridge:
                 config.risk_discipline.reentry_cooldown_days
             )
             self._max_open_chase_pct = float(config.portfolio_policy.max_open_chase_pct)
+            paper_ledger_obj = getattr(config, "paper_ledger", None)
+            raw_bar_max_age = getattr(paper_ledger_obj, "bar_max_age_hours", 24)
 
         if mode != "paper":
             raise ValueError("EventEdge cohort execution must remain paper-only")
+        if raw_bar_max_age is None:
+            raw_bar_max_age = 24
+        if isinstance(raw_bar_max_age, bool):
+            raise ValueError("invalid bar_max_age_hours")
+        try:
+            bar_max_age_hours = float(raw_bar_max_age)
+            bar_max_age_dec = Decimal(str(bar_max_age_hours))
+        except (InvalidOperation, TypeError, ValueError) as error:
+            raise ValueError("invalid bar_max_age_hours") from error
+        if not bar_max_age_dec.is_finite() or bar_max_age_hours <= 0:
+            raise ValueError("invalid bar_max_age_hours")
+        self._bar_max_age = timedelta(hours=bar_max_age_hours)
         self.ledger = ledger
         self.risk_gate = RiskGate(RiskGateConfig.from_config(config), ledger=ledger)
         self.last_open_trim: dict[str, Any] | None = None
@@ -283,11 +305,15 @@ class ExecutionBridge:
         if not isinstance(bar_validation_at, datetime):
             raise ValueError("risk_context bar_validation_at must be a datetime")
         self._require_aware(bar_validation_at, "risk_context bar_validation_at")
+        max_fetch_age = risk_context.get("bar_max_age", self._bar_max_age)
+        if not isinstance(max_fetch_age, timedelta) or max_fetch_age <= timedelta(0):
+            raise ValueError("risk_context bar_max_age must be a positive timedelta")
         validate_required_bars(
             {(opening_bar.ticker, opening_bar.session): opening_bar},
             {opening_bar.ticker},
             opening_bar.session,
             bar_validation_at,
+            max_fetch_age,
         )
         if opening_bar.fetched_at < session_close(opening_bar.session):
             raise ValueError("execution bar was fetched before session close")
@@ -391,7 +417,32 @@ class ExecutionBridge:
                 if base_policy_context is not None
                 else self._max_open_chase_pct
             )
+            intent_meta = self.ledger.intent_meta(intent.intent_id)
             signal_ref_close = signals[0].reference_close
+            raw_split_ratio = intent_meta.get("split_adjustment_ratio")
+            raw_adj_ref = intent_meta.get("signal_ref_close")
+            if raw_split_ratio is not None:
+                try:
+                    split_ratio = Decimal(str(raw_split_ratio))
+                except (InvalidOperation, ValueError) as error:
+                    raise ValueError(
+                        "invalid split_adjustment_ratio on intent metadata"
+                    ) from error
+                if not split_ratio.is_finite() or split_ratio <= 0:
+                    raise ValueError(
+                        "invalid split_adjustment_ratio on intent metadata"
+                    )
+                signal_ref_close = signal_ref_close / split_ratio
+            elif raw_adj_ref is not None:
+                try:
+                    adj_ref = Decimal(str(raw_adj_ref))
+                except (InvalidOperation, ValueError) as error:
+                    raise ValueError(
+                        "invalid signal_ref_close on intent metadata"
+                    ) from error
+                if not adj_ref.is_finite() or adj_ref <= 0:
+                    raise ValueError("invalid signal_ref_close on intent metadata")
+                signal_ref_close = adj_ref
             if signal_ref_close > 0:
                 if intent.side == "buy":
                     adverse_chase_pct = float(

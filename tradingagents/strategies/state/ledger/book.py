@@ -358,7 +358,11 @@ class LedgerBookMixin:
         return _decode_intent_meta(row["meta_json"])
 
     def stage_exit_intent(
-        self, intent: OrderIntent, lot_quantities: tuple[tuple[str, int], ...]
+        self,
+        intent: OrderIntent,
+        lot_quantities: tuple[tuple[str, int], ...],
+        *,
+        meta: Mapping[str, object] | None = None,
     ) -> None:
         """Stage an exit with exact, durable lot ownership."""
         if intent.side not in {"sell", "cover"}:
@@ -404,7 +408,7 @@ class LedgerBookMixin:
                 ).fetchone()
                 if occupied is not None and occupied["intent_id"] != intent.intent_id:
                     raise ValueError(f"lot {lot_id} already has a pending exit")
-            self.stage_intent(intent)
+            self.stage_intent(intent, meta=meta)
             for lot_id, quantity in lot_quantities:
                 existing = self._connection.execute(
                     """SELECT quantity FROM exit_intent_lots
@@ -684,6 +688,19 @@ class LedgerBookMixin:
                 if "meta_json" in row.keys()
                 else {}
             )
+            raw_split_ratio = meta.get("split_adjustment_ratio")
+            if raw_split_ratio is not None:
+                try:
+                    split_ratio = _decimal(str(raw_split_ratio))
+                except (ValueError, ArithmeticError) as error:
+                    raise LedgerConflictError(
+                        f"pending intent {intent.intent_id} has invalid split_adjustment_ratio"
+                    ) from error
+                if not split_ratio.is_finite() or split_ratio <= 0:
+                    raise LedgerConflictError(
+                        f"pending intent {intent.intent_id} has invalid split_adjustment_ratio"
+                    )
+                ref_close = ref_close / split_ratio
             default_strategies = tuple(sorted({s.strategy for s in signals}))
             projection.append(
                 {
@@ -1002,6 +1019,7 @@ class LedgerBookMixin:
         *,
         carried_calendar: bool = False,
         validated_at: datetime | None = None,
+        max_fetch_age: timedelta | None = None,
     ) -> LedgerEvent:
         """Accrue ACT/365 borrow once per short ticker at that session close."""
         _require_timezone_aware(valuation_at, "valuation_at")
@@ -1009,7 +1027,11 @@ class LedgerBookMixin:
             lots = self._open_lots_for_direction("short")
             tickers = sorted({lot["ticker"] for lot in lots})
             marks = self._validate_session_bars(
-                session, close_marks, tickers, validated_at or valuation_at
+                session,
+                close_marks,
+                tickers,
+                validated_at or valuation_at,
+                max_fetch_age=max_fetch_age,
             )
             events: list[LedgerEvent] = []
             for ticker in tickers:
@@ -1708,13 +1730,29 @@ class LedgerBookMixin:
         for _ in range(sessions - 1):
             start = previous_session(start)
         rows = self._connection.execute(
-            """SELECT DISTINCT f.intent_id FROM fills f
+            """SELECT DISTINCT i.* FROM fills f
                JOIN order_intents i ON i.intent_id = f.intent_id
                WHERE f.cohort_id = ? AND f.session >= ? AND f.session <= ?
-                 AND i.price_rule = 'resting_stop'""",
+                 AND f.side IN ('sell', 'cover')""",
             (self.cohort_id, start.isoformat(), session.isoformat()),
         ).fetchall()
-        return {self._ticker_for_intent(str(r["intent_id"])) for r in rows}
+        cooling: set[str] = set()
+        for row in rows:
+            if row["price_rule"] == "resting_stop":
+                cooling.add(self._ticker_for_intent(str(row["intent_id"])))
+                continue
+            meta = (
+                _decode_intent_meta(row["meta_json"])
+                if "meta_json" in row.keys()
+                else {}
+            )
+            exit_reason = meta.get("exit_reason")
+            if (
+                isinstance(exit_reason, str)
+                and exit_reason.strip().lower() == "stop_loss"
+            ):
+                cooling.add(self._ticker_for_intent(str(row["intent_id"])))
+        return cooling
 
     def compute_opening_equity(
         self,
