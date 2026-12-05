@@ -40,7 +40,31 @@ POLYMARKET_CLOB_MIDPOINT_URL: str = "https://clob.polymarket.com/midpoint"
 
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _NUMERIC_TS_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+_ERROR_SUFFIX_RE = re.compile(r"\s+(\[[a-z_]+(?:;\s*[^\[\]?]+)*\])$")
+_ERROR_MAX_LEN: int = 200
 _PRICE_DIGITS: int = 10
+
+
+def _format_error_text(value: Any, *, max_len: int = _ERROR_MAX_LEN) -> str:
+    """Strip URL queries and cap length while preserving trailing ``[reason_code; ...]``."""
+    raw = str(value).strip()
+    match = _ERROR_SUFFIX_RE.search(raw)
+    if match is None:
+        return strip_url_query(raw)[:max_len]
+    suffix = strip_url_query(match.group(1))
+    if len(suffix) > max_len or not suffix.endswith("]"):
+        body = suffix[: max_len - 1].rstrip("; ")
+        return f"{body}]" if body.startswith("[") else suffix[:max_len]
+    prefix = strip_url_query(raw[: match.start()])
+    if not prefix:
+        return suffix
+    if len(prefix) + 1 + len(suffix) <= max_len:
+        return f"{prefix} {suffix}"
+    budget = max_len - len(suffix) - 1
+    if budget <= 0:
+        return suffix
+    head = f"{prefix[: budget - 3].rstrip()}..." if budget >= 4 else prefix[:budget].rstrip()
+    return f"{head} {suffix}" if head else suffix
 
 
 @dataclass(frozen=True)
@@ -88,7 +112,7 @@ def _sorted_prefixes(table: Mapping[tuple[str, str], TopicMapping], venue: str) 
     pairs = [
         (k.lower(), tm)
         for (v, k), tm in table.items()
-        if v == venue and k.endswith("-") and bool(k.strip("-").strip())
+        if v == venue and k.endswith("-") and any(ch.isalnum() for ch in k)
     ]
     return tuple(sorted(pairs, key=lambda item: (-len(item[0]), item[0])))
 
@@ -274,7 +298,7 @@ def resolve_static_mapping(
         for clean in candidates:
             low = clean.lower()
             for prefix, mapped in prefixes:
-                if low.startswith(prefix) and low[len(prefix):].strip("-").strip():
+                if low.startswith(prefix) and any(ch.isalnum() for ch in low[len(prefix):]):
                     return mapped.topic, tuple(t.strip().upper() for t in mapped.tickers if t.strip()), bool(mapped.is_macro)
     if topic and (tk := topic.strip().lower()) and (tk in STATIC_TOPIC_TICKERS or tk in STATIC_MACRO_TOPICS):
         return tk, STATIC_TOPIC_TICKERS.get(tk, ()), tk in STATIC_MACRO_TOPICS
@@ -350,7 +374,10 @@ def _parse_book_side(levels: Any, side_name: str) -> list[float]:
 def _parse_clob_book(payload: Any) -> dict[str, Any]:
     if not isinstance(payload, Mapping):
         raise ValueError("CLOB book payload must be a mapping")
-    bids, asks = _parse_book_side(payload.get("bids") or [], "bids"), _parse_book_side(payload.get("asks") or [], "asks")
+    raw_bids = payload.get("bids")
+    raw_asks = payload.get("asks")
+    bids = _parse_book_side([] if raw_bids is None else raw_bids, "bids")
+    asks = _parse_book_side([] if raw_asks is None else raw_asks, "asks")
     yes_bid, yes_ask = (max(bids) if bids else None), (min(asks) if asks else None)
     if yes_bid is not None and yes_ask is not None and yes_bid > yes_ask:
         raise ValueError("crossed book: yes_bid > yes_ask")
@@ -378,12 +405,19 @@ def normalize_kalshi_market(
     volume = _parse_num(_first_present(raw, ("volume_fp", "volume")), "volume", nonneg=True)
     open_interest = _parse_num(_first_present(raw, ("open_interest_fp", "open_interest")), "open_interest", nonneg=True)
     raw_bid, raw_ask = _kalshi_price(raw, "yes_bid", "yes_bid_dollars"), _kalshi_price(raw, "yes_ask", "yes_ask_dollars")
-    last_price = _kalshi_price(raw, "last_price", "last_price_dollars")
-    if raw_bid == 0.0 and raw_ask == 1.0:  # Kalshi empty/unquoted book sentinel
+    raw_last = _kalshi_price(raw, "last_price", "last_price_dollars")
+    zero_volume = volume == 0.0
+    last_price = None if (raw_last == 0.0 and zero_volume) else raw_last
+    if raw_bid == 0.0 and raw_ask == 1.0:  # Kalshi empty/unquoted 0/100 book sentinel
         raw_bid, raw_ask = None, None
-        has_volume = volume is not None and volume > 0.0
-        if last_price == 0.0 and not has_volume:
+        if raw_last == 0.0 and not (volume is not None and volume > 0.0):
             raise ValueError("unpriced never-traded Kalshi sentinel book (0/100 with zero last_price and no volume)")
+    elif raw_bid == 0.0 and raw_ask == 0.0 and zero_volume:  # Kalshi unquoted 0/0 book sentinel
+        raw_bid, raw_ask = None, None
+        if last_price is None:
+            raise ValueError("unpriced never-traded Kalshi sentinel book (0/0 with zero volume)")
+    elif raw_bid is None and raw_ask is None and raw_last == 0.0 and zero_volume:
+        raise ValueError("unpriced never-traded Kalshi market (zero last_price with zero volume)")
     bid, ask, mid, spread = _build_validated_book(raw_bid, raw_ask, last_price=last_price)
     observed_at = _extract_observed_at(raw, ("observed_at", "updated_time", "updated_at", "timestamp"), default_obs)
     raw_close = _first_present(raw, ("close_time", "expiration_time"))
@@ -415,13 +449,16 @@ def normalize_polymarket_market(
         raise ValueError("missing Polymarket market identifier")
     opt_yes_idx = _check_optional_outcomes(raw)
     invert_gamma = opt_yes_idx == 1
-    if book is not None and ("bids" in book or "asks" in book):
-        pb = _parse_clob_book(book)
-        yes_bid, yes_ask, book_obs = pb["yes_bid"], pb["yes_ask"], pb["observed_at"]
-    elif book is not None:
-        yes_bid = _parse_prob(book.get("yes_bid"), field_name="book.yes_bid")
-        yes_ask = _parse_prob(book.get("yes_ask"), field_name="book.yes_ask")
-        book_obs = _parse_book_timestamp(book.get("observed_at"), field_name="book.observed_at")
+    if book is not None:
+        if not isinstance(book, Mapping):
+            raise ValueError("CLOB book must be a mapping")
+        if "bids" in book or "asks" in book:
+            pb = _parse_clob_book(book)
+            yes_bid, yes_ask, book_obs = pb["yes_bid"], pb["yes_ask"], pb["observed_at"]
+        else:
+            yes_bid = _parse_prob(book.get("yes_bid"), field_name="book.yes_bid")
+            yes_ask = _parse_prob(book.get("yes_ask"), field_name="book.yes_ask")
+            book_obs = _parse_book_timestamp(book.get("observed_at"), field_name="book.observed_at")
     else:
         raw_yes_bid = _parse_prob(raw.get("yes_bid"), field_name="yes_bid")
         raw_yes_ask = _parse_prob(raw.get("yes_ask"), field_name="yes_ask")
@@ -504,7 +541,7 @@ def fetch_kalshi_markets(
         except SourceFetchError as exc:
             if page == 0:
                 raise
-            errors.append({"venue": "kalshi", "market_id": f"page_{page + 1}", "error": strip_url_query(str(exc))})
+            errors.append({"venue": "kalshi", "market_id": f"page_{page + 1}", "error": _format_error_text(exc)})
             break
         for idx, item in enumerate(payload["markets"]):
             mid = str(item.get("ticker") or f"index_{idx}") if isinstance(item, Mapping) else f"index_{idx}"
@@ -573,7 +610,7 @@ def fetch_polymarket_markets(
         except SourceFetchError as exc:
             if page == 0:
                 raise
-            errors.append({"venue": "polymarket", "market_id": f"page_{page + 1}", "error": strip_url_query(str(exc))})
+            errors.append({"venue": "polymarket", "market_id": f"page_{page + 1}", "error": _format_error_text(exc)})
             break
         for idx, item in enumerate(rows):
             mid_label = str(_first_present(item, ("conditionId", "id", "slug")) or f"index_{idx}") if isinstance(item, Mapping) else f"index_{idx}"
@@ -601,7 +638,7 @@ def fetch_polymarket_markets(
             except ValueError as exc:
                 rejections.append({"venue": "polymarket", "market_id": mid_label, "reason": strip_url_query(str(exc))})
             except SourceFetchError as exc:
-                msg = strip_url_query(str(exc))
+                msg = _format_error_text(exc)
                 errors.append({"venue": "polymarket", "market_id": mid_label, "error": msg})
                 rejections.append({"venue": "polymarket", "market_id": mid_label, "reason": msg})
         if len(rows) < page_limit:
@@ -636,7 +673,7 @@ def fetch_all_prediction_markets(
         try:
             batch = fetch_kalshi_markets(series_ticker=series_ticker, **common) if venue == "kalshi" else fetch_polymarket_markets(enrich_clob=enrich_clob, filter_mapped_only=filter_mapped_only, **common)
         except SourceFetchError as exc:
-            errors.append({"venue": venue, "market_id": "*", "error": strip_url_query(str(exc))})
+            errors.append({"venue": venue, "market_id": "*", "error": _format_error_text(exc)})
             continue
         quotes.extend(batch.quotes)
         rejections.extend(batch.rejections)
@@ -659,7 +696,7 @@ def _collect_error_map(raw_errors: Sequence[Mapping[str, str]]) -> tuple[dict[st
     for entry in raw_errors:
         venue = str(entry.get("venue") or "unknown").strip().lower()
         mid = str(entry.get("market_id") or "*").strip()
-        msg = strip_url_query(str(entry.get("error") or "provider error"))
+        msg = _format_error_text(entry.get("error") or "provider error")
         key = venue if mid == "*" else f"{venue}:{mid}"
         error_venues.add(venue)
         prev = errors_map.get(key)

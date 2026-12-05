@@ -838,3 +838,154 @@ def test_tightened_kalshi_prefixes_hyphen_suffixes_and_max_per_ticker_guard() ->
         assert enr["by_ticker"] == {}
         assert len(enr["macro"]) == 1
     assert build_prediction_market_enrichment([quote], max_per_ticker=0, max_macro=0)["macro"] == []
+
+
+def test_r3_kalshi_zero_last_price_with_zero_volume_across_all_books() -> None:
+    ts = "2026-05-01T12:00:00Z"
+    # One-sided ask with unexecuted last_price=0 & volume=0 falls back to ask (not fake yes_mid=0.0).
+    ask_only = normalize_kalshi_market({"ticker": "KXFED-ASK", "yes_ask": 60, "last_price": 0, "volume": 0, "updated_time": ts})
+    assert (ask_only.yes_bid, ask_only.yes_ask, ask_only.yes_mid, ask_only.last_price) == (None, 0.60, 0.60, None)
+    ask_fp = normalize_kalshi_market({
+        "ticker": "KXFED-ASK-FP", "yes_ask_dollars": "0.60", "last_price_dollars": "0.00", "volume_fp": "0.00", "updated_time": ts,
+    })
+    assert (ask_fp.yes_mid, ask_fp.last_price) == (0.60, None)
+
+    # Two-sided books clear unexecuted last_price=0 when volume==0.0 without harming valid quotes.
+    two_sided = normalize_kalshi_market({"ticker": "KXFED-2S", "yes_bid": 40, "yes_ask": 44, "last_price": 0, "volume": 0.0, "updated_time": ts})
+    assert (two_sided.yes_mid, two_sided.last_price) == (0.42, None)
+    zero_bid = normalize_kalshi_market({"ticker": "KXFED-0B", "yes_bid": 0, "yes_ask": 60, "last_price": 0, "volume": 0, "updated_time": ts})
+    assert (zero_bid.yes_mid, zero_bid.last_price) == (0.30, None)
+
+    # Unpriced last_price-only and unquoted 0/0 books with explicit zero volume must reject.
+    for bad in (
+        {"ticker": "KXFED-L0", "last_price": 0, "volume": 0, "updated_time": ts},
+        {"ticker": "KXFED-L0-FP", "last_price_dollars": "0.00", "volume_fp": "0.0", "updated_time": ts},
+        {"ticker": "KXFED-00", "yes_bid": 0, "yes_ask": 0, "last_price": 0, "volume": 0, "updated_time": ts},
+        {"ticker": "KXFED-00-NOLAST", "yes_bid": 0, "yes_ask": 0, "volume": 0, "updated_time": ts},
+        {
+            "ticker": "KXFED-00-FP", "yes_bid_dollars": "0.00", "yes_ask_dollars": "0.00",
+            "last_price_dollars": "0.00", "volume_fp": "0.00", "updated_time": ts,
+        },
+    ):
+        with pytest.raises(ValueError, match="unpriced|never-traded"):
+            normalize_kalshi_market(bad)
+
+    # Traded markets (volume > 0) or 0/0 with nonzero last_price stay accepted.
+    traded_ask = normalize_kalshi_market({"ticker": "KXFED-ASK-V", "yes_ask": 60, "last_price": 0, "volume": 10, "updated_time": ts})
+    assert (traded_ask.yes_mid, traded_ask.last_price) == (0.0, 0.0)
+    traded_00 = normalize_kalshi_market({"ticker": "KXFED-00-V", "yes_bid": 0, "yes_ask": 0, "last_price": 0, "volume": 5, "updated_time": ts})
+    assert (traded_00.yes_bid, traded_00.yes_ask, traded_00.yes_mid, traded_00.spread, traded_00.last_price) == (0.0, 0.0, 0.0, 0.0, 0.0)
+    traded_last = normalize_kalshi_market({"ticker": "KXFED-L0-V", "last_price": 0, "volume": 3, "updated_time": ts})
+    assert (traded_last.yes_mid, traded_last.last_price) == (0.0, 0.0)
+    nz_last_00 = normalize_kalshi_market({"ticker": "KXFED-00-NZ", "yes_bid": 0, "yes_ask": 0, "last_price": 55, "volume": 0, "updated_time": ts})
+    assert (nz_last_00.yes_bid, nz_last_00.yes_ask, nz_last_00.yes_mid, nz_last_00.last_price) == (None, None, 0.55, 0.55)
+
+
+def test_r3_clob_book_strict_types_and_interleaved_prefix_rejection() -> None:
+    base = {"conditionId": "pm-type", "updatedAt": "2026-05-01T12:00:00Z"}
+    for bad_side in ("", 0, False, {}, ()):
+        with pytest.raises(ValueError, match="bids must be a list"):
+            pm._parse_clob_book({"bids": bad_side, "asks": []})
+        with pytest.raises(ValueError, match="asks must be a list"):
+            pm._parse_clob_book({"bids": [], "asks": bad_side})
+        with pytest.raises(ValueError, match="must be a list"):
+            normalize_polymarket_market(base, book={"bids": bad_side, "asks": []})
+
+    assert pm._parse_clob_book({"bids": None, "asks": None}) == {"yes_bid": None, "yes_ask": None, "observed_at": None}
+    assert pm._parse_clob_book({}) == {"yes_bid": None, "yes_ask": None, "observed_at": None}
+
+    for bad_book in ("not-a-dict", "bids", 123, [], True):
+        with pytest.raises(ValueError, match="mapping"):
+            normalize_polymarket_market(base, book=bad_book)  # type: ignore[arg-type]
+
+    # Interleaved hyphens/whitespace and punctuation-only remainders/prefixes are rejected.
+    for venue, key in (
+        ("kalshi", "KXFED- - -"),
+        ("kalshi", "KXFED- - - "),
+        ("kalshi", "KXFED-\t-\t-"),
+        ("kalshi", "KXFED- \u00a0 -"),
+        ("kalshi", "KXFED-..."),
+        ("polymarket", "fed-decision- - -"),
+    ):
+        assert resolve_static_mapping(venue, key) == (None, (), False)
+    bad_custom = {
+        ("kalshi", "- - -"): TopicMapping("fed_rates", ("SPY",), is_macro=True),
+        ("kalshi", "-\t-"): TopicMapping("fed_rates", ("SPY",), is_macro=True),
+    }
+    assert resolve_static_mapping("kalshi", "- - -abc", custom_map=bad_custom) == (None, (), False)
+    assert resolve_static_mapping("kalshi", "-\t-abc", custom_map=bad_custom) == (None, (), False)
+    assert resolve_static_mapping("kalshi", "KXFED-1") == ("fed_rates", ("TLT", "SHY", "SPY"), True)
+
+
+def test_r3_long_url_error_strings_preserve_reason_code_suffix(monkeypatch: pytest.MonkeyPatch) -> None:
+    secret = "TOP_SECRET_KEY_42"
+    long_kalshi = "https://custom.kalshi.example.test/" + ("segment/" * 22) + f"markets?api_key={secret}"
+    assert len(long_kalshi) > 200
+
+    def _kalshi_p2_fail(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("cursor") == "c2":
+            return httpx.Response(503, text="down")
+        return httpx.Response(200, json={
+            "markets": [{"ticker": "KXFED-P1", "yes_bid": 40, "yes_ask": 44, "updated_time": "2026-05-01T12:00:00Z"}],
+            "cursor": "c2",
+        })
+
+    with provider_budget("prediction_markets", time.monotonic() + 5.0, max_attempts=1, sleep=lambda _: None):
+        with _mock_client(_kalshi_p2_fail) as client:
+            k_batch = fetch_kalshi_markets(url=long_kalshi, max_pages=2, client=client)
+    k_err = k_batch.errors[0]["error"]
+    assert len(k_err) <= 200 and k_err.endswith("[http_error; http_status=503]") and secret not in k_err
+
+    long_gamma = "https://custom.poly.example.test/" + ("gamma/" * 30) + f"markets?token={secret}"
+    long_book = "https://custom.poly.example.test/" + ("clob/" * 34) + f"book?token={secret}"
+
+    def _poly_fail(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/book" in url:
+            return httpx.Response(503, text="clob down")
+        if request.url.params.get("offset") == "1":
+            return httpx.Response(503, text="gamma p2 down")
+        return httpx.Response(200, json=[{
+            "conditionId": "pm-long",
+            "eventSlug": "fed-decision",
+            "outcomes": ["Yes", "No"],
+            "clobTokenIds": ["tok-y", "tok-n"],
+            "updatedAt": "2026-05-01T12:00:00Z",
+        }])
+
+    with provider_budget("prediction_markets", time.monotonic() + 5.0, max_attempts=1, sleep=lambda _: None):
+        with _mock_client(_poly_fail) as client:
+            p_batch = fetch_polymarket_markets(limit=1, max_pages=2, gamma_url=long_gamma, book_url=long_book, client=client)
+    assert len(p_batch.errors) == 2
+    for entry in p_batch.errors:
+        assert len(entry["error"]) <= 200 and entry["error"].endswith("[http_error; http_status=503]") and secret not in entry["error"]
+    assert p_batch.rejections[0]["reason"].endswith("[http_error; http_status=503]")
+
+    # fetch_all_prediction_markets + build_prediction_market_enrichment preserve suffix too.
+    def _boom(**_kwargs: Any) -> MarketFetchBatch:
+        raise SourceFetchError("prediction_markets request failed (" + "x" * 220 + f"?key={secret})", reason_code="timeout")
+
+    monkeypatch.setattr(pm, "fetch_kalshi_markets", _boom)
+    all_batch = fetch_all_prediction_markets(venues=("kalshi",))
+    all_err = all_batch.errors[0]["error"]
+    assert len(all_err) <= 200 and all_err.endswith("[timeout]") and secret not in all_err
+
+    raw_long = MarketFetchBatch(
+        quotes=(),
+        rejections=(),
+        errors=({"venue": "kalshi", "market_id": "*", "error": "failed https://host/" + "a" * 220 + f"?secret={secret} [http_error; http_status=503]"},),
+        venues=("kalshi",),
+    )
+    enr = build_prediction_market_enrichment(raw_long)
+    assert len(enr["errors"]["kalshi"]) <= 200
+    assert enr["errors"]["kalshi"].endswith("[http_error; http_status=503]")
+    assert secret not in enr["errors"]["kalshi"]
+
+    # Oversized bracket suffix (>200 chars alone) still caps cleanly at <=200 chars with closing ']'.
+    huge_exc = SourceFetchError(
+        "batch fail",
+        reason_code="batch_failure",
+        failed_operations={f"op_{i:02d}_" + ("z" * 45): "timeout" for i in range(8)},
+    )
+    huge_fmt = pm._format_error_text(huge_exc)
+    assert len(huge_fmt) <= 200 and huge_fmt.startswith("[batch_failure;") and huge_fmt.endswith("]")

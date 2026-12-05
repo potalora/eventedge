@@ -7,6 +7,7 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import os
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -785,3 +786,259 @@ def test_concurrent_snapshot_markets_default_utc_and_one_sided_mid_validation(tm
         snapshot_markets(live_db, [_sample_quote(market_id="BAD-BID-MID", yes_bid=0.70, yes_ask=None, yes_mid=0.20)])
     with pytest.raises(ValueError, match="yes_mid"):
         snapshot_markets(live_db, [_sample_quote(market_id="BAD-ASK-MID", yes_bid=None, yes_ask=0.30, yes_mid=0.80)])
+
+
+def test_r3_foreign_db_byte_identical_and_wal_immutable_0555(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Bug #12: DELETE-mode foreign DB stays byte-for-byte identical (no delete -> wal mutation, no sidecars).
+    del_dir = tmp_path / "del_case"
+    del_dir.mkdir()
+    foreign_del = del_dir / "foreign.sqlite3"
+    with closing(sqlite3.connect(str(foreign_del))) as conn:
+        conn.execute("PRAGMA journal_mode = DELETE")
+        conn.execute("CREATE TABLE other_app (id INTEGER PRIMARY KEY, note TEXT)")
+        conn.execute("INSERT INTO other_app VALUES (1, 'keep')")
+        conn.commit()
+    before_bytes = foreign_del.read_bytes()
+    assert sorted(p.name for p in del_dir.iterdir()) == ["foreign.sqlite3"]
+
+    for fn in (
+        lambda: init_prediction_lab_db(foreign_del),
+        lambda: snapshot_markets(foreign_del, [_sample_quote()]),
+        lambda: record_forecast(foreign_del, snapshot_id=1, model_id="m", side="yes", p_model=0.6, created_at="2026-05-01T12:00:00Z"),
+        lambda: record_resolution(foreign_del, venue="kalshi", market_id="M1", outcome=1, resolved_at="2026-05-02T12:00:00Z"),
+        lambda: score_prediction_lab(foreign_del),
+    ):
+        with pytest.raises(ValueError, match="incompatible prediction_lab schema"):
+            fn()
+    assert foreign_del.read_bytes() == before_bytes
+    assert sorted(p.name for p in del_dir.iterdir()) == ["foreign.sqlite3"]
+    with closing(sqlite3.connect(str(foreign_del))) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+
+    # Legacy v1 DELETE-mode DB also stays byte-for-byte untouched on init_prediction_lab_db.
+    v1_del = tmp_path / "v1_del.sqlite3"
+    init_prediction_lab_db(v1_del)
+    with closing(sqlite3.connect(str(v1_del))) as conn:
+        conn.execute("UPDATE schema_metadata SET value = '1' WHERE key = 'schema_version'")
+        conn.commit()
+        conn.execute("PRAGMA journal_mode = DELETE")
+    v1_before = v1_del.read_bytes()
+    with pytest.raises(ValueError, match="schema_version"):
+        init_prediction_lab_db(v1_del)
+    assert v1_del.read_bytes() == v1_before
+
+    # Active uncheckpointed WAL DB (direct path and symlink): effective_immutable is False, reads live WAL rows.
+    live_db = tmp_path / "live_wal.sqlite3"
+    snapshot_markets(live_db, [_sample_quote(market_id="M-BASE", observed_at="2026-05-01T12:00:00Z")])
+    live_link = tmp_path / "live_link.sqlite3"
+    live_link.symlink_to(live_db)
+    with closing(sqlite3.connect(str(live_db))) as writer:
+        writer.execute("PRAGMA journal_mode = WAL")
+        writer.execute("PRAGMA wal_autocheckpoint = 0")
+        writer.execute(
+            "INSERT INTO market_snapshots (venue, market_id, title, topic, yes_bid, yes_ask, yes_mid, spread, observed_at_us) "
+            "VALUES ('kalshi', 'M-WAL', 'In WAL', 'fed_rates', 0.4, 0.5, 0.45, 0.1, ?)",
+            (to_epoch_us("2026-05-01T13:00:00Z"),),
+        )
+        writer.commit()
+        assert Path(f"{live_db}-wal").stat().st_size > 0
+        assert score_prediction_lab(live_db)["counts"]["snapshots"] == 2
+        assert score_prediction_lab(live_link)["counts"]["snapshots"] == 2
+
+    # Cleanly-closed WAL DBs: prediction_lab passes immutable=True, works in 0555 dir, and creates 0 sidecars.
+    # Isolate pl.open_sqlite from _common.assert_not_tier1_db (which receives the same immutable fix independently).
+    wal_dir = tmp_path / "wal_ro"
+    wal_dir.mkdir()
+    lab_wal = wal_dir / "lab.sqlite3"
+    snapshot_markets(lab_wal, [_sample_quote(market_id="M-RO")])
+    foreign_wal = wal_dir / "foreign_wal.sqlite3"
+    with closing(sqlite3.connect(str(foreign_wal))) as conn:
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+        conn.commit()
+    foreign_wal_bytes = foreign_wal.read_bytes()
+    assert sorted(p.name for p in wal_dir.iterdir()) == ["foreign_wal.sqlite3", "lab.sqlite3"]
+
+    seen_immutable: list[bool] = []
+    real_open_sqlite = pl.open_sqlite
+
+    def _spy_open_sqlite(path: Any, **kwargs: Any) -> Any:
+        if kwargs.get("readonly"):
+            seen_immutable.append(bool(kwargs.get("immutable", False)))
+        return real_open_sqlite(path, **kwargs)
+
+    monkeypatch.setattr(pl, "open_sqlite", _spy_open_sqlite)
+    monkeypatch.setattr(pl, "assert_not_tier1_db", lambda p, **_kw: Path(p).expanduser())
+    os.chmod(wal_dir, 0o555)
+    try:
+        assert score_prediction_lab(lab_wal)["counts"]["snapshots"] == 1
+        with pl._open_lab_db(lab_wal, readonly=True) as ro_conn:
+            assert ro_conn.execute("SELECT COUNT(*) FROM market_snapshots").fetchone()[0] == 1
+        with pytest.raises(ValueError, match="incompatible prediction_lab schema"):
+            init_prediction_lab_db(foreign_wal)
+    finally:
+        os.chmod(wal_dir, 0o755)
+    assert seen_immutable == [True, True, True]
+    assert foreign_wal.read_bytes() == foreign_wal_bytes
+    assert sorted(p.name for p in wal_dir.iterdir()) == ["foreign_wal.sqlite3", "lab.sqlite3"]
+
+
+def test_r3_shadow_view_rejection_and_page2_corruption_error(tmp_path: Path) -> None:
+    # Bug #13: a VIEW must never shadow a required lab TABLE.
+    shadow = tmp_path / "shadow_res.sqlite3"
+    init_prediction_lab_db(shadow)
+    with closing(sqlite3.connect(str(shadow))) as conn:
+        conn.execute("DROP TABLE resolutions")
+        conn.execute(
+            "CREATE VIEW resolutions AS SELECT 1 AS resolution_id, 'kalshi' AS venue, "
+            "'M1' AS market_id, 1 AS outcome, 0 AS resolved_at_us, NULL AS source"
+        )
+        conn.commit()
+        conn.execute("PRAGMA journal_mode = DELETE")
+    shadow_before = shadow.read_bytes()
+    with pytest.raises(ValueError, match="missing.*resolutions.*views.*resolutions"):
+        score_prediction_lab(shadow)
+    with pytest.raises(ValueError, match="missing.*resolutions.*views.*resolutions"):
+        init_prediction_lab_db(shadow)
+    assert shadow.read_bytes() == shadow_before
+
+    view_only = tmp_path / "view_only.sqlite3"
+    with closing(sqlite3.connect(str(view_only))) as conn:
+        conn.execute("CREATE VIEW only_v AS SELECT 1 AS x")
+        conn.commit()
+    with pytest.raises(ValueError, match="views.*only_v"):
+        score_prediction_lab(view_only)
+    with pytest.raises(ValueError, match="views.*only_v"):
+        init_prediction_lab_db(view_only)
+
+    # Bug #14: page-2+ corruption raises ValueError("corrupt SQLite database ...") instead of raw DatabaseError.
+    corrupt = tmp_path / "corrupt_p2.sqlite3"
+    sids = snapshot_markets(
+        corrupt,
+        [
+            _sample_quote(
+                market_id=f"M-{i}",
+                observed_at=f"2026-05-01T12:{i:02d}:00Z",
+                close_time="2026-05-05T12:00:00Z",
+            )
+            for i in range(40)
+        ],
+    )["snapshot_ids"]
+    record_forecast(corrupt, snapshot_id=sids[0], model_id="m1", side="yes", p_model=0.7, created_at="2026-05-01T12:00:00Z")
+    record_resolution(corrupt, venue="kalshi", market_id="M-0", outcome=1, resolved_at="2026-05-05T13:00:00Z")
+    with closing(sqlite3.connect(str(corrupt))) as conn:
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA journal_mode = DELETE")
+        fc_root = int(conn.execute("SELECT rootpage FROM sqlite_master WHERE name = 'forecasts'").fetchone()[0])
+        meta_root = int(conn.execute("SELECT rootpage FROM sqlite_master WHERE name = 'schema_metadata'").fetchone()[0])
+    assert fc_root >= 2 and meta_root >= 2
+
+    # Corrupt forecasts table root page (page 1 sqlite_master & schema_metadata stay intact -> fails inside score_prediction_lab reads).
+    raw_data = bytearray(corrupt.read_bytes())
+    off = (fc_root - 1) * page_size
+    raw_data[off : off + page_size] = b"\xff" * page_size
+    corrupt_data = tmp_path / "corrupt_data_page.sqlite3"
+    corrupt_data.write_bytes(bytes(raw_data))
+    validate_lab_db_path(corrupt_data, readonly=True)  # confirm page-1 Tier-1 inspection succeeds
+    with pytest.raises(ValueError, match="corrupt SQLite database"):
+        score_prediction_lab(corrupt_data)
+
+    # Corrupt schema_metadata root page -> fails cleanly inside _inspect_lab_schema.
+    raw_meta = bytearray(corrupt.read_bytes())
+    moff = (meta_root - 1) * page_size
+    raw_meta[moff : moff + page_size] = b"\xff" * page_size
+    corrupt_meta = tmp_path / "corrupt_meta_page.sqlite3"
+    corrupt_meta.write_bytes(bytes(raw_meta))
+    validate_lab_db_path(corrupt_meta, readonly=True)  # confirm page-1 Tier-1 inspection succeeds
+    with pytest.raises(ValueError, match="corrupt SQLite database"):
+        score_prediction_lab(corrupt_meta)
+    with pytest.raises(ValueError, match="corrupt SQLite database"):
+        init_prediction_lab_db(corrupt_meta)
+
+
+def test_r3_rowid_insert_or_replace_and_nonpositive_rowid_blocked_all_tables(tmp_path: Path) -> None:
+    db = tmp_path / "rowid_guard.sqlite3"
+    sids = snapshot_markets(
+        db,
+        [
+            _sample_quote(market_id="M1", yes_bid=0.40, yes_ask=0.44, observed_at="2026-05-01T12:00:00Z", close_time="2026-05-05T12:00:00Z"),
+            _sample_quote(market_id="M1", yes_bid=0.50, yes_ask=0.54, observed_at="2026-05-01T13:00:00Z", close_time="2026-05-05T12:00:00Z"),
+        ],
+    )["snapshot_ids"]
+    fc = record_forecast(db, snapshot_id=sids[0], model_id="m1", side="yes", p_model=0.80, created_at="2026-05-01T12:00:00Z")
+    clv = record_clv(db, forecast_id=fc["forecast_id"], ref_snapshot_id=sids[1], horizon_hours=1)
+    res = record_resolution(db, venue="kalshi", market_id="M1", outcome=1, resolved_at="2026-05-05T13:00:00Z")
+
+    t0 = to_epoch_us("2026-05-01T12:00:00Z")
+    t1 = to_epoch_us("2026-05-01T13:00:00Z")
+    t_close = to_epoch_us("2026-05-05T12:00:00Z")
+    t_res = to_epoch_us("2026-05-05T13:00:00Z")
+
+    with closing(sqlite3.connect(str(db))) as conn:
+        conn.execute("PRAGMA recursive_triggers = OFF")
+        conn.execute("PRAGMA foreign_keys = OFF")
+        triggers = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        assert {"trg_resolutions_no_rowid_replace", "trg_resolutions_positive_rowid"} <= triggers
+
+        # INSERT OR REPLACE via rowid / _rowid_ / oid blocked on all 4 lab tables.
+        for alias in ("rowid", "_rowid_", "oid"):
+            with pytest.raises(sqlite3.IntegrityError, match="forward_only"):
+                conn.execute(
+                    f"INSERT OR REPLACE INTO resolutions ({alias}, venue, market_id, outcome, resolved_at_us) "
+                    "VALUES (?, 'kalshi', 'M-FORGED', 0, ?)",
+                    (res["resolution_id"], t_res),
+                )
+        for sql, params in (
+            (
+                "INSERT OR REPLACE INTO market_snapshots (rowid, venue, market_id, title, topic, yes_bid, yes_ask, yes_mid, spread, observed_at_us, close_time_us) "
+                "VALUES (?, 'kalshi', 'M-FORGED', 'tampered', 'fed_rates', 0.1, 0.2, 0.15, 0.1, ?, ?)",
+                (sids[0], t0, t_close),
+            ),
+            (
+                "INSERT OR REPLACE INTO forecasts (rowid, snapshot_id, venue, market_id, model_id, side, p_model, yes_bid, yes_ask, yes_mid, "
+                "edge_vs_book, edge_vs_mid, snapshot_observed_at_us, close_time_us, created_at_us) "
+                "VALUES (?, ?, 'kalshi', 'M1', 'm-forged', 'yes', 0.1, 0.40, 0.44, 0.42, -0.34, -0.32, ?, ?, ?)",
+                (fc["forecast_id"], sids[0], t0, t_close, t0),
+            ),
+            (
+                "INSERT OR REPLACE INTO clv_observations (rowid, forecast_id, ref_snapshot_id, horizon_hours, forecast_created_at_us, "
+                "ref_observed_at_us, entry_yes_mid, ref_yes_mid, entry_book_price, clv_vs_mid, clv_vs_book) "
+                "VALUES (?, ?, ?, 1, ?, ?, 0.42, 0.52, 0.44, 0.99, 0.99)",
+                (clv["clv_id"], fc["forecast_id"], sids[1], t0, t1),
+            ),
+        ):
+            with pytest.raises(sqlite3.IntegrityError, match="forward_only"):
+                conn.execute(sql, params)
+
+        # Non-positive rowid / resolution_id (-2, -1, 0) blocked by BEFORE/AFTER INSERT rowid guards.
+        for bad_rid in (-2, -1, 0):
+            for col in ("rowid", "resolution_id"):
+                with pytest.raises(sqlite3.IntegrityError, match="forward_only"):
+                    conn.execute(
+                        f"INSERT INTO resolutions ({col}, venue, market_id, outcome, resolved_at_us) "
+                        "VALUES (?, 'kalshi', ?, 0, ?)",
+                        (bad_rid, f"M-BAD-{col}-{bad_rid}", t_res),
+                    )
+
+        # Dropping the new triggers simulates an older v2 DB and auto-heals on init_prediction_lab_db.
+        conn.execute("DROP TRIGGER trg_resolutions_no_rowid_replace")
+        conn.execute("DROP TRIGGER trg_resolutions_positive_rowid")
+        conn.commit()
+
+    init_prediction_lab_db(db)
+    with closing(sqlite3.connect(str(db))) as conn:
+        healed = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        assert {"trg_resolutions_no_rowid_replace", "trg_resolutions_positive_rowid"} <= healed
+        # Normal auto-assigned and explicit positive rowid inserts still succeed.
+        conn.execute(
+            "INSERT INTO resolutions (rowid, venue, market_id, outcome, resolved_at_us) "
+            "VALUES (99, 'kalshi', 'M-POS', 0, ?)",
+            (t_res,),
+        )
+        conn.commit()
+    res2 = record_resolution(db, venue="polymarket", market_id="M2", outcome=0, resolved_at="2026-05-05T14:00:00Z")
+    assert res2["resolution_id"] >= 100
+    assert score_prediction_lab(db)["counts"]["resolutions"] == 3

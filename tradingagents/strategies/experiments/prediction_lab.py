@@ -45,6 +45,7 @@ from tradingagents.strategies.experiments._common import (
 )
 from tradingagents.strategies.experiments.stats import summarize_sample
 from tradingagents.strategies.orchestration._io import open_sqlite
+from tradingagents.strategies.state.generation_db import effective_immutable
 
 SCHEMA_VERSION: int = 2
 DEFAULT_LOG_LOSS_EPS: float = 1e-6
@@ -58,6 +59,7 @@ _EXPECTED_TRIGGERS: frozenset[str] = frozenset({
     "trg_snapshots_referenced_immutable", "trg_snapshots_referenced_no_delete",
     "trg_snapshots_no_replace",
     "trg_forecasts_forward_only", "trg_clv_forward_only",
+    "trg_resolutions_no_rowid_replace", "trg_resolutions_positive_rowid",
     *(f"trg_{t}_{s}" for t in _APPEND_TABLES for s in ("immutable", "no_delete", "no_replace")),
 })
 DEFAULT_LAB_THRESHOLDS: dict[str, Any] = {
@@ -151,6 +153,12 @@ _APPEND_NO_REPLACE_TRIGGERS: tuple[str, ...] = (
     "       OR (NEW.resolution_id IS NOT NULL AND resolution_id = NEW.resolution_id)"
     ") "
     "BEGIN SELECT RAISE(ABORT, 'forward_only: append-only duplicate in resolutions'); END",
+    "CREATE TRIGGER IF NOT EXISTS trg_resolutions_no_rowid_replace BEFORE INSERT ON resolutions "
+    "WHEN NEW.rowid < -1 OR NEW.rowid = 0 OR EXISTS (SELECT 1 FROM resolutions WHERE rowid = NEW.rowid) "
+    "BEGIN SELECT RAISE(ABORT, 'forward_only: append-only rowid guard in resolutions'); END",
+    "CREATE TRIGGER IF NOT EXISTS trg_resolutions_positive_rowid AFTER INSERT ON resolutions "
+    "WHEN NEW.rowid < 1 "
+    "BEGIN SELECT RAISE(ABORT, 'forward_only: non-positive rowid in resolutions'); END",
 )
 _DDL_STATEMENTS: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS schema_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
@@ -267,22 +275,30 @@ END""",
 
 
 def _inspect_lab_schema(conn: sqlite3.Connection, label: Path) -> tuple[bool, set[str]]:
-    rows = conn.execute("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view', 'trigger')").fetchall()
-    tables = {
-        name
-        for r in rows
-        if r["type"] in ("table", "view")
-        and not (name := str(r["name"]).lower()).startswith("sqlite_")
-    }
-    triggers = {str(r["name"]) for r in rows if r["type"] == "trigger"}
-    if not tables:
-        return False, triggers
-    missing = sorted(LAB_TABLES - tables)
-    extra = sorted(tables - LAB_TABLES)
-    if missing or extra:
-        parts = ([f"missing {missing}"] if missing else []) + ([f"unexpected {extra}"] if extra else [])
-        raise ValueError(f"incompatible prediction_lab schema in {label}: {', '.join(parts)}")
-    row = conn.execute("SELECT value FROM schema_metadata WHERE key = 'schema_version'").fetchone()
+    try:
+        rows = conn.execute("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view', 'trigger')").fetchall()
+        tables = {
+            name
+            for r in rows
+            if r["type"] == "table"
+            and not (name := str(r["name"]).lower()).startswith("sqlite_")
+        }
+        views = sorted({str(r["name"]).lower() for r in rows if r["type"] == "view"})
+        triggers = {str(r["name"]) for r in rows if r["type"] == "trigger"}
+        if not tables and not views:
+            return False, triggers
+        missing = sorted(LAB_TABLES - tables)
+        extra = sorted(tables - LAB_TABLES)
+        if missing or extra or views:
+            parts = (
+                ([f"missing {missing}"] if missing else [])
+                + ([f"unexpected {extra}"] if extra else [])
+                + ([f"unexpected views {views}"] if views else [])
+            )
+            raise ValueError(f"incompatible prediction_lab schema in {label}: {', '.join(parts)}")
+        row = conn.execute("SELECT value FROM schema_metadata WHERE key = 'schema_version'").fetchone()
+    except sqlite3.DatabaseError as exc:
+        raise ValueError(f"corrupt SQLite database {label}: {exc}") from exc
     ver = str(row["value"]) if row is not None else None
     if ver != str(SCHEMA_VERSION):
         raise ValueError(f"unsupported prediction_lab schema_version {ver!r} in {label}; expected {SCHEMA_VERSION}")
@@ -310,33 +326,54 @@ def validate_lab_db_path(db_path: str | Path, *, readonly: bool = False) -> Path
 
 @contextmanager
 def _open_lab_db(db_path: str | Path, *, readonly: bool = False, init_schema: bool = True) -> Iterator[sqlite3.Connection]:
-    target, _ = _validate_path_and_size(db_path, readonly=readonly)
-    with open_sqlite(target, readonly=readonly, isolation_level=None) as conn:
-        conn.execute("PRAGMA recursive_triggers = ON")
-        if readonly:
-            _inspect_lab_schema(conn, target)
-            yield conn
-            return
-        conn.execute("BEGIN IMMEDIATE")
+    target, file_size = _validate_path_and_size(db_path, readonly=readonly)
+    resolved = target.resolve(strict=False)
+    if readonly:
         try:
-            ready, triggers = _inspect_lab_schema(conn, target)
-            if init_schema and (not ready or not _EXPECTED_TRIGGERS.issubset(triggers)):
-                for stmt in _DDL_STATEMENTS:
-                    conn.execute(stmt)
-                if not ready:
-                    now_utc = format_utc_iso(datetime.now(timezone.utc))
-                    conn.executemany(
-                        "INSERT OR IGNORE INTO schema_metadata (key, value) VALUES (?, ?)",
-                        (("schema_version", str(SCHEMA_VERSION)), ("kind", "prediction_lab"), ("created_at", now_utc)),
-                    )
-            yield conn
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
-        else:
-            if conn.in_transaction:
-                conn.execute("COMMIT")
+            with open_sqlite(
+                target, readonly=True, immutable=effective_immutable(resolved, True), isolation_level=None
+            ) as conn:
+                conn.execute("PRAGMA recursive_triggers = ON")
+                _inspect_lab_schema(conn, target)
+                yield conn
+        except sqlite3.DatabaseError as exc:
+            raise ValueError(f"corrupt SQLite database {target}: {exc}") from exc
+        return
+    if file_size is not None and file_size > 0:
+        try:
+            with open_sqlite(
+                target, readonly=True, immutable=effective_immutable(resolved, True), isolation_level=None
+            ) as ro_conn:
+                _inspect_lab_schema(ro_conn, target)
+        except sqlite3.DatabaseError as exc:
+            raise ValueError(f"corrupt SQLite database {target}: {exc}") from exc
+    try:
+        with open_sqlite(target, readonly=False, isolation_level=None) as conn:
+            conn.execute("PRAGMA recursive_triggers = ON")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                ready, triggers = _inspect_lab_schema(conn, target)
+                if init_schema and (not ready or not _EXPECTED_TRIGGERS.issubset(triggers)):
+                    for stmt in _DDL_STATEMENTS:
+                        conn.execute(stmt)
+                    if not ready:
+                        now_utc = format_utc_iso(datetime.now(timezone.utc))
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO schema_metadata (key, value) VALUES (?, ?)",
+                            (("schema_version", str(SCHEMA_VERSION)), ("kind", "prediction_lab"), ("created_at", now_utc)),
+                        )
+                yield conn
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            else:
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+    except sqlite3.IntegrityError:
+        raise
+    except sqlite3.DatabaseError as exc:
+        raise ValueError(f"corrupt SQLite database {target}: {exc}") from exc
 
 
 def init_prediction_lab_db(db_path: str | Path) -> Path:
@@ -696,25 +733,29 @@ def score_prediction_lab(
     clv_rows: list[sqlite3.Row] = []
     uninitialized = file_size is None or file_size == 0
     if not uninitialized:
-        with open_sqlite(target, readonly=True) as conn:
-            ready, _ = _inspect_lab_schema(conn, target)
-            if not ready:
-                uninitialized = True
-            else:
-                snap_count = int(conn.execute(f"SELECT COUNT(*) FROM market_snapshots{v_where}", v_params).fetchone()[0])
-                res_count = int(conn.execute(f"SELECT COUNT(*) FROM resolutions{v_where}", v_params).fetchone()[0])
-                forecasts = conn.execute(
-                    f"SELECT f.*, r.outcome, r.resolved_at_us FROM forecasts f "
-                    f"LEFT JOIN resolutions r ON r.venue = f.venue AND r.market_id = f.market_id "
-                    f"{where_sql} ORDER BY f.created_at_us, f.forecast_id", params,
-                ).fetchall()
-                clv_rows = conn.execute(
-                    f"SELECT c.forecast_id, c.horizon_hours, c.ref_observed_at_us, c.clv_vs_mid, c.clv_vs_book, "
-                    f"f.close_time_us, r.resolved_at_us FROM clv_observations c "
-                    f"JOIN forecasts f ON f.forecast_id = c.forecast_id "
-                    f"LEFT JOIN resolutions r ON r.venue = f.venue AND r.market_id = f.market_id "
-                    f"{where_sql} ORDER BY c.clv_id", params,
-                ).fetchall()
+        resolved = target.resolve(strict=False)
+        try:
+            with open_sqlite(target, readonly=True, immutable=effective_immutable(resolved, True)) as conn:
+                ready, _ = _inspect_lab_schema(conn, target)
+                if not ready:
+                    uninitialized = True
+                else:
+                    snap_count = int(conn.execute(f"SELECT COUNT(*) FROM market_snapshots{v_where}", v_params).fetchone()[0])
+                    res_count = int(conn.execute(f"SELECT COUNT(*) FROM resolutions{v_where}", v_params).fetchone()[0])
+                    forecasts = conn.execute(
+                        f"SELECT f.*, r.outcome, r.resolved_at_us FROM forecasts f "
+                        f"LEFT JOIN resolutions r ON r.venue = f.venue AND r.market_id = f.market_id "
+                        f"{where_sql} ORDER BY f.created_at_us, f.forecast_id", params,
+                    ).fetchall()
+                    clv_rows = conn.execute(
+                        f"SELECT c.forecast_id, c.horizon_hours, c.ref_observed_at_us, c.clv_vs_mid, c.clv_vs_book, "
+                        f"f.close_time_us, r.resolved_at_us FROM clv_observations c "
+                        f"JOIN forecasts f ON f.forecast_id = c.forecast_id "
+                        f"LEFT JOIN resolutions r ON r.venue = f.venue AND r.market_id = f.market_id "
+                        f"{where_sql} ORDER BY c.clv_id", params,
+                    ).fetchall()
+        except sqlite3.DatabaseError as exc:
+            raise ValueError(f"corrupt SQLite database {target}: {exc}") from exc
 
     excluded_ids = {int(r["forecast_id"]) for r in forecasts if r["outcome"] is not None and int(r["resolved_at_us"]) <= int(r["created_at_us"])}
     valid_forecasts = [r for r in forecasts if int(r["forecast_id"]) not in excluded_ids]
