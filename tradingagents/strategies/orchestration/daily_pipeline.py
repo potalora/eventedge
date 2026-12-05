@@ -11,6 +11,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+import inspect
 import json
 import logging
 import math
@@ -187,6 +188,15 @@ def _committee_cache_key(
     )
 
 
+def _should_strip_llm_signal(
+    *, use_llm: bool, committee_mode: str, cohort_layout: str
+) -> bool:
+    """Return True when LLM enrichment must be stripped for a cohort view."""
+    return (not use_llm) and (
+        committee_mode == "formula" or cohort_layout == "isolated"
+    )
+
+
 def _project_signal_for_view(
     signal: Mapping[str, Any],
     *,
@@ -319,13 +329,41 @@ def qualifying_short_history(
     )
 
 
+def _is_short_history_issue(issue: Any) -> bool:
+    """True when a candidate input issue is strictly a recent-IPO short history gap."""
+    if isinstance(issue, Mapping):
+        dep = issue.get("dependency_kind")
+        code = issue.get("reason_code")
+    else:
+        dep = getattr(issue, "dependency_kind", None)
+        code = getattr(issue, "reason_code", None)
+    return dep == "volatility_history" and code == "insufficient_history"
+
+
 def _short_history_only(references: Iterable[dict[str, object]]) -> bool:
     refs = list(references)
-    return bool(refs) and all(
-        ref.get("dependency_kind") == "volatility_history"
-        and ref.get("reason_code") == "insufficient_history"
-        for ref in refs
+    return bool(refs) and all(_is_short_history_issue(ref) for ref in refs)
+
+
+_OPTIONAL_LLM_ANALYSIS_TYPES = frozenset({"commodity_macro", "ag_weather"})
+
+
+def _has_optional_deterministic_analysis(metadata: Mapping[str, Any]) -> bool:
+    """True when an LLM analysis failure leaves deterministic evidence actionable."""
+    return (
+        metadata.get("analysis_type") in _OPTIONAL_LLM_ANALYSIS_TYPES
+        and metadata.get("deterministic_evidence_complete") is True
     )
+
+
+def _resolve_signal_event_key(
+    strategy: str, ticker: str, metadata: Mapping[str, Any], session: date
+) -> str:
+    """Honor explicit event keys only for non-active strategies; derive canonical otherwise."""
+    explicit = metadata.get("event_key")
+    if explicit and strategy not in ACTIVE_STRATEGY_NAMES:
+        return str(explicit)
+    return str(canonical_event_key(strategy, ticker, metadata, session))
 
 
 def _issue_reference(issue: Any, affected_cohorts: Iterable[str]) -> dict[str, object]:
@@ -379,15 +417,31 @@ def _signal_observation_times(
 
 
 _VOLATILE_COVERAGE_KEYS = frozenset(
-    {"publication_assessed_at", "publication_cutoff", "archive_acquired_at"}
+    {
+        "publication_assessed_at",
+        "publication_cutoff",
+        "archive_acquired_at",
+        "acquired_at",
+        "acquisition_started_at",
+        "acquisition_completed_at",
+        "cache_hit",
+    }
 )
 
 
 def _deterministic_source_coverage(coverage: Any) -> Any:
-    """Drop wall-clock acquisition timestamps so immutable health survives crash-resume."""
-    if not isinstance(coverage, Mapping):
-        return coverage
-    return {k: v for k, v in coverage.items() if k not in _VOLATILE_COVERAGE_KEYS}
+    """Recursively drop wall-clock timestamps & cache status so immutable health survives crash-resume."""
+    if isinstance(coverage, Mapping):
+        return {
+            k: _deterministic_source_coverage(v)
+            for k, v in coverage.items()
+            if k not in _VOLATILE_COVERAGE_KEYS
+        }
+    if isinstance(coverage, list):
+        return [_deterministic_source_coverage(item) for item in coverage]
+    if isinstance(coverage, tuple):
+        return tuple(_deterministic_source_coverage(item) for item in coverage)
+    return coverage
 
 
 def _canonical_signal_evidence(value: object) -> object:
@@ -512,6 +566,32 @@ def _is_verified_no_listed_award(
     return True
 
 
+def _classify_non_actionable_candidates(
+    candidates: Iterable[Any],
+    strategy_name: str,
+    *,
+    usaspending_coverage: Mapping[str, Any] | None = None,
+    ignore_missing_market_cap: bool = False,
+) -> tuple[list[str], bool]:
+    """Return ``(sorted_reasons, has_blocking_non_actionable)`` for screened candidates."""
+    reasons: set[str] = set()
+    has_blocking = False
+    for candidate in candidates:
+        meta = getattr(candidate, "metadata", None)
+        reason = meta.get("non_actionable_reason") if isinstance(meta, Mapping) else None
+        if not reason:
+            continue
+        reason_str = str(reason)
+        if ignore_missing_market_cap and reason_str == "missing_market_cap":
+            continue
+        reasons.add(reason_str)
+        if not has_blocking and not _is_verified_no_listed_award(
+            candidate, strategy_name, usaspending_coverage=usaspending_coverage
+        ):
+            has_blocking = True
+    return sorted(reasons), has_blocking
+
+
 def _rebuild_deferred_govt_health(
     prev: StrategyHealthRecord, pop: Any, enrichment: Mapping[str, Any]
 ) -> StrategyHealthRecord:
@@ -530,20 +610,13 @@ def _rebuild_deferred_govt_health(
     deadline_exhausted = provider_errors.get("analysis") == "model_deadline_exhausted"
     prev_sc = prev_ev.get("source_coverage")
     usa_cov = prev_sc.get("usaspending") if isinstance(prev_sc, Mapping) else None
-    pop_reasons = {
-        str(c.metadata["non_actionable_reason"])
-        for c in pop if c.metadata.get("non_actionable_reason")
-    }
-    non_actionable = sorted(pop_reasons)
-    has_blocking = any(
-        c.metadata.get("non_actionable_reason")
-        and not _is_verified_no_listed_award(c, prev.strategy, usaspending_coverage=usa_cov)
-        for c in pop
+    non_actionable, has_blocking = _classify_non_actionable_candidates(
+        pop, prev.strategy, usaspending_coverage=usa_cov
     )
     if has_blocking and not deadline_exhausted:
         provider_errors["analysis"] = "required_evidence_unavailable"
     enr_errors = enrichment.get("errors")
-    if "missing_market_cap" in pop_reasons and isinstance(enr_errors, Mapping) and enr_errors.get("yfinance_profile"):
+    if "missing_market_cap" in non_actionable and isinstance(enr_errors, Mapping) and enr_errors.get("yfinance_profile"):
         provider_errors.setdefault("yfinance_profile", "unavailable")
     rebuilt = classify_strategy_run(
         epoch_id=prev.epoch_id, session=prev.session, policy_id=prev.policy_id,
@@ -1224,12 +1297,7 @@ class DailyRunner:
             issue.ticker for issue in existing_issues if issue.dependency_kind == "reference_bar"
         )
         non_ipo_issues = [
-            issue
-            for issue in existing_issues
-            if not (
-                issue.dependency_kind == "volatility_history"
-                and issue.reason_code == "insufficient_history"
-            )
+            issue for issue in existing_issues if not _is_short_history_issue(issue)
         ]
 
         for book in self.cohorts:
@@ -1737,27 +1805,13 @@ class DailyRunner:
                 if strategy.name == "govt_contracts" and isinstance(usa_payload, Mapping)
                 else None
             )
-            non_actionable = sorted(
-                {
-                    c.metadata["non_actionable_reason"]
-                    for c in candidates
-                    if c.metadata.get("non_actionable_reason")
-                    and not (
-                        deferred_cap_norm
-                        and c.metadata.get("non_actionable_reason") == "missing_market_cap"
-                    )
-                }
-            )
-            has_blocking_non_actionable = any(
-                c.metadata.get("non_actionable_reason")
-                and not (
-                    deferred_cap_norm
-                    and c.metadata.get("non_actionable_reason") == "missing_market_cap"
+            non_actionable, has_blocking_non_actionable = (
+                _classify_non_actionable_candidates(
+                    candidates,
+                    strategy.name,
+                    usaspending_coverage=usa_cov,
+                    ignore_missing_market_cap=deferred_cap_norm,
                 )
-                and not _is_verified_no_listed_award(
-                    c, strategy.name, usaspending_coverage=usa_cov
-                )
-                for c in candidates
             )
             if has_blocking_non_actionable:
                 provider_errors = dict(provider_errors, analysis="required_evidence_unavailable")
@@ -1857,10 +1911,7 @@ class DailyRunner:
                 continue
             c = outcome.candidate
             c.metadata.update(analysis_status="failed", analysis_failure_reason=outcome.failure)
-            optional = (
-                c.metadata.get("analysis_type") in {"commodity_macro", "ag_weather"}
-                and c.metadata.get("deterministic_evidence_complete") is True
-            )
+            optional = _has_optional_deterministic_analysis(c.metadata)
             if not optional or outcome.failure == "model_deadline_exhausted":
                 c.journal_only = True
                 c.metadata.setdefault("non_actionable_reason", "required_analysis_failed")
@@ -1887,10 +1938,7 @@ class DailyRunner:
     ) -> str:
         """Analyze one candidate via immutable ``AnalysisResult`` (zero analyzer mutation)."""
         analysis_type = c.metadata.get("analysis_type", "")
-        optional = (
-            analysis_type in {"commodity_macro", "ag_weather"}
-            and c.metadata.get("deterministic_evidence_complete") is True
-        )
+        optional = _has_optional_deterministic_analysis(c.metadata)
         try:
             model_timeout()
             if analyzer is None:
@@ -2049,9 +2097,10 @@ class DailyRunner:
     ) -> list[dict[str, Any]]:
         cutoff = session_close(session)
         disabled = set(self._disabled_strategies)
-        strip_llm = (not book.config.use_llm) and (
-            book.config.committee_mode == "formula"
-            or getattr(self.config, "cohort_layout", "matrix") == "isolated"
+        strip_llm = _should_strip_llm_signal(
+            use_llm=book.config.use_llm,
+            committee_mode=book.config.committee_mode,
+            cohort_layout=getattr(self.config, "cohort_layout", "matrix"),
         )
         consumed: set[tuple[str, str]] = set()
         pending: dict[tuple[str, str], dict[str, Any]] = {}
@@ -2116,9 +2165,8 @@ class DailyRunner:
         def identity(signal: Mapping[str, Any]) -> tuple[str, str]:
             strategy = str(signal["strategy"])
             metadata = signal.get("metadata", {})
-            key = metadata.get("event_key") if strategy not in ACTIVE_STRATEGY_NAMES else None
-            return strategy, str(
-                key or canonical_event_key(strategy, str(signal["ticker"]), metadata, state.session)
+            return strategy, _resolve_signal_event_key(
+                strategy, str(signal["ticker"]), metadata, state.session
             )
 
         retained: dict[tuple[str, str], dict[str, Any]] = {}
@@ -2177,12 +2225,9 @@ class DailyRunner:
                 if not ticker or not strategy or (direction and direction not in {"long", "short", "neutral"}):
                     return state.fail_candidates("candidate identity is incomplete", degraded=False)
                 metadata = signal.get("metadata") if isinstance(signal.get("metadata"), dict) else {}
-                explicit_key = metadata.get("event_key")
                 try:
-                    event_key = (
-                        str(explicit_key)
-                        if explicit_key and strategy not in ACTIVE_STRATEGY_NAMES
-                        else canonical_event_key(strategy, ticker, metadata, state.session)
+                    event_key = _resolve_signal_event_key(
+                        strategy, ticker, metadata, state.session
                     )
                 except (TypeError, ValueError):
                     return state.fail_candidates("candidate identity is incomplete", degraded=False)
@@ -2968,6 +3013,8 @@ class DailyRunner:
         raw_bars: Mapping[str, Any],
         data: dict[str, Any],
         horizon: str,
+        *,
+        exit_reasons: dict[str, str] | None = None,
     ) -> tuple[list[tuple[OrderIntent, tuple[tuple[str, int], ...]]], list[OrderIntent]]:
         """Build deterministic next-open exits or one persistent resting stop per lot."""
         exit_specs: list[tuple[OrderIntent, tuple[tuple[str, int], ...]]] = []
@@ -2981,11 +3028,12 @@ class DailyRunner:
                 raise ValueError(f"missing exact exit reference bar for {ticker}/{session}")
             pending = book.ledger.pending_exit_intents(ticker, str(position["lot_id"]))
             should_exit = False
+            exit_reason = ""
             for strategy_name in position["strategies"]:
                 strategy = next((s for s in self.strategies if s.name == strategy_name), None)
                 if strategy is None:
                     continue
-                should_exit, _ = strategy.check_exit(
+                should_exit, raw_reason = strategy.check_exit(
                     ticker=ticker,
                     entry_price=float(position["entry_price"]),
                     current_price=float(bar.close),
@@ -2995,6 +3043,7 @@ class DailyRunner:
                     direction=position["direction"],
                 )
                 if should_exit:
+                    exit_reason = str(raw_reason or "").strip().lower()
                     break
             if should_exit:
                 cancellations.extend(i for i in pending if i.price_rule == "resting_stop")
@@ -3038,6 +3087,8 @@ class DailyRunner:
                 stop_price,
                 None,
             )
+            if should_exit and exit_reason and exit_reasons is not None:
+                exit_reasons[intent.intent_id] = exit_reason
             exit_specs.append((intent, ((str(position["lot_id"]), int(position["quantity"])),)))
         return exit_specs, cancellations
 
@@ -3079,11 +3130,12 @@ class DailyRunner:
         if not book.ledger.session_completed(session):
             raise LedgerConflictError(f"missing completed P0 session for {session}")
 
+        raw_long_only = book.cohort_config.risk_gate.long_only
         policy_config = PortfolioPolicyConfig.from_size_profile(
             book.size_profile,
             book.cohort_config.portfolio_policy,
             margin_requirement=float(book.executor.cost_model.margin_requirement),
-            force_long_only=book.cohort_config.risk_gate.long_only,
+            force_long_only=True if raw_long_only is None else bool(raw_long_only),
         )
         if state.shared_volatility_evidence is None:
             raise ValueError("fresh policy staging requires explicit annualized volatility evidence")
@@ -3154,12 +3206,7 @@ class DailyRunner:
             ):
                 raise ValueError(f"missing exact raw reference bar for {ticker}/{session}")
             metadata = signal.get("metadata") if isinstance(signal.get("metadata"), dict) else {}
-            explicit_event_key = metadata.get("event_key")
-            event_key = (
-                str(explicit_event_key)
-                if explicit_event_key and strategy not in ACTIVE_STRATEGY_NAMES
-                else canonical_event_key(strategy, ticker, metadata, session)
-            )
+            event_key = _resolve_signal_event_key(strategy, ticker, metadata, session)
             sig_id = metric_signal_id(epoch_id, strategy, policy_id, direction, event_key)
             prior_events = prior_by_event.get((event_key, strategy), [])
             prior_timely = [
@@ -3291,13 +3338,11 @@ class DailyRunner:
             if book.config.allowed_strategies is not None
             else None
         )
-        short_allowed = bool(
-            book.size_profile.short_eligible
-            and not book.cohort_config.risk_gate.long_only
-        )
-        strip_llm_signal = (not book.config.use_llm) and (
-            book.config.committee_mode == "formula"
-            or getattr(self.config, "cohort_layout", "matrix") == "isolated"
+        short_allowed = bool(policy_config.short_eligible)
+        strip_llm_signal = _should_strip_llm_signal(
+            use_llm=book.config.use_llm,
+            committee_mode=book.config.committee_mode,
+            cohort_layout=getattr(self.config, "cohort_layout", "matrix"),
         )
         projected_timely: list[tuple[dict[str, Any], SignalRecord]] = []
         for signal, record in timely:
@@ -3429,8 +3474,16 @@ class DailyRunner:
             rec.contributing_signal_ids = tuple(r.signal_id for r in contributor_records)
             rec_specs.append((rec, contributor_records))
 
+        exit_reasons: dict[str, str] = {}
         exit_specs, cancellations = self._build_exit_specs(
-            book, session, cutoff, eligible_session, reference_bars, state.shared_data, book.config.horizon
+            book,
+            session,
+            cutoff,
+            eligible_session,
+            reference_bars,
+            state.shared_data,
+            book.config.horizon,
+            exit_reasons=exit_reasons,
         )
         staged_ids: list[str] = []
 
@@ -3440,7 +3493,30 @@ class DailyRunner:
                     intent.intent_id, cutoff, "strategy exit superseded resting stop"
                 )
             for intent, lot_quantities in exit_specs:
-                book.ledger.stage_exit_intent(intent, lot_quantities)
+                reason = exit_reasons.get(intent.intent_id)
+                if reason:
+                    exit_meta: dict[str, str] = {"exit_reason": reason}
+                    stage_exit = book.ledger.stage_exit_intent
+                    if "meta" in inspect.signature(stage_exit).parameters:
+                        stage_exit(intent, lot_quantities, meta=exit_meta)
+                    else:
+                        stage_exit(intent, lot_quantities)
+                        book.ledger.connection.execute(
+                            "UPDATE order_intents SET meta_json = ? "
+                            "WHERE intent_id = ? AND cohort_id = ? AND meta_json = '{}'",
+                            (
+                                json.dumps(
+                                    exit_meta,
+                                    sort_keys=True,
+                                    separators=(",", ":"),
+                                    allow_nan=False,
+                                ),
+                                intent.intent_id,
+                                book.ledger.cohort_id,
+                            ),
+                        )
+                else:
+                    book.ledger.stage_exit_intent(intent, lot_quantities)
                 staged_ids.append(intent.intent_id)
             held = {str(p["ticker"]) for p in book.ledger.open_positions()}
             for rec, contributor_records in rec_specs:
@@ -3516,10 +3592,7 @@ class DailyRunner:
             ):
                 if persisted_issue.dependency_kind == "reference_bar":
                     snap_quarantines.add(persisted_issue.ticker)
-                if not (
-                    persisted_issue.dependency_kind == "volatility_history"
-                    and persisted_issue.reason_code == "insufficient_history"
-                ):
+                if not _is_short_history_issue(persisted_issue):
                     snap_staging_valid = False
 
         if state.horizon_signals:
@@ -3654,8 +3727,10 @@ class DailyRunner:
                     for sig in scoped_signals
                     if str(sig.get("strategy", "")).strip() in allowed_set
                 ]
-            strip_llm = (not use_llm) and (
-                committee_mode == "formula" or is_isolated_layout
+            strip_llm = _should_strip_llm_signal(
+                use_llm=use_llm,
+                committee_mode=committee_mode,
+                cohort_layout="isolated" if is_isolated_layout else "matrix",
             )
             projected_signals = [
                 _project_signal_for_view(sig, strip_llm_signal=strip_llm)
