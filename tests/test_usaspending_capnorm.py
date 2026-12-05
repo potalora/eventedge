@@ -1244,3 +1244,103 @@ def test_get_recent_large_contracts_does_not_cache_lookup_failures(monkeypatch):
         r3 = source.get_recent_large_contracts(as_of=SESSION_DATE, budget_seconds=120.0)
         assert r3[0]["recipient_identity_status"] == "native_award_verified"
         assert call_count == {"post": 2, "get": 2}
+
+
+# ---------------------------------------------------------------------------
+# Round 4 regressions (#98 P2 #3 & Material #1)
+# ---------------------------------------------------------------------------
+
+
+def test_undated_nested_market_cap_validates_outer_causal_dates_across_two_phases():
+    assert_worktree_import(gc)
+    strategy = GovtContractsStrategy()
+
+    cases = [
+        ("future_outer_observed_at", {"observed_at": "2026-08-05T18:00:00+00:00"}, False),
+        ("future_outer_as_of_date", {"observed_at": "2026-07-30T18:00:00Z", "as_of_date": "2026-08-05"}, False),
+        ("future_outer_as_of", {"observed_at": "2026-07-30T18:00:00Z", "as_of": "2026-08-05T12:00:00Z"}, False),
+        ("causal_outer_as_of_date_late_obs", {"observed_at": "2026-08-05T18:00:00+00:00", "as_of_date": "2026-07-30"}, True),
+        ("causal_outer_observed_at", {"observed_at": "2026-07-30T18:00:00Z"}, True),
+    ]
+    for field in ("market_cap", "pre_session_market_cap"):
+        for label, outer_dates, expect_scored in cases:
+            contract = _contract(
+                award_id=f"NEST-{field}-{label}",
+                amount=50_000_000,
+                recipient_name="PERIMETER SOLUTIONS",
+                recipient_uei="QGUQWSU5AHB4",
+                base_obligation_date="2026-07-30",
+                metadata={field: 1e9},
+                **outer_dates,
+            )
+            pop1 = strategy.screen(
+                {"usaspending": {"data": {"contracts": [contract]}}},
+                "2026-07-31",
+                {"scoring_mode": "cap_normalized", "analysis_budget": None},
+            )
+            pop2 = apply_cap_normalization(pop1, None, budget=3)
+            for phase, pop in (("p1", pop1), ("p2", pop2)):
+                assert len(pop) == 1, (field, label, phase)
+                c = pop[0]
+                if expect_scored:
+                    assert (c.metadata["cap_norm_status"], c.journal_only) == ("scored", False), (field, label, phase)
+                    assert c.score == pytest.approx(1.0), (field, label, phase)
+                else:
+                    assert (c.metadata["cap_norm_status"], c.score, c.journal_only) == (
+                        "missing_market_cap", 0.0, True
+                    ), (field, label, phase)
+
+    # Direct helper checks.
+    assert gc._lookup_market_cap(
+        "PRM", None, candidate_date="2026-07-31",
+        fallback_metadata={"observed_at": "2026-08-05T18:00:00Z", "metadata": {"market_cap": 1e9}},
+    ) is None
+    assert gc._lookup_market_cap(
+        "PRM", None, candidate_date="2026-07-31",
+        fallback_metadata={"as_of_date": "2026-08-05", "metadata": {"market_cap": 1e9}},
+    ) is None
+    assert gc._lookup_market_cap(
+        "PRM", None, candidate_date="2026-07-31",
+        fallback_metadata={"as_of_date": "2026-07-30", "observed_at": "2026-08-05T18:00:00Z", "metadata": {"market_cap": 1e9}},
+    ) == pytest.approx(1e9)
+
+
+def test_govt_contracts_screen_uses_parse_utc_timestamp_for_z_suffix_py310_safe(monkeypatch):
+    assert_worktree_import(gc)
+    from datetime import datetime, timezone
+
+    assert "datetime.fromisoformat" not in inspect.getsource(GovtContractsStrategy.screen)
+    seen: list[object] = []
+    orig_parse = gc.parse_utc_timestamp
+
+    def _spy(value, *, field_name="timestamp"):
+        seen.append(value)
+        return orig_parse(value, field_name=field_name)
+
+    monkeypatch.setattr(gc, "parse_utc_timestamp", _spy)
+    strategy = GovtContractsStrategy()
+
+    for suffix_ts in ("2026-07-31T14:00:00Z", "2026-07-31T14:00:00z"):
+        c = _contract(
+            award_id=f"Z-{suffix_ts[-1]}",
+            amount=25_000_000,
+            recipient_name="PERIMETER SOLUTIONS",
+            recipient_uei="QGUQWSU5AHB4",
+            base_obligation_date="2026-07-30",
+            observed_at=suffix_ts,
+        )
+        pop = strategy.screen({"usaspending": {"data": {"contracts": [c]}}}, "2026-07-31", {})
+        assert len(pop) == 1
+        assert suffix_ts in seen
+
+    for bad_obs in ("2026-07-31T14:00:00", "", None, datetime(2026, 7, 31, 14, 0, tzinfo=timezone.utc)):
+        c = _contract(
+            award_id="BAD-OBS",
+            amount=25_000_000,
+            recipient_name="PERIMETER SOLUTIONS",
+            recipient_uei="QGUQWSU5AHB4",
+            base_obligation_date="2026-07-30",
+            observed_at=bad_obs,
+        )
+        pop = strategy.screen({"usaspending": {"data": {"contracts": [c]}}}, "2026-07-31", {})
+        assert len(pop) == 0, bad_obs

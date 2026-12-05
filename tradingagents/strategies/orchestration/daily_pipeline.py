@@ -422,6 +422,7 @@ _ENRICHMENT_REASON_CODES = frozenset(
     }
 )
 _BRACKET_REASON_CODE_RE = re.compile(r"\[([a-z_]+)(?:;|])")
+_PM_ENRICHMENT_KEYS = frozenset({"by_ticker", "macro", "meta"})
 
 
 def _pm_error_details(payload: Any) -> tuple[str, dict[str, str]]:
@@ -430,21 +431,33 @@ def _pm_error_details(payload: Any) -> tuple[str, dict[str, str]]:
     meta = payload.get("meta")
     raw = payload.get("errors") or (meta.get("errors") if isinstance(meta, Mapping) else None)
     errs: dict[str, str] = {}
+    entries: list[str] = []
     if isinstance(raw, Mapping):
-        errs = {str(k): str(v) for k, v in raw.items() if str(k).strip() and v not in (None, "")}
+        for k, v in raw.items():
+            key = str(k)
+            if key.strip() and v not in (None, ""):
+                msg = str(v)
+                errs[key] = msg
+                entries.append(msg)
     elif isinstance(raw, (list, tuple)):
         for i, item in enumerate(raw):
             if isinstance(item, Mapping):
-                errs[str(item.get("venue") or f"venue_{i}")] = str(
-                    item.get("reason_code") or item.get("error") or "provider_error"
-                )
+                venue = str(item.get("venue") or "").strip() or f"venue_{i}"
+                msg = str(item.get("reason_code") or item.get("error") or "provider_error")
             elif item not in (None, ""):
-                errs[f"venue_{i}"] = str(item)
+                venue = f"venue_{i}"
+                msg = str(item)
+            else:
+                continue
+            entries.append(msg)
+            errs[venue] = f"{errs[venue]}; {msg}" if venue in errs else msg
     explicit = payload.get("reason_code")
     if isinstance(explicit, str) and explicit in _ENRICHMENT_REASON_CODES:
         return explicit, errs
+    if not (_PM_ENRICHMENT_KEYS <= set(payload)) and not errs and "error" not in payload:
+        return "invalid_response", errs
     tokens: set[str] = set()
-    for v in errs.values():
+    for v in entries:
         prefix = v.split(":", 1)[0].strip()
         if prefix in _ENRICHMENT_REASON_CODES:
             tokens.add(prefix)
@@ -473,15 +486,11 @@ def _rebuild_deferred_govt_health(
         else {}
     )
     deadline_exhausted = provider_errors.get("analysis") == "model_deadline_exhausted"
-    prior_reasons = {
-        str(r) for r in prev_ev.get("non_actionable_reasons", ())
-        if isinstance(r, str) and r and r != "missing_market_cap"
-    }
     pop_reasons = {
         str(c.metadata["non_actionable_reason"])
         for c in pop if c.metadata.get("non_actionable_reason")
     }
-    non_actionable = sorted(prior_reasons | pop_reasons)
+    non_actionable = sorted(pop_reasons)
     if non_actionable and not deadline_exhausted:
         provider_errors["analysis"] = "required_evidence_unavailable"
     enr_errors = enrichment.get("errors")
@@ -2145,17 +2154,23 @@ class DailyRunner:
                     signals, regime, health = self._screen_for_horizon(
                         state.shared_data, state.trading_date, horizon
                     )
-                try:
-                    signals, health = self._include_retained_late_signals(
-                        state, horizon, signals, health
-                    )
-                except (KeyError, TypeError, ValueError):
-                    logger.error(
-                        "Retained candidate evidence invalid for %s/%s", state.trading_date, horizon
-                    )
-                    return state.fail_candidates("retained_candidate_evidence_invalid")
                 state.horizon_signals[horizon] = (signals, regime, health)
-                logger.info("Horizon %s: %d signals", horizon, len(signals))
+
+        self._prefetch_and_apply_govt_cap_normalization(state)
+
+        for horizon in horizons:
+            signals, regime, health = state.horizon_signals[horizon]
+            try:
+                signals, health = self._include_retained_late_signals(
+                    state, horizon, signals, health
+                )
+            except (KeyError, TypeError, ValueError):
+                logger.error(
+                    "Retained candidate evidence invalid for %s/%s", state.trading_date, horizon
+                )
+                return state.fail_candidates("retained_candidate_evidence_invalid")
+            state.horizon_signals[horizon] = (signals, regime, health)
+            logger.info("Horizon %s: %d signals", horizon, len(signals))
 
         combined = [s for sigs, _, _ in state.horizon_signals.values() for s in sigs]
         phase_health = [r for _, _, h in state.horizon_signals.values() for r in h]
@@ -2164,8 +2179,6 @@ class DailyRunner:
             for horizon, (signals, regime, health) in state.horizon_signals.items():
                 _, health = hold_incomplete_model_sample(combined, health, incomplete=True)
                 state.horizon_signals[horizon] = (signals, regime, health)
-
-        self._prefetch_and_apply_govt_cap_normalization(state)
 
         for horizon, (_signals, _regime, health) in sorted(state.horizon_signals.items()):
             try:
@@ -2706,7 +2719,7 @@ class DailyRunner:
                     else:
                         pm_payload = pm_source.fetch(pm_params)
                     reason, pm_errors = _pm_error_details(pm_payload)
-                    valid_shape = isinstance(pm_payload, Mapping) and {"by_ticker", "macro", "meta"} <= set(pm_payload)
+                    valid_shape = isinstance(pm_payload, Mapping) and _PM_ENRICHMENT_KEYS <= set(pm_payload)
                     meta = pm_payload.get("meta") if valid_shape else None
                     raw_venues = meta.get("venues") if isinstance(meta, Mapping) else None
                     venues = {str(v) for v in raw_venues if str(v).strip()} if isinstance(raw_venues, (list, tuple, set, frozenset)) else set()
@@ -2753,6 +2766,12 @@ class DailyRunner:
                 and rec.evidence.get("cap_normalization_deferred") is True
             )
 
+        def _is_fresh_govt_signal(sig: Mapping[str, Any]) -> bool:
+            if sig.get("strategy") != "govt_contracts":
+                return False
+            meta = sig.get("metadata")
+            return not (isinstance(meta, Mapping) and bool(meta.get("retained_from_signal_id")))
+
         def _horizon_needs_cap_norm(
             horizon: str,
             h_sigs: list[dict[str, Any]],
@@ -2764,7 +2783,7 @@ class DailyRunner:
                 return True
             has_govt_health = any(rec.strategy == "govt_contracts" for rec in h_health)
             return (not has_govt_health) and any(
-                s.get("strategy") == "govt_contracts" for s in h_sigs
+                _is_fresh_govt_signal(s) for s in h_sigs
             )
 
         govt_tickers = sorted({
@@ -2772,7 +2791,7 @@ class DailyRunner:
             for horizon, (sigs, _, h_health) in state.horizon_signals.items()
             if _horizon_needs_cap_norm(horizon, sigs, h_health)
             for s in sigs
-            if s.get("strategy") == "govt_contracts" and str(s.get("ticker", "")).strip()
+            if _is_fresh_govt_signal(s) and str(s.get("ticker", "")).strip()
         })
         pre_enrichment: dict[str, Any] = {}
         shared_caps = state.shared_data.get("market_caps") if isinstance(state.shared_data, Mapping) else None
@@ -2810,14 +2829,14 @@ class DailyRunner:
         for horizon, (h_signals, h_regime, h_health) in list(state.horizon_signals.items()):
             if not _horizon_needs_cap_norm(horizon, h_signals, h_health):
                 continue
-            govt_sigs = [s for s in h_signals if s.get("strategy") == "govt_contracts"]
+            govt_sigs = [s for s in h_signals if _is_fresh_govt_signal(s)]
             unverified_sigs = (
                 unverified_store.pop((state.trading_date, horizon), [])
                 if isinstance(unverified_store, dict)
                 else []
             )
             all_govt_sigs = govt_sigs + unverified_sigs
-            other_sigs = [s for s in h_signals if s.get("strategy") != "govt_contracts"]
+            other_sigs = [s for s in h_signals if not _is_fresh_govt_signal(s)]
             default_params = govt_strat.get_default_params(horizon=horizon) if govt_strat else {}
             budget = default_params.get("analysis_budget", default_params.get("max_positions", 3))
             cands = [
