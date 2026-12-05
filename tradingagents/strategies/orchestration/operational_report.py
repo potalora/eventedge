@@ -86,7 +86,7 @@ def read_generation_session_status(
     db_path: str | Path,
     generation_id: str,
     *,
-    sessions_limit: int = 5,
+    sessions_limit: int | None = 5,
     expected_cohorts: Sequence[str] | None = None,
     config_path: str | Path | None = None,
     expected_config_sha256: str | None = None,
@@ -191,7 +191,8 @@ def read_generation_session_status(
     result["consecutive_valid_sessions"] = consecutive
 
     recent = []
-    for r in run_rows[: max(0, sessions_limit)]:
+    slice_rows = run_rows if sessions_limit is None else run_rows[: max(0, sessions_limit)]
+    for r in slice_rows:
         sess = str(r["session"])
         v = int(r["valid_cohorts"])
         f = int(r["failed_cohorts"])

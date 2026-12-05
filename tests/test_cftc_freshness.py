@@ -1,4 +1,4 @@
-"""CFTC ZIP-date freshness validation tests (without HTML release-schedule scraping)."""
+"""CFTC report-date freshness validation tests (without HTML release-schedule scraping)."""
 from datetime import date
 import pandas as pd
 import pytest
@@ -63,7 +63,7 @@ def test_release_boundary_and_holiday_delay_using_zip_dates(monkeypatch, acquire
     result = fetch(install(monkeypatch, latest=latest, acquired=acquired), acquired[:10])
     assert "error" not in result
     assert result["gold"]["observation_date"] == expected
-    assert result["coverage"]["mode"] == "zip_date_freshness"
+    assert result["coverage"]["mode"] == "report_date_freshness"
 
 
 def test_as_of_date_in_form_column_supported(monkeypatch):
