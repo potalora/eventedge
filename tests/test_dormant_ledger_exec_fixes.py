@@ -1199,7 +1199,6 @@ def test_bug6_cooling_tickers_matches_stop_loss_exit_reason_and_resting_stop(
         _close_position("rest", "RSTOP", "sell", stop_price=Decimal("95"))
         _close_position("time", "TIMEX", "sell", meta={"exit_reason": "time_exit"})
         _close_position("plain", "PLAIN", "sell")
-        _close_position("corrupt", "BADJS", "sell", raw_meta_sql="{not-json")
         # Entry intent carrying exit_reason must never trigger cooldown.
         _seed_lot(ledger, "entry-noise", "NOISE", "buy", 5, opened_session=MON, ref_session=FRI, meta={"exit_reason": "stop_loss"})
 
@@ -1209,6 +1208,16 @@ def test_bug6_cooling_tickers_matches_stop_loss_exit_reason_and_resting_stop(
             cursor = next_session(cursor)
         assert ledger.cooling_tickers(cursor, 7) == set()
         assert ledger.cooling_tickers(MON, 0) == set()
+
+        # Corrupt meta_json fails closed with LedgerConflictError instead of silently skipping cooldown.
+        from tradingagents.strategies.state.portfolio_ledger import LedgerConflictError
+
+        with ledger.transaction():
+            ledger.connection.execute(
+                "UPDATE order_intents SET meta_json = '{not-json' WHERE intent_id = 'exit-plain'"
+            )
+        with pytest.raises(LedgerConflictError, match="corrupt order_intents.meta_json"):
+            ledger.cooling_tickers(MON, 7)
     finally:
         ledger.close()
 
@@ -1441,3 +1450,239 @@ def test_bug14_historical_replay_benchmarks_and_reference_bars_respect_processed
 
     live_resolved = ensure_reference_bars(_LiveSource(), {"AAPL"}, hist_session, live_processed_at)
     assert "AAPL" in live_resolved
+
+
+# ---------------------------------------------------------------------------
+# EGM #154 follow-ups: #15 calendar cache + Oct 2027 cliff + due_outcome_signals,
+# backfilled unheld outcome guard, cached-bar ensure_reference_bars, IntentMeta
+# ---------------------------------------------------------------------------
+
+
+def test_bug15_trading_calendar_lru_cache_and_oct_2027_lookahead_cliff(
+    tmp_path: Path,
+) -> None:
+    from tradingagents.strategies.orchestration import trading_calendar as tc
+
+    for fn in (
+        tc.is_session,
+        tc.next_session,
+        tc.previous_session,
+        tc.held_session,
+        tc.session_open,
+        tc.session_close,
+    ):
+        assert hasattr(fn, "cache_info")
+        assert fn.cache_info().maxsize == 4096
+
+    tc.is_session.cache_clear()
+    assert tc.is_session(MON) is True
+    assert tc.is_session(MON) is True
+    assert tc.is_session.cache_info().hits >= 1
+
+    # Near XNYS last_session (2027-12-03): 30-session forward window exceeds calendar bounds.
+    last_cal = tc._XNYS.last_session.date()
+    late_session = tc.previous_session(tc.previous_session(last_cal))
+    entry_5d = late_session
+    for _ in range(4):
+        entry_5d = tc.previous_session(entry_5d)
+    ref_5d = tc.previous_session(entry_5d)
+
+    ledger = PortfolioLedger(tmp_path / "cliff.db", COHORT, Decimal("10000"))
+    try:
+        ex = SessionExecutor(ledger, _cfg())
+        _record_signal(ledger, "sig-late-5d", "AAPL", ref_5d)
+        _record_signal(ledger, "sig-same-day-last", "MSFT", last_cal)
+
+        # Must NOT raise ValueError / RequestedSessionOutOfBounds on late_session or last_cal.
+        due = ex.due_outcome_signals(late_session, "epoch")
+        assert [(sig.signal_id, win) for sig, win in due] == [("sig-late-5d", 5)]
+
+        plan = ex.outcome_dependency_plan(late_session)
+        assert plan["AAPL"] == {"price": True, "actions": True}
+
+        due_last = ex.due_outcome_signals(last_cal, "epoch")
+        assert ("sig-late-5d", 5) in [(sig.signal_id, win) for sig, win in due_last]
+        assert all(sig.signal_id != "sig-same-day-last" for sig, _ in due_last)
+        assert "MSFT" not in ex.outcome_dependency_plan(last_cal)
+    finally:
+        ledger.close()
+
+
+def test_bug15_due_outcome_signals_avoids_n_plus_1_and_record_accepts_due_kwarg(
+    tmp_path: Path,
+) -> None:
+    days = _session_chain(FRI, 8)
+    ledger = PortfolioLedger(tmp_path / "perf.db", COHORT, Decimal("10000"))
+    try:
+        ex = SessionExecutor(ledger, _cfg())
+        _record_signal(ledger, "sig-old", "OLD", days[0])
+        _record_signal(ledger, "sig-due", "DUE", days[1])
+        _record_signal(ledger, "sig-immature", "NEW", days[5])
+
+        # Record 5d outcome for sig-old on days[5] so it is already completed on days[6].
+        ex.record_due_outcomes(
+            days[5],
+            "epoch",
+            {
+                ("OLD", days[1]): _bar("OLD", days[1], "100"),
+                ("OLD", days[5]): _bar("OLD", days[5], "102"),
+            },
+        )
+
+        with patch.object(
+            ledger, "signal_observation", wraps=ledger.signal_observation
+        ) as obs_spy:
+            due = ex.due_outcome_signals(days[6], "epoch")
+        assert [(sig.signal_id, win) for sig, win in due] == [("sig-due", 5)]
+        # signal_observation invoked ONLY for the 1 due signal, not completed/immature ones.
+        assert obs_spy.call_count == 1
+        assert obs_spy.call_args.args == ("sig-due",)
+
+        # Passing precomputed due=... avoids a redundant second due_outcome_signals scan.
+        with patch.object(
+            ex,
+            "due_outcome_signals",
+            side_effect=AssertionError("should not re-scan when due is supplied"),
+        ):
+            written = ex.record_due_outcomes(
+                days[6],
+                "epoch",
+                {
+                    ("DUE", days[2]): _bar("DUE", days[2], "100"),
+                    ("DUE", days[6]): _bar("DUE", days[6], "105"),
+                },
+                due=due,
+            )
+        assert written == 1
+    finally:
+        ledger.close()
+
+
+def test_backfilled_unheld_outcome_without_held_coverage_marks_invalid(
+    tmp_path: Path,
+) -> None:
+    days = _session_chain(FRI, 7)  # days[5] is 5d exit, days[6] is later backfill run
+    ledger = PortfolioLedger(tmp_path / "backfill.db", COHORT, Decimal("10000"))
+    try:
+        ex = SessionExecutor(ledger, _cfg())
+        # Held ticker with verified session_runs across every day in (days[1], days[5]].
+        _seed_lot(
+            ledger, "held", "HELD", "buy", 10, price="100", ref_session=days[0], opened_session=days[1]
+        )
+        ledger.record_session_complete(days[1], _at(days[1]))
+        for d in days[2:6]:
+            ledger.record_marks(d, {"HELD": _bar("HELD", d, "110")}, _at(d), persist_all=True)
+            ledger.record_session_complete(d, _at(d))
+
+        # Unheld ticker that happens to have raw entry/exit marks (e.g., 2:1 split inside window).
+        _record_signal(ledger, "sig-unheld", "SPLT", days[0], ref_close="100")
+        raw_bars = {
+            ("SPLT", days[1]): _bar("SPLT", days[1], "100"),
+            ("SPLT", days[5]): _bar("SPLT", days[5], "50"),
+        }
+        source = _SimpleSource()
+        written = ex.record_due_outcomes(days[6], "epoch", raw_bars, price_source=source)
+        assert written == 2
+        assert source.action_calls == []  # allow_fetch=False when exit_session < session
+        by_sig = {o.signal_id: o for o in ex.metric_store.read_outcomes("epoch")}
+        assert by_sig["sig-held"].status == "valid"
+        assert by_sig["sig-held"].raw_return == Decimal("0.1")
+        assert by_sig["sig-unheld"].status == "invalid"
+        assert by_sig["sig-unheld"].invalid_reason == "unavailable_actions:backfill_unverified"
+        assert by_sig["sig-unheld"].raw_return is None
+    finally:
+        ledger.close()
+
+
+def test_bug14_ensure_reference_bars_accepts_bar_cached_between_processed_at_and_call() -> None:
+    processed_at = _at(MON)
+    cached_at = processed_at + timedelta(seconds=1)
+    call_now = processed_at + timedelta(seconds=5)
+    cached_bar = _bar("AAPL", MON, "100", fetched_at=cached_at)
+    future_bar = _bar("AAPL", MON, "100", fetched_at=call_now + timedelta(seconds=1))
+
+    with patch(
+        "tradingagents.strategies.orchestration.session_executor._utc_now",
+        return_value=call_now,
+    ):
+        assert ensure_reference_bars(
+            _SimpleSource(bars={("AAPL", MON): cached_bar}), {"AAPL"}, MON, processed_at
+        ) == {"AAPL": cached_bar}
+        with pytest.raises(BarValidationError, match="future AAPL"):
+            ensure_reference_bars(
+                _SimpleSource(bars={("AAPL", MON): future_bar}), {"AAPL"}, MON, processed_at
+            )
+
+
+def test_intent_meta_contract_canonical_ratio_fail_closed_decode_and_consumed_limit(
+    tmp_path: Path,
+) -> None:
+    import inspect
+    from tradingagents.strategies.state.ledger.book import (
+        IntentMeta,
+        _decode_intent_meta,
+        resolve_split_adjusted_reference_close,
+    )
+    from tradingagents.strategies.state.portfolio_ledger import LedgerConflictError
+
+    expected_keys = {
+        "sector",
+        "event_key",
+        "source_event_keys",
+        "strategy_tags",
+        "risk_tags",
+        "annualized_volatility",
+        "exit_reason",
+        "signal_ref_close",
+        "split_adjustment_ratio",
+    }
+    assert set(IntentMeta.__annotations__) == expected_keys
+    assert _decode_intent_meta(None) == {}
+    assert _decode_intent_meta("") == {}
+    for bad in ("{not-json", "[1, 2]", "123", 42):
+        with pytest.raises(LedgerConflictError, match="corrupt order_intents.meta_json"):
+            _decode_intent_meta(bad)
+
+    # Canonical ratio takes precedence; legacy signal_ref_close fallback works when ratio absent.
+    assert resolve_split_adjusted_reference_close(
+        Decimal("100"), {"split_adjustment_ratio": "2", "signal_ref_close": "999"}
+    ) == Decimal("50")
+    assert resolve_split_adjusted_reference_close(
+        Decimal("100"), {"signal_ref_close": "50"}
+    ) == Decimal("50")
+    with pytest.raises(ValueError, match="split_adjustment_ratio"):
+        resolve_split_adjusted_reference_close(Decimal("100"), {"split_adjustment_ratio": "0"})
+
+    # Chained 2:1 then 1:2 normalizes split_adjustment_ratio cleanly to "1" (not "1.0").
+    ledger = PortfolioLedger(tmp_path / "canon.db", COHORT, Decimal("10000"))
+    try:
+        buy = _stage_entry(ledger, "norm", "AAPL", "buy", 10, FRI, MON, ref_close="100")
+        ledger.apply_corporate_actions(
+            MON,
+            [
+                CorporateAction("a", "AAPL", MON, "split", Decimal("2.00"), None, "yfinance", _at(MON), True),
+                CorporateAction("b", "AAPL", MON, "split", Decimal("0.50"), None, "yfinance", _at(MON), True),
+            ],
+            _at(MON),
+        )
+        meta = ledger.intent_meta(buy.intent_id)
+        assert meta["split_adjustment_ratio"] == "1"
+        assert meta["signal_ref_close"] == "100"
+
+        # Legacy signal_ref_close-only row is respected by policy_pending_entry_projection too.
+        legacy = _stage_entry(
+            ledger, "legacy", "MSFT", "buy", 20, FRI, TUE, ref_close="100", meta={"signal_ref_close": "50"}
+        )
+        proj = {r["intent_id"]: r for r in ledger.policy_pending_entry_projection()}
+        assert proj[legacy.intent_id]["reference_close"] == Decimal("50")
+        assert proj[legacy.intent_id]["marked_value"] == Decimal("1000")
+
+        # consumed_event_keys default limit is raised above 4096 while explicit limit still fails closed.
+        assert inspect.signature(ledger.consumed_event_keys).parameters["limit"].default == 65_536
+        for i in range(3):
+            _seed_lot(ledger, f"ev-{i}", f"T{i}", "buy", 1, mark=False)
+        assert len(ledger.consumed_event_keys()) == 3
+        with pytest.raises(LedgerConflictError, match="consumed-event projection limit 2"):
+            ledger.consumed_event_keys(limit=2)
+    finally:
+        ledger.close()

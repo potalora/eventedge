@@ -25,6 +25,10 @@ from tradingagents.strategies.orchestration.trading_calendar import (
     session_close,
     session_open,
 )
+from tradingagents.strategies.state.ledger.book import (
+    IntentMeta,
+    resolve_split_adjusted_reference_close,
+)
 from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
 from tradingagents.strategies.trading.portfolio_committee import TradeRecommendation
 from tradingagents.strategies.trading.portfolio_policy import (
@@ -133,7 +137,7 @@ class ExecutionBridge:
         decision_at: datetime,
         eligible_session: date,
         *,
-        meta: Mapping[str, object] | None = None,
+        meta: IntentMeta | Mapping[str, object] | None = None,
     ) -> OrderIntent:
         """Persist a deterministic next-open intent without mutating accounting."""
         self._require_aware(decision_at, "decision_at")
@@ -417,32 +421,10 @@ class ExecutionBridge:
                 if base_policy_context is not None
                 else self._max_open_chase_pct
             )
-            intent_meta = self.ledger.intent_meta(intent.intent_id)
-            signal_ref_close = signals[0].reference_close
-            raw_split_ratio = intent_meta.get("split_adjustment_ratio")
-            raw_adj_ref = intent_meta.get("signal_ref_close")
-            if raw_split_ratio is not None:
-                try:
-                    split_ratio = Decimal(str(raw_split_ratio))
-                except (InvalidOperation, ValueError) as error:
-                    raise ValueError(
-                        "invalid split_adjustment_ratio on intent metadata"
-                    ) from error
-                if not split_ratio.is_finite() or split_ratio <= 0:
-                    raise ValueError(
-                        "invalid split_adjustment_ratio on intent metadata"
-                    )
-                signal_ref_close = signal_ref_close / split_ratio
-            elif raw_adj_ref is not None:
-                try:
-                    adj_ref = Decimal(str(raw_adj_ref))
-                except (InvalidOperation, ValueError) as error:
-                    raise ValueError(
-                        "invalid signal_ref_close on intent metadata"
-                    ) from error
-                if not adj_ref.is_finite() or adj_ref <= 0:
-                    raise ValueError("invalid signal_ref_close on intent metadata")
-                signal_ref_close = adj_ref
+            signal_ref_close = resolve_split_adjusted_reference_close(
+                signals[0].reference_close,
+                self.ledger.intent_meta(intent.intent_id),
+            )
             if signal_ref_close > 0:
                 if intent.side == "buy":
                     adverse_chase_pct = float(

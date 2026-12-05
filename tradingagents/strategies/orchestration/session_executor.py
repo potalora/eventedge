@@ -6,6 +6,7 @@ import sqlite3
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Mapping
@@ -42,6 +43,7 @@ from tradingagents.strategies.orchestration.trading_calendar import (
     session_close,
     session_open,
 )
+from tradingagents.strategies.metrics.identity import _stable_id as _metric_stable_id
 from tradingagents.strategies.metrics.models import OUTCOME_WINDOWS, SignalMetricRecord
 from tradingagents.strategies.metrics.epochs import EpochContext, EpochManager
 from tradingagents.strategies.metrics.models import MetricEpoch
@@ -79,6 +81,11 @@ _SIDE_PRIORITY = {"sell": 0, "cover": 0, "buy": 1, "short": 1}
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+@lru_cache(maxsize=65536)
+def _cached_outcome_id(signal_id: str, holding_sessions: int) -> str:
+    return _metric_stable_id("outcome", signal_id, holding_sessions)
 
 
 @dataclass(frozen=True)
@@ -360,20 +367,37 @@ class SessionExecutor:
         from .market_dependencies import portfolio_tickers
         return portfolio_tickers(self.ledger, session)
 
+    def _window_entry_cutoffs(self, session: date) -> tuple[bool, dict[int, date]]:
+        """Map each outcome window to the entry session maturing on *session* (or prior)."""
+        cal = self.outcome_calculator.calendar
+        on_session = cal.is_session(session)
+        anchor = session if on_session else cal.previous_session(session)
+        windows = set(OUTCOME_WINDOWS)
+        max_window = max(windows)
+        cutoffs: dict[int, date] = {}
+        cursor = anchor
+        for step in range(1, max_window + 1):
+            if step in windows:
+                cutoffs[step] = cursor
+            if step < max_window:
+                cursor = cal.previous_session(cursor)
+        return on_session, cutoffs
+
     def outcome_dependency_plan(self, session: date) -> dict[str, dict[str, bool]]:
         plan: dict[str, dict[str, bool]] = {}
-        earliest = session
-        for _ in range(max(OUTCOME_WINDOWS)):
-            earliest = self.outcome_calculator.calendar.previous_session(earliest)
+        cal = self.outcome_calculator.calendar
+        on_session, cutoffs = self._window_entry_cutoffs(session)
+        earliest_entry = cutoffs[max(OUTCOME_WINDOWS)]
+        earliest_ref = cal.previous_session(earliest_entry)
+        exit_entries = set(cutoffs.values()) if on_session else set()
         owned = self.ledger.cohort_signal_ids(end_session=session)
-        for signal in self.ledger.read_signals(earliest, session):
-            if signal.signal_id not in owned:
+        for signal in self.ledger.read_signals(earliest_ref, session):
+            if signal.signal_id not in owned or signal.reference_session >= session:
                 continue
-            entry = self.outcome_calculator.calendar.next_session(signal.reference_session)
-            exits = {self.outcome_calculator.calendar.held_session(entry, n) for n in OUTCOME_WINDOWS}
-            if entry <= session <= max(exits):
+            entry = cal.next_session(signal.reference_session)
+            if earliest_entry <= entry <= session:
                 row = plan.setdefault(signal.ticker, {"price": False, "actions": False})
-                row["price"] |= session == entry or session in exits
+                row["price"] |= session == entry or entry in exit_entries
                 row["actions"] |= session > entry
         return plan
 
@@ -398,19 +422,52 @@ class SessionExecutor:
         self, session: date, epoch_id: str
     ) -> tuple[tuple[SignalMetricRecord, int], ...]:
         """Convert authoritative cohort-owned ledger signals whose exact outcome closes today."""
-        due: list[tuple[SignalMetricRecord, int]] = []
+        _ = epoch_id
+        cal = self.outcome_calculator.calendar
+        on_session, cutoffs = self._window_entry_cutoffs(session)
+        max_ref_session = cutoffs[min(OUTCOME_WINDOWS)] - timedelta(days=1)
+        rows = self.ledger.connection.execute(
+            """SELECT signal_id, reference_session FROM signals
+               WHERE reference_session <= ?
+               ORDER BY reference_session, signal_id""",
+            (max_ref_session.isoformat(),),
+        ).fetchall()
+        if not rows:
+            return ()
+        owned = self.ledger.cohort_signal_ids(end_session=max_ref_session)
+        if not owned:
+            return ()
         completed = self.metric_store.outcome_ids()
-        owned = self.ledger.cohort_signal_ids(end_session=session)
-        for signal in self.ledger.read_signals(end_session=session):
-            if signal.signal_id not in owned:
+        due_windows_by_signal: list[tuple[str, list[int]]] = []
+        window_cutoffs = tuple((window, cutoffs[window]) for window in OUTCOME_WINDOWS)
+        for row in rows:
+            sig_id = str(row["signal_id"])
+            if sig_id not in owned:
                 continue
-            metric_signal = self._metric_signal(signal)
-            entry_session = self.outcome_calculator.calendar.next_session(metric_signal.reference_session)
-            for window in OUTCOME_WINDOWS:
-                exit_session = self.outcome_calculator.calendar.held_session(entry_session, window)
-                outcome_id = self.outcome_calculator.outcome_id(metric_signal, window)
-                if exit_session == session or (exit_session < session and outcome_id not in completed):
-                    due.append((metric_signal, window))
+            ref_session = date.fromisoformat(str(row["reference_session"]))
+            entry_session = cal.next_session(ref_session)
+            sig_windows: list[int] = []
+            for window, cutoff in window_cutoffs:
+                if on_session and entry_session == cutoff:
+                    sig_windows.append(window)
+                elif (entry_session < cutoff if on_session else entry_session <= cutoff):
+                    if _cached_outcome_id(sig_id, window) not in completed:
+                        sig_windows.append(window)
+            if sig_windows:
+                due_windows_by_signal.append((sig_id, sig_windows))
+        if not due_windows_by_signal:
+            return ()
+        by_id = {
+            signal.signal_id: signal
+            for signal in self.ledger.signals_by_ids(
+                tuple(sig_id for sig_id, _ in due_windows_by_signal)
+            )
+        }
+        due: list[tuple[SignalMetricRecord, int]] = []
+        for sig_id, sig_windows in due_windows_by_signal:
+            metric_signal = self._metric_signal(by_id[sig_id])
+            for window in sig_windows:
+                due.append((metric_signal, window))
         return tuple(due)
 
     def _persisted_corporate_actions(
@@ -467,6 +524,7 @@ class SessionExecutor:
         fetched_actions_cache: dict[tuple[str, date], tuple[CorporateAction, ...] | None]
         | None = None,
         fetched_action_errors_cache: dict[tuple[str, date], str] | None = None,
+        due: Iterable[tuple[SignalMetricRecord, int]] | None = None,
     ) -> int:
         """Persist due diagnostic outcomes from marks, corporate_actions, raw_bars, and best-effort fetch."""
         written = 0
@@ -484,7 +542,12 @@ class SessionExecutor:
         )
         held_coverage_cache: dict[tuple[str, date], bool] = {}
         extra_actions = tuple(current_actions)
-        for signal, window in self.due_outcome_signals(session, epoch_id):
+        due_items = (
+            tuple(due)
+            if due is not None
+            else self.due_outcome_signals(session, epoch_id)
+        )
+        for signal, window in due_items:
             outcome_id = self.outcome_calculator.outcome_id(signal, window)
             if seen_outcome_ids is not None:
                 if outcome_id in seen_outcome_ids:
@@ -560,80 +623,100 @@ class SessionExecutor:
                     elif not self._same_action_economics(existing_action, action):
                         fetch_reason = fetch_reason or "conflicting_corporate_action"
             if (
-                allow_fetch
-                and not forced_reasons.get(signal.ticker)
+                not forced_reasons.get(signal.ticker)
                 and not fetch_reason
                 and (signal.ticker, entry_session) in bars
                 and (signal.ticker, exit_session) in bars
             ):
-                action_session = self.outcome_calculator.calendar.next_session(
-                    entry_session
-                )
-                while action_session <= exit_session:
-                    act_key = (signal.ticker, action_session)
-                    covered = held_coverage_cache.get(act_key)
-                    if covered is None:
-                        covered = self._has_verified_held_action_coverage(
-                            signal.ticker, action_session
-                        )
-                        held_coverage_cache[act_key] = covered
-                    if not covered:
-                        if act_key not in actions_cache:
-                            try:
-                                fetched_actions = tuple(
-                                    price_source.get_corporate_actions(
-                                        [signal.ticker], action_session
-                                    )
-                                )
-                                cutoff = session_close(action_session)
-                                relevant: list[CorporateAction] = []
-                                bad_reason = ""
-                                for act in fetched_actions:
-                                    if (
-                                        act.ticker != signal.ticker
-                                        or act.session != action_session
-                                    ):
-                                        continue
-                                    if (
-                                        act.fetched_at.tzinfo is None
-                                        or act.fetched_at.utcoffset() is None
-                                    ):
-                                        bad_reason = (
-                                            "unavailable_actions:naive_timestamp"
-                                        )
-                                        break
-                                    if act.fetched_at < cutoff:
-                                        bad_reason = "unavailable_actions:pre_close"
-                                        break
-                                    relevant.append(act)
-                                if bad_reason:
-                                    actions_cache[act_key] = None
-                                    action_errors_cache[act_key] = bad_reason
-                                else:
-                                    actions_cache[act_key] = tuple(relevant)
-                            except Exception as exc:
-                                actions_cache[act_key] = None
-                                action_errors_cache[act_key] = (
-                                    f"unavailable_actions:{type(exc).__name__}"
-                                )
-                        cached_actions = actions_cache[act_key]
-                        if cached_actions is None:
-                            fetch_reason = action_errors_cache.get(
-                                act_key, "unavailable_actions"
-                            )
-                            break
-                        for act in cached_actions:
-                            existing_action = actions_by_id.get(act.action_id)
-                            if existing_action is None:
-                                actions_by_id[act.action_id] = act
-                            elif not self._same_action_economics(existing_action, act):
-                                fetch_reason = "conflicting_corporate_action"
-                                break
-                        if fetch_reason:
-                            break
+                if allow_fetch:
                     action_session = self.outcome_calculator.calendar.next_session(
-                        action_session
+                        entry_session
                     )
+                    while action_session <= exit_session:
+                        act_key = (signal.ticker, action_session)
+                        covered = held_coverage_cache.get(act_key)
+                        if covered is None:
+                            covered = self._has_verified_held_action_coverage(
+                                signal.ticker, action_session
+                            )
+                            held_coverage_cache[act_key] = covered
+                        if not covered:
+                            if act_key not in actions_cache:
+                                try:
+                                    fetched_actions = tuple(
+                                        price_source.get_corporate_actions(
+                                            [signal.ticker], action_session
+                                        )
+                                    )
+                                    cutoff = session_close(action_session)
+                                    relevant: list[CorporateAction] = []
+                                    bad_reason = ""
+                                    for act in fetched_actions:
+                                        if (
+                                            act.ticker != signal.ticker
+                                            or act.session != action_session
+                                        ):
+                                            continue
+                                        if (
+                                            act.fetched_at.tzinfo is None
+                                            or act.fetched_at.utcoffset() is None
+                                        ):
+                                            bad_reason = (
+                                                "unavailable_actions:naive_timestamp"
+                                            )
+                                            break
+                                        if act.fetched_at < cutoff:
+                                            bad_reason = "unavailable_actions:pre_close"
+                                            break
+                                        relevant.append(act)
+                                    if bad_reason:
+                                        actions_cache[act_key] = None
+                                        action_errors_cache[act_key] = bad_reason
+                                    else:
+                                        actions_cache[act_key] = tuple(relevant)
+                                except Exception as exc:
+                                    actions_cache[act_key] = None
+                                    action_errors_cache[act_key] = (
+                                        f"unavailable_actions:{type(exc).__name__}"
+                                    )
+                            cached_actions = actions_cache[act_key]
+                            if cached_actions is None:
+                                fetch_reason = action_errors_cache.get(
+                                    act_key, "unavailable_actions"
+                                )
+                                break
+                            for act in cached_actions:
+                                existing_action = actions_by_id.get(act.action_id)
+                                if existing_action is None:
+                                    actions_by_id[act.action_id] = act
+                                elif not self._same_action_economics(
+                                    existing_action, act
+                                ):
+                                    fetch_reason = "conflicting_corporate_action"
+                                    break
+                            if fetch_reason:
+                                break
+                        action_session = self.outcome_calculator.calendar.next_session(
+                            action_session
+                        )
+                elif exit_session < session:
+                    action_session = self.outcome_calculator.calendar.next_session(
+                        entry_session
+                    )
+                    while action_session <= exit_session:
+                        act_key = (signal.ticker, action_session)
+                        covered = held_coverage_cache.get(act_key)
+                        if covered is None:
+                            covered = self._has_verified_held_action_coverage(
+                                signal.ticker, action_session
+                            )
+                            held_coverage_cache[act_key] = covered
+                        if not covered:
+                            fetch_reason = "unavailable_actions:backfill_unverified"
+                            break
+                        action_session = self.outcome_calculator.calendar.next_session(
+                            action_session
+                        )
             outcome = self.outcome_calculator.build(
                 signal, window, bars, corporate_actions=tuple(actions_by_id.values())
             )
@@ -1678,7 +1761,6 @@ def ensure_reference_bars(
     """Bulk fetch and validate exact-D raw closes for new candidate identities."""
     if not tickers:
         return {}
-    before_fetch = _utc_now()
     bars = price_source.get_daily_bars(
         sorted(tickers), session, session, adjusted=False
     )
@@ -1692,11 +1774,11 @@ def ensure_reference_bars(
         and all(
             bar.fetched_at.tzinfo is not None
             and bar.fetched_at.utcoffset() is not None
-            and before_fetch <= bar.fetched_at <= after_fetch
+            and processed_at <= bar.fetched_at <= after_fetch
             for bar in bars.values()
         )
     ):
-        validation_at = max(processed_at, after_fetch)
+        validation_at = after_fetch
     else:
         validation_at = processed_at
     validate_required_bars(bars, tickers, session, validation_at, max_age)

@@ -7,7 +7,7 @@ from decimal import Decimal
 import hashlib
 import json
 import sqlite3
-from typing import Mapping
+from typing import Mapping, TypedDict
 
 from tradingagents.strategies.execution import (
     AccountSnapshot,
@@ -63,14 +63,71 @@ def _unpack_signal_context(
     return (parsed if isinstance(parsed, dict) else {}), {}
 
 
-def _decode_intent_meta(raw_json: object) -> dict[str, object]:
-    if not isinstance(raw_json, str) or not raw_json.strip():
+class IntentMeta(TypedDict, total=False):
+    """Canonical schema for ``order_intents.meta_json`` (no runtime wrapper)."""
+
+    sector: str
+    event_key: str
+    source_event_keys: list[str]
+    strategy_tags: list[str]
+    risk_tags: list[str]
+    annualized_volatility: dict[str, float]
+    exit_reason: str
+    signal_ref_close: str
+    split_adjustment_ratio: str
+
+
+def _decode_intent_meta(raw_json: object) -> IntentMeta:
+    if raw_json is None:
+        return {}
+    if not isinstance(raw_json, str):
+        raise LedgerConflictError(
+            f"corrupt order_intents.meta_json: expected str, got {type(raw_json).__name__}"
+        )
+    if not raw_json.strip():
         return {}
     try:
         parsed = json.loads(raw_json)
-        return parsed if isinstance(parsed, dict) else {}
-    except json.JSONDecodeError:
-        return {}
+    except json.JSONDecodeError as error:
+        raise LedgerConflictError(
+            f"corrupt order_intents.meta_json: {error}"
+        ) from error
+    if not isinstance(parsed, dict):
+        raise LedgerConflictError(
+            f"corrupt order_intents.meta_json: expected JSON object, got {type(parsed).__name__}"
+        )
+    return parsed  # type: ignore[return-value]
+
+
+def resolve_split_adjusted_reference_close(
+    base_ref_close: Decimal, meta: Mapping[str, object]
+) -> Decimal:
+    """Adjust *base_ref_close* by canonical ``split_adjustment_ratio``.
+
+    Falls back to legacy ``signal_ref_close`` only when ``split_adjustment_ratio``
+    is absent. Raises ``ValueError`` on invalid or non-positive metadata.
+    """
+    raw_split_ratio = meta.get("split_adjustment_ratio")
+    if raw_split_ratio is not None:
+        try:
+            split_ratio = _decimal(str(raw_split_ratio))
+        except (ValueError, ArithmeticError) as error:
+            raise ValueError(
+                "invalid split_adjustment_ratio on intent metadata"
+            ) from error
+        if not split_ratio.is_finite() or split_ratio <= 0:
+            raise ValueError("invalid split_adjustment_ratio on intent metadata")
+        return base_ref_close / split_ratio
+    raw_adj_ref = meta.get("signal_ref_close")
+    if raw_adj_ref is not None:
+        try:
+            adj_ref = _decimal(str(raw_adj_ref))
+        except (ValueError, ArithmeticError) as error:
+            raise ValueError("invalid signal_ref_close on intent metadata") from error
+        if not adj_ref.is_finite() or adj_ref <= 0:
+            raise ValueError("invalid signal_ref_close on intent metadata")
+        return adj_ref
+    return base_ref_close
 
 
 class LedgerBookMixin:
@@ -267,7 +324,7 @@ class LedgerBookMixin:
         self,
         intent: OrderIntent,
         *,
-        meta: Mapping[str, object] | None = None,
+        meta: IntentMeta | Mapping[str, object] | None = None,
     ) -> None:
         if intent.cohort_id != self.cohort_id:
             raise ValueError("intent cohort_id does not match ledger cohort_id")
@@ -347,7 +404,7 @@ class LedgerBookMixin:
                     (self.cohort_id, intent.intent_id, signal_id, signal_order),
                 )
 
-    def intent_meta(self, intent_id: str) -> dict[str, object]:
+    def intent_meta(self, intent_id: str) -> IntentMeta:
         """Return compact policy metadata persisted on an order intent."""
         row = self._connection.execute(
             "SELECT * FROM order_intents WHERE intent_id = ? AND cohort_id = ?",
@@ -362,7 +419,7 @@ class LedgerBookMixin:
         intent: OrderIntent,
         lot_quantities: tuple[tuple[str, int], ...],
         *,
-        meta: Mapping[str, object] | None = None,
+        meta: IntentMeta | Mapping[str, object] | None = None,
     ) -> None:
         """Stage an exit with exact, durable lot ownership."""
         if intent.side not in {"sell", "cover"}:
@@ -627,7 +684,7 @@ class LedgerBookMixin:
     # Policy Projections & Consumed Event Keys (Direct SQL JOINs)
     # ------------------------------------------------------------------
 
-    def consumed_event_keys(self, *, limit: int = 4096) -> frozenset[str]:
+    def consumed_event_keys(self, *, limit: int = 65_536) -> frozenset[str]:
         """Return event identities consumed by authoritative filled entry intents."""
         rows = self._connection.execute(
             """SELECT DISTINCT s.event_key
@@ -688,19 +745,12 @@ class LedgerBookMixin:
                 if "meta_json" in row.keys()
                 else {}
             )
-            raw_split_ratio = meta.get("split_adjustment_ratio")
-            if raw_split_ratio is not None:
-                try:
-                    split_ratio = _decimal(str(raw_split_ratio))
-                except (ValueError, ArithmeticError) as error:
-                    raise LedgerConflictError(
-                        f"pending intent {intent.intent_id} has invalid split_adjustment_ratio"
-                    ) from error
-                if not split_ratio.is_finite() or split_ratio <= 0:
-                    raise LedgerConflictError(
-                        f"pending intent {intent.intent_id} has invalid split_adjustment_ratio"
-                    )
-                ref_close = ref_close / split_ratio
+            try:
+                ref_close = resolve_split_adjusted_reference_close(ref_close, meta)
+            except ValueError as error:
+                raise LedgerConflictError(
+                    f"pending intent {intent.intent_id} has {error}"
+                ) from error
             default_strategies = tuple(sorted({s.strategy for s in signals}))
             projection.append(
                 {

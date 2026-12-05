@@ -762,12 +762,14 @@ class CorporateActionsMixin:
                 raise ValueError(
                     f"invalid split_adjustment_ratio on intent {intent_id}"
                 )
-            new_ratio = prev_ratio * action.ratio
+            new_ratio = (prev_ratio * action.ratio).normalize()
             meta["split_adjustment_ratio"] = _encode(new_ratio)
             ref_closes = {sig.reference_close for sig in intent_signals}
             if len(ref_closes) == 1:
                 base_ref_close = next(iter(ref_closes))
-                meta["signal_ref_close"] = _encode(base_ref_close / new_ratio)
+                meta["signal_ref_close"] = _encode(
+                    (base_ref_close / new_ratio).normalize()
+                )
             has_meta_col = "meta_json" in row.keys()
             if new_qty <= 0:
                 if has_meta_col:
