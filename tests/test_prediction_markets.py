@@ -29,6 +29,7 @@ from tradingagents.strategies.data_sources.prediction_markets import (
     fetch_polymarket_markets,
     fetch_polymarket_midpoint,
     normalize_kalshi_market,
+    normalize_polymarket_market,
     normalize_utc_timestamp,
     resolve_static_mapping,
 )
@@ -364,6 +365,20 @@ def test_polymarket_gamma_clob_book_midpoint_and_isolation() -> None:
         rev_batch = fetch_polymarket_markets(enrich_clob=False, client=client)
     assert len(rev_batch.quotes) == 1
     assert rev_batch.quotes[0].yes_mid == 0.62
+
+    # Regression (#34 #1): explicit midpoint outside two-sided [yes_bid, yes_ask] is rejected.
+    with pytest.raises(ValueError, match="midpoint"):
+        normalize_polymarket_market(
+            {"conditionId": "pm-bad-mid", "updatedAt": "2026-05-01T12:00:00Z"},
+            book={"yes_bid": 0.40, "yes_ask": 0.50},
+            midpoint=0.90,
+        )
+    valid_mid_q = normalize_polymarket_market(
+        {"conditionId": "pm-ok-mid", "updatedAt": "2026-05-01T12:00:00Z"},
+        book={"yes_bid": 0.40, "yes_ask": 0.50},
+        midpoint=0.47,
+    )
+    assert valid_mid_q.yes_mid == 0.47
 
 
 def test_response_size_cap_4mib_and_query_stripped_errors() -> None:

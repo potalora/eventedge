@@ -646,23 +646,29 @@ def score_prediction_lab(
             params,
         ).fetchall()
         clv_rows = conn.execute(
-            f"SELECT c.horizon_hours, c.clv_vs_mid, c.clv_vs_book FROM clv_observations c "
+            f"SELECT c.forecast_id, c.horizon_hours, c.clv_vs_mid, c.clv_vs_book FROM clv_observations c "
             f"JOIN forecasts f ON f.forecast_id = c.forecast_id {where_sql} ORDER BY c.clv_id",
             params,
         ).fetchall()
 
-    eligible = [r for r in forecasts if r["outcome"] is not None and str(r["resolved_at"]) > str(r["created_at"])]
-    excluded = sum(1 for r in forecasts if r["outcome"] is not None and str(r["resolved_at"]) <= str(r["created_at"]))
+    excluded_ids = {
+        int(r["forecast_id"]) for r in forecasts
+        if r["outcome"] is not None and str(r["resolved_at"]) <= str(r["created_at"])
+    }
+    valid_forecasts = [r for r in forecasts if int(r["forecast_id"]) not in excluded_ids]
+    valid_clv_rows = [r for r in clv_rows if int(r["forecast_id"]) not in excluded_ids]
+    eligible = [r for r in valid_forecasts if r["outcome"] is not None]
+    excluded = len(excluded_ids)
     prob_scoring, buckets, prob_nf, res_limiters = _score_resolved_forecasts(
         eligible, n_buckets=n_buckets, n_resamples=n_resamples, seed=seed, alpha=alpha, eps=float(log_loss_eps),
     )
-    clv_out, clv_limiters = _score_clv_horizons(clv_rows, n_resamples=n_resamples, seed=seed, alpha=alpha)
-    edge_book = _summarize_series([float(r["edge_vs_book"]) for r in forecasts], n_resamples=n_resamples, seed=seed + 201, alpha=alpha, label="edge_vs_book")
-    edge_mid = _summarize_series([float(r["edge_vs_mid"]) for r in forecasts], n_resamples=n_resamples, seed=seed + 202, alpha=alpha, label="edge_vs_mid")
+    clv_out, clv_limiters = _score_clv_horizons(valid_clv_rows, n_resamples=n_resamples, seed=seed, alpha=alpha)
+    edge_book = _summarize_series([float(r["edge_vs_book"]) for r in valid_forecasts], n_resamples=n_resamples, seed=seed + 201, alpha=alpha, label="edge_vs_book")
+    edge_mid = _summarize_series([float(r["edge_vs_mid"]) for r in valid_forecasts], n_resamples=n_resamples, seed=seed + 202, alpha=alpha, label="edge_vs_mid")
 
     limiters = ([f"excluded_post_resolution_forecasts({excluded})"] if excluded else []) + res_limiters + clv_limiters
     min_res, min_clv = DEFAULT_LAB_THRESHOLDS["min_resolved_forecasts"], DEFAULT_LAB_THRESHOLDS["min_clv_observations"]
-    status = "no_data" if not forecasts else ("ok" if len(eligible) >= min_res and clv_out["24h"]["n"] >= min_clv else "low_sample")
+    status = "no_data" if not valid_forecasts else ("ok" if len(eligible) >= min_res and clv_out["24h"]["n"] >= min_clv else "low_sample")
     disclosures = [
         f"Standalone paper lab isolated from Tier-1 generation.sqlite3; resolved_n={len(eligible)} (threshold>={min_res}), clv_1h_n={clv_out['1h']['n']}, clv_24h_n={clv_out['24h']['n']} (threshold>={min_clv}).",
         f"BSS = 1 - Brier_model / Brier_baseline (None when baseline Brier == 0); log-loss clips to [{float(log_loss_eps):g}, 1 - {float(log_loss_eps):g}].",

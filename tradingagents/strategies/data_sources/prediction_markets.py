@@ -249,6 +249,8 @@ def _build_validated_book(
     if yes_bid is not None and yes_ask is not None:
         if yes_bid > yes_ask:
             raise ValueError("crossed book: yes_bid > yes_ask")
+        if midpoint is not None and not (yes_bid <= midpoint <= yes_ask):
+            raise ValueError(f"midpoint ({midpoint}) outside [yes_bid={yes_bid}, yes_ask={yes_ask}]")
         mid = round((yes_bid + yes_ask) / 2.0, _PRICE_DIGITS) if midpoint is None else midpoint
         return yes_bid, yes_ask, mid, round(yes_ask - yes_bid, _PRICE_DIGITS)
     for fallback in (midpoint, last_price, yes_bid, yes_ask):

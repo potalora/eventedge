@@ -403,16 +403,21 @@ def test_executable_side_edge_and_scoring_math(tmp_path: Path) -> None:
             resolved_at="2026-05-05T13:00:00Z",
         )
 
-    # Late-arriving resolution with resolved_at <= created_at is excluded & disclosed.
-    late_snap = snapshot_markets(
+    # Late-arriving resolution with resolved_at <= created_at is excluded from Brier, edge, AND CLV.
+    late_snaps = snapshot_markets(
         score_db,
-        [_sample_quote(venue="kalshi", market_id="LATE", yes_bid=0.48, yes_ask=0.52,
-                       observed_at="2026-05-01T10:00:00Z", close_time="2026-05-05T12:00:00Z")],
-    )["snapshot_ids"][0]
-    record_forecast(
-        score_db, snapshot_id=late_snap, model_id="alpha-v1", side="yes", p_model=0.55,
+        [
+            _sample_quote(venue="kalshi", market_id="LATE", yes_bid=0.48, yes_ask=0.52,
+                          observed_at="2026-05-01T10:00:00Z", close_time="2026-05-05T12:00:00Z"),
+            _sample_quote(venue="kalshi", market_id="LATE", yes_bid=0.90, yes_ask=0.94,
+                          observed_at="2026-05-01T13:00:00Z", close_time="2026-05-05T12:00:00Z"),
+        ],
+    )["snapshot_ids"]
+    late_fc = record_forecast(
+        score_db, snapshot_id=late_snaps[0], model_id="alpha-v1", side="yes", p_model=0.95,
         created_at="2026-05-01T12:00:00Z",
     )
+    record_clv(score_db, forecast_id=late_fc["forecast_id"], ref_snapshot_id=late_snaps[1], horizon_hours=1)
     record_resolution(
         score_db, venue="kalshi", market_id="LATE", outcome=1,
         resolved_at="2026-05-01T11:00:00Z",
@@ -426,6 +431,9 @@ def test_executable_side_edge_and_scoring_math(tmp_path: Path) -> None:
     assert report["counts"]["forecasts"] == 5
     assert report["counts"]["resolved_forecasts"] == 4
     assert report["counts"]["excluded_post_resolution_forecasts"] == 1
+    assert report["counts"]["clv_1h"] == 4
+    assert report["edge"]["edge_vs_book"]["n"] == 4
+    assert report["edge"]["edge_vs_mid"]["n"] == 4
     assert any("excluded_post_resolution_forecasts(1)" in x for x in report["limiters"])
 
     ps = report["probability_scoring"]
