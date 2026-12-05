@@ -14,7 +14,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
-import inspect
 import logging
 import math
 import os
@@ -944,18 +943,12 @@ class DataAcquisitionService:
 
         payload: dict[str, Any] = {}
         try:
-            call_kwargs: dict[str, Any] = {
-                "min_amount": min_fetch_amount,
-                "days_back": 30,
-                "as_of": trading_date,
-            }
-            sig = inspect.signature(source.get_recent_large_contracts)
-            accepts_max_pages = "max_pages" in sig.parameters or any(
-                p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            contracts = source.get_recent_large_contracts(
+                min_amount=min_fetch_amount,
+                days_back=30,
+                as_of=trading_date,
+                max_pages=max_pages,
             )
-            if accepts_max_pages or max_pages != 200:
-                call_kwargs["max_pages"] = max_pages
-            contracts = source.get_recent_large_contracts(**call_kwargs)
             result = {"contracts": list(contracts)}
             if hasattr(contracts, "coverage"):
                 result["coverage"] = contracts.coverage

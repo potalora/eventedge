@@ -33,7 +33,6 @@ from tradingagents.strategies.runtime_deadline import (
 MAX_HOPS, MIN_CALLS, DEFAULT_MAX_CALLS, MAX_CALLS_HARD_CAP = 2, 3, 6, 6
 MAX_CALL_OUTPUT_BYTES = 8 * 1024
 DEFAULT_SEC_MAX_BYTES = 4 * 1024 * 1024
-DEFAULT_SEC_RATE_LIMITS: tuple[tuple[int, float], ...] = ((8, 1),)
 SEC_USER_AGENT_ENV = "EVENTEDGE_SEC_USER_AGENT"
 SEC_SUBMISSIONS_URL_TEMPLATE = "https://data.sec.gov/submissions/CIK{cik}.json"
 EASTERN_TZ = ZoneInfo("America/New_York")
@@ -249,7 +248,7 @@ def fetch_sec_submissions(
     eff_deadline = deadline if deadline is not None else now_mono + timeout
     if current_model_deadline() is not None:
         eff_deadline = min(eff_deadline, now_mono + model_timeout(timeout))
-    limits = PROVIDER_LIMITS.get("sec_edgar", DEFAULT_SEC_RATE_LIMITS)
+    limits = PROVIDER_LIMITS["sec_edgar"]
     with provider_budget("sec_edgar", eff_deadline, limits=limits):
         try:
             status, _, body = stream_bounded_bytes(
@@ -826,7 +825,7 @@ def build_pull_signal_metadata(
 
 
 __all__ = [
-    "ALLOWLISTED_TOOLS", "DEFAULT_MAX_CALLS", "DEFAULT_SEC_RATE_LIMITS", "EASTERN_TZ",
+    "ALLOWLISTED_TOOLS", "DEFAULT_MAX_CALLS", "EASTERN_TZ",
     "InvalidRefError", "MAX_CALLS_HARD_CAP", "MAX_CALL_OUTPUT_BYTES", "MAX_HOPS",
     "MIN_CALLS", "PullCallReceipt", "PullCallSpec", "PullExecutionContext",
     "PullSearchBundle", "PullToolSpec", "SEC_SUBMISSIONS_URL_TEMPLATE", "SEC_USER_AGENT_ENV",

@@ -31,6 +31,7 @@ from tradingagents.strategies.execution import MarketBar
 from tradingagents.strategies.modules.base import Candidate
 from tradingagents.strategies.modules.commodity_macro import CommodityMacroStrategy
 from tradingagents.strategies.modules.earnings_call import EarningsCallStrategy
+from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
 from tradingagents.strategies.modules.supply_chain import SupplyChainStrategy
 from tradingagents.strategies.modules.weather_ag import (
     AG_TICKERS_FULL,
@@ -364,13 +365,14 @@ class TestT2LongOnlyEnforcement:
 
 class TestT3DataSourcesParity:
     def test_strategy_data_sources_match_required_sources(self) -> None:
-        # Note: govt_contracts parity is owned by slice S3.
         strategies = [
             CommodityMacroStrategy(),
             EarningsCallStrategy(),
+            GovtContractsStrategy(),
             SupplyChainStrategy(),
             WeatherAgStrategy(),
         ]
+        assert {strat.name for strat in strategies} == set(STRATEGY_REQUIRED_SOURCES)
         for strat in strategies:
             assert len(strat.data_sources) == len(set(strat.data_sources)), strat.name
             assert set(strat.data_sources) == set(STRATEGY_REQUIRED_SOURCES[strat.name]), strat.name
@@ -379,6 +381,7 @@ class TestT3DataSourcesParity:
         strategies = [
             CommodityMacroStrategy(),
             EarningsCallStrategy(),
+            GovtContractsStrategy(),
             SupplyChainStrategy(),
             WeatherAgStrategy(),
         ]
@@ -387,6 +390,7 @@ class TestT3DataSourcesParity:
             "cftc": {"ok": True},
             "fred": {"ok": True},
             "finnhub": {"ok": True},
+            "usaspending": {"ok": True},
             "noaa": {"ok": True},
             "usda": {"ok": True},
             "drought_monitor": {"ok": True},
@@ -395,6 +399,7 @@ class TestT3DataSourcesParity:
         assert decisions["weather_ag"]["available"] is False
         assert decisions["commodity_macro"]["available"] is True
         assert decisions["earnings_call"]["available"] is True
+        assert decisions["govt_contracts"]["available"] is True
         assert decisions["supply_chain"]["available"] is True
 
         fh_outage = {**yf_outage, "yfinance": {"ok": True}, "finnhub": {"error": "http 429"}}
@@ -402,7 +407,16 @@ class TestT3DataSourcesParity:
         assert fh_decisions["earnings_call"]["available"] is False
         assert fh_decisions["supply_chain"]["available"] is False
         assert fh_decisions["commodity_macro"]["available"] is True
+        assert fh_decisions["govt_contracts"]["available"] is True
         assert fh_decisions["weather_ag"]["available"] is True
+
+        usa_outage = {**yf_outage, "yfinance": {"ok": True}, "usaspending": {"error": "http 503"}}
+        usa_decisions = evaluate_strategy_circuit_breaker(usa_outage, strategies)
+        assert usa_decisions["govt_contracts"]["available"] is False
+        assert usa_decisions["commodity_macro"]["available"] is True
+        assert usa_decisions["earnings_call"]["available"] is True
+        assert usa_decisions["supply_chain"]["available"] is True
+        assert usa_decisions["weather_ag"]["available"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -1108,29 +1122,26 @@ class TestUSASpendingConfigWiring:
             "max_pages": 75,
         }
 
-    def test_fetch_usaspending_data_legacy_source_signature_behavior(self) -> None:
-        calls: list[dict] = []
-
-        class LegacySource:
+    def test_fetch_usaspending_data_requires_max_pages_parameter(self) -> None:
+        class LegacySourceWithoutMaxPages:
             def get_recent_large_contracts(
                 self,
                 min_amount: float = 100_000_000,
                 days_back: int = 30,
                 as_of: str | None = None,
             ) -> list[dict]:
-                calls.append({"min_amount": min_amount, "days_back": days_back, "as_of": as_of})
                 return []
 
-        registry = SimpleNamespace(get=lambda name: LegacySource() if name == "usaspending" else None)
-        ok_payload = DataAcquisitionService(GenerationConfig(), registry=registry).fetch_usaspending_data(
+        registry = SimpleNamespace(
+            get=lambda name: LegacySourceWithoutMaxPages() if name == "usaspending" else None
+        )
+        default_err = DataAcquisitionService(GenerationConfig(), registry=registry).fetch_usaspending_data(
             "2026-08-12"
         )
-        assert "error" not in ok_payload
-        assert calls == [{"min_amount": 50_000_000.0, "days_back": 30, "as_of": "2026-08-12"}]
+        assert "error" in default_err
 
-        # Non-default max_pages on a source that does not accept max_pages must fail closed
         non_default = GenerationConfig(usaspending=USASpendingConfig(max_pages=50))
-        err_payload = DataAcquisitionService(non_default, registry=registry).fetch_usaspending_data(
+        custom_err = DataAcquisitionService(non_default, registry=registry).fetch_usaspending_data(
             "2026-08-12"
         )
-        assert "error" in err_payload
+        assert "error" in custom_err
