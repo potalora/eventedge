@@ -286,9 +286,6 @@ def load_json_strict(
     return parsed
 
 
-_SQLITE_LOCK_RETRY_ATTEMPTS = 20
-
-
 def _is_transient_sqlite_lock(exc: sqlite3.OperationalError) -> bool:
     code = getattr(exc, "sqlite_errorcode", None)
     if isinstance(code, int) and (code & 0xFF) in (5, 6):  # SQLITE_BUSY, SQLITE_LOCKED
@@ -298,29 +295,57 @@ def _is_transient_sqlite_lock(exc: sqlite3.OperationalError) -> bool:
 
 
 def _configure_writable_wal(conn: sqlite3.Connection, timeout_ms: int) -> None:
-    """Switch a writable SQLite DB to WAL (if not already WAL) with jittered lock retry.
+    """Switch a writable SQLite DB to WAL (if not already WAL) with deadline-bounded lock retry.
 
     Simultaneous opens on a brand-new SQLite file can hit an instant DELETE->WAL
     SHARED-to-EXCLUSIVE upgrade deadlock that bypasses ``busy_timeout``.
     """
-    max_attempts = _SQLITE_LOCK_RETRY_ATTEMPTS if timeout_ms > 0 else 1
     deadline = time.monotonic() + (timeout_ms / 1000.0)
-    for attempt in range(1, max_attempts + 1):
-        try:
-            row = conn.execute("PRAGMA journal_mode").fetchone()
-            cur_mode = str(row[0]).strip().lower() if row is not None else ""
-            if cur_mode != "wal":
-                conn.execute("PRAGMA journal_mode=WAL").fetchone()
-            conn.execute("PRAGMA synchronous=FULL")
-            return
-        except sqlite3.OperationalError as exc:
-            if not _is_transient_sqlite_lock(exc) or attempt >= max_attempts:
-                raise
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                raise
-            delay = 0.01 * (1.0 + random.random()) * min(attempt, 8)
-            time.sleep(min(delay, remaining))
+    attempt = 0
+    clamped = False
+    current_bt = timeout_ms
+    try:
+        while True:
+            attempt += 1
+            try:
+                probe_start = time.monotonic()
+                row = conn.execute("PRAGMA journal_mode").fetchone()
+                cur_mode = str(row[0]).strip().lower() if row is not None else ""
+                if cur_mode != "wal":
+                    if timeout_ms > 0:
+                        now_t = time.monotonic()
+                        if now_t - probe_start >= 0.001:
+                            wal_rem_ms = max(0, min(timeout_ms, int((deadline - now_t) * 1000.0)))
+                            if wal_rem_ms < current_bt:
+                                conn.execute(f"PRAGMA busy_timeout={wal_rem_ms}")
+                                current_bt = wal_rem_ms
+                                clamped = True
+                    conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                conn.execute("PRAGMA synchronous=FULL")
+                return
+            except sqlite3.OperationalError as exc:
+                if timeout_ms <= 0 or not _is_transient_sqlite_lock(exc):
+                    raise
+                remaining = deadline - time.monotonic()
+                base = min(0.04, 0.01 * attempt)
+                delay = min(0.08, base * (1.0 + random.random()))
+                if remaining <= 0.0 or delay >= remaining:
+                    raise
+                time.sleep(delay)
+                after_sleep = deadline - time.monotonic()
+                if after_sleep <= 0.0:
+                    raise
+                clamped_ms = max(1, min(timeout_ms, int(after_sleep * 1000.0)))
+                if clamped_ms < current_bt:
+                    conn.execute(f"PRAGMA busy_timeout={clamped_ms}")
+                    current_bt = clamped_ms
+                    clamped = True
+    finally:
+        if clamped:
+            try:
+                conn.execute(f"PRAGMA busy_timeout={timeout_ms}")
+            except sqlite3.Error:
+                pass
 
 
 def connect_sqlite(

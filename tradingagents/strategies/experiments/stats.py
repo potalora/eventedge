@@ -42,9 +42,62 @@ def _as_int(value: Any, name: str, *, minimum: int | None = None) -> int:
     return out
 
 
+def _contains_bool(values: Any) -> bool:
+    """Iteratively detect bool/np.bool_ elements before ``np.asarray`` promotes mixed sequences."""
+    stack: list[Any] = [values]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, (bool, np.bool_)):
+            return True
+        if isinstance(cur, np.ndarray):
+            if cur.dtype == bool:
+                return True
+            if cur.dtype == object:
+                cid = id(cur)
+                if cid not in seen:
+                    seen.add(cid)
+                    stack.extend(cur.flat)
+            continue
+        if isinstance(cur, memoryview):
+            if cur.format == "?":
+                return True
+            continue
+        if cur is None or isinstance(
+            cur, (int, float, complex, np.number, str, bytes, bytearray, range, Mapping, set, frozenset)
+        ):
+            continue
+        cid = id(cur)
+        if cid in seen:
+            continue
+        if isinstance(cur, (list, tuple)):
+            seen.add(cid)
+            stack.extend(cur)
+        elif callable(getattr(type(cur), "__array__", None)):
+            seen.add(cid)
+            try:
+                arr = np.asarray(cur)
+            except (TypeError, ValueError):
+                continue
+            if arr is not cur:
+                stack.append(arr)
+        elif isinstance(cur, Sequence):
+            seen.add(cid)
+            stack.extend(cur)
+        elif hasattr(cur, "__len__") and hasattr(cur, "__getitem__"):
+            seen.add(cid)
+            try:
+                stack.extend(cur[i] for i in range(len(cur)))
+            except (TypeError, KeyError, IndexError):
+                continue
+    return False
+
+
 def _as_finite_array(values: Any, name: str, *, ndim: int = 1) -> np.ndarray:
+    if not isinstance(values, np.ndarray) and _contains_bool(values):
+        raise ValueError(f"{name} must contain real numbers, not booleans")
     raw = np.asarray(values)
-    if raw.dtype == bool or (raw.dtype == object and any(isinstance(v, (bool, np.bool_)) for v in raw.flat)):
+    if raw.dtype == bool or (raw.dtype == object and _contains_bool(raw)):
         raise ValueError(f"{name} must contain real numbers, not booleans")
     if np.iscomplexobj(raw) or (raw.dtype == object and any(isinstance(v, (complex, np.complexfloating)) for v in raw.flat)):
         raise ValueError(f"{name} must contain real numbers, not complex values")

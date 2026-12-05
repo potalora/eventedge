@@ -656,6 +656,11 @@ def _pm_spread_section(
     iso_compared: set[str] = set()
     failed_excl = hold_excl = degraded_excl = iso_excl = 0
     for rec, info in parsed_recs:
+        if info["layout"] == "isolated" and (
+            not _is_comparable_iso_role(info["role"]) or (has_full_ai_pm and info["role"] != "full_ai_pm")
+        ):
+            iso_excl += 1
+            continue
         st_low = rec.status.strip().lower()
         if st_low == "failed":
             failed_excl += 1
@@ -663,10 +668,6 @@ def _pm_spread_section(
             hold_excl += 1
         elif _is_non_decision_committee(rec):
             degraded_excl += 1
-        elif info["layout"] == "isolated" and (
-            not _is_comparable_iso_role(info["role"]) or (has_full_ai_pm and info["role"] != "full_ai_pm")
-        ):
-            iso_excl += 1
         else:
             if info["layout"] == "isolated":
                 iso_compared.add(rec.cohort_id)
@@ -771,6 +772,10 @@ def _rule_replay_section(
     has_matrix = False
     iso_compared: set[str] = set()
     for rec in committee_records:
+        info = _parse_cohort_id(rec.cohort_id, fallback_horizon=rec.horizon, fallback_size=rec.size_profile)
+        if info["layout"] == "isolated" and not _is_comparable_iso_role(info["role"]):
+            iso_excluded += 1
+            continue
         st_low = rec.status.strip().lower()
         if st_low == "failed":
             failed_excluded += 1
@@ -781,12 +786,8 @@ def _rule_replay_section(
         if _is_non_decision_committee(rec):
             degraded_excluded += 1
             continue
-        info = _parse_cohort_id(rec.cohort_id, fallback_horizon=rec.horizon, fallback_size=rec.size_profile)
         eff_h = info["horizon"] if info["horizon"] != "unknown" else "3m"
         if info["layout"] == "isolated":
-            if not _is_comparable_iso_role(info["role"]):
-                iso_excluded += 1
-                continue
             scope = (rec.session, eff_h, rec.cohort_id)
             iso_compared.add(rec.cohort_id)
         else:
@@ -878,8 +879,24 @@ def _canonical_session_recs(
     committee_records: Sequence[CommitteeRecord], rule_replay_recs: Mapping[str, list[TradeRecommendation]]
 ) -> tuple[dict[str, list[TradeRecommendation]], str]:
     by_sess: dict[str, list[tuple[CommitteeRecord, dict[str, str]]]] = defaultdict(list)
+    iso_all: list[tuple[CommitteeRecord, dict[str, str]]] = []
     for rec in committee_records:
-        by_sess[rec.session].append((rec, _parse_cohort_id(rec.cohort_id, fallback_horizon=rec.horizon, fallback_size=rec.size_profile)))
+        pair = (rec, _parse_cohort_id(rec.cohort_id, fallback_horizon=rec.horizon, fallback_size=rec.size_profile))
+        by_sess[rec.session].append(pair)
+        if pair[1]["layout"] == "isolated":
+            iso_all.append(pair)
+    canonical_iso_cohort: str | None = (
+        max(
+            iso_all,
+            key=lambda p: (
+                _cohort_role_rank(p[1]),
+                _SIZE_RANK.get(p[1]["size_profile"], 0),
+                p[0].cohort_id,
+            ),
+        )[0].cohort_id
+        if iso_all
+        else None
+    )
     out: dict[str, list[TradeRecommendation]] = {}
     for sess in sorted(by_sess):
         sess_recs = by_sess[sess]
@@ -893,16 +910,17 @@ def _canonical_session_recs(
                 key=lambda p: (_SIZE_RANK.get(p[1]["size_profile"], 0), _cohort_role_rank(p[1]), len(p[0].recommendations), p[0].cohort_id),
             )
         else:
-            # Isolated layout: rank across ALL cohort records (including abstained/failed/hold/degraded)
-            # by role rank first so abstentions stay cash and outages skip without splicing lower arms.
+            # Isolated layout: pin ONE canonical cohort_id corpus-wide by (role, size, cohort_id)
+            # so missing/abstained/failed sessions never splice lower or sibling isolated arms.
+            pinned = [p for p in sess_recs if p[0].cohort_id == canonical_iso_cohort]
+            if not pinned:
+                continue
             best, _ = max(
-                sess_recs,
+                pinned,
                 key=lambda p: (
-                    _cohort_role_rank(p[1]),
-                    _SIZE_RANK.get(p[1]["size_profile"], 0),
                     int(not _is_non_decision_committee(p[0])),
                     len(p[0].recommendations),
-                    p[0].cohort_id,
+                    _SIZE_RANK.get(p[1]["size_profile"], 0),
                 ),
             )
             if _is_non_decision_committee(best):
