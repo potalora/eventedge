@@ -23,10 +23,12 @@ from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.config import (
     ConfigValidationError,
     GenerationConfig,
-    build_default_cohorts,
+    build_cohorts_for_config,
     missing_gemini_credentials,
     read_generation_config_bytes,
 )
+from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+from tradingagents.strategies.orchestration._io import load_json_strict
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.data_acquisition import check_sources
 from tradingagents.strategies.orchestration.generation_manager import (
@@ -187,6 +189,23 @@ def _load_runtime_config(repo_root: Path, gen: GenerationInfo) -> GenerationConf
     return DEFAULT_GENERATION_CONFIG
 
 
+def _parse_horizons_arg(raw: str) -> tuple[int, ...]:
+    parts = [part.strip() for part in str(raw).split(",") if part.strip()]
+    if not parts:
+        raise ValueError("horizons must contain at least one positive integer")
+    horizons: list[int] = []
+    for part in parts:
+        try:
+            val = int(part)
+        except ValueError as exc:
+            raise ValueError(f"invalid horizon integer: {part!r}") from exc
+        if val < 1:
+            raise ValueError(f"horizon must be >= 1, got {val}")
+        if val not in horizons:
+            horizons.append(val)
+    return tuple(horizons)
+
+
 def _resolve_run_session(explicit_date: str | None, *, now: datetime | None = None) -> str | None:
     """Resolve target trading date; return ``None`` on weekends, market holidays, or pre-close."""
     if explicit_date is not None:
@@ -257,21 +276,33 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 )
                 return 1
 
-            if session_already_complete(state_dir, trading_date):
+            cohort_configs = build_cohorts_for_config(
+                config, state_dir, use_llm=not args.no_llm
+            )
+            _reject_live_pull_search_mode(config, cohort_configs)
+            expected_cohorts = tuple(c.name for c in cohort_configs)
+            if session_already_complete(
+                state_dir, trading_date, expected_cohorts=expected_cohorts
+            ):
                 logger.info(
-                    "Session %s already complete (16/16) for %s; skipping",
+                    "Session %s already complete (%d/%d) for %s; skipping",
                     trading_date,
+                    len(expected_cohorts),
+                    len(expected_cohorts),
                     gen.gen_id,
                 )
                 report_json = reports_dir / f"{trading_date}-{gen.gen_id}-operational-report.json"
                 if not report_json.is_file():
                     rep = build_operational_report(
-                        repo_root, gen.gen_id, trading_date, state_dir=state_dir
+                        repo_root,
+                        gen.gen_id,
+                        trading_date,
+                        state_dir=state_dir,
+                        expected_cohorts=expected_cohorts,
                     )
                     write_operational_report(rep, reports_dir)
                 continue
 
-            cohort_configs = build_default_cohorts(state_dir, use_llm=not args.no_llm)
             started = time.monotonic()
             with DailyRunner(
                 cohort_configs,
@@ -284,7 +315,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
             elapsed_s = round(time.monotonic() - started, 2)
 
             rep = build_operational_report(
-                repo_root, gen.gen_id, trading_date, state_dir=state_dir
+                repo_root,
+                gen.gen_id,
+                trading_date,
+                state_dir=state_dir,
+                expected_cohorts=expected_cohorts,
             )
             write_operational_report(rep, reports_dir)
 
@@ -316,6 +351,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 1 if any_failed else 0
 
 
+def _reject_live_pull_search_mode(
+    config: GenerationConfig,
+    cohort_configs: Sequence[Any] = (),
+) -> None:
+    """Fail closed before starting or running unsupported live ``search_mode='pull'``."""
+    if config.search_mode == "pull" or any(
+        cfg.search_mode == "pull" for cfg in cohort_configs
+    ):
+        raise ConfigValidationError(
+            "search_mode='pull' is not supported in live DailyRunner; "
+            "benchmark Tier B pull via 'eventedge ablate' first"
+        )
+
+
 def _cmd_start(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
     _configure_logging(repo_root, verbose=args.verbose)
@@ -323,6 +372,9 @@ def _cmd_start(args: argparse.Namespace) -> int:
 
     with _repo_lock(repo_root):
         _, cfg, _ = read_generation_config_bytes(args.config_file, allow_legacy_keys=False)
+        _reject_live_pull_search_mode(
+            cfg, build_cohorts_for_config(cfg, repo_root / "data" / "state")
+        )
         if missing_gemini_credentials(cfg):
             print("error: missing GEMINI_API_KEY / GOOGLE_API_KEY", file=sys.stderr)
             return 1
@@ -356,8 +408,13 @@ def _generation_status_payload(
     """Build deterministic status payload with ZERO volatile timestamps."""
     state_dir = _resolve_state_dir(repo_root, gen)
     db_path = state_dir / GENERATION_DB_FILENAME
+    cfg_path = _resolve_config_file(repo_root, gen.config_file) if gen.config_file else None
     session_status = read_generation_session_status(
-        db_path, gen.gen_id, sessions_limit=sessions_limit
+        db_path,
+        gen.gen_id,
+        sessions_limit=sessions_limit,
+        config_path=cfg_path,
+        expected_config_sha256=gen.config_sha256,
     )
     return {
         "gen_id": gen.gen_id,
@@ -391,10 +448,12 @@ def _cmd_status(args: argparse.Namespace) -> int:
         print("No generations found.")
         return 0
     for item in items:
+        diag_codes = ",".join(d["code"] for d in item.get("diagnostics", ()))
+        suffix = f" diagnostics={diag_codes}" if diag_codes else ""
         print(
             f"{item['gen_id']} [{item['status']}] commit={item['git_commit'][:12]} "
             f"sessions={item['total_sessions']} streak={item['consecutive_valid_sessions']} "
-            f"latest={item['latest_session'] or 'none'}"
+            f"latest={item['latest_session'] or 'none'}{suffix}"
         )
     return 0
 
@@ -423,7 +482,12 @@ def _cmd_report(args: argparse.Namespace) -> int:
         if not session:
             status_info = _generation_status_payload(repo_root, gen, sessions_limit=1)
             session = status_info["latest_session"] or latest_completed_session().isoformat()
-        report = build_operational_report(repo_root, gen.gen_id, session, state_dir=state_dir)
+        report = build_operational_report(
+            repo_root,
+            gen.gen_id,
+            session,
+            state_dir=state_dir,
+        )
         paths = write_operational_report(report, output_dir)
         print(f"{gen.gen_id} {session} ({report['outcome']}): {paths['markdown']}")
     return 0
@@ -451,80 +515,281 @@ def _cmd_check_sources(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _cmd_audit(args: argparse.Namespace) -> int:
+    from tradingagents.strategies.experiments.offline_audit import (
+        format_audit_json,
+        format_audit_markdown,
+        run_offline_audit,
+        write_audit_report,
+    )
+
+    horizons = _parse_horizons_arg(args.horizons)
+    historical_market_caps = None
+    if args.market_caps is not None:
+        loaded_caps = load_json_strict(Path(args.market_caps))
+        if not isinstance(loaded_caps, dict):
+            raise ValueError("market-caps JSON must be an object mapping session -> {ticker: cap}")
+        historical_market_caps = loaded_caps
+    report = run_offline_audit(
+        args.db,
+        horizons=horizons,
+        null_draws=args.null_draws,
+        seed=args.seed,
+        daily_ff_factors=args.ff_factors,
+        ff_values_in_percent=bool(args.ff_values_in_percent),
+        historical_market_caps=historical_market_caps,
+        ledger_path=args.ledger,
+        git_commit=_current_git_head(Path.cwd()) or "unknown",
+    )
+    if args.out is not None:
+        write_audit_report(report, args.out)
+    print(format_audit_json(report) if args.json else format_audit_markdown(report), end="")
+    return 0
+
+
+def _cmd_ablate(args: argparse.Namespace) -> int:
+    from tradingagents.strategies.experiments.ablation import (
+        format_ablation_json,
+        format_ablation_markdown,
+        run_paired_ablation,
+        write_ablation_report,
+    )
+
+    report = run_paired_ablation(
+        args.db,
+        horizon=args.horizon,
+        arms=args.arms,
+        max_calls=args.max_calls,
+        cache_dir=args.cache_dir,
+        seed=args.seed,
+        dry_run=bool(args.dry_run),
+        ledger_path=args.ledger,
+        git_commit=_current_git_head(Path.cwd()) or "unknown",
+    )
+    if args.out is not None:
+        write_ablation_report(report, args.out)
+    print(format_ablation_json(report) if args.json else format_ablation_markdown(report), end="")
+    return 0
+
+
+def _cmd_prediction_lab(args: argparse.Namespace) -> int:
+    from tradingagents.strategies.experiments.prediction_lab import (
+        format_prediction_lab_json,
+        format_prediction_lab_markdown,
+        record_clv,
+        record_forecast,
+        record_resolution,
+        score_prediction_lab,
+        snapshot_markets,
+    )
+
+    action = args.lab_action
+    if action == "snapshot":
+        quotes = None
+        if args.quotes_file is not None:
+            raw = load_json_strict(Path(args.quotes_file))
+            if isinstance(raw, dict) and isinstance(raw.get("quotes"), list):
+                quotes = raw["quotes"]
+            elif isinstance(raw, list):
+                quotes = raw
+            else:
+                raise ValueError("quotes JSON must be a list of quotes or {'quotes': [...]}")
+        result = snapshot_markets(
+            args.lab_db,
+            quotes=quotes,
+            venue=args.venue,
+            observed_at=args.observed_at,
+            enrich_clob=not args.no_enrich_clob,
+            limit=args.limit,
+            timeout=args.timeout,
+        )
+        summary = (
+            f"Snapshot recorded: inserted={result['inserted_count']} "
+            f"duplicates={result['duplicate_count']} rejected={result['rejected_count']}"
+        )
+    elif action == "forecast":
+        result = record_forecast(
+            args.lab_db,
+            snapshot_id=args.snapshot_id,
+            model_id=args.model_id,
+            side=args.side,
+            p_model=args.p_model,
+            created_at=args.created_at,
+            rationale=args.rationale,
+        )
+        summary = (
+            f"Recorded forecast {result['forecast_id']} "
+            f"({result['venue']}:{result['market_id']} side={result['side']} "
+            f"p={result['p_model']:.4f} edge_vs_book={result['edge_vs_book']:.4f})"
+        )
+    elif action == "clv":
+        result = record_clv(
+            args.lab_db,
+            forecast_id=args.forecast_id,
+            ref_snapshot_id=args.ref_snapshot_id,
+            horizon_hours=args.horizon_hours,
+        )
+        summary = (
+            f"Recorded CLV {result['clv_id']} (forecast={result['forecast_id']} "
+            f"horizon={result['horizon_hours']}h clv_vs_mid={result['clv_vs_mid']:.4f})"
+        )
+    elif action == "resolve":
+        result = record_resolution(
+            args.lab_db,
+            venue=args.venue,
+            market_id=args.market_id,
+            outcome=args.outcome,
+            resolved_at=args.resolved_at,
+            source=args.source,
+        )
+        summary = (
+            f"Recorded resolution {result['resolution_id']} "
+            f"({result['venue']}:{result['market_id']} outcome={result['outcome']})"
+        )
+    elif action == "score":
+        venue_filter = None if args.venue in (None, "all") else args.venue
+        result = score_prediction_lab(
+            args.lab_db,
+            model_id=args.model_id,
+            venue=venue_filter,
+            n_buckets=args.buckets,
+            n_resamples=args.resamples,
+            seed=args.seed,
+            alpha=args.alpha,
+            log_loss_eps=args.log_loss_eps,
+        )
+        if args.json:
+            print(format_prediction_lab_json(result))
+        else:
+            print(format_prediction_lab_markdown(result), end="")
+        return 0
+    else:
+        raise ValueError(f"unsupported prediction-lab action: {action!r}")
+
+    print(format_prediction_lab_json(result) if args.json else summary)
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="eventedge", description="EventEdge paper-trading CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_run = sub.add_parser("run", help="Run daily cohorts in-process and write operational report")
-    p_run.add_argument("--repo-root", default=".", help="Repository root path")
+    common_repo = argparse.ArgumentParser(add_help=False)
+    common_repo.add_argument("--repo-root", default=".", help="Repository root path")
+    common_repo.add_argument("--verbose", action="store_true", help="Emit INFO logs to stderr")
+
+    common_exp = argparse.ArgumentParser(add_help=False)
+    common_exp.add_argument("--seed", type=int, default=0, help="Deterministic RNG seed (default: 0)")
+    common_exp.add_argument("--ledger", default=None, help="Optional append-only SQLite trial ledger path (.sqlite3)")
+    common_exp.add_argument("--out", default=None, help="Optional directory to write JSON + Markdown reports")
+    common_exp.add_argument("--json", action="store_true", help="Emit strict JSON report to stdout")
+
+    common_lab = argparse.ArgumentParser(add_help=False)
+    common_lab.add_argument("--lab-db", required=True, help="Standalone prediction_lab SQLite DB path")
+    common_lab.add_argument("--json", action="store_true", help="Emit strict JSON to stdout")
+
+    p_run = sub.add_parser("run", parents=[common_repo], help="Run daily cohorts in-process and write operational report")
     p_run.add_argument("--date", default=None, help="Explicit XNYS session date (YYYY-MM-DD)")
-    p_run.add_argument(
-        "--gen", default=None, help="Specific generation ID (default: active generations)"
-    )
-    p_run.add_argument(
-        "--allow-commit-drift",
-        action="store_true",
-        help="Allow running when HEAD != gen.git_commit",
-    )
+    p_run.add_argument("--gen", default=None, help="Specific generation ID (default: active generations)")
+    p_run.add_argument("--allow-commit-drift", action="store_true", help="Allow running when HEAD != gen.git_commit")
     p_run.add_argument("--no-llm", action="store_true", help="Disable LLM calls for cohorts")
-    p_run.add_argument("--verbose", action="store_true", help="Emit INFO logs to stderr")
     p_run.set_defaults(func=_cmd_run)
 
-    p_start = sub.add_parser("start", help="Start a new generation with a frozen config profile")
+    p_start = sub.add_parser("start", parents=[common_repo], help="Start a new generation with a frozen config profile")
     p_start.add_argument("description", help="Human-readable generation description")
     p_start.add_argument("--config-file", required=True, help="Path to GenerationConfig JSON profile")
-    p_start.add_argument("--repo-root", default=".", help="Repository root path")
-    p_start.add_argument(
-        "--force-circuit-breaker",
-        action="store_true",
-        help="Override 2-gen churn circuit breaker",
-    )
-    p_start.add_argument("--verbose", action="store_true")
+    p_start.add_argument("--force-circuit-breaker", action="store_true", help="Override 2-gen churn circuit breaker")
     p_start.set_defaults(func=_cmd_start)
 
-    p_retire = sub.add_parser(
-        "retire", help="Retire a generation while preserving its SQLite database"
-    )
+    p_retire = sub.add_parser("retire", parents=[common_repo], help="Retire a generation while preserving its SQLite database")
     p_retire.add_argument("gen_id", help="Generation ID to retire (e.g. gen_007)")
-    p_retire.add_argument("--repo-root", default=".", help="Repository root path")
     p_retire.add_argument("--reason", default=None, help="Optional retirement reason")
-    p_retire.add_argument("--verbose", action="store_true")
     p_retire.set_defaults(func=_cmd_retire)
 
-    p_status = sub.add_parser("status", help="Inspect read-only generation status from SQLite")
-    p_status.add_argument("--repo-root", default=".", help="Repository root path")
+    p_status = sub.add_parser("status", parents=[common_repo], help="Inspect read-only generation status from SQLite")
     p_status.add_argument("--gen", default=None, help="Filter to one generation ID")
-    p_status.add_argument(
-        "--sessions", type=int, default=5, help="Recent sessions to include (default: 5)"
-    )
-    p_status.add_argument(
-        "--json", action="store_true", help="Emit deterministic JSON (zero volatile timestamps)"
-    )
-    p_status.add_argument("--verbose", action="store_true")
+    p_status.add_argument("--sessions", type=int, default=5, help="Recent sessions to include (default: 5)")
+    p_status.add_argument("--json", action="store_true", help="Emit deterministic JSON (zero volatile timestamps)")
     p_status.set_defaults(func=_cmd_status)
 
-    p_report = sub.add_parser("report", help="Re-render operational report directly from SQLite")
-    p_report.add_argument("--repo-root", default=".", help="Repository root path")
+    p_report = sub.add_parser("report", parents=[common_repo], help="Re-render operational report directly from SQLite")
     p_report.add_argument("--date", default=None, help="Session date (YYYY-MM-DD)")
-    p_report.add_argument(
-        "--gen", default=None, help="Generation ID (default: active generations)"
-    )
-    p_report.add_argument(
-        "--output-dir", default=None, help="Output directory (default: <repo>/docs/reports)"
-    )
-    p_report.add_argument("--verbose", action="store_true")
+    p_report.add_argument("--gen", default=None, help="Generation ID (default: active generations)")
+    p_report.add_argument("--output-dir", default=None, help="Output directory (default: <repo>/docs/reports)")
     p_report.set_defaults(func=_cmd_report)
 
-    p_check = sub.add_parser(
-        "check-sources", help="Check credentials and Tier-2 source health (read-only)"
-    )
-    p_check.add_argument("--repo-root", default=".", help="Repository root path")
+    p_check = sub.add_parser("check-sources", parents=[common_repo], help="Check credentials and Tier-2 source health (read-only)")
     p_check.add_argument("--date", default=None, help="Session date (YYYY-MM-DD)")
-    p_check.add_argument(
-        "--config-file", default=None, help="Optional GenerationConfig JSON profile"
-    )
-    p_check.add_argument("--verbose", action="store_true")
+    p_check.add_argument("--config-file", default=None, help="Optional GenerationConfig JSON profile")
     p_check.set_defaults(func=_cmd_check_sources)
+
+    p_audit = sub.add_parser("audit", parents=[common_exp], help="Run read-only offline diagnostic audit on SQLite DBs")
+    p_audit.add_argument("--db", nargs="+", action="extend", required=True, help="Input generation SQLite DB path(s)")
+    p_audit.add_argument("--horizons", default="5,20,60", help="Comma-separated CAR horizons in sessions (default: 5,20,60)")
+    p_audit.add_argument("--null-draws", type=int, default=1000, help="Matched random null draws (default: 1000)")
+    p_audit.add_argument("--ff-factors", default=None, help="Optional daily Fama-French CSV path")
+    p_audit.add_argument(
+        "--ff-values-in-percent",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Interpret Fama-French CSV returns as percentages, e.g. 0.50 = 0.50%% (default: true)",
+    )
+    p_audit.add_argument("--market-caps", default=None, help="Optional point-in-time market-caps JSON ({session: {ticker: cap}})")
+    p_audit.set_defaults(func=_cmd_audit)
+
+    p_ablate = sub.add_parser("ablate", parents=[common_exp], help="Run paired 4-arm ablation over frozen session snapshots")
+    p_ablate.add_argument("--db", required=True, help="Input generation SQLite DB path")
+    p_ablate.add_argument("--horizon", default="3m", help="Evaluation horizon (default: 3m)")
+    p_ablate.add_argument("--arms", default="rule,push,pull,placebo", help="Comma-separated arms (default: rule,push,pull,placebo)")
+    p_ablate.add_argument("--max-calls", type=int, default=6, help="Max bounded pull tool calls in [3, 6] (default: 6)")
+    p_ablate.add_argument("--cache-dir", default=None, help="Optional pull-search cache directory")
+    p_ablate.add_argument("--dry-run", action="store_true", help="Run offline deterministic stub handlers (0 network)")
+    p_ablate.set_defaults(func=_cmd_ablate)
+
+    p_lab = sub.add_parser("prediction-lab", help="Standalone forward-only prediction markets paper lab")
+    lab_sub = p_lab.add_subparsers(dest="lab_action", required=True)
+
+    p_snap = lab_sub.add_parser("snapshot", parents=[common_lab], help="Persist validated prediction market snapshots")
+    p_snap.add_argument("--venue", choices=("kalshi", "polymarket", "all"), default="all", help="Venue filter")
+    p_snap.add_argument("--quotes-file", default=None, help="Optional local JSON quote list for offline snapshots")
+    p_snap.add_argument("--observed-at", default=None, help="Default UTC ISO-8601 observation time")
+    p_snap.add_argument("--no-enrich-clob", action="store_true", help="Skip Polymarket CLOB book/midpoint enrichment")
+    p_snap.add_argument("--limit", type=int, default=100, help="Per-venue fetch limit (default: 100)")
+    p_snap.add_argument("--timeout", type=float, default=15.0, help="HTTP timeout in seconds")
+    p_snap.set_defaults(func=_cmd_prediction_lab)
+
+    p_fc = lab_sub.add_parser("forecast", parents=[common_lab], help="Record a forward-only binary YES/NO forecast")
+    p_fc.add_argument("--snapshot-id", type=int, required=True, help="Market snapshot ID")
+    p_fc.add_argument("--model-id", required=True, help="Forecasting model identifier")
+    p_fc.add_argument("--side", choices=("yes", "no"), required=True, help="Forecast side")
+    p_fc.add_argument("--p-model", type=float, required=True, help="Model probability of YES in [0, 1]")
+    p_fc.add_argument("--created-at", required=True, help="Timezone-aware ISO-8601 creation timestamp")
+    p_fc.add_argument("--rationale", default=None, help="Optional forecast rationale")
+    p_fc.set_defaults(func=_cmd_prediction_lab)
+
+    p_clv = lab_sub.add_parser("clv", parents=[common_lab], help="Record a 1h or 24h post-forecast CLV observation")
+    p_clv.add_argument("--forecast-id", type=int, required=True, help="Forecast ID")
+    p_clv.add_argument("--ref-snapshot-id", type=int, required=True, help="Later reference snapshot ID")
+    p_clv.add_argument("--horizon-hours", type=int, required=True, help="CLV horizon hours (1 or 24)")
+    p_clv.set_defaults(func=_cmd_prediction_lab)
+
+    p_res = lab_sub.add_parser("resolve", parents=[common_lab], help="Record a binary market resolution (0 or 1)")
+    p_res.add_argument("--venue", choices=("kalshi", "polymarket"), required=True, help="Market venue")
+    p_res.add_argument("--market-id", required=True, help="Venue market identifier")
+    p_res.add_argument("--outcome", type=int, choices=(0, 1), required=True, help="Resolution outcome")
+    p_res.add_argument("--resolved-at", required=True, help="Timezone-aware ISO-8601 resolution time")
+    p_res.add_argument("--source", default=None, help="Optional resolution source label")
+    p_res.set_defaults(func=_cmd_prediction_lab)
+
+    p_score = lab_sub.add_parser("score", parents=[common_lab], help="Score prediction lab forecasts and CLV (read-only)")
+    p_score.add_argument("--venue", choices=("kalshi", "polymarket", "all"), default="all", help="Venue filter")
+    p_score.add_argument("--model-id", default=None, help="Optional model_id filter")
+    p_score.add_argument("--buckets", type=int, default=10, help="Calibration buckets in [2, 20]")
+    p_score.add_argument("--resamples", type=int, default=1000, help="Bootstrap resamples (default: 1000)")
+    p_score.add_argument("--seed", type=int, default=0, help="Deterministic RNG seed (default: 0)")
+    p_score.add_argument("--alpha", type=float, default=0.05, help="Significance level in (0, 1)")
+    p_score.add_argument("--log-loss-eps", type=float, default=1e-6, help="Log-loss clipping epsilon (default: 1e-6)")
+    p_score.set_defaults(func=_cmd_prediction_lab)
 
     return parser
 
@@ -539,6 +804,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         CircuitBreakerError,
         GenerationManifestError,
         ConfigValidationError,
+        SourceFetchError,
+        FileNotFoundError,
         ValueError,
     ) as exc:
         print(f"error: {exc}", file=sys.stderr)

@@ -358,11 +358,17 @@ class TestOrchestrationIO:
             }
         )
         assert SOURCE_TAXONOMY.optional_enrichment == frozenset(
-            {"yfinance_profile", "finra_short_interest", "ken_french"}
+            {
+                "yfinance_profile",
+                "finra_short_interest",
+                "ken_french",
+                "prediction_markets",
+            }
         )
         assert SOURCE_TAXONOMY.tier_for("alpaca_sip") == "tier1_accounting"
         assert SOURCE_TAXONOMY.tier_for("finnhub") == "tier2_strategy"
         assert SOURCE_TAXONOMY.tier_for("finra_short_interest") == "tier2_optional_enrichment"
+        assert SOURCE_TAXONOMY.tier_for("prediction_markets") == "tier2_optional_enrichment"
         assert SOURCE_TAXONOMY.is_tier1("alpaca_sip") is True
         assert SOURCE_TAXONOMY.is_tier2("finnhub") is True
 

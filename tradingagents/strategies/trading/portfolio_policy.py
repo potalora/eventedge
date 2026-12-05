@@ -101,6 +101,7 @@ class PortfolioPolicyConfig:
     annualized_volatility_floor: float
     max_open_chase_pct: float
     margin_requirement: float = 1.5
+    max_commodity_allocation_pct: float | None = None
 
     @classmethod
     def from_size_profile(
@@ -109,6 +110,7 @@ class PortfolioPolicyConfig:
         policy_settings: Any,
         *,
         margin_requirement: float | None = None,
+        force_long_only: bool = False,
     ) -> "PortfolioPolicyConfig":
         """Build a config from a cohort profile without cross-size fallbacks."""
         settings = (
@@ -128,13 +130,28 @@ class PortfolioPolicyConfig:
             margin_req = float(raw_margin_req)
             if not isfinite(margin_req) or margin_req < 1.0:
                 raise ValueError("margin_requirement must be finite and >= 1.0")
-            short_eligible = bool(
-                getattr(
-                    profile,
-                    "short_eligible",
-                    float(profile.max_short_exposure_pct) > 0.0,
+            short_eligible = (
+                False
+                if force_long_only
+                else bool(
+                    getattr(
+                        profile,
+                        "short_eligible",
+                        float(profile.max_short_exposure_pct) > 0.0,
+                    )
                 )
             )
+            raw_commodity_eligible = getattr(profile, "commodity_eligible", None)
+            raw_max_commodity = getattr(profile, "max_commodity_allocation_pct", None)
+            if raw_commodity_eligible is False:
+                max_commodity_allocation_pct: float | None = 0.0
+            elif raw_max_commodity is not None:
+                commodity_cap = float(raw_max_commodity)
+                if not isfinite(commodity_cap) or not (0.0 <= commodity_cap <= 1.0):
+                    raise ValueError("max_commodity_allocation_pct must be in [0, 1]")
+                max_commodity_allocation_pct = commodity_cap
+            else:
+                max_commodity_allocation_pct = None
             return cls(
                 profile_name=str(profile.name),
                 version=str(settings["version"]),
@@ -162,6 +179,7 @@ class PortfolioPolicyConfig:
                 ),
                 max_open_chase_pct=max_open_chase_pct,
                 margin_requirement=margin_req,
+                max_commodity_allocation_pct=max_commodity_allocation_pct,
             )
         except (AttributeError, KeyError, TypeError) as exc:
             raise ValueError(
@@ -698,9 +716,15 @@ class PortfolioPolicy:
             ),
         ]
         for tag in strategy_tags:
+            strategy_cap = cfg.max_strategy_exposure_pct
+            if (
+                tag == "commodity_macro"
+                and cfg.max_commodity_allocation_pct is not None
+            ):
+                strategy_cap = min(strategy_cap, cfg.max_commodity_allocation_pct)
             caps.append(
                 (
-                    cfg.max_strategy_exposure_pct - strategy_exposure[tag],
+                    strategy_cap - strategy_exposure[tag],
                     f"strategy:{tag}",
                 )
             )

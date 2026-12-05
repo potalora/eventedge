@@ -1,6 +1,6 @@
 # EventEdge
 
-An autonomous event-driven paper-trading research system running 5 active strategies across 16 dependent portfolio scenarios (4 time horizons × 4 portfolio sizes). This is a personal research project.
+An autonomous event-driven paper-trading research system running 5 active strategies across a default `matrix` layout of 16 dependent portfolio scenarios (4 time horizons × 4 portfolio sizes) or an optional `isolated` 8-book $100k one-change-at-a-time experiment layout. This is a personal research project.
 
 ## What it does
 
@@ -22,24 +22,25 @@ EventEdge enables 5 event-driven strategies defined in `ACTIVE_STRATEGIES` (`tra
 
 ## Data sources
 
-EventEdge uses 9 direct source integrations plus optional enrichment over a single shared in-process `httpx.Client` (`tradingagents/strategies/http_client.py`, `tradingagents/strategies/orchestration/_io.py`, `tradingagents/strategies/data_sources/registry.py`):
+EventEdge uses 10 direct source integrations (2 Tier-1 accounting + 8 Tier-2 strategy) plus optional enrichment over a single shared in-process `httpx.Client` (`tradingagents/strategies/http_client.py`, `tradingagents/strategies/orchestration/_io.py`, `tradingagents/strategies/data_sources/registry.py`):
 
 - **Tier-1 accounting & execution (fail-closed):**
   - **Alpaca SIP (`alpaca_sip`)**: Primary raw daily bars (`feed=sip`, `adjustment=raw`), requiring session close + 15 minutes and validating symbol, session timestamp, pagination, OHLC, finite volume, and positive trade count. Zero-activity, invalid, or missing bars fail closed with no Yahoo fallback.
   - **Yahoo Actions & Benchmarks (`yfinance_actions_benchmarks`)**: Corporate actions (splits and dividend terms) and dividend-adjusted benchmark total-return closes (`SPY`, `BIL`, `VTI`, `VT`).
 - **Tier-2 strategy sources (per-strategy circuit breakers):**
   - **Finnhub (`finnhub`)**: Earnings calendar, company news, and company peers under bounded rate-limit/retry policy.
-  - **Yahoo Research (`yfinance_research`)**: Research price history and VIX/macro context for the 13 core live tickers (`SPY`, `SHY`, `TLT`, plus 10 `weather_ag` tickers).
+  - **Yahoo Research (`yfinance_research`)**: Research price history and VIX/macro context for the 19 core live tickers (`SPY`, `SHY`, `TLT`, plus all 16 `weather_ag` tickers in `AG_TICKERS_FULL`).
   - **USASpending (`usaspending`)**: Federal `new_awards_only` obligations and recipient UEIs.
   - **NOAA (`noaa`)**: NCEI Access v1 daily summaries (`TMAX`, `TMIN`, `PRCP`) for 22 Corn Belt ASOS stations during the April–September growing season.
   - **USDA NASS (`usda`)**: Weekly crop condition progress across corn, soybeans, and wheat.
   - **US Drought Monitor (`drought_monitor`)**: State-level categorical drought severity.
   - **CFTC COT (`cftc`)**: Commitments of Traders ZIP archives with direct `As_of_Date_in_Form_YYYY-MM-DD` validation.
   - **FRED (`fred`)**: Macro time series with vintage awareness over the shared `httpx.Client` under bounded timeouts and chunk-level wall-clock deadlines.
-- **Tier-2 optional enrichment (`EnrichmentSource`):**
+- **Tier-2 optional enrichment (`EnrichmentSource` & opt-in `PredictionMarketsSource`):**
   - **Yahoo Profiles (`yfinance_profile`)**: Direct company profile metadata.
   - **FINRA Short Interest (`finra_short_interest`)**: Direct FINRA Query API short-interest data with dynamic `settlementDate` freshness validation.
   - **Ken French (`ken_french`)**: Optional factor context.
+  - **Prediction Markets (`prediction_markets`, opt-in)**: Read-only Kalshi and Polymarket public REST enrichment (`prediction_market_enrichment: true`, disabled by default; zero API keys).
 
 ## Models and transport
 
@@ -52,7 +53,7 @@ Model roles, effort levels, and strategy/risk parameters are frozen per generati
 
 ## Storage, execution, and fault isolation
 
-- **Unified SQLite storage:** Each generation stores all authoritative state in a single WAL-mode `generation.sqlite3` (`tradingagents/strategies/state/generation_db.py`), with 36 total tables across shared once-per-session tables (`signals`, `marks`, `corporate_actions`, `outcomes`, `candidate_input_issues`, etc.) and cohort-scoped tables indexed by `cohort_id`. Cross-cohort daily execution commits atomically via native SQLite `BEGIN IMMEDIATE` transactions. Readers snapshot state safely via `sqlite3.Connection.backup()`.
+- **Unified SQLite storage:** Each generation stores all authoritative state in a single WAL-mode `generation.sqlite3` (`tradingagents/strategies/state/generation_db.py`), with 28 tables (11 shared + 17 cohort) + 1 `accounting_state` VIEW across shared once-per-session tables (`signals`, `marks`, `corporate_actions`, `outcomes`, `candidate_input_issues`, etc.) and cohort-scoped tables indexed by `cohort_id`. Cross-cohort daily execution commits atomically via native SQLite `BEGIN IMMEDIATE` transactions. Readers snapshot state safely via `sqlite3.Connection.backup()`.
 - **Tier-1 vs. Tier-2 fault isolation:** Tier-1 accounting/execution (`SessionExecutor`, `alpaca_sip`, `yfinance_actions_benchmarks`) fails closed on missing or inconsistent evidence. Tier-2 research/enrichment failures trigger per-strategy circuit breakers (`evaluate_strategy_circuit_breaker()`), marking only affected strategies `unavailable` without aborting sibling strategies or invalidating portfolio accounting.
 - **T+1 execution and open trimming:** Close-observed signals stage intents for the next exact XNYS session open. Prior exits and open-gap stops settle before new entries. If a T+1 open fill price (including 10 bps adverse slippage) exceeds allowed notional while the overnight gap is within `max_open_chase_pct` (5%), `ExecutionBridge` deterministically trims `fill_qty` down to the allowed notional (rejecting if `fill_qty < 1` or gap > 5%).
 - **Single portable CLI & in-process reporting:** `python -m tradingagents.cli` (or installed `eventedge`) runs daily cohorts in-process under one non-blocking `fcntl.flock` (`data/eventedge.lock`), loads only the 8 allowlisted secret keys from `.env`, emits rotating logs to `data/logs/eventedge.log`, and writes deterministic `docs/reports/{session}-{gen_id}-operational-report.{json,md}` directly from `generation.sqlite3`.
@@ -94,6 +95,15 @@ python -m tradingagents.cli check-sources --repo-root /path/to/repo
 
 # Retire a generation while preserving generation.sqlite3
 python -m tradingagents.cli retire gen_007 --repo-root /path/to/repo --reason "superseded"
+
+# Read-only offline diagnostic audit over generation SQLite DB(s)
+python -m tradingagents.cli audit --db data/state/generation.sqlite3 --json
+
+# Paired 4-arm ablation (rule, push, pull, placebo) over frozen session snapshots
+python -m tradingagents.cli ablate --db data/state/generation.sqlite3 --horizon 3m --dry-run --json
+
+# Standalone forward-only prediction markets paper lab (snapshot|forecast|clv|resolve|score)
+python -m tradingagents.cli prediction-lab score --lab-db /path/to/prediction_lab.sqlite3 --json
 
 # HTML email snapshot
 python scripts/email_dashboard.py

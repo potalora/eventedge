@@ -1,38 +1,329 @@
 from __future__ import annotations
 
+from copy import deepcopy
+from dataclasses import replace
 from datetime import date as calendar_date, datetime, timedelta
 import logging
 import math
 from pathlib import Path
 import re
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from tradingagents.strategies.data_sources.award_identity import (
     CROSSWALK_SHA256,
     DEFAULT_CROSSWALK_PATH,
-    canonical_crosswalk_sha256 as _canonical_crosswalk_sha256,
     load_verified_crosswalk,
     native_uei,
     resolve_award_issuer,
 )
+from tradingagents.strategies.data_sources.fetch_errors import source_number
+from tradingagents.strategies.data_sources.sec_issuer_crosswalk import (
+    canonical_legal_name as _canonical_legal_name,
+)
+from tradingagents.strategies.experiments._common import (
+    classify_cap_tier as _common_classify_cap_tier,
+    parse_utc_timestamp,
+    require_finite_float,
+)
+from tradingagents.strategies.orchestration.trading_calendar import exchange_date
 
 from .base import Candidate
-from .admission import admit_candidates
+from .admission import CandidatePopulation, admit_candidates
 
 logger = logging.getLogger(__name__)
 
+SCORING_MODE_LEGACY = "absolute_legacy"
+SCORING_MODE_CAP_NORMALIZED = "cap_normalized"
+VALID_SCORING_MODES = frozenset({SCORING_MODE_LEGACY, SCORING_MODE_CAP_NORMALIZED})
+LEGACY_MIN_AWARD_AMOUNT = 10_000_000.0
+CAP_NORM_DEFAULT_MIN_AWARD_AMOUNT = 1_000_000.0
+DEFAULT_MIN_AWARD_TO_MCAP = 0.005
+DEFAULT_FULL_SCORE_RATIO = 0.05
+_LEGACY_ADMISSION_POLICY = "verified_issuer_first_score_desc_ticker_source_identity_v1"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_MARKET_CAP_DATE_KEYS = ("as_of_date", "as_of", "observed_at")
+_METADATA_DATE_KEYS = ("as_of_date", "as_of")
+_METADATA_FALLBACK_DATE_KEYS = ("observed_at",)
 
-def _canonical_legal_name(value: object) -> str:
-    """Normalize exact legal entity name for deterministic lookup (never substring)."""
+
+def _positive_finite_float(value: Any) -> float | None:
+    if not source_number(value, minimum=0):
+        return None
+    numeric = float(value)
+    return numeric if numeric > 0.0 else None
+
+
+def _validate_threshold(name: str, value: Any, *, strictly_positive: bool = False) -> float:
+    numeric = require_finite_float(value, name)
+    assert numeric is not None
+    if numeric < 0.0 or (strictly_positive and numeric <= 0.0):
+        raise ValueError(f"{name} must be finite and {'> 0' if strictly_positive else '>= 0'}")
+    return numeric
+
+
+def classify_cap_tier(market_cap: Any) -> str:
+    """Classify positive finite USD market cap into deterministic cap tiers."""
+    tier = _common_classify_cap_tier(market_cap)
+    return "unknown" if tier == "etf_or_unknown" else tier
+
+
+def _resolve_crosswalk(crosswalk_path: Path | str | None, crosswalk_sha256: str | None) -> dict[str, Any]:
+    if crosswalk_path is None and crosswalk_sha256 is None:
+        return load_govt_contracts_crosswalk()
+    if not isinstance(crosswalk_path, (str, Path)) or not str(crosswalk_path).strip():
+        raise ValueError("crosswalk_path and crosswalk_sha256 must both be provided for an external crosswalk")
+    digest = crosswalk_sha256.strip().lower() if isinstance(crosswalk_sha256, str) else ""
+    if not _SHA256_RE.fullmatch(digest):
+        raise ValueError("crosswalk_sha256 must be a valid 64-character hex SHA-256 digest when overriding crosswalk")
+    return load_govt_contracts_crosswalk(crosswalk_path, expected_sha256=digest)
+
+
+def _parse_causal_date(value: Any) -> calendar_date | None:
+    if type(value) is calendar_date:
+        return value
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            return None
+        return exchange_date(value)
     if not isinstance(value, str):
-        return ""
-    text = value.strip().upper()
+        return None
+    text = value.strip()
     if not text:
-        return ""
-    text = re.sub(r"[,]", " ", text)
-    text = re.sub(r"\s+-\s+", " ", text)
-    tokens = [tok.rstrip(".") for tok in text.split() if tok.rstrip(".")]
-    return " ".join(tokens)
+        return None
+    try:
+        if _ISO_DATE_RE.fullmatch(text):
+            return calendar_date.fromisoformat(text)
+        dt = parse_utc_timestamp(text)
+    except ValueError:
+        return None
+    return exchange_date(dt)
+
+
+def _mapping_is_causal(mapping: Mapping[str, Any], candidate_date: str, keys: tuple[str, ...]) -> bool:
+    present = [key for key in keys if key in mapping]
+    if not present:
+        return True
+    if not isinstance(candidate_date, str) or not _ISO_DATE_RE.fullmatch(candidate_date.strip()):
+        return False
+    try:
+        session_day = calendar_date.fromisoformat(candidate_date.strip())
+    except ValueError:
+        return False
+    return all((obs := _parse_causal_date(mapping[key])) is not None and obs <= session_day for key in present)
+
+
+def _serialize_causal_marker(value: Any) -> Any:
+    return value.isoformat() if isinstance(value, (calendar_date, datetime)) else value
+
+
+def _lookup_market_cap_entry(
+    ticker: str,
+    market_caps: Mapping[str, Any] | None,
+    *,
+    candidate_date: str,
+    fallback_metadata: Mapping[str, Any] | None = None,
+    candidate_metadata: Mapping[str, Any] | None = None,
+) -> tuple[float | None, dict[str, Any]]:
+    def _from_mapping(
+        mapping: Mapping[str, Any],
+        date_keys: tuple[str, ...],
+        *,
+        fallback_date_keys: tuple[str, ...] = (),
+        date_fallback: Mapping[str, Any] | None = None,
+        promote_observed_at: bool = False,
+    ) -> tuple[bool, float | None, dict[str, Any]]:
+        for field in ("pre_session_market_cap", "market_cap"):
+            if mapping.get(field) is not None:
+                all_keys = (*date_keys, *fallback_date_keys)
+                date_source = (
+                    mapping
+                    if any(key in mapping for key in all_keys) or date_fallback is None
+                    else date_fallback
+                )
+                effective_keys = (
+                    date_keys
+                    if any(key in date_source for key in date_keys)
+                    else fallback_date_keys
+                )
+                if effective_keys and not _mapping_is_causal(date_source, candidate_date, effective_keys):
+                    return True, None, {}
+                val = _positive_finite_float(mapping[field])
+                if val is None:
+                    return True, None, {}
+                dates = {
+                    key: _serialize_causal_marker(date_source[key])
+                    for key in _METADATA_DATE_KEYS
+                    if key in date_source
+                }
+                if promote_observed_at and date_source is mapping and not dates and "observed_at" in date_source:
+                    obs_day = _parse_causal_date(date_source["observed_at"])
+                    if obs_day is not None:
+                        dates["as_of_date"] = obs_day.isoformat()
+                return True, val, dates
+        return False, None, {}
+
+    if ticker and market_caps is not None:
+        key = ticker if ticker in market_caps else (ticker.upper() if ticker.upper() in market_caps else None)
+        if key is not None:
+            entry = market_caps[key]
+            if isinstance(entry, Mapping):
+                _, val, dates = _from_mapping(entry, _MARKET_CAP_DATE_KEYS, promote_observed_at=True)
+                return val, dates
+            return _positive_finite_float(entry), {}
+
+    nested = fallback_metadata.get("metadata") if isinstance(fallback_metadata, Mapping) else None
+    for source in (fallback_metadata, nested, candidate_metadata):
+        if isinstance(source, Mapping):
+            found, val, dates = _from_mapping(
+                source,
+                _METADATA_DATE_KEYS,
+                fallback_date_keys=_METADATA_FALLBACK_DATE_KEYS,
+                date_fallback=fallback_metadata if source is nested else None,
+                promote_observed_at=(source is nested),
+            )
+            if found:
+                return val, dates
+    return None, {}
+
+
+def _lookup_market_cap(
+    ticker: str,
+    market_caps: Mapping[str, Any] | None,
+    *,
+    candidate_date: str,
+    fallback_metadata: Mapping[str, Any] | None = None,
+    candidate_metadata: Mapping[str, Any] | None = None,
+) -> float | None:
+    return _lookup_market_cap_entry(
+        ticker,
+        market_caps,
+        candidate_date=candidate_date,
+        fallback_metadata=fallback_metadata,
+        candidate_metadata=candidate_metadata,
+    )[0]
+
+
+def _is_verified_issuer(candidate: Candidate) -> bool:
+    attribution = candidate.metadata.get("issuer_attribution")
+    if isinstance(attribution, Mapping):
+        return bool(attribution.get("verified"))
+    prev_reason = candidate.metadata.get("non_actionable_reason")
+    return bool(candidate.ticker) and (
+        not candidate.journal_only or prev_reason == "missing_market_cap"
+    )
+
+
+def _cap_norm_rank_key(candidate: Candidate) -> tuple:
+    raw_amount = candidate.metadata.get("contract_amount")
+    amount = float(raw_amount) if source_number(raw_amount, minimum=0) else 0.0
+    return (
+        candidate.journal_only,
+        not _is_verified_issuer(candidate),
+        -float(candidate.score),
+        -amount,
+        candidate.ticker,
+    )
+
+
+def _normalize_cap_candidate(
+    candidate: Candidate,
+    market_caps: Mapping[str, Any] | None,
+    *,
+    min_award_amount: float,
+    min_award_to_mcap: float,
+    full_score_ratio: float,
+    fallback_metadata: Mapping[str, Any] | None = None,
+) -> Candidate | None:
+    meta = deepcopy(candidate.metadata)
+    raw_amount = meta["contract_amount"] if "contract_amount" in meta else meta.get("amount")
+    if not source_number(raw_amount, minimum=min_award_amount):
+        return None
+    amount = float(raw_amount)
+    prev_reason = meta.get("non_actionable_reason")
+    meta["scoring_mode"] = SCORING_MODE_CAP_NORMALIZED
+
+    def _fail_closed(status: str, *, reason: str | None = None) -> Candidate:
+        meta.update(cap_norm_status=status, market_cap=None, award_to_mcap=None, cap_tier="unknown")
+        if reason is not None and (not prev_reason or prev_reason == reason):
+            meta["non_actionable_reason"] = reason
+        return replace(candidate, score=0.0, raw_signal_score=0.0, journal_only=True, metadata=meta)
+
+    if not _is_verified_issuer(candidate):
+        return _fail_closed("unverified_issuer")
+
+    market_cap, validated_dates = _lookup_market_cap_entry(
+        candidate.ticker,
+        market_caps,
+        candidate_date=candidate.date,
+        fallback_metadata=fallback_metadata,
+        candidate_metadata=meta,
+    )
+    ratio = (amount / market_cap) if market_cap is not None else None
+    if market_cap is None or ratio is None or not math.isfinite(ratio):
+        return _fail_closed("missing_market_cap", reason="missing_market_cap")
+    if ratio < min_award_to_mcap:
+        return None
+
+    score = min(1.0, ratio / full_score_ratio)
+    keep_journal_only = candidate.journal_only and prev_reason != "missing_market_cap"
+    if prev_reason == "missing_market_cap":
+        meta.pop("non_actionable_reason", None)
+    for date_key in _METADATA_DATE_KEYS:
+        if date_key in validated_dates:
+            meta[date_key] = validated_dates[date_key]
+        elif validated_dates or (
+            date_key in meta and not _mapping_is_causal(meta, candidate.date, (date_key,))
+        ):
+            meta.pop(date_key, None)
+    meta.update(
+        cap_norm_status="scored",
+        award_to_mcap=ratio,
+        market_cap=market_cap,
+        cap_tier=classify_cap_tier(market_cap),
+    )
+    return replace(candidate, score=score, raw_signal_score=score, journal_only=keep_journal_only, metadata=meta)
+
+
+def apply_cap_normalization(
+    candidates: Iterable[Candidate],
+    market_caps: Mapping[str, Any] | None = None,
+    *,
+    min_award_amount: float = CAP_NORM_DEFAULT_MIN_AWARD_AMOUNT,
+    min_award_to_mcap: float = DEFAULT_MIN_AWARD_TO_MCAP,
+    full_score_ratio: float = DEFAULT_FULL_SCORE_RATIO,
+    budget: int | dict[str, int] | None = None,
+) -> CandidatePopulation:
+    """Pure helper applying pre-session market-cap normalization and admission.
+
+    Does not mutate input ``Candidate`` instances and never fetches live data.
+    Intended for both ``GovtContractsStrategy.screen()`` and post-screen
+    pre-session enrichment hooks in ``daily_pipeline.py`` (pass
+    ``analysis_budget=None`` to ``screen()`` before calling this post-screen).
+    """
+    if market_caps is not None and not isinstance(market_caps, Mapping):
+        raise ValueError("market_caps must be a mapping or None")
+    min_amt = _validate_threshold("min_award_amount", min_award_amount)
+    min_ratio = _validate_threshold("min_award_to_mcap", min_award_to_mcap)
+    full_ratio = _validate_threshold("full_score_ratio", full_score_ratio, strictly_positive=True)
+
+    normalized = [
+        updated
+        for candidate in candidates
+        if (
+            updated := _normalize_cap_candidate(
+                candidate,
+                market_caps,
+                min_award_amount=min_amt,
+                min_award_to_mcap=min_ratio,
+                full_score_ratio=full_ratio,
+            )
+        )
+        is not None
+    ]
+    return admit_candidates(
+        "govt_contracts", normalized, budget, rank_key=_cap_norm_rank_key, policy=_LEGACY_ADMISSION_POLICY,
+    )
 
 
 def load_govt_contracts_crosswalk(
@@ -56,8 +347,8 @@ def resolve_govt_contract_issuer(
     2. Native UEI matching (verified listed and verified private/no-listed-target)
        always takes precedence, including direct-vs-parent conflict detection.
     3. Exact canonical legal-name matching runs ONLY when a valid native 12-char
-       recipient UEI is present, recipient lookup did not fail, and no UEI rule
-       already resolved the recipient/parent. Substring matching is never used.
+       recipient UEI is present, recipient lookup did not fail or get skipped, and
+       no UEI rule already resolved the recipient/parent. Substring matching is never used.
     """
     cw = crosswalk if crosswalk is not None else load_govt_contracts_crosswalk()
     legal_issuers = cw["verified_legal_name_issuers"]
@@ -83,8 +374,9 @@ def resolve_govt_contract_issuer(
     identity_status = str(contract.get("recipient_identity_status") or "")
 
     # Exact legal-name matching requires a valid native recipient UEI and a
-    # non-failed native lookup so name-only / tampered rows remain unverified.
-    if recipient and identity_status != "lookup_failed":
+    # non-failed, non-skipped native lookup so name-only, tampered, or
+    # budget-skipped rows cannot bypass parent-conflict checking.
+    if recipient and identity_status not in {"lookup_failed", "lookup_skipped"}:
         direct_name = _canonical_legal_name(
             contract.get("recipient_name") or contract.get("recipient")
         )
@@ -149,7 +441,7 @@ class GovtContractsStrategy:
 
     name = "govt_contracts"
     track = "paper_trade"
-    data_sources = ["yfinance", "usaspending"]
+    data_sources = ["usaspending"]
 
     def get_default_params(self, horizon: str = "30d") -> dict[str, Any]:
         from tradingagents.strategies.config import HORIZON_PARAMS
@@ -167,13 +459,52 @@ class GovtContractsStrategy:
 
         Requires a source-native USASpending award; no momentum substitute.
         """
+        scoring_mode = params.get("scoring_mode")
+        if scoring_mode is None:
+            scoring_mode = SCORING_MODE_LEGACY
+        if scoring_mode not in VALID_SCORING_MODES:
+            raise ValueError(f"Unsupported govt_contracts scoring_mode: {scoring_mode!r}")
+
+        is_cap_norm = scoring_mode == SCORING_MODE_CAP_NORMALIZED
+        default_min_amount = (
+            CAP_NORM_DEFAULT_MIN_AWARD_AMOUNT if is_cap_norm else LEGACY_MIN_AWARD_AMOUNT
+        )
+        raw_min_amount = params.get("min_award_amount")
+        min_award_amount = (
+            default_min_amount
+            if raw_min_amount is None
+            else _validate_threshold("min_award_amount", raw_min_amount)
+        )
+        raw_min_ratio = params.get("min_award_to_mcap")
+        min_award_to_mcap = (
+            DEFAULT_MIN_AWARD_TO_MCAP
+            if raw_min_ratio is None
+            else _validate_threshold("min_award_to_mcap", raw_min_ratio)
+        )
+        raw_full_ratio = params.get("full_score_ratio")
+        full_score_ratio = (
+            DEFAULT_FULL_SCORE_RATIO
+            if raw_full_ratio is None
+            else _validate_threshold("full_score_ratio", raw_full_ratio, strictly_positive=True)
+        )
+        market_caps = (
+            data.get("market_caps")
+            if data.get("market_caps") is not None
+            else params.get("market_caps")
+        )
+        if is_cap_norm and market_caps is not None and not isinstance(market_caps, Mapping):
+            raise ValueError("market_caps must be a mapping or None")
+
         candidates = []
 
         # Try USASpending contract data first
         usaspending = data.get("usaspending", {})
         contracts = usaspending.get("data", {}).get("contracts", [])
 
-        crosswalk = load_govt_contracts_crosswalk()
+        crosswalk = _resolve_crosswalk(
+            params.get("crosswalk_path"),
+            params.get("crosswalk_sha256"),
+        )
 
         if contracts:
             for contract in contracts:
@@ -192,13 +523,14 @@ class GovtContractsStrategy:
                         calendar_date.fromisoformat(date)
                         - timedelta(days=params.get("award_days_back", 30))
                     ).isoformat()
-                    observed = datetime.fromisoformat(contract.get("observed_at", ""))
+                    raw_observed = contract.get("observed_at")
+                    parse_utc_timestamp(raw_observed, field_name="observed_at")
                     valid = (
-                        contract.get("award_scope") == "new_awards_only"
+                        isinstance(raw_observed, str)
+                        and contract.get("award_scope") == "new_awards_only"
                         and contract.get("amount_basis") == "cumulative_award_obligations"
                         and bool(contract.get("award_key"))
                         and recent <= calendar_date.fromisoformat(base_date).isoformat() <= date
-                        and observed.tzinfo is not None and observed.utcoffset() is not None
                         and not isinstance(amount, bool) and math.isfinite(amount)
                     )
                 except (ValueError, TypeError):
@@ -208,57 +540,75 @@ class GovtContractsStrategy:
 
                 attribution = resolve_govt_contract_issuer(contract, crosswalk=crosswalk)
                 ticker = attribution.get("ticker", "")
-                if not award_id or amount < 10_000_000:  # $10M minimum
+                if not award_id or amount < min_award_amount:
                     continue
 
                 score = min(amount / 1_000_000_000, 1.0)  # Observed cumulative obligations on the new award.
-                candidates.append(
-                    Candidate(
-                        ticker=ticker,
-                        date=date,
-                        direction="long",
-                        score=score,
-                        raw_signal_score=score,
-                        journal_only=not attribution["verified"],
-                        metadata={
-                            "contractor": recipient,
-                            "contract_amount": amount,
-                            "source": "usaspending",
-                            "award_id": award_id,
-                            "award_key": contract["award_key"],
-                            "base_obligation_date": base_date,
-                            "amount_basis": contract["amount_basis"],
-                            "award_scope": contract["award_scope"],
-                            "observed_at": contract["observed_at"],
-                            "recipient_uei": contract.get("recipient_uei", ""),
-                            "recipient_id": contract.get("recipient_id", ""),
-                            "parent_recipient_uei": contract.get("parent_recipient_uei", ""),
-                            "parent_recipient_name": contract.get("parent_recipient_name", ""),
-                            "recipient_identity_status": contract.get(
-                                "recipient_identity_status", "missing_native_recipient"
-                            ),
-                            "recipient_identity_source": contract.get(
-                                "recipient_identity_source", ""
-                            ),
-                            "issuer_attribution": attribution,
-                            **(
-                                {"non_actionable_reason": attribution["reason"]}
-                                if not attribution["verified"]
-                                else {}
-                            ),
-                            "thesis": "Newly originated award; amount is cumulative obligations observed at acquisition, not initial obligation or incremental modification.",
-                        },
-                    )
+                candidate = Candidate(
+                    ticker=ticker,
+                    date=date,
+                    direction="long",
+                    score=score,
+                    raw_signal_score=score,
+                    journal_only=not attribution["verified"],
+                    metadata={
+                        "contractor": recipient,
+                        "contract_amount": amount,
+                        "source": "usaspending",
+                        "award_id": award_id,
+                        "award_key": contract["award_key"],
+                        "base_obligation_date": base_date,
+                        "amount_basis": contract["amount_basis"],
+                        "award_scope": contract["award_scope"],
+                        "observed_at": contract["observed_at"],
+                        "recipient_uei": contract.get("recipient_uei", ""),
+                        "recipient_id": contract.get("recipient_id", ""),
+                        "parent_recipient_uei": contract.get("parent_recipient_uei", ""),
+                        "parent_recipient_name": contract.get("parent_recipient_name", ""),
+                        "recipient_identity_status": contract.get(
+                            "recipient_identity_status", "missing_native_recipient"
+                        ),
+                        "recipient_identity_source": contract.get(
+                            "recipient_identity_source", ""
+                        ),
+                        "issuer_attribution": attribution,
+                        **(
+                            {"non_actionable_reason": attribution["reason"]}
+                            if not attribution["verified"]
+                            else {}
+                        ),
+                        "thesis": "Newly originated award; amount is cumulative obligations observed at acquisition, not initial obligation or incremental modification.",
+                    },
                 )
+                if is_cap_norm:
+                    normalized = _normalize_cap_candidate(
+                        candidate,
+                        market_caps,
+                        min_award_amount=min_award_amount,
+                        min_award_to_mcap=min_award_to_mcap,
+                        full_score_ratio=full_score_ratio,
+                        fallback_metadata=contract,
+                    )
+                    if normalized is None:
+                        continue
+                    candidates.append(normalized)
+                else:
+                    candidates.append(candidate)
+
+        budget = params.get("analysis_budget", params.get("max_positions", 3))
+        if is_cap_norm:
+            return admit_candidates(
+                self.name, candidates, budget, rank_key=_cap_norm_rank_key, policy=_LEGACY_ADMISSION_POLICY,
+            )
 
         # Unknown issuers stay in discovery and may use remaining journal slots,
         # but must not crowd verified issuers out of the bounded admission set.
         population = admit_candidates(
             self.name,
             candidates,
-            params.get("analysis_budget", params.get("max_positions", 3)),
+            budget,
             rank_key=lambda candidate: (candidate.journal_only, -float(candidate.score), candidate.ticker),
-            policy="verified_issuer_first_score_desc_ticker_source_identity_v1",
+            policy=_LEGACY_ADMISSION_POLICY,
         )
         return population
 

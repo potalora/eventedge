@@ -6,7 +6,7 @@ deterministic ``{session}-{gen_id}-operational-report.{json,md}`` artifacts.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import date
 import hashlib
 import json
@@ -15,7 +15,10 @@ import re
 import sqlite3
 from typing import Any
 
-from tradingagents.strategies.config import read_generation_config_bytes
+from tradingagents.strategies.config import (
+    build_cohorts_for_config,
+    read_generation_config_bytes,
+)
 from tradingagents.strategies.orchestration._io import (
     CANONICAL_COHORTS,
     atomic_write_text,
@@ -33,6 +36,21 @@ from tradingagents.strategies.state.generation_db import (
 EXPECTED_COHORTS: tuple[str, ...] = CANONICAL_COHORTS
 _SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _HEALTHY_STATUSES = frozenset({"signals", "legitimate_no_event", "disabled_by_policy"})
+
+
+def _resolve_expected_cohorts(
+    expected_cohorts: Sequence[str] | None,
+) -> tuple[str, ...]:
+    if expected_cohorts is None:
+        return EXPECTED_COHORTS
+    if isinstance(expected_cohorts, (str, bytes)):
+        raise ValueError("expected_cohorts must be a sequence of cohort names")
+    resolved = tuple(str(name) for name in expected_cohorts)
+    if not resolved or any(not name.strip() for name in resolved):
+        raise ValueError("expected_cohorts must be non-empty cohort names")
+    if len(set(resolved)) != len(resolved):
+        raise ValueError("expected_cohorts must not contain duplicates")
+    return resolved
 
 
 def _short_history_only(issues: list[dict[str, Any]]) -> bool:
@@ -69,8 +87,23 @@ def read_generation_session_status(
     generation_id: str,
     *,
     sessions_limit: int = 5,
+    expected_cohorts: Sequence[str] | None = None,
+    config_path: str | Path | None = None,
+    expected_config_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Read deterministic generation status & recent sessions via one read-only SQL pass."""
+    frozen_profile_invalid = False
+    if expected_cohorts is None and config_path is not None:
+        try:
+            _, loaded_cfg, _ = read_generation_config_bytes(
+                config_path,
+                expected_file_sha256=expected_config_sha256,
+                allow_legacy_keys=True,
+            )
+            expected_cohorts = tuple(c.name for c in build_cohorts_for_config(loaded_cfg))
+        except (OSError, ValueError, TypeError, KeyError):
+            frozen_profile_invalid = True
+    cohorts = _resolve_expected_cohorts(expected_cohorts)
     result: dict[str, Any] = {
         "epoch_id": None,
         "epoch_status": None,
@@ -79,6 +112,8 @@ def read_generation_session_status(
         "latest_session": None,
         "recent_sessions": [],
     }
+    if frozen_profile_invalid:
+        result["diagnostics"] = [{"code": "frozen_profile_invalid"}]
     target = Path(db_path)
     if not target.is_file():
         return result
@@ -96,34 +131,47 @@ def read_generation_session_status(
             result["epoch_id"] = str(epoch["epoch_id"])
             result["epoch_status"] = str(epoch["status"])
 
+        if expected_cohorts is None:
+            where, snap_and, params = "", "", ()
+        else:
+            placeholders = ",".join("?" for _ in cohorts)
+            where = f"WHERE cohort_id IN ({placeholders})"
+            snap_and = f"AND cohort_id IN ({placeholders})"
+            params = cohorts
+
         run_rows = conn.execute(
-            """SELECT session,
-                      SUM(CASE WHEN valid = 1 THEN 1 ELSE 0 END) AS valid_cohorts,
-                      SUM(CASE WHEN valid = 0 THEN 1 ELSE 0 END) AS failed_cohorts
-               FROM session_runs
-               GROUP BY session
-               ORDER BY session DESC"""
+            f"""SELECT session,
+                       SUM(CASE WHEN valid = 1 THEN 1 ELSE 0 END) AS valid_cohorts,
+                       SUM(CASE WHEN valid = 0 THEN 1 ELSE 0 END) AS failed_cohorts
+                FROM session_runs
+                {where}
+                GROUP BY session
+                ORDER BY session DESC""",
+            params,
         ).fetchall()
         staged_map = {
             str(r["session"]): int(r["n"])
             for r in conn.execute(
-                "SELECT session, COUNT(DISTINCT cohort_id) AS n FROM staging_runs GROUP BY session"
+                f"SELECT session, COUNT(DISTINCT cohort_id) AS n FROM staging_runs {where} GROUP BY session",
+                params,
             ).fetchall()
         }
         fills_map = {
             str(r["session"]): int(r["n"])
             for r in conn.execute(
-                "SELECT session, COUNT(*) AS n FROM fills GROUP BY session"
+                f"SELECT session, COUNT(*) AS n FROM fills {where} GROUP BY session",
+                params,
             ).fetchall()
         }
         snap_valid_map = {
             str(r["session"]): int(r["n"])
             for r in conn.execute(
-                "SELECT session, COUNT(*) AS n FROM account_snapshots WHERE valid = 1 GROUP BY session"
+                f"SELECT session, COUNT(*) AS n FROM account_snapshots WHERE valid = 1 {snap_and} GROUP BY session",
+                params,
             ).fetchall()
         }
 
-    total_cohorts = len(EXPECTED_COHORTS)
+    total_cohorts = len(cohorts)
     result["total_sessions"] = len(run_rows)
     if run_rows:
         result["latest_session"] = str(run_rows[0]["session"])
@@ -164,12 +212,17 @@ def read_generation_session_status(
     return result
 
 
-def session_already_complete(state_dir: str | Path, trading_date: str) -> bool:
-    """Return True iff all 16 cohorts have valid ``session_runs`` and ``staging_runs``."""
+def session_already_complete(
+    state_dir: str | Path,
+    trading_date: str,
+    *,
+    expected_cohorts: Sequence[str] | None = None,
+) -> bool:
+    """Return True iff all expected cohorts have valid ``session_runs`` and ``staging_runs``."""
+    expected = set(_resolve_expected_cohorts(expected_cohorts))
     db_path = Path(state_dir) / GENERATION_DB_FILENAME
     if not db_path.is_file():
         return False
-    expected = set(EXPECTED_COHORTS)
     db = GenerationDB.open_readonly(db_path)
     with db.connect(readonly=True) as conn:
         valid_runs = {
@@ -224,8 +277,10 @@ def build_operational_report(
     session: str,
     *,
     state_dir: str | Path | None = None,
+    expected_cohorts: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic session report via a single read-only SQL pass."""
+    cohorts = _resolve_expected_cohorts(expected_cohorts)
     if not isinstance(generation, str) or not _SAFE_ID_RE.fullmatch(generation):
         raise ValueError(f"invalid generation id: {generation!r}")
     if date.fromisoformat(session).isoformat() != session:
@@ -294,6 +349,10 @@ def build_operational_report(
                 allow_legacy_keys=True,
             )
             report["profile_sha256"] = digest
+            if expected_cohorts is None:
+                cohorts = _resolve_expected_cohorts(
+                    tuple(c.name for c in build_cohorts_for_config(loaded_cfg))
+                )
             if getattr(loaded_cfg, "enabled_strategies", None):
                 configured_strategies = tuple(sorted(str(s) for s in loaded_cfg.enabled_strategies))
         except (OSError, ValueError, TypeError, KeyError):
@@ -465,7 +524,7 @@ def build_operational_report(
     except (ValueError, TypeError, KeyError):
         diagnose("source_scope_limits_invalid")
 
-    default_affected_cohorts = sorted(set(session_runs) | staging_cohorts) or list(EXPECTED_COHORTS)
+    default_affected_cohorts = sorted(set(session_runs) | staging_cohorts) or list(cohorts)
     candidate_issues: list[dict[str, Any]] = []
     for r in issue_rows:
         payload = json.loads(r["payload_json"]) if r["payload_json"] else {}
@@ -487,11 +546,11 @@ def build_operational_report(
         )
     report["candidate_input_issues"] = candidate_issues
 
-    # Assemble per-cohort summary across all 16 canonical cohorts
+    # Assemble per-cohort summary across all expected cohorts
     cohorts_out: dict[str, dict[str, Any]] = {}
     has_any_run = False
     has_explicit_failure = False
-    for name in EXPECTED_COHORTS:
+    for name in cohorts:
         srun = session_runs.get(name)
         snap = snapshots.get(name)
         if srun is not None:

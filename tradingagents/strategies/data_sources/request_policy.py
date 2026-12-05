@@ -26,6 +26,9 @@ PROVIDER_LIMITS = {
     "finnhub": ((60, 60),),
     # Official FRED API errors policy: 120 requests per minute.
     "fred": ((120, 60),),
+    "prediction_markets": ((10, 1),),
+    # SEC EDGAR fair-access policy caps automated clients at <=10 req/s.
+    "sec_edgar": ((8, 1),),
     "usaspending": ((1, 0.5),),
 }
 _RETRY_STATUS = {429, 500, 502, 503, 504}

@@ -22,6 +22,7 @@ from typing import Any
 
 import pandas as pd
 
+from tradingagents.strategies.config import ConfigValidationError, USASpendingConfig
 from tradingagents.strategies.data_sources.fetch_errors import (
     SourceFetchError,
     source_fetch_error,
@@ -33,30 +34,19 @@ from tradingagents.strategies.data_sources.registry import (
 from tradingagents.strategies.data_sources.request_policy import provider_budget
 from tradingagents.strategies.modules.earnings_call import earnings_priority_key
 from tradingagents.strategies.modules.supply_chain import get_supply_chain_universe
+from tradingagents.strategies.modules.weather_ag import AG_TICKERS_FULL
 from tradingagents.strategies.orchestration._io import SOURCE_TAXONOMY
 from tradingagents.strategies.orchestration.trading_calendar import exchange_date
 
 logger = logging.getLogger(__name__)
 
-# Trimmed from 37 -> 13 live tickers (removed 24 dead state_economics &
-# legacy govt_contracts momentum tickers).
+# Derived from market/regime proxies plus the full weather_ag ticker universe
+# (19 live tickers; single source of truth via AG_TICKERS_FULL).
 YAHOO_RESEARCH_CORE_TICKERS: tuple[str, ...] = (
-    # Market + regime model
     "SPY",
     "SHY",
     "TLT",
-    # Active weather_ag universe
-    "DBA",
-    "WEAT",
-    "CORN",
-    "MOO",
-    "SOYB",
-    "ADM",
-    "BG",
-    "CTVA",
-    "DE",
-    "FMC",
-)
+) + tuple(AG_TICKERS_FULL.values())
 
 # Canonical mapping from runtime data-source keys to _io.SOURCE_TAXONOMY names.
 _SOURCE_TAXONOMY_ALIASES: dict[str, str] = {
@@ -615,7 +605,7 @@ class DataAcquisitionService:
         return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
 
     def fetch_yfinance_data(self, start_date: str, end_date: str) -> dict[str, Any]:
-        """Fetch Yahoo research prices for the 13 live core tickers + VIX."""
+        """Fetch Yahoo research prices for the 19 live core tickers + VIX."""
         from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
 
         source = self.registry.get("yfinance")
@@ -640,10 +630,13 @@ class DataAcquisitionService:
             failure_details.append((error.reason_code, error.http_status, error.attempts))
             prices_df = error.partial_data.get("prices", pd.DataFrame())
             failed_ops = getattr(error, "failed_operations", None) or {}
+            # SourceFetchError truncates failed_operations at 16 entries (islice(..., 16)).
+            # With 19 core tickers, hitting the 16-entry cap means additional tickers may
+            # also have failed, so fail closed as a full prices_outage.
             if (
                 error.reason_code == "invalid_response"
                 and isinstance(failed_ops, Mapping)
-                and failed_ops
+                and 0 < len(failed_ops) < 16
                 and set(failed_ops) < core_ticker_set
                 and all(reason == "invalid_response" for reason in failed_ops.values())
             ):
@@ -940,10 +933,25 @@ class DataAcquisitionService:
             return {}
         payload: dict[str, Any] = {}
         try:
+            raw_usa = getattr(self.config, "usaspending", None)
+            if raw_usa is None and "usaspending" in self.ar_config:
+                raw_usa = self.ar_config["usaspending"]
+                if raw_usa is None:
+                    raise ConfigValidationError("usaspending must be a mapping")
+            if raw_usa is None:
+                usa_cfg = USASpendingConfig()
+            elif isinstance(raw_usa, USASpendingConfig):
+                usa_cfg = raw_usa
+            elif isinstance(raw_usa, Mapping):
+                usa_cfg = USASpendingConfig.from_dict(raw_usa)
+            else:
+                raise ConfigValidationError("usaspending must be a mapping or USASpendingConfig")
+            assert usa_cfg.min_fetch_amount is not None
             contracts = source.get_recent_large_contracts(
-                min_amount=50_000_000,
+                min_amount=float(usa_cfg.min_fetch_amount),
                 days_back=30,
                 as_of=trading_date,
+                max_pages=usa_cfg.max_pages,
             )
             result = {"contracts": list(contracts)}
             if hasattr(contracts, "coverage"):

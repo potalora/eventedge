@@ -65,6 +65,7 @@ def build_default_registry(config: Any = None) -> DataSourceRegistry:
     fred_api_key = None
     usda_api_key = None
     finnhub_reliability: Any = None
+    prediction_market_enrichment = False
     if isinstance(config, Mapping):
         if (
             "noaa_delivery_policy" in config
@@ -75,8 +76,26 @@ def build_default_registry(config: Any = None) -> DataSourceRegistry:
         fred_api_key = config.get("fred_api_key")
         usda_api_key = config.get("usda_nass_api_key")
         finnhub_reliability = config.get("finnhub_reliability")
-    elif config is not None and hasattr(config, "finnhub_reliability"):
-        finnhub_reliability = config.finnhub_reliability.to_dict()
+        if "prediction_market_enrichment" in config:
+            raw_pm = config["prediction_market_enrichment"]
+        else:
+            ar_cfg = config.get("autoresearch")
+            raw_pm = (
+                ar_cfg.get("prediction_market_enrichment", False)
+                if isinstance(ar_cfg, Mapping)
+                else False
+            )
+        if not isinstance(raw_pm, bool):
+            raise ValueError("prediction_market_enrichment must be a bool")
+        prediction_market_enrichment = raw_pm
+    elif config is not None:
+        if hasattr(config, "finnhub_reliability"):
+            finnhub_reliability = config.finnhub_reliability.to_dict()
+        if hasattr(config, "prediction_market_enrichment"):
+            raw_pm = config.prediction_market_enrichment
+            if not isinstance(raw_pm, bool):
+                raise ValueError("prediction_market_enrichment must be a bool")
+            prediction_market_enrichment = raw_pm
 
     from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
     from tradingagents.strategies.data_sources.usaspending_source import (
@@ -93,6 +112,9 @@ def build_default_registry(config: Any = None) -> DataSourceRegistry:
     )
     from tradingagents.strategies.data_sources.cftc_source import CFTCSource
     from tradingagents.strategies.data_sources.enrichment_source import EnrichmentSource
+    from tradingagents.strategies.data_sources.prediction_markets import (
+        PredictionMarketsSource,
+    )
 
     registry = DataSourceRegistry()
     registry.register(YFinanceSource())
@@ -109,4 +131,7 @@ def build_default_registry(config: Any = None) -> DataSourceRegistry:
     registry.register(CFTCSource())
     registry.register(FREDSource(api_key=fred_api_key))
     registry.register(EnrichmentSource())
+    registry.register(
+        PredictionMarketsSource(enabled=prediction_market_enrichment)
+    )
     return registry

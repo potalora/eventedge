@@ -164,11 +164,12 @@ def test_cohort_orchestrator_instantiates_shared_data_acquisition_once(tmp_path)
 
 
 def test_yahoo_core_tickers_trimmed_to_13_live_tickers():
-    assert len(YAHOO_RESEARCH_CORE_TICKERS) == 13
+    assert len(YAHOO_RESEARCH_CORE_TICKERS) == 19
     assert set(YAHOO_RESEARCH_CORE_TICKERS) == {
         "SPY", "SHY", "TLT",
         "DBA", "WEAT", "CORN", "MOO", "SOYB",
         "ADM", "BG", "CTVA", "DE", "FMC",
+        "PEP", "KO", "GIS", "MDLZ", "MOS", "NTR",
     }
     # Dead retired tickers must be gone
     for dead in ("KRE", "IWN", "XRT", "LMT", "RTX", "NOC", "PLTR", "TDG"):

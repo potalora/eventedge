@@ -1435,7 +1435,7 @@ class TestReactivatedStrategies:
 
         strategy = GovtContractsStrategy()
         assert strategy.track == "paper_trade"
-        assert strategy.data_sources == ["yfinance", "usaspending"]
+        assert strategy.data_sources == ["usaspending"]
 
         # Provide synthetic USASpending contract data
         data = {

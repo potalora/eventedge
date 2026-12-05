@@ -92,7 +92,7 @@ class SupplyChainStrategy:
 
     name = "supply_chain"
     track = "paper_trade"
-    data_sources = ["finnhub", "yfinance"]
+    data_sources = ["finnhub"]
 
     def get_default_params(self, horizon: str = "30d") -> dict[str, Any]:
         from tradingagents.strategies.config import HORIZON_PARAMS
