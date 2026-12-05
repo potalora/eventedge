@@ -1268,3 +1268,225 @@ def test_r4_quick_check_all_nonheader_pages_and_operational_error_classification
                 fn()
             assert str(op_err.value).count(expected) == 1
             assert "corrupt SQLite database" not in str(op_err.value)
+
+
+def test_r5_snapshot_update_or_replace_and_legacy_nonpositive_pk_update_blocked(tmp_path: Path) -> None:
+    """R5 P1 #1 + P2 #2: trg_snapshots_no_replace_update blocks UPDATE OR REPLACE and non-positive PK updates."""
+    assert_worktree_import(pl)
+    db = tmp_path / "update_replace_guard.sqlite3"
+    s_fc, s_clv, s_u1, s_u2 = snapshot_markets(
+        db,
+        [
+            {**_sample_quote(market_id="M1", yes_bid=0.40, yes_ask=0.44, observed_at="2026-05-01T12:00:00Z", close_time="2026-05-05T12:00:00Z"), "title": "Orig M1"},
+            {**_sample_quote(market_id="M1", yes_bid=0.50, yes_ask=0.54, observed_at="2026-05-01T13:00:00Z", close_time="2026-05-05T12:00:00Z"), "title": "Orig CLV"},
+            {**_sample_quote(market_id="M2", yes_bid=0.80, yes_ask=0.90, observed_at="2026-05-01T12:00:00Z", close_time="2026-05-05T12:00:00Z"), "title": "Trojan"},
+            {**_sample_quote(market_id="M3", yes_bid=0.20, yes_ask=0.24, observed_at="2026-05-01T12:00:00Z", close_time="2026-05-05T12:00:00Z"), "title": "Unref M3"},
+        ],
+    )["snapshot_ids"]
+    fc = record_forecast(db, snapshot_id=s_fc, model_id="m1", side="yes", p_model=0.80, created_at="2026-05-01T12:00:00Z")
+    record_clv(db, forecast_id=fc["forecast_id"], ref_snapshot_id=s_clv, horizon_hours=1)
+    t0 = to_epoch_us("2026-05-01T12:00:00Z")
+    t1 = to_epoch_us("2026-05-01T13:00:00Z")
+
+    with closing(sqlite3.connect(str(db))) as conn:
+        conn.execute("PRAGMA recursive_triggers = OFF")
+        conn.execute("PRAGMA foreign_keys = OFF")
+        assert "trg_snapshots_no_replace_update" in pl._EXPECTED_TRIGGERS
+        attacks = [
+            # PK and rowid collision onto forecast-referenced snapshot (differing and identical values)
+            ("UPDATE OR REPLACE market_snapshots SET snapshot_id = ? WHERE snapshot_id = ?", (s_fc, s_u1)),
+            ("UPDATE OR REPLACE market_snapshots SET rowid = ? WHERE snapshot_id = ?", (s_fc, s_u1)),
+            (
+                "UPDATE OR REPLACE market_snapshots SET snapshot_id = ?, market_id = 'M1', title = 'Orig M1', "
+                "yes_bid = 0.40, yes_ask = 0.44, yes_mid = 0.42, spread = 0.04 WHERE snapshot_id = ?",
+                (s_fc, s_u1),
+            ),
+            # UNIQUE collision onto forecast-referenced snapshot (differing and identical values)
+            ("UPDATE OR REPLACE market_snapshots SET market_id = 'M1', observed_at_us = ? WHERE snapshot_id = ?", (t0, s_u1)),
+            (
+                "UPDATE OR REPLACE market_snapshots SET market_id = 'M1', title = 'Orig M1', "
+                "yes_bid = 0.40, yes_ask = 0.44, yes_mid = 0.42, spread = 0.04, observed_at_us = ? WHERE snapshot_id = ?",
+                (t0, s_u1),
+            ),
+            # PK and UNIQUE collision onto CLV-referenced snapshot
+            ("UPDATE OR REPLACE market_snapshots SET snapshot_id = ? WHERE snapshot_id = ?", (s_clv, s_u1)),
+            ("UPDATE OR REPLACE market_snapshots SET market_id = 'M1', observed_at_us = ? WHERE snapshot_id = ?", (t1, s_u1)),
+            # PK and UNIQUE collision onto unreferenced conflicting snapshot
+            ("UPDATE OR REPLACE market_snapshots SET snapshot_id = ? WHERE snapshot_id = ?", (s_u2, s_u1)),
+            ("UPDATE OR REPLACE market_snapshots SET market_id = 'M3', observed_at_us = ? WHERE snapshot_id = ?", (t0, s_u1)),
+        ]
+        for sql, params in attacks:
+            with pytest.raises(sqlite3.IntegrityError, match="forward_only"):
+                conn.execute(sql, params)
+
+        # Non-positive PK/rowid updates blocked even with CHECK constraints disabled.
+        conn.execute("PRAGMA ignore_check_constraints = ON")
+        for bad_id in (-2, -1, 0):
+            for col in ("snapshot_id", "rowid"):
+                with pytest.raises(sqlite3.IntegrityError, match="forward_only"):
+                    conn.execute(f"UPDATE market_snapshots SET {col} = ? WHERE snapshot_id = ?", (bad_id, s_u1))
+        with pytest.raises(sqlite3.IntegrityError, match="forward_only|datatype mismatch"):
+            conn.execute("UPDATE market_snapshots SET snapshot_id = NULL WHERE snapshot_id = ?", (s_u1,))
+        conn.execute("PRAGMA ignore_check_constraints = OFF")
+
+        # Referenced and conflicting rows remain intact; unreferenced non-conflicting update still succeeds.
+        assert conn.execute(
+            "SELECT market_id, title, yes_mid FROM market_snapshots WHERE snapshot_id = ?", (s_fc,)
+        ).fetchone() == ("M1", "Orig M1", pytest.approx(0.42))
+        assert conn.execute(
+            "SELECT market_id, title, yes_mid FROM market_snapshots WHERE snapshot_id = ?", (s_clv,)
+        ).fetchone() == ("M1", "Orig CLV", pytest.approx(0.52))
+        conn.execute("UPDATE market_snapshots SET title = 'Updated Unref' WHERE snapshot_id = ?", (s_u1,))
+        conn.execute("UPDATE market_snapshots SET snapshot_id = 99 WHERE snapshot_id = ?", (s_u1,))
+        assert conn.execute("SELECT title FROM market_snapshots WHERE snapshot_id = 99").fetchone() == ("Updated Unref",)
+
+        # Auto-heal restores trigger if dropped.
+        conn.execute("DROP TRIGGER trg_snapshots_no_replace_update")
+        conn.commit()
+
+    init_prediction_lab_db(db)
+    with closing(sqlite3.connect(str(db))) as conn:
+        trgs = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        assert "trg_snapshots_no_replace_update" in trgs
+
+    # Legacy v2 DB (no CHECK (snapshot_id >= 1)) auto-heals and blocks UPDATE snapshot_id = -1 even with rec=ON, fk=ON.
+    legacy = tmp_path / "legacy_v2_update.sqlite3"
+    with closing(sqlite3.connect(str(legacy))) as conn:
+        conn.execute("CREATE TABLE schema_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("INSERT INTO schema_metadata VALUES ('schema_version', '2')")
+        conn.execute(
+            "CREATE TABLE market_snapshots (snapshot_id INTEGER PRIMARY KEY, venue TEXT NOT NULL, market_id TEXT NOT NULL, "
+            "title TEXT NOT NULL, topic TEXT, yes_bid REAL, yes_ask REAL, yes_mid REAL NOT NULL, spread REAL, "
+            "last_price REAL, volume REAL, open_interest REAL, status TEXT NOT NULL DEFAULT 'open', "
+            "observed_at_us INTEGER NOT NULL, close_time_us INTEGER, UNIQUE (venue, market_id, observed_at_us))"
+        )
+        conn.execute(
+            "CREATE TABLE forecasts (forecast_id INTEGER PRIMARY KEY, snapshot_id INTEGER NOT NULL, venue TEXT NOT NULL, "
+            "market_id TEXT NOT NULL, model_id TEXT NOT NULL, side TEXT NOT NULL, p_model REAL NOT NULL, "
+            "yes_bid REAL, yes_ask REAL, yes_mid REAL NOT NULL, edge_vs_book REAL NOT NULL, edge_vs_mid REAL NOT NULL, "
+            "snapshot_observed_at_us INTEGER NOT NULL, close_time_us INTEGER NOT NULL, created_at_us INTEGER NOT NULL, "
+            "rationale TEXT, UNIQUE (snapshot_id, model_id, side))"
+        )
+        conn.execute(
+            "CREATE TABLE clv_observations (clv_id INTEGER PRIMARY KEY, forecast_id INTEGER NOT NULL, ref_snapshot_id INTEGER NOT NULL, "
+            "horizon_hours INTEGER NOT NULL, forecast_created_at_us INTEGER NOT NULL, ref_observed_at_us INTEGER NOT NULL, "
+            "entry_yes_mid REAL NOT NULL, ref_yes_mid REAL NOT NULL, entry_book_price REAL NOT NULL, "
+            "clv_vs_mid REAL NOT NULL, clv_vs_book REAL NOT NULL, UNIQUE (forecast_id, horizon_hours))"
+        )
+        conn.execute(
+            "CREATE TABLE resolutions (resolution_id INTEGER PRIMARY KEY, venue TEXT NOT NULL, market_id TEXT NOT NULL, "
+            "outcome INTEGER NOT NULL, resolved_at_us INTEGER NOT NULL, source TEXT, UNIQUE (venue, market_id))"
+        )
+        conn.commit()
+    init_prediction_lab_db(legacy)
+    ls1, ls2 = snapshot_markets(
+        legacy,
+        [
+            _sample_quote(market_id="M1", observed_at="2026-05-01T12:00:00Z", close_time="2026-05-05T12:00:00Z"),
+            _sample_quote(market_id="M2", observed_at="2026-05-01T12:00:00Z", close_time="2026-05-05T12:00:00Z"),
+        ],
+    )["snapshot_ids"]
+    record_forecast(legacy, snapshot_id=ls1, model_id="m1", side="yes", p_model=0.70, created_at="2026-05-01T12:00:00Z")
+    with closing(sqlite3.connect(str(legacy))) as conn:
+        conn.execute("PRAGMA recursive_triggers = ON")
+        conn.execute("PRAGMA foreign_keys = ON")
+        for bad_id in (-2, -1, 0):
+            with pytest.raises(sqlite3.IntegrityError, match="forward_only"):
+                conn.execute("UPDATE market_snapshots SET snapshot_id = ? WHERE snapshot_id = ?", (bad_id, ls2))
+        with pytest.raises(sqlite3.IntegrityError, match="forward_only"):
+            conn.execute("UPDATE market_snapshots SET rowid = -1 WHERE snapshot_id = ?", (ls2,))
+        conn.execute("PRAGMA recursive_triggers = OFF")
+        conn.execute("PRAGMA foreign_keys = OFF")
+        with pytest.raises(sqlite3.IntegrityError, match="forward_only"):
+            conn.execute("UPDATE OR REPLACE market_snapshots SET snapshot_id = ? WHERE snapshot_id = ?", (ls1, ls2))
+        with pytest.raises(sqlite3.IntegrityError, match="forward_only"):
+            conn.execute("UPDATE OR REPLACE market_snapshots SET market_id = 'M1', observed_at_us = ? WHERE snapshot_id = ?", (t0, ls2))
+
+
+def test_r5_warm_write_runs_quick_check_once_and_catches_corruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5 Material #1: warm write runs PRAGMA quick_check(1) once (not twice) while preserving schema re-inspection."""
+    assert_worktree_import(pl)
+    calls = 0
+    orig_qc = pl.assert_sqlite_quick_check
+
+    def _spy_qc(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return orig_qc(*args, **kwargs)
+
+    monkeypatch.setattr(pl, "assert_sqlite_quick_check", _spy_qc)
+    db = tmp_path / "warm_qc.sqlite3"
+
+    # Cold init (nonexistent file): runs quick_check once inside BEGIN IMMEDIATE.
+    init_prediction_lab_db(db)
+    assert calls == 1
+
+    # Every warm write and read runs quick_check exactly once (RO preflight only, not duplicated inside BEGIN IMMEDIATE).
+    calls = 0
+    s0, s1 = snapshot_markets(
+        db,
+        [
+            _sample_quote(market_id="M1", yes_bid=0.40, yes_ask=0.44, observed_at="2026-05-01T12:00:00Z", close_time="2026-05-05T12:00:00Z"),
+            _sample_quote(market_id="M1", yes_bid=0.50, yes_ask=0.54, observed_at="2026-05-01T13:00:00Z", close_time="2026-05-05T12:00:00Z"),
+        ],
+    )["snapshot_ids"]
+    assert calls == 1
+
+    calls = 0
+    fc = record_forecast(db, snapshot_id=s0, model_id="m1", side="yes", p_model=0.75, created_at="2026-05-01T12:00:00Z")
+    assert calls == 1
+
+    calls = 0
+    record_clv(db, forecast_id=fc["forecast_id"], ref_snapshot_id=s1, horizon_hours=1)
+    assert calls == 1
+
+    calls = 0
+    record_resolution(db, venue="kalshi", market_id="M1", outcome=1, resolved_at="2026-05-05T13:00:00Z")
+    assert calls == 1
+
+    calls = 0
+    assert score_prediction_lab(db)["counts"]["resolutions"] == 1
+    assert calls == 1
+
+    # sqlite_master triggers are still re-inspected inside BEGIN IMMEDIATE even when a trigger disappears post-preflight.
+    orig_ro = pl._open_lab_ro
+    dropped = False
+
+    @pl.contextmanager
+    def _drop_after_ro(target: Path) -> Any:
+        nonlocal dropped
+        with orig_ro(target) as res:
+            yield res
+        if not dropped:
+            dropped = True
+            with closing(sqlite3.connect(str(target))) as raw_conn:
+                raw_conn.execute("DROP TRIGGER trg_snapshots_no_replace_update")
+                raw_conn.commit()
+
+    monkeypatch.setattr(pl, "_open_lab_ro", _drop_after_ro)
+    calls = 0
+    init_prediction_lab_db(db)
+    assert dropped and calls == 1
+    with closing(sqlite3.connect(str(db))) as conn:
+        assert "trg_snapshots_no_replace_update" in {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")
+        }
+    monkeypatch.setattr(pl, "_open_lab_ro", orig_ro)
+
+    # Corrupt non-header page is still caught on first quick_check without mutating bytes.
+    with closing(sqlite3.connect(str(db))) as conn:
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA journal_mode = DELETE")
+    buf = bytearray(db.read_bytes())
+    buf[page_size : 2 * page_size] = b"\xff" * page_size
+    corrupted = bytes(buf)
+    bad = tmp_path / "warm_corrupt.sqlite3"
+    bad.write_bytes(corrupted)
+    calls = 0
+    with pytest.raises(ValueError, match="corrupt SQLite database"):
+        snapshot_markets(bad, [_sample_quote(market_id="M-NEW")])
+    assert calls == 1
+    assert bad.read_bytes() == corrupted

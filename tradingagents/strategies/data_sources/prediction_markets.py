@@ -40,7 +40,7 @@ POLYMARKET_CLOB_MIDPOINT_URL: str = "https://clob.polymarket.com/midpoint"
 
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _NUMERIC_TS_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
-_ERROR_SUFFIX_RE = re.compile(r"\s+(\[[a-z_]+(?:;\s*[^\[\]?;\s][^\[\]?;]*)*\])$")
+_ERROR_SUFFIX_RE = re.compile(r"(?<=\s)(\[[a-z_]+(?:;\s*[^\[\]?;\s][^\[\]?;]*)*\])$")
 _ERROR_MAX_LEN: int = 200
 _PRICE_DIGITS: int = 10
 
@@ -48,14 +48,19 @@ _PRICE_DIGITS: int = 10
 def _format_error_text(value: Any, *, max_len: int = _ERROR_MAX_LEN) -> str:
     """Strip URL queries and cap length while preserving trailing ``[reason_code; ...]``."""
     raw = str(value).strip()
-    match = _ERROR_SUFFIX_RE.search(raw)
+    if not raw.endswith("]"):
+        return strip_url_query(raw)[:max_len]
+    idx = raw.rfind("[")
+    if idx <= 0 or not raw[idx - 1].isspace():
+        return strip_url_query(raw)[:max_len]
+    match = _ERROR_SUFFIX_RE.match(raw, idx)
     if match is None:
         return strip_url_query(raw)[:max_len]
     suffix = strip_url_query(match.group(1))
     if len(suffix) > max_len or not suffix.endswith("]"):
         body = suffix[: max_len - 1].rstrip("; ")
         return f"{body}]" if body.startswith("[") else suffix[:max_len]
-    prefix = strip_url_query(raw[: match.start()])
+    prefix = strip_url_query(raw[:idx].rstrip())
     if not prefix:
         return suffix
     if len(prefix) + 1 + len(suffix) <= max_len:
@@ -535,7 +540,8 @@ def fetch_kalshi_markets(
         **({"series_ticker": series_ticker} if series_ticker else {}), **(params or {}),
     }
     _req_int(base_query["limit"], "limit")
-    cursor = _clean_text(str(base_query.pop("cursor"))) if base_query.get("cursor") is not None else None
+    raw_cursor = base_query.pop("cursor", None)
+    cursor = _clean_text(str(raw_cursor)) if raw_cursor is not None else None
     seen: set[str] = {cursor} if cursor else set()
     quotes: list[PredictionMarketQuote] = []
     rejections: list[dict[str, str]] = []
