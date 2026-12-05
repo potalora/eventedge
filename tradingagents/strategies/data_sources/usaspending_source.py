@@ -200,7 +200,6 @@ class USASpendingSource:
     ) -> list[dict[str, Any]]:
         records, seen, page = [], set(), 1
         detail_state: dict[str, Any] = {
-            "award_cache": {},
             "recipient_seen": set(),
             "lookups_used": 0,
             "max_lookups": max_detail_lookups,
@@ -418,20 +417,12 @@ class USASpendingSource:
             return
 
         native_key = contract.get("generated_internal_id") or contract.get("internal_id")
-        award_cache_key = str(native_key) if native_key is not None else ""
         recipient_key = (
             ("uei", contract["recipient_uei"])
             if contract["recipient_uei"]
             else ("id", contract["recipient_id"])
         )
         if detail_state is not None:
-            if award_cache_key and award_cache_key in detail_state["award_cache"]:
-                cached = detail_state["award_cache"][award_cache_key]
-                if cached:
-                    contract.update(cached)
-                    contract["issuer_attribution"] = resolve_award_issuer(contract)
-                detail_state["deduplicated"] += 1
-                return
             if recipient_key in detail_state["recipient_seen"]:
                 detail_state["deduplicated"] += 1
                 return
@@ -447,10 +438,6 @@ class USASpendingSource:
                                         return_statuses=(404,))
             try:
                 if response.status_code == 404:
-                    if detail_state is not None:
-                        if award_cache_key:
-                            detail_state["award_cache"][award_cache_key] = {}
-                        detail_state["recipient_seen"].add(recipient_key)
                     return
                 if response.status_code != 200:
                     raise ValueError("identity lookup unavailable")
@@ -478,6 +465,7 @@ class USASpendingSource:
                 raise ValueError("parent identity invalid")
             raw_parent_name = recipient.get("parent_recipient_name")
             parent_name = raw_parent_name.strip() if isinstance(raw_parent_name, str) else ""
+            search_had_uei = bool(contract["recipient_uei"])
             updates = {
                 "recipient_uei": uei,
                 "parent_recipient_uei": native_uei(parent),
@@ -488,22 +476,21 @@ class USASpendingSource:
             contract.update(updates)
             contract["issuer_attribution"] = resolve_award_issuer(contract)
             if detail_state is not None:
-                if award_cache_key:
-                    detail_state["award_cache"][award_cache_key] = dict(updates)
                 distinct_parent_name = bool(
                     parent_name
                     and parent_name.casefold() != str(contract.get("recipient_name", "")).strip().casefold()
                 )
-                if not contract["issuer_attribution"]["verified"] and not distinct_parent_name:
+                if (
+                    search_had_uei
+                    and not contract["issuer_attribution"]["resolved"]
+                    and not updates["parent_recipient_uei"]
+                    and not distinct_parent_name
+                ):
                     detail_state["recipient_seen"].add(recipient_key)
         except Exception:
             # Award acquisition remains complete. Attribution is separately
             # incomplete and cannot create an actionable issuer or guessed ID.
             contract["recipient_identity_status"] = "lookup_failed"
-            if detail_state is not None and award_cache_key:
-                detail_state["award_cache"][award_cache_key] = {
-                    "recipient_identity_status": "lookup_failed"
-                }
 
     def get_recent_large_contracts(
         self,
@@ -547,7 +534,15 @@ class USASpendingSource:
             max_detail_lookups=max_detail_lookups,
             budget_seconds=budget_seconds,
         )
-        self._cache[cache_key] = results
+        cov = getattr(results, "coverage", None)
+        attr_cov = cov.get("issuer_attribution") if isinstance(cov, dict) else None
+        lookup_failures = (
+            int(attr_cov.get("lookup_failures", 0))
+            if isinstance(attr_cov, dict)
+            else sum(row.get("recipient_identity_status") == "lookup_failed" for row in results)
+        )
+        if lookup_failures == 0:
+            self._cache[cache_key] = results
         return results
 
     # ------------------------------------------------------------------

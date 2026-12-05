@@ -509,6 +509,8 @@ def _rebuild_deferred_govt_health(
     rebuilt.evidence["cap_normalization_deferred"] = False
     if "source_coverage" in prev_ev:
         rebuilt.evidence["source_coverage"] = deepcopy(prev_ev["source_coverage"])
+    if "retained_late_candidates" in prev_ev:
+        rebuilt.evidence["retained_late_candidates"] = deepcopy(prev_ev["retained_late_candidates"])
     return rebuilt
 
 
@@ -978,6 +980,7 @@ class DailyRunner:
         self._resolved_candidate_bars: dict[tuple[str, date, str], Any] = {}
         self._active_processed_at: datetime | None = None
         self._prefetched_profiles: dict[str, Any] | None = None
+        self._deferred_unverified_govt_signals: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self._prefetched_profile_errors: dict[str, Any] | None = None
 
         self.cohorts: list[CohortBook] = []
@@ -1573,6 +1576,7 @@ class DailyRunner:
 
         all_signals: list[dict[str, Any]] = []
         health: list[StrategyHealthRecord] = []
+        govt_deferred_cap_norm = False
 
         for strategy in self.strategies:
             disabled_reason = self._disabled_strategies.get(strategy.name)
@@ -1644,13 +1648,14 @@ class DailyRunner:
                         params["crosswalk_sha256"] = usa_cfg.crosswalk_sha256
                     params["min_award_amount"] = usa_cfg.min_award_amount
                     if usa_cfg.scoring_mode == "cap_normalized":
+                        deferred_cap_norm = signal_data.get("market_caps") is None
                         params.update(
                             scoring_mode="cap_normalized",
                             min_award_to_mcap=usa_cfg.min_award_to_mcap,
                             full_score_ratio=usa_cfg.full_score_ratio,
-                            analysis_budget=None,
                         )
-                        deferred_cap_norm = signal_data.get("market_caps") is None
+                        if deferred_cap_norm:
+                            params["analysis_budget"] = None
                 candidates = strategy.screen(signal_data, trading_date, params)
                 if not hasattr(candidates, "admission_manifest"):
                     candidates = admit_candidates(strategy.name, candidates, budget=None)
@@ -1707,6 +1712,7 @@ class DailyRunner:
                 )
             if deferred_cap_norm and error is None:
                 health_record.evidence["cap_normalization_deferred"] = True
+                govt_deferred_cap_norm = True
             source_coverage = {
                 source: _deterministic_source_coverage(data[source]["coverage"])
                 for source in strategy.data_sources
@@ -1720,6 +1726,19 @@ class DailyRunner:
                 all_signals.append(_signal_dict_from_candidate(c, strategy.name))
 
         all_signals, health = hold_incomplete_model_sample(all_signals, health)
+        unverified_store = getattr(self, "_deferred_unverified_govt_signals", None)
+        if unverified_store is None:
+            unverified_store = {}
+            self._deferred_unverified_govt_signals = unverified_store
+        if govt_deferred_cap_norm:
+            unverified_store[(trading_date, horizon)] = [
+                deepcopy(s)
+                for s in all_signals
+                if s.get("strategy") == "govt_contracts"
+                and not str(s.get("ticker", "")).strip()
+            ]
+        else:
+            unverified_store.pop((trading_date, horizon), None)
         deduped = [s for s in all_signals if str(s.get("ticker", "")).strip()]
         blocked = {t.upper() for t in self.config.blocked_tickers}
         if blocked:
@@ -2725,9 +2744,33 @@ class DailyRunner:
             return
         from tradingagents.strategies.modules.govt_contracts import apply_cap_normalization
 
+        def _is_finalizable_govt_health(rec: StrategyHealthRecord) -> bool:
+            return (
+                rec.strategy == "govt_contracts"
+                and rec.status not in {"strategy_defect", "disabled_by_policy"}
+                and rec.evidence.get("circuit_breaker") is None
+                and "error_type" not in rec.evidence
+                and rec.evidence.get("cap_normalization_deferred") is True
+            )
+
+        def _horizon_needs_cap_norm(
+            horizon: str,
+            h_sigs: list[dict[str, Any]],
+            h_health: list[StrategyHealthRecord],
+        ) -> bool:
+            if horizon in state.govt_cap_norm_applied:
+                return False
+            if any(_is_finalizable_govt_health(rec) for rec in h_health):
+                return True
+            has_govt_health = any(rec.strategy == "govt_contracts" for rec in h_health)
+            return (not has_govt_health) and any(
+                s.get("strategy") == "govt_contracts" for s in h_sigs
+            )
+
         govt_tickers = sorted({
             str(s.get("ticker", "")).strip().upper()
-            for sigs, _, _ in state.horizon_signals.values()
+            for horizon, (sigs, _, h_health) in state.horizon_signals.items()
+            if _horizon_needs_cap_norm(horizon, sigs, h_health)
             for s in sigs
             if s.get("strategy") == "govt_contracts" and str(s.get("ticker", "")).strip()
         })
@@ -2762,20 +2805,18 @@ class DailyRunner:
             for raw_k, raw_v in shared_caps.items():
                 market_caps[str(raw_k).strip().upper()] = raw_v
         govt_strat = next((s for s in self.strategies if s.name == "govt_contracts"), None)
-
-        def _is_finalizable_govt_health(rec: StrategyHealthRecord) -> bool:
-            return (
-                rec.strategy == "govt_contracts"
-                and rec.status not in {"strategy_defect", "disabled_by_policy"}
-                and rec.evidence.get("circuit_breaker") is None
-            )
+        unverified_store = getattr(self, "_deferred_unverified_govt_signals", None)
 
         for horizon, (h_signals, h_regime, h_health) in list(state.horizon_signals.items()):
-            if horizon in state.govt_cap_norm_applied:
+            if not _horizon_needs_cap_norm(horizon, h_signals, h_health):
                 continue
             govt_sigs = [s for s in h_signals if s.get("strategy") == "govt_contracts"]
-            if not govt_sigs and not any(_is_finalizable_govt_health(rec) for rec in h_health):
-                continue
+            unverified_sigs = (
+                unverified_store.pop((state.trading_date, horizon), [])
+                if isinstance(unverified_store, dict)
+                else []
+            )
+            all_govt_sigs = govt_sigs + unverified_sigs
             other_sigs = [s for s in h_signals if s.get("strategy") != "govt_contracts"]
             default_params = govt_strat.get_default_params(horizon=horizon) if govt_strat else {}
             budget = default_params.get("analysis_budget", default_params.get("max_positions", 3))
@@ -2794,7 +2835,7 @@ class DailyRunner:
                     risk_tags=tuple(s.get("risk_tags") or ()),
                     journal_only=bool(s.get("journal_only", False)),
                 )
-                for s in govt_sigs
+                for s in all_govt_sigs
             ]
             pop = apply_cap_normalization(
                 cands,
@@ -2810,7 +2851,11 @@ class DailyRunner:
                 else rec
                 for rec in h_health
             ]
-            updated = other_sigs + [_signal_dict_from_candidate(c, "govt_contracts") for c in pop]
+            updated = other_sigs + [
+                _signal_dict_from_candidate(c, "govt_contracts")
+                for c in pop
+                if str(c.ticker).strip()
+            ]
             state.horizon_signals[horizon] = (updated, h_regime, new_health)
             state.govt_cap_norm_applied.add(horizon)
 

@@ -1145,6 +1145,12 @@ def test_cap_normalized_finalizes_empty_unverified_and_blocked_only_paths(
             assert persisted.evidence["cap_normalization_deferred"] is False
             assert persisted.evidence["admission_manifest"]["budget"] == 3
             assert persisted.evidence.get("non_actionable_reasons") == expected_reasons
+            if label == "unverified_only":
+                assert persisted.signal_count == 1
+                assert persisted.evidence["discovered_count"] == 1
+                assert persisted.evidence["admitted_count"] == 1
+                assert persisted.evidence["actionable_candidate_count"] == 0
+                assert state.horizon_signals["3m"][0] == []
         finally:
             runner.close()
 
@@ -1207,30 +1213,42 @@ def test_pm_error_details_parses_real_source_fetch_error_end_to_end(
                 runner.close()
 
 
-def test_cli_run_rejects_pull_search_mode_before_opening_sqlite(
+def test_cli_start_and_run_reject_pull_search_mode_without_burning_gen_or_opening_sqlite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     session_str = "2026-10-14"
-    for label, seed_complete in (("incomplete", False), ("complete", True)):
+    for label, layout, seed_complete in (
+        ("incomplete_isolated", "isolated", False),
+        ("complete_matrix", "matrix", True),
+    ):
         case_dir = tmp_path / label
         repo = case_dir / "repo"
         _init_git_repo(repo)
         monkeypatch.setenv("GEMINI_API_KEY", "test-secret")
         profile_path = case_dir / "pull.json"
         profile = json.loads(GEMINI4_PROFILE.read_text(encoding="utf-8"))
-        profile.update(cohort_layout="isolated", isolated_horizon="3m", search_mode="pull")
+        profile.update(cohort_layout=layout, isolated_horizon="3m", search_mode="pull")
         profile_path.write_text(json.dumps(profile, indent=2), encoding="utf-8")
-        assert cli.main(["start", "pull test", "--config-file", str(profile_path), "--repo-root", str(repo)]) == 0
-        capsys.readouterr()
+        try:
+            start_rc = cli.main(
+                ["start", "pull test", "--config-file", str(profile_path), "--repo-root", str(repo)]
+            )
+            start_cap = capsys.readouterr()
+            assert start_rc == 1
+            assert start_cap.out == ""
+            assert "search_mode='pull'" in start_cap.err
+            assert GenerationManager(repo).list_generations() == []
+        finally:
+            _cleanup_cli_log_handlers()
 
-        gen = GenerationManager(repo).get_generation("gen_001")
-        assert gen is not None
+        # Pre-existing pull generation (seeded bypassing CLI start) is still rejected by `run` before opening SQLite.
+        gen = GenerationManager(repo).start_generation("pull legacy", config_file=str(profile_path))
         state_dir = Path(gen.state_dir)
-        pull_cfg = GenerationConfig(cohort_layout="isolated", isolated_horizon="3m", search_mode="pull")
+        pull_cfg = GenerationConfig(cohort_layout=layout, isolated_horizon="3m", search_mode="pull")
         cohorts = build_cohorts_for_config(pull_cfg, state_dir)
         assert {c.search_mode for c in cohorts} == {"pull"}
         if seed_complete:
-            _seed_complete_cohorts(state_dir, gen_id="gen_001", session=session_str, cohorts=cohorts)
+            _seed_complete_cohorts(state_dir, gen_id=gen.gen_id, session=session_str, cohorts=cohorts)
         else:
             GenerationDB(state_dir / GENERATION_DB_FILENAME).close()
 
@@ -1288,3 +1306,162 @@ def test_daily_pipeline_forwards_min_award_amount_in_absolute_legacy_mode(
         assert "cap_normalization_deferred" not in health[0].evidence
     finally:
         runner.close()
+
+
+# ---------------------------------------------------------------------------
+# Round 3 regressions (#84 P2 #3 & P2 #4)
+# ---------------------------------------------------------------------------
+
+
+def test_cap_normalized_preserves_strategy_defect_on_concurrent_deadline_and_uses_real_budget(
+    tmp_path: Path,
+) -> None:
+    cfg = GenerationConfig(
+        enabled_strategies=("govt_contracts",),
+        usaspending=USASpendingConfig(scoring_mode="cap_normalized"),
+    )
+    cohort = CohortConfig("c_3m_100k", str(tmp_path / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
+
+    class BoomGovt(GovtContractsStrategy):
+        def screen(self, data: dict, date: str, params: dict):
+            raise RuntimeError("crosswalk boom")
+
+    runner, state = _seed_runner(
+        tmp_path / "boom", [cohort], cfg, {}, [],
+        registry=SimpleNamespace(get=lambda _n: None),
+        strategies=[BoomGovt()],
+        processed_at=session_close(SESSION),
+    )
+    try:
+        sigs, regime, health = runner._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": []}}}, SESSION.isoformat(), "3m"
+        )
+        assert health[0].status == "strategy_defect"
+        assert health[0].evidence["error_type"] == "RuntimeError"
+        assert health[0].evidence["error"] == "crosswalk boom"
+        assert "cap_normalization_deferred" not in health[0].evidence
+
+        held_sigs, held_health = hold_incomplete_model_sample(sigs, health, incomplete=True)
+        state.horizon_signals["3m"] = (held_sigs, regime, held_health)
+        runner._prefetch_and_apply_govt_cap_normalization(state)
+        after = state.horizon_signals["3m"][2][0]
+        assert after.evidence["error_type"] == "RuntimeError"
+        assert after.evidence["error"] == "crosswalk boom"
+        assert "cap_normalization_deferred" not in after.evidence
+        assert "admission_manifest" not in after.evidence
+    finally:
+        runner.close()
+
+    # When market_caps is already supplied, screen() applies real budget=3 and skips Phase 2 rebuild.
+    tickers, contracts = _sample_verified_contracts(4, [40e6, 35e6, 30e6, 25e6])
+    supplied_caps = {t: {"market_cap": 500e6, "as_of_date": SESSION.isoformat()} for t in tickers}
+    profile_calls: list[list[str]] = []
+
+    class SpyProfiles:
+        def is_available(self) -> bool:
+            return True
+
+        def fetch_profiles(self, req: list[str]) -> dict[str, Any]:
+            profile_calls.append(list(req))
+            return {"profiles": {}}
+
+    runner_s, state_s = _seed_runner(
+        tmp_path / "supplied", [cohort], cfg, {}, tickers,
+        registry=SimpleNamespace(get=lambda n: SpyProfiles() if n == "enrichment" else None),
+        strategies=[GovtContractsStrategy()],
+        processed_at=session_close(SESSION),
+    )
+    try:
+        sigs_s, regime_s, health_s = runner_s._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": contracts}}, "market_caps": supplied_caps},
+            SESSION.isoformat(),
+            "3m",
+        )
+        assert len(sigs_s) == 3
+        assert health_s[0].evidence["admission_manifest"]["budget"] == 3
+        assert "cap_normalization_deferred" not in health_s[0].evidence
+        state_s.horizon_signals["3m"] = (sigs_s, regime_s, health_s)
+        runner_s._prefetch_and_apply_govt_cap_normalization(state_s)
+        assert profile_calls == []
+        assert "cap_normalization_deferred" not in state_s.horizon_signals["3m"][2][0].evidence
+    finally:
+        runner_s.close()
+
+
+def test_deferred_govt_health_preserves_retained_late_and_matches_legacy_unverified_counts(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+    from tradingagents.strategies.metrics.health import classify_strategy_run
+    from tradingagents.strategies.modules.admission import admit_candidates
+
+    base = classify_strategy_run(
+        epoch_id="ep", session=SESSION, policy_id="pol", strategy="govt_contracts",
+        data_sources=("usaspending",), candidates=[], provider_errors={}, exception=None,
+        admission_manifest=admit_candidates("govt_contracts", [], budget=None).admission_manifest,
+    )
+    with_late = replace(base, evidence={**base.evidence, "retained_late_candidates": 2, "cap_normalization_deferred": True})
+    rebuilt = _rebuild_deferred_govt_health(with_late, admit_candidates("govt_contracts", [], budget=3), {})
+    assert rebuilt.evidence.get("retained_late_candidates") == 2
+
+    tickers, verified = _sample_verified_contracts(1, [30e6])
+    unverified = {
+        "award_id": "UNV-MIX-1",
+        "award_key": "KEY-UNV-MIX-1",
+        "award_scope": "new_awards_only",
+        "amount_basis": "cumulative_award_obligations",
+        "base_obligation_date": SESSION.isoformat(),
+        "observed_at": f"{SESSION.isoformat()}T14:00:00Z",
+        "recipient_name": "PRIVATE CONTRACTOR LLC",
+        "recipient_uei": "",
+        "recipient_identity_status": "missing_native_recipient",
+        "amount": 30e6,
+    }
+
+    class StaticProfiles:
+        def is_available(self) -> bool:
+            return True
+
+        def fetch_profiles(self, _req: list[str]) -> dict[str, Any]:
+            return {"profiles": {tickers[0]: {"market_cap": 500e6, "as_of_date": SESSION.isoformat()}}}
+
+    for label, contracts, expected_tuple in (
+        ("unverified_only", [unverified], (1, 1, 1, 0, "data_failure", ["unverified_recipient_issuer"], 0)),
+        ("mixed", [verified[0], unverified], (2, 2, 2, 1, "data_failure", ["unverified_recipient_issuer"], 1)),
+    ):
+        cohort = CohortConfig("c_3m_100k", str(tmp_path / label / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
+        leg_cfg = GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(scoring_mode="absolute_legacy"))
+        cap_cfg = GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(scoring_mode="cap_normalized"))
+
+        r_leg, _ = _seed_runner(tmp_path / label / "leg", [cohort], leg_cfg, {}, tickers, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
+        r_cap, s_cap = _seed_runner(
+            tmp_path / label / "cap", [cohort], cap_cfg, {}, tickers,
+            registry=SimpleNamespace(get=lambda n: StaticProfiles() if n == "enrichment" else None),
+            strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION),
+        )
+        try:
+            leg_sigs, _, leg_h = r_leg._screen_for_horizon({"usaspending": {"data": {"contracts": contracts}}}, SESSION.isoformat(), "3m")
+            cap_sigs, cap_reg, cap_h = r_cap._screen_for_horizon({"usaspending": {"data": {"contracts": contracts}}}, SESSION.isoformat(), "3m")
+            cap_h_late = [replace(cap_h[0], evidence={**cap_h[0].evidence, "retained_late_candidates": 2})]
+            s_cap.horizon_signals["3m"] = (cap_sigs, cap_reg, cap_h_late)
+            r_cap._prefetch_and_apply_govt_cap_normalization(s_cap)
+            final_sigs, _, final_h = s_cap.horizon_signals["3m"]
+
+            def _summary(rec: Any, sigs: list[dict[str, Any]]) -> tuple[Any, ...]:
+                return (
+                    rec.signal_count,
+                    rec.evidence["discovered_count"],
+                    rec.evidence["admitted_count"],
+                    rec.evidence["actionable_candidate_count"],
+                    rec.status,
+                    rec.evidence.get("non_actionable_reasons"),
+                    len(sigs),
+                )
+
+            assert _summary(leg_h[0], leg_sigs) == expected_tuple, label
+            assert _summary(final_h[0], final_sigs) == expected_tuple, label
+            assert final_h[0].evidence["retained_late_candidates"] == 2
+            assert r_cap._validate_candidate_identities(s_cap) is None
+        finally:
+            r_leg.close()
+            r_cap.close()

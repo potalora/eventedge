@@ -140,11 +140,19 @@ def test_absolute_legacy_default_is_identical_and_adds_no_cap_norm_keys():
         (float("nan"), "unknown"),
         (float("inf"), "unknown"),
         (True, "unknown"),
-        ("500000000", "unknown"),
+        ("500000000", "small"),
+        (" 250000000 ", "micro"),
+        ("not-a-number", "unknown"),
+        ("nan", "unknown"),
+        ("-5", "unknown"),
     ],
 )
 def test_classify_cap_tier_boundaries(market_cap, expected):
+    from tradingagents.strategies.experiments._common import classify_cap_tier as common_tier
+
     assert classify_cap_tier(market_cap) == expected
+    mapped = "unknown" if common_tier(market_cap) == "etf_or_unknown" else common_tier(market_cap)
+    assert classify_cap_tier(market_cap) == mapped
 
 
 def test_cap_normalized_filters_and_scores_by_award_to_mcap():
@@ -424,8 +432,10 @@ def test_external_crosswalk_requires_both_path_and_matching_sha256(tmp_path):
 
 
 def test_sec_crosswalk_builder_omits_ambiguous_preserves_base_and_guards_repo_root(tmp_path, monkeypatch):
+    monkeypatch.setattr("tradingagents.strategies.data_sources.request_policy.PROVIDER_LIMITS", {})
+    assert not hasattr(sec_cw, "stream_bounded_bytes")
     monkeypatch.delenv(sec_cw.SEC_USER_AGENT_ENV, raising=False)
-    with patch.object(sec_cw, "stream_bounded_bytes", side_effect=AssertionError("must fail before HTTP")):
+    with patch.object(sec_cw, "fetch_strict_json", side_effect=AssertionError("must fail before HTTP")):
         with pytest.raises(SourceFetchError, match="EVENTEDGE_SEC_USER_AGENT"):
             sec_cw.fetch_sec_company_tickers()
 
@@ -441,12 +451,11 @@ def test_sec_crosswalk_builder_omits_ambiguous_preserves_base_and_guards_repo_ro
     }
     captured_headers = {}
 
-    def fake_stream(url, *, headers, **kwargs):
-        captured_headers.update(headers)
-        return 200, {}, json.dumps(sample).encode("utf-8")
+    def fake_transport(url, **kwargs):
+        captured_headers.update(kwargs.get("headers") or {})
+        return httpx.Response(200, content=json.dumps(sample).encode("utf-8"))
 
-    with patch.object(sec_cw, "stream_bounded_bytes", side_effect=fake_stream):
-        raw = sec_cw.fetch_sec_company_tickers()
+    raw = sec_cw.fetch_sec_company_tickers(transport=fake_transport)
     assert captured_headers["User-Agent"] == "EventEdgeResearch research@example.com"
 
     base = {
@@ -515,18 +524,50 @@ def test_sec_crosswalk_builder_omits_ambiguous_preserves_base_and_guards_repo_ro
 
 
 def test_sec_fetch_http_and_invalid_json_fail_closed(monkeypatch):
+    from tradingagents.strategies.experiments import _common as exp_common
+
+    monkeypatch.setattr("tradingagents.strategies.data_sources.request_policy.PROVIDER_LIMITS", {})
+    monkeypatch.setattr("time.sleep", lambda _s: None)
     monkeypatch.setenv(sec_cw.SEC_USER_AGENT_ENV, "EventEdgeResearch research@example.com")
-    with patch.object(sec_cw, "stream_bounded_bytes", return_value=(403, {}, b"")):
-        with pytest.raises(SourceFetchError) as err:
-            sec_cw.fetch_sec_company_tickers()
-        assert err.value.reason_code == "http_error" and err.value.http_status == 403
+
+    # Routes through provider_request with "sec_edgar" provider policy and retries transient 503.
+    seen_providers: list[str] = []
+    orig_req = exp_common.provider_request
+
+    def spy_req(provider, *args, **kwargs):
+        seen_providers.append(provider)
+        return orig_req(provider, *args, **kwargs)
+
+    attempts = {"n": 0}
+
+    def retry_transport(url, **_kw):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return httpx.Response(503, text="busy")
+        return httpx.Response(200, content=b'{"0": {"cik_str": 1, "ticker": "AAA", "title": "AAA INC"}}')
+
+    with patch.object(exp_common, "provider_request", side_effect=spy_req):
+        ok = sec_cw.fetch_sec_company_tickers(transport=retry_transport)
+    assert ok["0"]["ticker"] == "AAA"
+    assert attempts["n"] == 2 and seen_providers == ["sec_edgar"]
+
+    # Optional httpx.Client kwarg also works cleanly via fetch_strict_json.
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=b'{"ok": 1}'))
+    ) as mock_client:
+        assert sec_cw.fetch_sec_company_tickers(client=mock_client) == {"ok": 1}
+
+    with pytest.raises(SourceFetchError) as err:
+        sec_cw.fetch_sec_company_tickers(transport=lambda _u, **_kw: httpx.Response(403, content=b""))
+    assert err.value.reason_code == "http_error" and err.value.http_status == 403
 
     assert not hasattr(sec_cw, "_reject_constant")
     for raw_bad in (b"[]", b'{"a": NaN}', b'{"0": {}, "0": {}}', b'"/etc/hosts"'):
-        with patch.object(sec_cw, "stream_bounded_bytes", return_value=(200, {}, raw_bad)):
-            with pytest.raises(SourceFetchError) as err:
-                sec_cw.fetch_sec_company_tickers()
-            assert err.value.reason_code == "invalid_response"
+        with pytest.raises(SourceFetchError) as err:
+            sec_cw.fetch_sec_company_tickers(
+                transport=lambda _u, body=raw_bad, **_kw: httpx.Response(200, content=body)
+            )
+        assert err.value.reason_code == "invalid_response"
 
 
 # ---------------------------------------------------------------------------
@@ -851,7 +892,7 @@ def test_usaspending_dedupes_and_caps_unresolved_detail_lookups_without_tripping
                     "id": 1001,
                     "recipient": {
                         "recipient_uei": "AAAA1111AAAA",
-                        "parent_recipient_uei": "AAAA1111AAAA",
+                        "parent_recipient_uei": None,
                         "parent_recipient_name": "PRIVATE A LLC",
                     },
                 },
@@ -883,31 +924,20 @@ def test_usaspending_dedupes_and_caps_unresolved_detail_lookups_without_tripping
     assert attr["max_detail_lookups"] == 2
     assert attr["complete"] is False
 
-    # Same-award native_key cache reuse avoids a second GET when called directly.
-    detail_gets.clear()
-    shared_state = {
-        "award_cache": {},
-        "recipient_seen": set(),
-        "lookups_used": 0,
-        "max_lookups": 5,
-        "deduplicated": 0,
-        "skipped": 0,
-    }
-    c_dup1 = {
-        "award_id": "UNR-1",
-        "generated_internal_id": "CONT_AWD_UNR-1_9700",
-        "internal_id": 1001,
-        "recipient_name": "PRIVATE A LLC",
-        "recipient_uei": "AAAA1111AAAA",
-        "recipient_id": "",
-    }
-    c_dup2 = dict(c_dup1)
-    with patch.object(usa, "provider_request", side_effect=fake_request):
-        source._enrich_recipient_identity(c_dup1, detail_state=shared_state)
-        source._enrich_recipient_identity(c_dup2, detail_state=shared_state)
-    assert len(detail_gets) == 1
-    assert c_dup2["recipient_identity_status"] == "native_award_verified"
-    assert shared_state["deduplicated"] == 1
+    # Dead per-call award_cache is deleted; duplicate award_key fails closed on pagination.
+    assert "award_cache" not in inspect.getsource(usa.USASpendingSource)
+    dup_rows = [unresolved_row(1, "AAAA1111AAAA", "PRIVATE A LLC"), unresolved_row(1, "AAAA1111AAAA", "PRIVATE A LLC")]
+    with patch.object(
+        usa,
+        "provider_request",
+        side_effect=lambda provider, method, url, **kw: (
+            httpx.Response(200, json={"results": dup_rows, "page_metadata": {"page": 1, "hasNext": False}})
+            if method.upper() == "POST"
+            else fake_request(provider, method, url, **kw)
+        ),
+    ):
+        with pytest.raises(SourceFetchError, match="repeated awards"):
+            source.search_contracts(date_from="2026-10-01", date_to=SESSION_DATE, min_amount=1_000_000)
 
     # Capped lookups do NOT trip DataAcquisitionService's circuit breaker.
     class CappedSource(usa.USASpendingSource):
@@ -941,3 +971,276 @@ def test_usaspending_rejects_invalid_budget_seconds(bad_budget):
         source.search_contracts(date_from="2026-10-01", date_to=SESSION_DATE, budget_seconds=bad_budget)
     assert err.value.reason_code == "invalid_response"
     assert "error" in source.fetch({"method": "recent_large_contracts", "budget_seconds": bad_budget})
+
+
+# ---------------------------------------------------------------------------
+# Round 3 regressions (#84 P1 #1, P2 #2, P2 #5, P2 #6)
+# ---------------------------------------------------------------------------
+
+
+def test_recipient_seen_negative_cache_preserves_sibling_identity_fields(monkeypatch):
+    assert_worktree_import(usa)
+    monkeypatch.setattr("tradingagents.strategies.data_sources.request_policy.PROVIDER_LIMITS", {})
+    source = usa.USASpendingSource()
+
+    def _row(awd: str, *, uei: str | None, rec_id: str = "", name: str = "SIBLING CORP") -> dict:
+        return {
+            **_api_row(awd, amount=5_000_000),
+            "generated_internal_id": f"CONT_{awd}",
+            "internal_id": abs(hash(awd)) % 10000 + 1,
+            "Recipient Name": name,
+            "Recipient UEI": uei,
+            "recipient_id": rec_id,
+        }
+
+    def _detail(row: dict, *, uei: str, parent_uei: str | None = None, parent_name: str = "") -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "generated_unique_award_id": row["generated_internal_id"],
+                "id": row["internal_id"],
+                "recipient": {
+                    "recipient_hash": row["recipient_id"] or None,
+                    "recipient_uei": uei,
+                    "parent_recipient_uei": parent_uei,
+                    "parent_recipient_name": parent_name,
+                },
+            },
+        )
+
+    # (A) recipient_id-only rows: detail supplies recipient_uei -> both A1 & A2 resolve via SEC legal-name crosswalk.
+    a1 = _row("A1", uei=None, rec_id="hash-acme", name="ACME PUBLIC CORP")
+    a2 = _row("A2", uei=None, rec_id="hash-acme", name="ACME PUBLIC CORP")
+    sec_cw_doc = {
+        "version": "sec_test_v1",
+        "verified_uei_issuers": {},
+        "verified_uei_no_listed_target": {},
+        "verified_legal_name_issuers": {
+            "ACME PUBLIC CORP": {
+                "cik": "0001234567",
+                "issuer_name": "ACME PUBLIC CORP",
+                "provenance": ["https://data.sec.gov/files/company_tickers.json"],
+                "reviewed_on": "2026-10-15",
+                "ticker": "ACME",
+            }
+        },
+    }
+    with patch.object(
+        usa,
+        "provider_request",
+        side_effect=lambda _p, method, url, **_kw: (
+            httpx.Response(200, json={"results": [a1, a2], "page_metadata": {"page": 1, "hasNext": False}})
+            if method == "POST"
+            else _detail(a1 if "CONT_A1" in url else a2, uei="ABC123DEF456")
+        ),
+    ):
+        res_a = source.search_contracts(date_from="2026-10-01", date_to=SESSION_DATE, min_amount=1_000_000)
+    assert [r["recipient_uei"] for r in res_a] == ["ABC123DEF456", "ABC123DEF456"]
+    assert all(gc.resolve_govt_contract_issuer(r, crosswalk=sec_cw_doc)["verified"] for r in res_a)
+    assert all(gc.resolve_govt_contract_issuer(r, crosswalk=sec_cw_doc)["ticker"] == "ACME" for r in res_a)
+
+    # (B) Award-specific HTTP 404 on B1 must NOT negatively cache recipient_key for B2 (listed parent ACN).
+    b1 = _row("B1", uei="SIBB11111111", name="ACCENTURE SUB LLC")
+    b2 = _row("B2", uei="SIBB11111111", name="ACCENTURE SUB LLC")
+    b_calls: list[str] = []
+    with patch.object(
+        usa,
+        "provider_request",
+        side_effect=lambda _p, method, url, **_kw: (
+            httpx.Response(200, json={"results": [b1, b2], "page_metadata": {"page": 1, "hasNext": False}})
+            if method == "POST"
+            else (
+                b_calls.append(url)
+                or (
+                    httpx.Response(404, json={})
+                    if "CONT_B1" in url
+                    else _detail(b2, uei="SIBB11111111", parent_uei="C47BNA8GM833", parent_name="ACCENTURE PLC")
+                )
+            )
+        ),
+    ):
+        res_b = source.search_contracts(date_from="2026-10-01", date_to=SESSION_DATE, min_amount=1_000_000)
+    assert len(b_calls) == 2
+    assert res_b[0]["recipient_identity_status"] == "search_recipient"
+    assert res_b[1]["recipient_identity_status"] == "native_award_verified"
+    assert res_b[1]["parent_recipient_uei"] == "C47BNA8GM833"
+    assert res_b[1]["issuer_attribution"]["verified"] is True
+
+    # (C) verified_no_listed_target parent (empty parent_name) is NOT negatively cached -> C1 & C2 both resolve.
+    c1 = _row("C1", uei="SIBC11111111", name="PRIV SUB LLC")
+    c2 = _row("C2", uei="SIBC11111111", name="PRIV SUB LLC")
+    with patch.object(
+        usa,
+        "provider_request",
+        side_effect=lambda _p, method, url, **_kw: (
+            httpx.Response(200, json={"results": [c1, c2], "page_metadata": {"page": 1, "hasNext": False}})
+            if method == "POST"
+            else _detail(c1 if "CONT_C1" in url else c2, uei="SIBC11111111", parent_uei="DMFWBVTL9324", parent_name="")
+        ),
+    ):
+        res_c = source.search_contracts(date_from="2026-10-01", date_to=SESSION_DATE, min_amount=1_000_000)
+    assert [r["issuer_attribution"]["status"] for r in res_c] == [
+        "verified_no_listed_target",
+        "verified_no_listed_target",
+    ]
+    assert res_c.coverage["issuer_attribution"]["complete"] is True
+    assert res_c.coverage["issuer_attribution"]["resolved"] == 2
+
+    # (D) External-crosswalk parent_recipient_uei is preserved on sibling awards.
+    d1 = _row("D1", uei="SIBD11111111", name="EXT SUB LLC")
+    d2 = _row("D2", uei="SIBD11111111", name="EXT SUB LLC")
+    with patch.object(
+        usa,
+        "provider_request",
+        side_effect=lambda _p, method, url, **_kw: (
+            httpx.Response(200, json={"results": [d1, d2], "page_metadata": {"page": 1, "hasNext": False}})
+            if method == "POST"
+            else _detail(d1 if "CONT_D1" in url else d2, uei="SIBD11111111", parent_uei="PAR987654321", parent_name="")
+        ),
+    ):
+        res_d = source.search_contracts(date_from="2026-10-01", date_to=SESSION_DATE, min_amount=1_000_000)
+    assert [r["parent_recipient_uei"] for r in res_d] == ["PAR987654321", "PAR987654321"]
+    assert res_d.coverage["issuer_attribution"]["detail_lookups_deduplicated"] == 0
+
+
+def test_resolve_govt_contract_issuer_fails_closed_on_lookup_skipped():
+    assert_worktree_import(gc)
+    cw = {
+        "version": "sec_conflict_v1",
+        "verified_uei_issuers": {},
+        "verified_uei_no_listed_target": {},
+        "verified_legal_name_issuers": {
+            "SUB CORP": {
+                "cik": "0001000001",
+                "issuer_name": "SUB CORP",
+                "provenance": ["https://data.sec.gov/files/company_tickers.json"],
+                "reviewed_on": "2026-10-15",
+                "ticker": "SUBT",
+            },
+            "PARENT CORP": {
+                "cik": "0001000002",
+                "issuer_name": "PARENT CORP",
+                "provenance": ["https://data.sec.gov/files/company_tickers.json"],
+                "reviewed_on": "2026-10-15",
+                "ticker": "PRNT",
+            },
+        },
+    }
+    base = {
+        "recipient_name": "SUB CORP",
+        "recipient_uei": "ABCD1234EFGH",
+        "parent_recipient_name": "PARENT CORP",
+    }
+    verified_conflict = gc.resolve_govt_contract_issuer(
+        {**base, "recipient_identity_status": "native_award_verified"}, crosswalk=cw
+    )
+    assert verified_conflict["verified"] is False
+    assert verified_conflict["reason"] == "conflicting_recipient_issuer"
+
+    for status in ("lookup_failed", "lookup_skipped"):
+        blocked = gc.resolve_govt_contract_issuer(
+            {**base, "recipient_identity_status": status}, crosswalk=cw
+        )
+        assert blocked["verified"] is False
+        assert blocked["resolved"] is False
+        assert blocked["reason"] == "unverified_recipient_issuer"
+
+
+def test_two_phase_cap_norm_persists_causal_dates_and_aligns_nested_metadata():
+    assert_worktree_import(gc)
+    strategy = GovtContractsStrategy()
+
+    # Embedded as_of_date on late-observed award survives screen() -> apply_cap_normalization(pop1, None, budget=3).
+    for label, contract_extra, market_caps, expect_key in (
+        ("contract_as_of_date", {"market_cap": 1e8, "as_of_date": "2026-07-01"}, None, "as_of_date"),
+        ("contract_as_of_ts", {"market_cap": 1e8, "as_of": "2026-07-01T15:00:00-04:00"}, None, "as_of"),
+        ("map_as_of_date", {}, {"PRM": {"market_cap": 1e8, "as_of_date": "2026-07-01"}}, "as_of_date"),
+        ("map_observed_at", {}, {"PRM": {"market_cap": 1e8, "observed_at": "2026-07-01T18:00:00Z"}}, "as_of_date"),
+        (
+            "nested_as_of_date",
+            {"metadata": {"market_cap": 1e8, "as_of_date": "2026-07-01", "observed_at": "2026-07-02T12:00:00+00:00"}},
+            None,
+            "as_of_date",
+        ),
+    ):
+        contract = _contract(
+            award_id=f"LATE-{label}",
+            amount=10_000_000,
+            recipient_name="PERIMETER SOLUTIONS",
+            recipient_uei="QGUQWSU5AHB4",
+            base_obligation_date="2026-06-30",
+            observed_at="2026-07-02T12:00:00+00:00",
+            **contract_extra,
+        )
+        pop1 = strategy.screen(
+            {"usaspending": {"data": {"contracts": [contract]}}, **({"market_caps": market_caps} if market_caps is not None else {})},
+            "2026-07-01",
+            {"scoring_mode": "cap_normalized", "analysis_budget": None},
+        )
+        assert len(pop1) == 1, label
+        assert pop1[0].journal_only is False and pop1[0].score == pytest.approx(1.0), label
+        assert pop1[0].metadata["cap_norm_status"] == "scored", label
+        assert expect_key in pop1[0].metadata, label
+
+        pop2 = apply_cap_normalization(pop1, None, budget=3)
+        assert len(pop2) == 1, label
+        assert pop2[0].journal_only is False and pop2[0].score == pytest.approx(1.0), label
+        assert pop2[0].metadata["cap_norm_status"] == "scored", label
+
+    # Direct _lookup_market_cap parity between top-level and nested fallback_metadata["metadata"].
+    dated_meta = {"market_cap": 1e9, "as_of_date": "2026-07-01", "observed_at": "2026-08-01T12:00:00Z"}
+    assert gc._lookup_market_cap("PRM", None, candidate_date="2026-07-01", fallback_metadata=dated_meta) == pytest.approx(1e9)
+    assert gc._lookup_market_cap("PRM", None, candidate_date="2026-07-01", fallback_metadata={"metadata": dated_meta}) == pytest.approx(1e9)
+    future_nested = {"market_cap": 1e9, "observed_at": "2026-08-01T12:00:00Z"}
+    assert gc._lookup_market_cap("PRM", None, candidate_date="2026-07-01", fallback_metadata={"metadata": future_nested}) is None
+
+
+def test_get_recent_large_contracts_does_not_cache_lookup_failures(monkeypatch):
+    monkeypatch.setattr("tradingagents.strategies.data_sources.request_policy.PROVIDER_LIMITS", {})
+    source = usa.USASpendingSource()
+    row = {
+        **_api_row("RETRY-1", amount=60_000_000),
+        "generated_internal_id": "CONT_RETRY_1",
+        "internal_id": 77,
+        "Recipient Name": "ACCENTURE SUB LLC",
+        "Recipient UEI": "SIBR11111111",
+    }
+    call_count = {"post": 0, "get": 0}
+
+    def fake_request(_provider, method, _url, **_kw):
+        if method == "POST":
+            call_count["post"] += 1
+            return httpx.Response(200, json={"results": [row], "page_metadata": {"page": 1, "hasNext": False}})
+        call_count["get"] += 1
+        if call_count["get"] == 1:
+            raise SourceFetchError("short budget detail timeout", reason_code="timeout")
+        return httpx.Response(
+            200,
+            json={
+                "generated_unique_award_id": "CONT_RETRY_1",
+                "id": 77,
+                "recipient": {
+                    "recipient_uei": "SIBR11111111",
+                    "parent_recipient_uei": "C47BNA8GM833",
+                    "parent_recipient_name": "ACCENTURE PLC",
+                },
+            },
+        )
+
+    with patch.object(usa, "provider_request", side_effect=fake_request):
+        r1 = source.get_recent_large_contracts(as_of=SESSION_DATE, budget_seconds=1.0)
+        assert r1[0]["recipient_identity_status"] == "lookup_failed"
+        assert r1.coverage["issuer_attribution"]["lookup_failures"] == 1
+        assert source._cache == {}
+
+        r2 = source.get_recent_large_contracts(as_of=SESSION_DATE, budget_seconds=120.0)
+        assert r2[0]["recipient_identity_status"] == "native_award_verified"
+        assert r2[0]["parent_recipient_uei"] == "C47BNA8GM833"
+        assert r2.coverage["issuer_attribution"]["lookup_failures"] == 0
+        assert call_count == {"post": 2, "get": 2}
+        assert len(source._cache) == 1
+
+        # Clean result IS now cached on third call.
+        r3 = source.get_recent_large_contracts(as_of=SESSION_DATE, budget_seconds=120.0)
+        assert r3[0]["recipient_identity_status"] == "native_award_verified"
+        assert call_count == {"post": 2, "get": 2}
