@@ -1344,3 +1344,110 @@ def test_govt_contracts_screen_uses_parse_utc_timestamp_for_z_suffix_py310_safe(
         )
         pop = strategy.screen({"usaspending": {"data": {"contracts": [c]}}}, "2026-07-31", {})
         assert len(pop) == 0, bad_obs
+
+
+# ---------------------------------------------------------------------------
+# Round 5 regression (#114 P2 #1)
+# ---------------------------------------------------------------------------
+
+
+def test_recipient_seen_keys_on_normalized_name_so_same_uei_sibling_detects_parent_conflict(monkeypatch):
+    assert_worktree_import(usa)
+    assert_worktree_import(gc)
+    monkeypatch.setattr("tradingagents.strategies.data_sources.request_policy.PROVIDER_LIMITS", {})
+    source = usa.USASpendingSource()
+
+    shared_uei = "UUUUUUUUUUU1"
+
+    def _row(awd: str, idx: int, name: str) -> dict:
+        return {
+            **_api_row(awd, amount=5_000_000),
+            "generated_internal_id": f"CONT_{awd}",
+            "internal_id": idx,
+            "Recipient Name": name,
+            "Recipient UEI": shared_uei,
+        }
+
+    c1 = _row("C1", 2001, "BETA INC")
+    c2 = _row("C2", 2002, "ACME CORP")
+    c3 = _row("C3", 2003, "  beta inc  ")
+    c4 = _row("C4", 2004, "ACME CORP")
+    by_awd = {r["generated_internal_id"]: r for r in (c1, c2, c3, c4)}
+    detail_calls: list[str] = []
+
+    def fake_request(_provider, method, url, **_kw):
+        if method == "POST":
+            return httpx.Response(
+                200,
+                json={"results": [c1, c2, c3, c4], "page_metadata": {"page": 1, "hasNext": False}},
+            )
+        detail_calls.append(url)
+        awd_key = next(k for k in by_awd if k in url)
+        row = by_awd[awd_key]
+        return httpx.Response(
+            200,
+            json={
+                "generated_unique_award_id": row["generated_internal_id"],
+                "id": row["internal_id"],
+                "recipient": {
+                    "recipient_uei": shared_uei,
+                    "parent_recipient_uei": None,
+                    "parent_recipient_name": "BETA INC",
+                },
+            },
+        )
+
+    sec_cw = {
+        "version": "sec_conflict_r5",
+        "verified_uei_issuers": {},
+        "verified_uei_no_listed_target": {},
+        "verified_legal_name_issuers": {
+            "BETA INC": {
+                "cik": "0002000001",
+                "issuer_name": "BETA INC",
+                "provenance": ["https://data.sec.gov/files/company_tickers.json"],
+                "reviewed_on": "2026-10-15",
+                "ticker": "BETA",
+            },
+            "ACME CORP": {
+                "cik": "0002000002",
+                "issuer_name": "ACME CORP",
+                "provenance": ["https://data.sec.gov/files/company_tickers.json"],
+                "reviewed_on": "2026-10-15",
+                "ticker": "ACME",
+            },
+        },
+    }
+
+    with patch.object(usa, "provider_request", side_effect=fake_request):
+        res = source.search_contracts(date_from="2026-10-01", date_to=SESSION_DATE, min_amount=1_000_000)
+
+    # C1 (BETA INC) negatively cached for (uei, "beta inc"); C2 & C4 (ACME CORP) both fetched
+    # because distinct_parent_name is True; C3 ("  beta inc  ") deduplicates against C1.
+    assert len(detail_calls) == 3
+    assert any("CONT_C1" in u for u in detail_calls)
+    assert any("CONT_C2" in u for u in detail_calls)
+    assert not any("CONT_C3" in u for u in detail_calls)
+    assert any("CONT_C4" in u for u in detail_calls)
+
+    attr = res.coverage["issuer_attribution"]
+    assert attr["detail_lookups_performed"] == 3
+    assert attr["detail_lookups_deduplicated"] == 1
+    assert attr["detail_lookups_skipped"] == 0
+
+    assert [r["recipient_identity_status"] for r in res] == [
+        "native_award_verified",
+        "native_award_verified",
+        "search_recipient",
+        "native_award_verified",
+    ]
+
+    r1 = gc.resolve_govt_contract_issuer(res[0], crosswalk=sec_cw)
+    r2 = gc.resolve_govt_contract_issuer(res[1], crosswalk=sec_cw)
+    r3 = gc.resolve_govt_contract_issuer(res[2], crosswalk=sec_cw)
+    r4 = gc.resolve_govt_contract_issuer(res[3], crosswalk=sec_cw)
+    assert r1["verified"] is True and r1["ticker"] == "BETA"
+    assert r2["verified"] is False and r2["reason"] == "conflicting_recipient_issuer"
+    assert r3["verified"] is True and r3["ticker"] == "BETA"
+    assert r4["verified"] is False and r4["reason"] == "conflicting_recipient_issuer"
+

@@ -417,10 +417,11 @@ class USASpendingSource:
             return
 
         native_key = contract.get("generated_internal_id") or contract.get("internal_id")
+        normalized_name = str(contract.get("recipient_name") or "").strip().casefold()
         recipient_key = (
-            ("uei", contract["recipient_uei"])
+            ("uei", contract["recipient_uei"], normalized_name)
             if contract["recipient_uei"]
-            else ("id", contract["recipient_id"])
+            else ("id", contract["recipient_id"], normalized_name)
         )
         if detail_state is not None:
             if recipient_key in detail_state["recipient_seen"]:
@@ -477,8 +478,7 @@ class USASpendingSource:
             contract["issuer_attribution"] = resolve_award_issuer(contract)
             if detail_state is not None:
                 distinct_parent_name = bool(
-                    parent_name
-                    and parent_name.casefold() != str(contract.get("recipient_name", "")).strip().casefold()
+                    parent_name and parent_name.casefold() != normalized_name
                 )
                 if (
                     search_had_uei

@@ -1336,3 +1336,142 @@ def test_readme_documents_live_source_count_enrichment_isolated_layout_and_cli()
     assert "`isolated` 8-book" in readme
     for subcmd in ("cli audit ", "cli ablate ", "cli prediction-lab "):
         assert subcmd in readme
+
+
+def test_pending_late_signals_retains_llm_neutralized_signal_only_for_rule_baseline(
+    tmp_path: Path,
+) -> None:
+    from tradingagents.strategies.orchestration import daily_pipeline as dp
+    from tradingagents.strategies.orchestration.trading_calendar import next_session
+
+    assert_worktree_import(dp)
+    cfg = GenerationConfig(cohort_layout="isolated", isolated_horizon="3m")
+    cohorts = build_isolated_cohorts(tmp_path / "state", horizon="3m", use_llm=True)
+    day1 = SESSION
+    day2 = next_session(day1)
+    late_iso = "2026-08-12T21:30:00+00:00"  # 17:30 EDT (> 16:00 EDT close)
+
+    # AAPL: rule signal was LONG 0.78; LLM flipped it to NEUTRAL 0.20 (after close).
+    aapl_late = _signal_dict(
+        ticker="AAPL",
+        strategy="earnings_call",
+        direction="neutral",
+        score=0.20,
+        raw_signal_score=0.78,
+        llm_conviction=0.20,
+        raw_direction="long",
+        event_id="late-aapl",
+        extra_meta={
+            "observed_at": late_iso,
+            "event_at": late_iso,
+            "needs_llm_analysis": True,
+            "analysis_status": "validated",
+            "llm_analysis": {"direction": "neutral", "conviction": 0.20, "rationale": "mixed"},
+        },
+    )
+    # MSFT: rule signal was NEUTRAL 0.20; LLM flipped it to LONG 0.82 (after close).
+    msft_late = _signal_dict(
+        ticker="MSFT",
+        strategy="earnings_call",
+        direction="long",
+        score=0.82,
+        raw_signal_score=0.20,
+        llm_conviction=0.82,
+        raw_direction="neutral",
+        event_id="late-msft",
+        extra_meta={
+            "observed_at": late_iso,
+            "event_at": late_iso,
+            "needs_llm_analysis": True,
+            "analysis_status": "validated",
+            "llm_analysis": {"direction": "long", "conviction": 0.82, "rationale": "beat"},
+        },
+    )
+
+    runner, state_day1 = _seed_runner_for_staging(
+        tmp_path / "iso",
+        cohorts,
+        cfg,
+        {"3m": ([aapl_late, msft_late], {"overall_regime": "normal"}, [])},
+        ["AAPL", "MSFT"],
+    )
+    try:
+        with patch.object(runner, "_fetch_enrichment", return_value={}):
+            res_day1 = runner._stage_daily_results(state_day1)
+        assert all(r["intents_staged"] == [] for r in res_day1.values())
+
+        books = {b.config.name: b for b in runner.cohorts}
+        epoch_id = state_day1.epoch_id
+        assert epoch_id is not None
+
+        rule_pending = runner._pending_late_signals(books["iso_rule_baseline"], day2, epoch_id)
+        assert [s["ticker"] for s in rule_pending] == ["AAPL"]
+        # Returned payload stays canonical/unprojected so LLM-enabled books are not contaminated.
+        assert rule_pending[0]["direction"] == "neutral"
+        assert rule_pending[0]["metadata"]["raw_direction"] == "long"
+
+        for llm_name in ("iso_push_formula", "iso_src_earnings_call", "iso_full_ai_pm"):
+            llm_pending = runner._pending_late_signals(books[llm_name], day2, epoch_id)
+            assert [s["ticker"] for s in llm_pending] == ["MSFT"], llm_name
+
+        # End-to-end T+1 retention + staging: iso_rule_baseline trades AAPL long, LLM books trade MSFT long.
+        cutoff_day2 = session_close(day2)
+        for book in runner.cohorts:
+            book.marked_account = book.ledger.mark(day2, {}, epoch_id, cutoff_day2)
+            book.ledger.record_session_complete(day2, cutoff_day2)
+        state_day2 = DailyRunState(
+            owner=runner,
+            trading_date=day2.isoformat(),
+            session=day2,
+            processed_at=cutoff_day2,
+            epoch_id=epoch_id,
+            results={},
+            valid=list(runner.cohorts),
+            shared_data={},
+            horizon_signals={"3m": ([], {"overall_regime": "normal"}, [])},
+            governed_reference_bars={t: _raw_bar(t, session=day2) for t in ("AAPL", "MSFT")},
+            candidate_reference_bars={},
+            shared_volatility_evidence={"AAPL": 0.20, "MSFT": 0.20},
+            model_deadline=time.monotonic() + 60.0,
+            model_coverage={"complete": True},
+            cohort_scopes={b.config.name: () for b in runner.cohorts},
+        )
+        retained_sigs, retained_health = runner._include_retained_late_signals(
+            state_day2, "3m", [], []
+        )
+        state_day2.horizon_signals["3m"] = (
+            retained_sigs,
+            {"overall_regime": "normal"},
+            retained_health,
+        )
+        with (
+            patch.object(runner, "_fetch_enrichment", return_value={}),
+            patch.object(
+                PortfolioCommittee,
+                "_llm_synthesize",
+                lambda self_comm, signals, *a, **kw: [
+                    TradeRecommendation(
+                        ticker=s["ticker"],
+                        direction=s["direction"],
+                        position_size_pct=0.0,
+                        confidence=0.82,
+                        rationale="retained",
+                        contributing_strategies=[s["strategy"]],
+                    )
+                    for s in signals
+                    if s.get("direction") in {"long", "short"}
+                ],
+            ),
+        ):
+            res_day2 = runner._stage_daily_results(state_day2)
+
+        assert [(r["ticker"], r["direction"]) for r in res_day2["iso_rule_baseline"]["recommendations"]] == [
+            ("AAPL", "long")
+        ]
+        assert len(res_day2["iso_rule_baseline"]["intents_staged"]) == 1
+        for llm_name in ("iso_push_formula", "iso_src_earnings_call", "iso_full_ai_pm"):
+            recs = res_day2[llm_name]["recommendations"]
+            assert [(r["ticker"], r["direction"]) for r in recs] == [("MSFT", "long")], llm_name
+    finally:
+        runner.close()
+

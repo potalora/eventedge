@@ -1749,6 +1749,7 @@ class DailyRunner:
         else:
             unverified_store.pop((trading_date, horizon), None)
         deduped = [s for s in all_signals if str(s.get("ticker", "")).strip()]
+        # Intentionally strip blocked_tickers pre-enrichment to skip profile fetches on blocked tickers.
         blocked = {t.upper() for t in self.config.blocked_tickers}
         if blocked:
             before = len(deduped)
@@ -1982,6 +1983,10 @@ class DailyRunner:
     ) -> list[dict[str, Any]]:
         cutoff = session_close(session)
         disabled = set(self._disabled_strategies)
+        strip_llm = (not book.config.use_llm) and (
+            book.config.committee_mode == "formula"
+            or getattr(self.config, "cohort_layout", "matrix") == "isolated"
+        )
         consumed: set[tuple[str, str]] = set()
         pending: dict[tuple[str, str], dict[str, Any]] = {}
         owned_signal_ids = book.ledger.cohort_signal_ids(
@@ -2005,10 +2010,20 @@ class DailyRunner:
             if not isinstance(signal, dict):
                 raise ValueError(f"signal {record.signal_id} lacks canonical committee context")
             metadata = signal.get("metadata", {})
+            view_direction = (
+                str(
+                    _project_signal_for_view(
+                        {**signal, "direction": record.direction},
+                        strip_llm_signal=True,
+                    ).get("direction", "")
+                ).strip()
+                if strip_llm
+                else record.direction
+            )
             if (
                 record.strategy in disabled
                 or signal.get("journal_only")
-                or record.direction not in {"long", "short"}
+                or view_direction not in {"long", "short"}
                 or not isinstance(metadata, dict)
                 or metadata.get("non_actionable_reason")
                 or (
