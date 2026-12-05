@@ -9,11 +9,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
+import itertools
 import json
 import logging
 import math
 import time
-from typing import Any, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -903,18 +904,19 @@ class PortfolioCommittee:
         if isinstance(val, Mapping):
             return {
                 (k[:64] if isinstance(k, str) else cls._safe_str(k, 64)): cls._sanitize_untrusted(v, depth + 1)
-                for k, v in list(val.items())[:20]
+                for k, v in itertools.islice(val.items(), 20)
             }
         if isinstance(val, (list, tuple)):
             return [cls._sanitize_untrusted(v, depth + 1) for v in val[:10]]
         return cls._safe_str(val, 200)
 
     @classmethod
-    def _pack_lines(cls, pairs: list[tuple[str, dict[str, Any]]]) -> list[str]:
-        lines, used = [], 0
+    def _pack_lines(cls, pairs: Iterable[tuple[str, dict[str, Any]]]) -> list[str]:
+        if cls._MAX_LINES <= 0 or cls._MAX_BLOCK_BYTES <= 0:
+            return []
+        lines: list[str] = []
+        used = 0
         for raw_label, payload in pairs:
-            if len(lines) >= cls._MAX_LINES:
-                break
             label = cls._format_label(raw_label)
             prefix = f"  {label}: "
             budget = cls._MAX_ENTRY_BYTES - len(prefix.encode("utf-8"))
@@ -926,8 +928,11 @@ class PortfolioCommittee:
             if line_bytes > cls._MAX_ENTRY_BYTES:
                 continue
             cost = line_bytes + bool(lines)
-            if used + cost <= cls._MAX_BLOCK_BYTES:
-                lines.append(line); used += cost
+            if used + cost > cls._MAX_BLOCK_BYTES:
+                break
+            lines.append(line); used += cost
+            if len(lines) >= cls._MAX_LINES or used >= cls._MAX_BLOCK_BYTES:
+                break
         return lines
 
     @classmethod
@@ -938,30 +943,28 @@ class PortfolioCommittee:
         groups = sorted(((cls._safe_key(t), v) for t, v in by_t.items()), key=lambda kv: kv[0]) if isinstance(by_t, Mapping) else []
         if isinstance(raw_pm.get("macro"), (list, tuple)):
             groups.append(("MACRO", raw_pm["macro"]))
-        pairs: list[tuple[str, dict[str, Any]]] = []
-        for label, seq in groups:
-            prefix_len = len(f"  {cls._format_label(label)}: ".encode("utf-8"))
-            budget = cls._MAX_ENTRY_BYTES - prefix_len
-            for item in (seq if isinstance(seq, (list, tuple)) else ()):
-                if not isinstance(item, Mapping):
-                    continue
-                clean: dict[str, Any] = {}
-                for k in cls._PM_KEYS:
-                    if (v := item.get(k)) is None:
+
+        def _iter_pairs() -> Iterator[tuple[str, dict[str, Any]]]:
+            for label, seq in groups:
+                for item in (seq if isinstance(seq, (list, tuple)) else ()):
+                    if not isinstance(item, Mapping):
                         continue
-                    if k in cls._PM_NUM:
-                        if (fv := cls._safe_finite_float(v)) is not None:
-                            clean[k] = round(fv, 4)
-                    elif k == "market_id" and type(v) is int:
-                        if v.bit_length() <= cls._MAX_INT_BITS:
-                            clean[k] = str(v)
-                    elif isinstance(v, str) and v.strip():
-                        clean[k] = v.strip()[: 160 if k == "title" else 120]
-                if clean:
-                    fitted = cls._fit_string_payload(clean, budget)
-                    if fitted:
-                        pairs.append((label, fitted))
-        return cls._pack_lines(pairs)
+                    clean: dict[str, Any] = {}
+                    for k in cls._PM_KEYS:
+                        if (v := item.get(k)) is None:
+                            continue
+                        if k in cls._PM_NUM:
+                            if (fv := cls._safe_finite_float(v)) is not None:
+                                clean[k] = round(fv, 4)
+                        elif k == "market_id" and type(v) is int:
+                            if v.bit_length() <= cls._MAX_INT_BITS:
+                                clean[k] = str(v)
+                        elif isinstance(v, str) and v.strip():
+                            clean[k] = v.strip()[: 160 if k == "title" else 120]
+                    if clean:
+                        yield (label, clean)
+
+        return cls._pack_lines(_iter_pairs())
 
     @classmethod
     def _has_filled_value(cls, root: Any, *, max_depth: int = 32, max_nodes: int = 4096) -> bool:
@@ -1031,24 +1034,27 @@ class PortfolioCommittee:
         if isinstance(raw_pull, Mapping) and isinstance(raw_pull.get("by_ticker"), Mapping):
             for t, entries in raw_pull["by_ticker"].items():
                 if isinstance(entries, (list, tuple)):
-                    grouped[cls._safe_key(t)].extend(entries)
+                    grouped[cls._safe_key(t)].append(entries)
         for sig in signals:
             if isinstance((meta := sig.get("metadata")), Mapping) and (val := meta.get("pull_evidence")) is not None:
-                grouped[cls._safe_key(sig.get("ticker", "?"))].extend(val if isinstance(val, (list, tuple)) else [val])
-        pairs: list[tuple[str, dict[str, Any]]] = []
-        for label in sorted(grouped):
-            prefix_len = len(f"  {cls._format_label(label)}: ".encode("utf-8"))
-            budget = cls._MAX_ENTRY_BYTES - prefix_len
-            for entry in grouped[label]:
-                if not cls._has_nonempty_entry(entry):
-                    continue
-                clean = {k: cls._sanitize_untrusted(entry[k]) for k in cls._PULL_KEYS if entry.get(k) is not None}
-                if not clean:
-                    continue
-                fitted = cls._fit_pull_payload(clean, budget)
-                if fitted:
-                    pairs.append((label, fitted))
-        return cls._pack_lines(pairs)
+                grouped[cls._safe_key(sig.get("ticker", "?"))].append(val if isinstance(val, (list, tuple)) else (val,))
+
+        def _iter_pairs() -> Iterator[tuple[str, dict[str, Any]]]:
+            for label in sorted(grouped):
+                prefix_len = len(f"  {cls._format_label(label)}: ".encode("utf-8"))
+                budget = cls._MAX_ENTRY_BYTES - prefix_len
+                for seq in grouped[label]:
+                    for entry in seq:
+                        if not cls._has_nonempty_entry(entry):
+                            continue
+                        clean = {k: cls._sanitize_untrusted(entry[k]) for k in cls._PULL_KEYS if entry.get(k) is not None}
+                        if not clean:
+                            continue
+                        fitted = cls._fit_pull_payload(clean, budget)
+                        if fitted:
+                            yield (label, fitted)
+
+        return cls._pack_lines(_iter_pairs())
 
     def _build_prompt(
         self,
