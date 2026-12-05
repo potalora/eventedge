@@ -12,8 +12,9 @@ from .award_identity import CROSSWALK_VERSION, native_uei, resolve_award_issuer
 from .fetch_errors import SourceFetchError, source_fetch_error, source_text, source_date, source_number
 
 from .evidence import current_session_date, CoverageRecords, collection_envelope
+from . import request_policy as _request_policy
 from .request_policy import (
-    provider_request, provider_budget, current_provider_deadline,
+    provider_request, provider_budget, provider_subbudget, current_provider_deadline,
     read_bounded_response,
 )
 
@@ -23,6 +24,9 @@ BASE_URL = "https://api.usaspending.gov/api/v2/"
 DEFAULT_MIN_AMOUNT = 50_000_000
 DEFAULT_MAX_PAGES = 200
 MAX_PAGES_LIMIT = 1000
+DEFAULT_MAX_DETAIL_LOOKUPS = 100
+DEFAULT_MIN_BUDGET_SECONDS = 120.0
+_FALLBACK_SECONDS_PER_REQUEST = 0.5
 
 
 def _validate_min_amount(min_amount: float | None) -> float | None:
@@ -35,6 +39,34 @@ def _validate_max_pages(max_pages: int) -> int:
     if type(max_pages) is not int or not (1 <= max_pages <= MAX_PAGES_LIMIT):
         raise SourceFetchError("USASpending max_pages invalid", reason_code="invalid_response")
     return max_pages
+
+
+def _validate_max_detail_lookups(max_detail_lookups: int) -> int:
+    if type(max_detail_lookups) is not int or max_detail_lookups < 0:
+        raise SourceFetchError("USASpending max_detail_lookups invalid", reason_code="invalid_response")
+    return max_detail_lookups
+
+
+def _validate_budget_seconds(budget_seconds: float | None) -> float | None:
+    if budget_seconds is not None and (
+        not source_number(budget_seconds, minimum=0) or float(budget_seconds) <= 0.0
+    ):
+        raise SourceFetchError("USASpending budget_seconds invalid", reason_code="invalid_response")
+    return None if budget_seconds is None else float(budget_seconds)
+
+
+def _default_budget_seconds(max_pages: int, max_detail_lookups: int) -> float:
+    """Scale standalone budget from ``max_pages + max_detail_lookups`` and active rate limits."""
+    limits = _request_policy.PROVIDER_LIMITS.get("usaspending", ())
+    pace_s = max(
+        (float(period) / float(count) for count, period in limits if count > 0 and period > 0),
+        default=_FALLBACK_SECONDS_PER_REQUEST,
+    )
+    bounded_lookups = min(max_detail_lookups, max_pages * 50)
+    return max(
+        DEFAULT_MIN_BUDGET_SECONDS,
+        (max_pages + bounded_lookups) * pace_s * 1.2 + 30.0,
+    )
 
 
 def _normalize_award_date(value: object) -> str:
@@ -123,18 +155,64 @@ class USASpendingSource:
     def search_contracts(self, keywords: list[str] | None = None, recipient: str | None = None,
                          date_from: str | None = None, date_to: str | None = None,
                          min_amount: float | None = None,
-                         max_pages: int = DEFAULT_MAX_PAGES) -> list[dict[str, Any]]:
+                         max_pages: int = DEFAULT_MAX_PAGES,
+                         max_detail_lookups: int = DEFAULT_MAX_DETAIL_LOOKUPS,
+                         budget_seconds: float | None = None) -> list[dict[str, Any]]:
         """Exhaust new-award windows; budget failures retain incomplete evidence."""
         date_from, date_to = _new_award_window(date_from, date_to)
         min_amount = _validate_min_amount(min_amount)
         max_pages = _validate_max_pages(max_pages)
-        if current_provider_deadline("usaspending") is None:
-            with provider_budget("usaspending", time.monotonic() + 120):
-                return self.search_contracts(keywords, recipient, date_from, date_to, min_amount, max_pages)
+        max_detail_lookups = _validate_max_detail_lookups(max_detail_lookups)
+        budget_seconds = _validate_budget_seconds(budget_seconds)
+        outer_deadline = current_provider_deadline("usaspending")
+        if outer_deadline is None:
+            effective_budget = (
+                budget_seconds
+                if budget_seconds is not None
+                else _default_budget_seconds(max_pages, max_detail_lookups)
+            )
+            with provider_budget("usaspending", time.monotonic() + effective_budget):
+                return self._search_contracts_bounded(
+                    keywords, recipient, date_from, date_to, min_amount, max_pages, max_detail_lookups
+                )
+        if budget_seconds is not None:
+            with provider_subbudget(
+                "usaspending",
+                maximum_seconds=budget_seconds,
+                absolute_deadline=outer_deadline,
+            ):
+                return self._search_contracts_bounded(
+                    keywords, recipient, date_from, date_to, min_amount, max_pages, max_detail_lookups
+                )
+        return self._search_contracts_bounded(
+            keywords, recipient, date_from, date_to, min_amount, max_pages, max_detail_lookups
+        )
+
+    def _search_contracts_bounded(
+        self,
+        keywords: list[str] | None,
+        recipient: str | None,
+        date_from: str,
+        date_to: str,
+        min_amount: float | None,
+        max_pages: int,
+        max_detail_lookups: int,
+    ) -> list[dict[str, Any]]:
         records, seen, page = [], set(), 1
+        detail_state: dict[str, Any] = {
+            "award_cache": {},
+            "recipient_seen": set(),
+            "lookups_used": 0,
+            "max_lookups": max_detail_lookups,
+            "deduplicated": 0,
+            "skipped": 0,
+        }
         while True:
             try:
-                rows = self._search_contracts_page(keywords, recipient, date_from, date_to, min_amount, page)
+                rows = self._search_contracts_page(
+                    keywords, recipient, date_from, date_to, min_amount, page,
+                    detail_state=detail_state,
+                )
             except SourceFetchError as exc:
                 exc.partial_data = {"contracts":records + exc.partial_data.get("contracts",[]),
                                     "coverage":{"mode":"exhaustive_window", "complete":False}}
@@ -149,7 +227,7 @@ class USASpendingSource:
                 return CoverageRecords(records, coverage={"mode":"exhaustive_window", "complete":True,
                     "returned":len(records), "date_from":date_from, "date_to":date_to, "pages":page,
                     "date_type":"new_awards_only", "amount_basis":"cumulative_award_obligations",
-                    "issuer_attribution": self._identity_coverage(records)})
+                    "issuer_attribution": self._identity_coverage(records, detail_state=detail_state)})
             if not rows or page >= max_pages:
                 raise SourceFetchError("USASpending window incomplete", reason_code="invalid_response",
                                        partial_data={"contracts":records})
@@ -163,6 +241,8 @@ class USASpendingSource:
         date_to: str | None = None,
         min_amount: float | None = None,
         page: int = 1,
+        *,
+        detail_state: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Search newly originated federal awards by base obligation date.
 
@@ -274,7 +354,9 @@ class USASpendingSource:
                         ),
                         "description": row.get("Description", ""),
                     }
-                self._enrich_recipient_identity(contract, search_award=row)
+                self._enrich_recipient_identity(
+                    contract, search_award=row, detail_state=detail_state
+                )
                 results.append(contract)
             metadata = data.get('page_metadata', {})
             has_next = metadata.get('hasNext') if isinstance(metadata, dict) else None
@@ -283,26 +365,45 @@ class USASpendingSource:
                                        partial_data={"contracts":results})
             return CoverageRecords(results, coverage={"has_next":has_next, "date_type":"new_awards_only",
                 "amount_basis":"cumulative_award_obligations",
-                "issuer_attribution": self._identity_coverage(results)})
+                "issuer_attribution": self._identity_coverage(results, detail_state=detail_state)})
         except Exception as exc:
             safe_error = source_fetch_error("USASpending contract fetch failed", exc)
             logger.error("%s", safe_error)
             raise safe_error from None
 
     @staticmethod
-    def _identity_coverage(records: list[dict]) -> dict:
+    def _identity_coverage(
+        records: list[dict], *, detail_state: dict[str, Any] | None = None
+    ) -> dict:
         # Recompute from native identifiers; a supplied flag is not proof.
         attributions = [resolve_award_issuer(row) for row in records]
         verified = sum(row["status"] == "verified_listed_target" for row in attributions)
         nonlisted = sum(row["status"] == "verified_no_listed_target" for row in attributions)
         resolved = verified + nonlisted
-        return {"mode": "reviewed_native_uei_crosswalk", "complete": resolved == len(records), "verified": verified,
-                "verified_no_listed_target": nonlisted, "resolved": resolved,
-                "unresolved": len(records) - resolved,
-                "lookup_failures": sum(row.get("recipient_identity_status") == "lookup_failed" for row in records),
-                "crosswalk_version": CROSSWALK_VERSION}
+        coverage = {
+            "mode": "reviewed_native_uei_crosswalk",
+            "complete": resolved == len(records),
+            "verified": verified,
+            "verified_no_listed_target": nonlisted,
+            "resolved": resolved,
+            "unresolved": len(records) - resolved,
+            "lookup_failures": sum(row.get("recipient_identity_status") == "lookup_failed" for row in records),
+            "crosswalk_version": CROSSWALK_VERSION,
+        }
+        if detail_state is not None:
+            coverage["detail_lookups_performed"] = int(detail_state["lookups_used"])
+            coverage["detail_lookups_deduplicated"] = int(detail_state["deduplicated"])
+            coverage["detail_lookups_skipped"] = int(detail_state["skipped"])
+            coverage["max_detail_lookups"] = int(detail_state["max_lookups"])
+        return coverage
 
-    def _enrich_recipient_identity(self, contract: dict, *, search_award: dict | None = None) -> None:
+    def _enrich_recipient_identity(
+        self,
+        contract: dict,
+        *,
+        search_award: dict | None = None,
+        detail_state: dict[str, Any] | None = None,
+    ) -> None:
         """Bind parent identity to this award; 404 or failures retain deterministic search status."""
         _ = search_award
         contract["parent_recipient_uei"] = ""
@@ -317,12 +418,39 @@ class USASpendingSource:
             return
 
         native_key = contract.get("generated_internal_id") or contract.get("internal_id")
+        award_cache_key = str(native_key) if native_key is not None else ""
+        recipient_key = (
+            ("uei", contract["recipient_uei"])
+            if contract["recipient_uei"]
+            else ("id", contract["recipient_id"])
+        )
+        if detail_state is not None:
+            if award_cache_key and award_cache_key in detail_state["award_cache"]:
+                cached = detail_state["award_cache"][award_cache_key]
+                if cached:
+                    contract.update(cached)
+                    contract["issuer_attribution"] = resolve_award_issuer(contract)
+                detail_state["deduplicated"] += 1
+                return
+            if recipient_key in detail_state["recipient_seen"]:
+                detail_state["deduplicated"] += 1
+                return
+            if detail_state["lookups_used"] >= detail_state["max_lookups"]:
+                contract["recipient_identity_status"] = "lookup_skipped"
+                detail_state["skipped"] += 1
+                return
+            detail_state["lookups_used"] += 1
+
         url = f"{BASE_URL}awards/{quote(str(native_key), safe='')}/"
         try:
             response = provider_request("usaspending", "GET", url, timeout=30, stream=True,
                                         return_statuses=(404,))
             try:
                 if response.status_code == 404:
+                    if detail_state is not None:
+                        if award_cache_key:
+                            detail_state["award_cache"][award_cache_key] = {}
+                        detail_state["recipient_seen"].add(recipient_key)
                     return
                 if response.status_code != 200:
                     raise ValueError("identity lookup unavailable")
@@ -350,18 +478,32 @@ class USASpendingSource:
                 raise ValueError("parent identity invalid")
             raw_parent_name = recipient.get("parent_recipient_name")
             parent_name = raw_parent_name.strip() if isinstance(raw_parent_name, str) else ""
-            contract.update(
-                recipient_uei=uei,
-                parent_recipient_uei=native_uei(parent),
-                parent_recipient_name=parent_name,
-                recipient_identity_status="native_award_verified",
-                recipient_identity_source=url,
-            )
+            updates = {
+                "recipient_uei": uei,
+                "parent_recipient_uei": native_uei(parent),
+                "parent_recipient_name": parent_name,
+                "recipient_identity_status": "native_award_verified",
+                "recipient_identity_source": url,
+            }
+            contract.update(updates)
             contract["issuer_attribution"] = resolve_award_issuer(contract)
+            if detail_state is not None:
+                if award_cache_key:
+                    detail_state["award_cache"][award_cache_key] = dict(updates)
+                distinct_parent_name = bool(
+                    parent_name
+                    and parent_name.casefold() != str(contract.get("recipient_name", "")).strip().casefold()
+                )
+                if not contract["issuer_attribution"]["verified"] and not distinct_parent_name:
+                    detail_state["recipient_seen"].add(recipient_key)
         except Exception:
             # Award acquisition remains complete. Attribution is separately
             # incomplete and cannot create an actionable issuer or guessed ID.
             contract["recipient_identity_status"] = "lookup_failed"
+            if detail_state is not None and award_cache_key:
+                detail_state["award_cache"][award_cache_key] = {
+                    "recipient_identity_status": "lookup_failed"
+                }
 
     def get_recent_large_contracts(
         self,
@@ -369,6 +511,8 @@ class USASpendingSource:
         days_back: int = 30,
         as_of: str | None = None,
         max_pages: int = DEFAULT_MAX_PAGES,
+        max_detail_lookups: int = DEFAULT_MAX_DETAIL_LOOKUPS,
+        budget_seconds: float | None = None,
     ) -> list[dict[str, Any]]:
         """Find recent large federal contract awards.
 
@@ -377,13 +521,17 @@ class USASpendingSource:
             days_back: How many days back to search.
             as_of: Reference date string (YYYY-MM-DD). Defaults to today if None.
             max_pages: Bounded page cap for exhaustive window pagination (default 200).
+            max_detail_lookups: Per-run cap on unresolved award detail lookups (default 100).
+            budget_seconds: Optional budget cap in seconds (never extends an active outer budget).
 
         Returns:
             List of contract dicts (same format as search_contracts).
         """
         min_amount = _validate_min_amount(min_amount)
         max_pages = _validate_max_pages(max_pages)
-        cache_key = f"recent_large|{min_amount}|{days_back}|{as_of}|{max_pages}"
+        max_detail_lookups = _validate_max_detail_lookups(max_detail_lookups)
+        budget_seconds = _validate_budget_seconds(budget_seconds)
+        cache_key = f"recent_large|{min_amount}|{days_back}|{as_of}|{max_pages}|{max_detail_lookups}"
         if cache_key in self._cache:
             return self._cache[cache_key]
 
@@ -396,6 +544,8 @@ class USASpendingSource:
             date_to=date_to,
             min_amount=min_amount,
             max_pages=max_pages,
+            max_detail_lookups=max_detail_lookups,
+            budget_seconds=budget_seconds,
         )
         self._cache[cache_key] = results
         return results
@@ -414,14 +564,28 @@ class USASpendingSource:
 
     def _dispatch_search_contracts(self, params: dict[str, Any]) -> dict[str, Any]:
         max_pages = DEFAULT_MAX_PAGES if params.get("max_pages") is None else params["max_pages"]
+        max_detail_lookups = (
+            DEFAULT_MAX_DETAIL_LOOKUPS
+            if params.get("max_detail_lookups") is None
+            else params["max_detail_lookups"]
+        )
         return collection_envelope(self.search_contracts(
             keywords=params.get("keywords"), recipient=params.get("recipient"),
             date_from=params.get("date_from"), date_to=params.get("date_to"),
-            min_amount=params.get("min_amount"), max_pages=max_pages))
+            min_amount=params.get("min_amount"), max_pages=max_pages,
+            max_detail_lookups=max_detail_lookups,
+            budget_seconds=params.get("budget_seconds")))
 
     def _dispatch_recent_large(self, params: dict[str, Any]) -> dict[str, Any]:
         min_amount = DEFAULT_MIN_AMOUNT if params.get("min_amount") is None else params["min_amount"]
         max_pages = DEFAULT_MAX_PAGES if params.get("max_pages") is None else params["max_pages"]
+        max_detail_lookups = (
+            DEFAULT_MAX_DETAIL_LOOKUPS
+            if params.get("max_detail_lookups") is None
+            else params["max_detail_lookups"]
+        )
         return collection_envelope(self.get_recent_large_contracts(
             min_amount=min_amount,
-            days_back=params.get("days_back", 30), as_of=params.get("as_of"), max_pages=max_pages))
+            days_back=params.get("days_back", 30), as_of=params.get("as_of"), max_pages=max_pages,
+            max_detail_lookups=max_detail_lookups,
+            budget_seconds=params.get("budget_seconds")))

@@ -298,18 +298,19 @@ def build_cohorts_for_config(
 ) -> list[CohortConfig]:
     """Build cohort configs matching ``config.cohort_layout`` (matrix or isolated)."""
     if config.cohort_layout == "isolated":
-        return build_isolated_cohorts(
+        cohorts = build_isolated_cohorts(
             state_dir,
             horizon=config.isolated_horizon,
             use_llm=use_llm,
         )
-    if config.cohort_layout == "matrix":
+    elif config.cohort_layout == "matrix":
         cohorts = build_default_cohorts(state_dir, use_llm=use_llm)
-        if config.search_mode != "push":
-            for cohort in cohorts:
-                cohort.search_mode = config.search_mode
-        return cohorts
-    raise ConfigValidationError(f"unsupported cohort_layout: {config.cohort_layout!r}")
+    else:
+        raise ConfigValidationError(f"unsupported cohort_layout: {config.cohort_layout!r}")
+    if config.search_mode != "push":
+        for cohort in cohorts:
+            cohort.search_mode = config.search_mode
+    return cohorts
 
 
 def _validate_secret_free(value: Any, depth: int = 0) -> None:

@@ -43,6 +43,7 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _MARKET_CAP_DATE_KEYS = ("as_of_date", "as_of", "observed_at")
 _METADATA_DATE_KEYS = ("as_of_date", "as_of")
+_METADATA_FALLBACK_DATE_KEYS = ("observed_at",)
 
 
 def _positive_finite_float(value: Any) -> float | None:
@@ -129,10 +130,20 @@ def _lookup_market_cap(
     fallback_metadata: Mapping[str, Any] | None = None,
     candidate_metadata: Mapping[str, Any] | None = None,
 ) -> float | None:
-    def _from_mapping(mapping: Mapping[str, Any], date_keys: tuple[str, ...]) -> tuple[bool, float | None]:
+    def _from_mapping(
+        mapping: Mapping[str, Any],
+        date_keys: tuple[str, ...],
+        *,
+        fallback_date_keys: tuple[str, ...] = (),
+    ) -> tuple[bool, float | None]:
         for field in ("pre_session_market_cap", "market_cap"):
             if mapping.get(field) is not None:
-                if not _mapping_is_causal(mapping, candidate_date, date_keys):
+                effective_keys = (
+                    date_keys
+                    if any(key in mapping for key in date_keys)
+                    else fallback_date_keys
+                )
+                if effective_keys and not _mapping_is_causal(mapping, candidate_date, effective_keys):
                     return True, None
                 return True, _positive_finite_float(mapping[field])
         return False, None
@@ -146,13 +157,13 @@ def _lookup_market_cap(
             return _positive_finite_float(entry)
 
     nested = fallback_metadata.get("metadata") if isinstance(fallback_metadata, Mapping) else None
-    for source, date_keys in (
-        (fallback_metadata, _METADATA_DATE_KEYS),
-        (nested, _MARKET_CAP_DATE_KEYS),
-        (candidate_metadata, _METADATA_DATE_KEYS),
+    for source, date_keys, fallback_keys in (
+        (fallback_metadata, _METADATA_DATE_KEYS, _METADATA_FALLBACK_DATE_KEYS),
+        (nested, _MARKET_CAP_DATE_KEYS, ()),
+        (candidate_metadata, _METADATA_DATE_KEYS, _METADATA_FALLBACK_DATE_KEYS),
     ):
         if isinstance(source, Mapping):
-            found, val = _from_mapping(source, date_keys)
+            found, val = _from_mapping(source, date_keys, fallback_date_keys=fallback_keys)
             if found:
                 return val
     return None

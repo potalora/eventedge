@@ -22,6 +22,7 @@ from typing import Any
 
 import pandas as pd
 
+from tradingagents.strategies.config import ConfigValidationError, USASpendingConfig
 from tradingagents.strategies.data_sources.fetch_errors import (
     SourceFetchError,
     source_fetch_error,
@@ -930,24 +931,27 @@ class DataAcquisitionService:
         source = self.registry.get("usaspending")
         if source is None:
             return {}
-        usa_cfg = getattr(self.config, "usaspending", None)
-        if usa_cfg is None:
-            raw_usa = self.ar_config.get("usaspending")
-            usa_cfg = raw_usa if isinstance(raw_usa, Mapping) else {}
-        if isinstance(usa_cfg, Mapping):
-            min_fetch_amount = float(usa_cfg.get("min_fetch_amount", 50_000_000.0))
-            max_pages = int(usa_cfg.get("max_pages", 200))
-        else:
-            min_fetch_amount = float(getattr(usa_cfg, "min_fetch_amount", 50_000_000.0))
-            max_pages = int(getattr(usa_cfg, "max_pages", 200))
-
         payload: dict[str, Any] = {}
         try:
+            raw_usa = getattr(self.config, "usaspending", None)
+            if raw_usa is None and "usaspending" in self.ar_config:
+                raw_usa = self.ar_config["usaspending"]
+                if raw_usa is None:
+                    raise ConfigValidationError("usaspending must be a mapping")
+            if raw_usa is None:
+                usa_cfg = USASpendingConfig()
+            elif isinstance(raw_usa, USASpendingConfig):
+                usa_cfg = raw_usa
+            elif isinstance(raw_usa, Mapping):
+                usa_cfg = USASpendingConfig.from_dict(raw_usa)
+            else:
+                raise ConfigValidationError("usaspending must be a mapping or USASpendingConfig")
+            assert usa_cfg.min_fetch_amount is not None
             contracts = source.get_recent_large_contracts(
-                min_amount=min_fetch_amount,
+                min_amount=float(usa_cfg.min_fetch_amount),
                 days_back=30,
                 as_of=trading_date,
-                max_pages=max_pages,
+                max_pages=usa_cfg.max_pages,
             )
             result = {"contracts": list(contracts)}
             if hasattr(contracts, "coverage"):

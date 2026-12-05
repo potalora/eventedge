@@ -279,6 +279,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
             cohort_configs = build_cohorts_for_config(
                 config, state_dir, use_llm=not args.no_llm
             )
+            if config.search_mode == "pull" or any(
+                cfg.search_mode == "pull" for cfg in cohort_configs
+            ):
+                raise ConfigValidationError(
+                    "search_mode='pull' is not supported in live DailyRunner; "
+                    "benchmark Tier B pull via 'eventedge ablate' first"
+                )
             expected_cohorts = tuple(c.name for c in cohort_configs)
             if session_already_complete(
                 state_dir, trading_date, expected_cohorts=expected_cohorts

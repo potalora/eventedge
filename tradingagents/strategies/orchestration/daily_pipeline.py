@@ -421,6 +421,7 @@ _ENRICHMENT_REASON_CODES = frozenset(
         "batch_failure",
     }
 )
+_BRACKET_REASON_CODE_RE = re.compile(r"\[([a-z_]+)(?:;|])")
 
 
 def _pm_error_details(payload: Any) -> tuple[str, dict[str, str]]:
@@ -442,9 +443,17 @@ def _pm_error_details(payload: Any) -> tuple[str, dict[str, str]]:
     explicit = payload.get("reason_code")
     if isinstance(explicit, str) and explicit in _ENRICHMENT_REASON_CODES:
         return explicit, errs
-    tokens = {
-        tok for v in errs.values() if (tok := v.split(":", 1)[0].strip()) in _ENRICHMENT_REASON_CODES
-    }
+    tokens: set[str] = set()
+    for v in errs.values():
+        prefix = v.split(":", 1)[0].strip()
+        if prefix in _ENRICHMENT_REASON_CODES:
+            tokens.add(prefix)
+            continue
+        matched = [tok for tok in _BRACKET_REASON_CODE_RE.findall(v) if tok in _ENRICHMENT_REASON_CODES]
+        if matched:
+            tokens.update(matched)
+        else:
+            tokens.add("provider_error")
     return (next(iter(tokens)) if len(tokens) == 1 else "provider_error"), errs
 
 
@@ -455,10 +464,15 @@ def _rebuild_deferred_govt_health(
     prev_ev = prev.evidence if isinstance(prev.evidence, Mapping) else {}
     raw_errs = prev_ev.get("provider_errors")
     provider_errors = (
-        {str(k): str(v) for k, v in raw_errs.items() if str(k) != "analysis"}
+        {
+            str(k): str(v)
+            for k, v in raw_errs.items()
+            if str(k) != "analysis" or str(v) == "model_deadline_exhausted"
+        }
         if isinstance(raw_errs, Mapping)
         else {}
     )
+    deadline_exhausted = provider_errors.get("analysis") == "model_deadline_exhausted"
     prior_reasons = {
         str(r) for r in prev_ev.get("non_actionable_reasons", ())
         if isinstance(r, str) and r and r != "missing_market_cap"
@@ -468,7 +482,7 @@ def _rebuild_deferred_govt_health(
         for c in pop if c.metadata.get("non_actionable_reason")
     }
     non_actionable = sorted(prior_reasons | pop_reasons)
-    if non_actionable:
+    if non_actionable and not deadline_exhausted:
         provider_errors["analysis"] = "required_evidence_unavailable"
     enr_errors = enrichment.get("errors")
     if "missing_market_cap" in pop_reasons and isinstance(enr_errors, Mapping) and enr_errors.get("yfinance_profile"):
@@ -479,9 +493,19 @@ def _rebuild_deferred_govt_health(
         candidates=pop, provider_errors=provider_errors, exception=None,
         admission_manifest=pop.admission_manifest,
     )
+    incomplete_model = deadline_exhausted or (
+        isinstance(prev_ev.get("model_coverage"), Mapping)
+        and prev_ev["model_coverage"].get("complete") is False
+    )
     if non_actionable:
         rebuilt.evidence["non_actionable_reasons"] = non_actionable
-        rebuilt.evidence["actionable_candidate_count"] = sum(not c.journal_only for c in pop)
+        rebuilt.evidence["actionable_candidate_count"] = (
+            0 if incomplete_model else sum(not c.journal_only for c in pop)
+        )
+    elif incomplete_model:
+        rebuilt.evidence["actionable_candidate_count"] = 0
+    if "model_coverage" in prev_ev:
+        rebuilt.evidence["model_coverage"] = deepcopy(prev_ev["model_coverage"])
     rebuilt.evidence["cap_normalization_deferred"] = False
     if "source_coverage" in prev_ev:
         rebuilt.evidence["source_coverage"] = deepcopy(prev_ev["source_coverage"])
@@ -1618,10 +1642,10 @@ class DailyRunner:
                     if usa_cfg.crosswalk_path is not None:
                         params["crosswalk_path"] = usa_cfg.crosswalk_path
                         params["crosswalk_sha256"] = usa_cfg.crosswalk_sha256
+                    params["min_award_amount"] = usa_cfg.min_award_amount
                     if usa_cfg.scoring_mode == "cap_normalized":
                         params.update(
                             scoring_mode="cap_normalized",
-                            min_award_amount=usa_cfg.min_award_amount,
                             min_award_to_mcap=usa_cfg.min_award_to_mcap,
                             full_score_ratio=usa_cfg.full_score_ratio,
                             analysis_budget=None,
@@ -1681,7 +1705,7 @@ class DailyRunner:
                 health_record.evidence["actionable_candidate_count"] = sum(
                     not c.journal_only for c in candidates
                 )
-            if deferred_cap_norm:
+            if deferred_cap_norm and error is None:
                 health_record.evidence["cap_normalization_deferred"] = True
             source_coverage = {
                 source: _deterministic_source_coverage(data[source]["coverage"])
@@ -2694,44 +2718,23 @@ class DailyRunner:
             enrichment["errors"] = errors
         return enrichment
 
-    def _update_deferred_strategy_health(self, record: StrategyHealthRecord) -> None:
-        """Persist or finalize a deferred ``strategy_health`` row without mutating finalized rows."""
-        try:
-            self._metric_store.save_strategy_health(record)
-            return
-        except ValueError as exc:
-            if "immutable health_id" not in str(exc):
-                raise
-        payload = self._metric_store._json(record)
-        with self.generation_db.transaction(immediate=True) as conn:
-            row = conn.execute(
-                "SELECT payload_json FROM strategy_health WHERE health_id = ?", (record.health_id,)
-            ).fetchone()
-            existing = json.loads(row[0]) if (row and row[0]) else {}
-            ev = existing.get("evidence") if isinstance(existing, Mapping) else None
-            if not (isinstance(ev, Mapping) and ev.get("cap_normalization_deferred") is True):
-                raise ValueError(f"immutable health_id {record.health_id!r} has unequal payload")
-            conn.execute(
-                "UPDATE strategy_health SET status = ?, payload_json = ? WHERE health_id = ?",
-                (record.status, payload, record.health_id),
-            )
-
     def _prefetch_and_apply_govt_cap_normalization(self, state: DailyRunState) -> None:
-        """Resolve deferred cap-normalized S3 awards before health persistence and Phase 3."""
-        if self.config.usaspending.scoring_mode != "cap_normalized":
+        """Resolve deferred cap-normalized S3 awards and finalize health before persistence."""
+        usa_cfg = self.config.usaspending
+        if usa_cfg.scoring_mode != "cap_normalized":
             return
+        from tradingagents.strategies.modules.govt_contracts import apply_cap_normalization
+
         govt_tickers = sorted({
             str(s.get("ticker", "")).strip().upper()
             for sigs, _, _ in state.horizon_signals.values()
             for s in sigs
             if s.get("strategy") == "govt_contracts" and str(s.get("ticker", "")).strip()
         })
-        if not govt_tickers:
-            return
         pre_enrichment: dict[str, Any] = {}
         shared_caps = state.shared_data.get("market_caps") if isinstance(state.shared_data, Mapping) else None
         source = self.data_acquisition.registry.get("enrichment") or self.data_acquisition.registry.get("openbb")
-        if not isinstance(shared_caps, Mapping) and source is not None and source.is_available():
+        if govt_tickers and not isinstance(shared_caps, Mapping) and source is not None and source.is_available():
             try:
                 if state.model_deadline is not None:
                     with provider_budget("enrichment", state.model_deadline):
@@ -2750,36 +2753,28 @@ class DailyRunner:
                 err_map = {t: {"status": "unavailable", "reason_code": reason} for t in govt_tickers}
                 state.prefetched_profile_errors.update(err_map)
                 pre_enrichment["errors"] = {"yfinance_profile": err_map}
-        self._apply_deferred_govt_cap_normalization(state, pre_enrichment, persist_health=False)
-
-    def _apply_deferred_govt_cap_normalization(
-        self,
-        state: DailyRunState,
-        enrichment: Mapping[str, Any],
-        *,
-        persist_health: bool = True,
-    ) -> None:
-        """Apply causal post-enrichment cap normalization, real admission budget, and health update."""
-        usa_cfg = self.config.usaspending
-        if usa_cfg.scoring_mode != "cap_normalized":
-            return
-        from tradingagents.strategies.modules.govt_contracts import apply_cap_normalization
 
         observed_date = exchange_date(state.processed_at).isoformat()
         market_caps: dict[str, Any] = _causal_market_caps_from_enrichment(
-            enrichment, observed_date=observed_date
+            pre_enrichment, observed_date=observed_date
         )
-        shared_caps = state.shared_data.get("market_caps") if isinstance(state.shared_data, Mapping) else None
         if isinstance(shared_caps, Mapping):
             for raw_k, raw_v in shared_caps.items():
                 market_caps[str(raw_k).strip().upper()] = raw_v
         govt_strat = next((s for s in self.strategies if s.name == "govt_contracts"), None)
 
+        def _is_finalizable_govt_health(rec: StrategyHealthRecord) -> bool:
+            return (
+                rec.strategy == "govt_contracts"
+                and rec.status not in {"strategy_defect", "disabled_by_policy"}
+                and rec.evidence.get("circuit_breaker") is None
+            )
+
         for horizon, (h_signals, h_regime, h_health) in list(state.horizon_signals.items()):
             if horizon in state.govt_cap_norm_applied:
                 continue
             govt_sigs = [s for s in h_signals if s.get("strategy") == "govt_contracts"]
-            if not govt_sigs:
+            if not govt_sigs and not any(_is_finalizable_govt_health(rec) for rec in h_health):
                 continue
             other_sigs = [s for s in h_signals if s.get("strategy") != "govt_contracts"]
             default_params = govt_strat.get_default_params(horizon=horizon) if govt_strat else {}
@@ -2809,19 +2804,12 @@ class DailyRunner:
                 full_score_ratio=usa_cfg.full_score_ratio,
                 budget=budget,
             )
-            new_health: list[StrategyHealthRecord] = []
-            for rec in h_health:
-                if (
-                    rec.strategy == "govt_contracts"
-                    and rec.status not in {"strategy_defect", "disabled_by_policy"}
-                    and rec.evidence.get("circuit_breaker") is None
-                ):
-                    rebuilt = _rebuild_deferred_govt_health(rec, pop, enrichment)
-                    new_health.append(rebuilt)
-                    if persist_health:
-                        self._update_deferred_strategy_health(rebuilt)
-                else:
-                    new_health.append(rec)
+            new_health = [
+                _rebuild_deferred_govt_health(rec, pop, pre_enrichment)
+                if _is_finalizable_govt_health(rec)
+                else rec
+                for rec in h_health
+            ]
             updated = other_sigs + [_signal_dict_from_candidate(c, "govt_contracts") for c in pop]
             state.horizon_signals[horizon] = (updated, h_regime, new_health)
             state.govt_cap_norm_applied.add(horizon)
@@ -3437,8 +3425,6 @@ class DailyRunner:
             self._active_processed_at = None
             self._prefetched_profiles = None
             self._prefetched_profile_errors = None
-
-        self._apply_deferred_govt_cap_normalization(state, enrichment)
 
         reference_bars = {**state.governed_reference_bars, **state.candidate_reference_bars}
         cutoff = session_close(state.session)

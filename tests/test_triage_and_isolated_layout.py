@@ -1252,3 +1252,74 @@ class TestUSASpendingConfigWiring:
             "2026-08-12"
         )
         assert "error" in custom_err
+
+    def test_fetch_usaspending_data_parses_mapping_config_via_usaspending_config(self) -> None:
+        calls: list[tuple[float, int]] = []
+
+        class RecordingSource:
+            def get_recent_large_contracts(
+                self,
+                min_amount: float = 50_000_000,
+                days_back: int = 30,
+                as_of: str | None = None,
+                max_pages: int = 200,
+            ) -> list[dict]:
+                calls.append((min_amount, max_pages))
+                return []
+
+        registry = SimpleNamespace(get=lambda name: RecordingSource() if name == "usaspending" else None)
+        res = DataAcquisitionService(
+            {"usaspending": {"scoring_mode": "cap_normalized"}}, registry=registry
+        ).fetch_usaspending_data("2026-08-12")
+        assert "error" not in res
+        assert calls == [(1_000_000.0, 200)]
+
+        # Explicit None / bool / non-mapping values fail closed inside Tier-2 error handling.
+        for bad_cfg in (
+            {"usaspending": {"min_fetch_amount": None}},
+            {"usaspending": {"max_pages": True}},
+            {"usaspending": {"min_fetch_amount": True}},
+            {"usaspending": {"max_pages": 1001}},
+            {"usaspending": None},
+            {"usaspending": "invalid"},
+        ):
+            calls.clear()
+            err = DataAcquisitionService(bad_cfg, registry=registry).fetch_usaspending_data("2026-08-12")
+            assert "error" in err
+            assert calls == []
+
+
+def test_build_cohorts_for_config_propagates_search_mode_to_isolated_and_matrix(tmp_path: Path) -> None:
+    iso = build_cohorts_for_config(
+        GenerationConfig(cohort_layout="isolated", search_mode="pull"), tmp_path
+    )
+    mat = build_cohorts_for_config(
+        GenerationConfig(cohort_layout="matrix", search_mode="pull"), tmp_path
+    )
+    assert len(iso) == 8 and {c.search_mode for c in iso} == {"pull"}
+    assert len(mat) == 16 and {c.search_mode for c in mat} == {"pull"}
+
+
+def test_session_executor_long_only_none_fails_closed() -> None:
+    ledger = MagicMock()
+    policy = GenerationConfig().portfolio_policy.to_dict()
+    for cfg, expected_short_eligible in (
+        ({"risk_gate": {"long_only": None}, "portfolio_policy": policy}, False),
+        ({"risk_gate": {}, "portfolio_policy": policy}, False),
+        ({"risk_gate": None, "portfolio_policy": policy}, False),
+        ({"risk_gate": {"long_only": False}, "portfolio_policy": policy}, True),
+        ({"risk_gate": {"long_only": True}, "portfolio_policy": policy}, False),
+        (
+            SimpleNamespace(
+                execution_mode="paper",
+                portfolio_policy=policy,
+                paper_ledger=SimpleNamespace(to_dict=lambda: {}),
+                short_selling=SimpleNamespace(to_dict=lambda: {}),
+                risk_gate=SimpleNamespace(long_only=None),
+            ),
+            False,
+        ),
+    ):
+        executor = SessionExecutor(ledger, cfg, size_profile=SIZE_PROFILES["100k"])
+        assert executor.portfolio_policy_config is not None
+        assert executor.portfolio_policy_config.short_eligible is expected_short_eligible
