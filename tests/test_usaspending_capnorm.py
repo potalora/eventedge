@@ -719,3 +719,225 @@ def test_parse_causal_date_accepts_late_evening_edt_same_session():
     assert out[0].journal_only is False
     assert out[0].metadata["cap_norm_status"] == "scored"
     assert out[0].score == pytest.approx(0.5)
+
+
+# ---------------------------------------------------------------------------
+# Round 2 regressions (#68 Bug #6 & Material #1)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "extra_meta,expect_scored",
+    [
+        ({"observed_at": "2026-08-01T12:00:00Z"}, False),  # future observed_at without as_of_date/as_of
+        ({"observed_at": "2026-07-01T12:00:00"}, False),   # naive observed_at without as_of_date/as_of
+        ({"observed_at": "2026-07-01T18:00:00Z"}, True),   # causal same-session observed_at
+        ({"as_of_date": "2026-06-30", "observed_at": "2026-08-01T12:00:00Z"}, True),   # back-dated as_of_date wins
+        ({"as_of": "2026-06-30T15:00:00-04:00", "observed_at": "2026-08-01T12:00:00Z"}, True),  # back-dated as_of wins
+        ({"as_of_date": "2026-07-02", "observed_at": "2026-06-30T12:00:00Z"}, False),  # future as_of_date rejected
+        ({"as_of_date": None, "observed_at": "2026-06-30T12:00:00Z"}, False),          # explicit None as_of_date fails closed
+        ({}, True),                                                                     # undated embedded cap
+    ],
+)
+def test_embedded_metadata_market_cap_falls_back_to_observed_at_causality(extra_meta, expect_scored):
+    cand = Candidate(
+        ticker="KTOS",
+        date="2026-07-01",
+        metadata={"contract_amount": 20_000_000, "market_cap": 1_000_000_000, **extra_meta},
+    )
+    out = apply_cap_normalization([cand], market_caps=None)
+    assert len(out) == 1
+    if expect_scored:
+        assert out[0].journal_only is False
+        assert out[0].metadata["cap_norm_status"] == "scored"
+        assert out[0].score == pytest.approx(0.4)
+    else:
+        assert out[0].journal_only is True
+        assert out[0].metadata["cap_norm_status"] == "missing_market_cap"
+        assert out[0].score == 0.0
+
+    # Same rule for raw contract dicts with valid tz-aware observed_at passed into screen().
+    if "observed_at" in extra_meta and extra_meta["observed_at"].endswith(("Z", "+00:00")):
+        raw_contract = _contract(
+            award_id="EMB-1",
+            amount=20_000_000,
+            recipient_name="KRATOS DEFENSE & SECURITY SOLUTIONS, INC.",
+            recipient_uei="ABC123DEF456",
+            base_obligation_date="2026-06-30",
+            market_cap=1_000_000_000,
+        )
+        raw_contract.update(extra_meta)
+        screened = GovtContractsStrategy().screen(
+            {"usaspending": {"data": {"contracts": [raw_contract]}}},
+            "2026-07-01",
+            {"scoring_mode": "cap_normalized", "analysis_budget": 5},
+        )
+        assert len(screened) == 1
+        assert (screened[0].metadata["cap_norm_status"] == "scored") is expect_scored
+
+
+def test_usaspending_budget_scales_with_max_pages_and_respects_outer_budget(monkeypatch):
+    import time
+    from tradingagents.strategies.data_sources import request_policy as rp
+
+    monkeypatch.setattr(rp, "PROVIDER_LIMITS", {"usaspending": ((1, 0.5),)})
+    source = usa.USASpendingSource()
+    observed: list[float] = []
+
+    def fake_request(provider, method, url, **kwargs):
+        dl = rp.current_provider_deadline("usaspending")
+        assert dl is not None
+        observed.append(dl - time.monotonic())
+        return httpx.Response(200, json={"results": [], "page_metadata": {"page": 1, "hasNext": False}})
+
+    with patch.object(usa, "provider_request", side_effect=fake_request):
+        source.search_contracts(date_from="2026-10-01", date_to=SESSION_DATE, max_pages=400)
+        assert observed[-1] > 400 * 0.5  # > 200s pacing floor
+
+        source.search_contracts(date_from="2026-10-01", date_to=SESSION_DATE, max_pages=1000)
+        assert observed[-1] > 1000 * 0.5  # > 500s pacing floor
+
+        # Active outer provider_budget is never extended by larger budget_seconds,
+        # and IS narrowed by smaller budget_seconds.
+        outer_now = time.monotonic()
+        with rp.provider_budget("usaspending", outer_now + 60.0):
+            source.search_contracts(
+                date_from="2026-10-01", date_to=SESSION_DATE, max_pages=1000, budget_seconds=500.0
+            )
+            assert observed[-1] <= 60.5
+            source.search_contracts(
+                date_from="2026-10-01", date_to=SESSION_DATE, max_pages=1000, budget_seconds=15.0
+            )
+            assert observed[-1] <= 15.5
+
+
+def test_usaspending_dedupes_and_caps_unresolved_detail_lookups_without_tripping_breaker(monkeypatch):
+    from types import SimpleNamespace
+    from tradingagents.strategies.data_sources import request_policy as rp
+    from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
+
+    monkeypatch.setattr(rp, "PROVIDER_LIMITS", {})
+    source = usa.USASpendingSource()
+
+    def unresolved_row(idx: int, uei: str, name: str = "PRIVATE CONTRACTOR LLC") -> dict:
+        return {
+            **_api_row(f"UNR-{idx}", amount=2_000_000),
+            "generated_internal_id": f"CONT_AWD_UNR-{idx}_9700",
+            "internal_id": 1000 + idx,
+            "Recipient Name": name,
+            "Recipient UEI": uei,
+        }
+
+    # 3 awards share UEI A (deduped to 1 GET), 1 award has UEI B (GET #2), 2 more distinct UEIs (capped/skipped)
+    rows = [
+        unresolved_row(1, "AAAA1111AAAA", "PRIVATE A LLC"),
+        unresolved_row(2, "AAAA1111AAAA", "PRIVATE A LLC"),
+        unresolved_row(3, "AAAA1111AAAA", "PRIVATE A LLC"),
+        unresolved_row(4, "BBBB2222BBBB", "PRIVATE B LLC"),
+        unresolved_row(5, "CCCC3333CCCC", "PRIVATE C LLC"),
+        unresolved_row(6, "DDDD4444DDDD", "PRIVATE D LLC"),
+    ]
+    detail_gets: list[str] = []
+
+    def fake_request(provider, method, url, **kwargs):
+        if method.upper() == "POST":
+            return httpx.Response(200, json={"results": rows, "page_metadata": {"page": 1, "hasNext": False}})
+        detail_gets.append(url)
+        if "UNR-1" in url:
+            return httpx.Response(
+                200,
+                json={
+                    "generated_unique_award_id": "CONT_AWD_UNR-1_9700",
+                    "id": 1001,
+                    "recipient": {
+                        "recipient_uei": "AAAA1111AAAA",
+                        "parent_recipient_uei": "AAAA1111AAAA",
+                        "parent_recipient_name": "PRIVATE A LLC",
+                    },
+                },
+            )
+        return httpx.Response(404, json={})
+
+    with patch.object(usa, "provider_request", side_effect=fake_request):
+        res = source.search_contracts(
+            date_from="2026-10-01",
+            date_to=SESSION_DATE,
+            min_amount=1_000_000,
+            max_detail_lookups=2,
+        )
+
+    assert len(res) == 6
+    assert len(detail_gets) == 2
+    assert res[0]["recipient_identity_status"] == "native_award_verified"
+    assert res[1]["recipient_identity_status"] == "search_recipient"
+    assert res[2]["recipient_identity_status"] == "search_recipient"
+    assert res[3]["recipient_identity_status"] == "search_recipient"
+    assert res[4]["recipient_identity_status"] == "lookup_skipped"
+    assert res[5]["recipient_identity_status"] == "lookup_skipped"
+
+    attr = res.coverage["issuer_attribution"]
+    assert attr["lookup_failures"] == 0
+    assert attr["detail_lookups_performed"] == 2
+    assert attr["detail_lookups_deduplicated"] == 2
+    assert attr["detail_lookups_skipped"] == 2
+    assert attr["max_detail_lookups"] == 2
+    assert attr["complete"] is False
+
+    # Same-award native_key cache reuse avoids a second GET when called directly.
+    detail_gets.clear()
+    shared_state = {
+        "award_cache": {},
+        "recipient_seen": set(),
+        "lookups_used": 0,
+        "max_lookups": 5,
+        "deduplicated": 0,
+        "skipped": 0,
+    }
+    c_dup1 = {
+        "award_id": "UNR-1",
+        "generated_internal_id": "CONT_AWD_UNR-1_9700",
+        "internal_id": 1001,
+        "recipient_name": "PRIVATE A LLC",
+        "recipient_uei": "AAAA1111AAAA",
+        "recipient_id": "",
+    }
+    c_dup2 = dict(c_dup1)
+    with patch.object(usa, "provider_request", side_effect=fake_request):
+        source._enrich_recipient_identity(c_dup1, detail_state=shared_state)
+        source._enrich_recipient_identity(c_dup2, detail_state=shared_state)
+    assert len(detail_gets) == 1
+    assert c_dup2["recipient_identity_status"] == "native_award_verified"
+    assert shared_state["deduplicated"] == 1
+
+    # Capped lookups do NOT trip DataAcquisitionService's circuit breaker.
+    class CappedSource(usa.USASpendingSource):
+        def get_recent_large_contracts(self, min_amount=usa.DEFAULT_MIN_AMOUNT, days_back=30, as_of=None, max_pages=usa.DEFAULT_MAX_PAGES, **kw):
+            return super().get_recent_large_contracts(
+                min_amount=min_amount, days_back=days_back, as_of=as_of, max_pages=max_pages, max_detail_lookups=2
+            )
+
+    with patch.object(usa, "provider_request", side_effect=fake_request):
+        payload = DataAcquisitionService(
+            {"usaspending": {"scoring_mode": "cap_normalized"}},
+            registry=SimpleNamespace(get=lambda n: CappedSource() if n == "usaspending" else None),
+        ).fetch_usaspending_data(SESSION_DATE)
+    assert "error" not in payload
+    assert payload["coverage"]["issuer_attribution"]["detail_lookups_skipped"] == 2
+
+
+@pytest.mark.parametrize("bad_cap", [-1, True, 1.5, "10"])
+def test_usaspending_rejects_invalid_max_detail_lookups(bad_cap):
+    source = usa.USASpendingSource()
+    with pytest.raises(SourceFetchError) as err:
+        source.search_contracts(date_from="2026-10-01", date_to=SESSION_DATE, max_detail_lookups=bad_cap)
+    assert err.value.reason_code == "invalid_response"
+    assert "error" in source.fetch({"method": "search_contracts", "max_detail_lookups": bad_cap})
+
+
+@pytest.mark.parametrize("bad_budget", [0, -1, True, float("nan"), float("inf"), "30"])
+def test_usaspending_rejects_invalid_budget_seconds(bad_budget):
+    source = usa.USASpendingSource()
+    with pytest.raises(SourceFetchError) as err:
+        source.search_contracts(date_from="2026-10-01", date_to=SESSION_DATE, budget_seconds=bad_budget)
+    assert err.value.reason_code == "invalid_response"
+    assert "error" in source.fetch({"method": "recent_large_contracts", "budget_seconds": bad_budget})
