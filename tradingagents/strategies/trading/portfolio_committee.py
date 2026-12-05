@@ -714,7 +714,9 @@ class PortfolioCommittee:
         for candidate_text in (
             llm_analysis.get("thesis"),
             llm_analysis.get("rationale"),
+            llm_analysis.get("reasoning"),
             llm_analysis.get("summary"),
+            llm_analysis.get("evidence_claim"),
             meta.get("thesis"),
             meta.get("headline"),
         ):
@@ -784,6 +786,146 @@ class PortfolioCommittee:
         )
         return {k: position[k] for k in allowed if k in position}
 
+    _PREDICTION_MARKET_KEYS: tuple[str, ...] = (
+        "venue",
+        "market_id",
+        "title",
+        "topic",
+        "yes_mid",
+        "yes_bid",
+        "yes_ask",
+        "spread",
+        "observed_at",
+    )
+    _PREDICTION_MARKET_NUM_KEYS: frozenset[str] = frozenset(
+        {"yes_mid", "yes_bid", "yes_ask", "spread"}
+    )
+
+    @classmethod
+    def _clean_prediction_market_item(cls, item: Any) -> dict[str, Any] | None:
+        if not isinstance(item, Mapping):
+            return None
+        clean: dict[str, Any] = {}
+        for key in cls._PREDICTION_MARKET_KEYS:
+            if key not in item or item[key] is None:
+                continue
+            val = item[key]
+            if key in cls._PREDICTION_MARKET_NUM_KEYS:
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    continue
+                fval = float(val)
+                if not math.isfinite(fval):
+                    continue
+                clean[key] = round(fval, 4)
+            elif isinstance(val, str):
+                stripped = val.strip()
+                if stripped:
+                    clean[key] = stripped[:160] if key == "title" else stripped[:120]
+            elif isinstance(val, int) and not isinstance(val, bool) and key == "market_id":
+                clean[key] = str(val)
+        return clean or None
+
+    @classmethod
+    def _format_prediction_markets_lines(cls, raw_pm: Any) -> list[str]:
+        if not raw_pm:
+            return []
+        lines: list[str] = []
+
+        def _append_items(label: str, items: Any) -> None:
+            seq = items if isinstance(items, (list, tuple)) else [items]
+            for entry in seq:
+                cleaned = cls._clean_prediction_market_item(entry)
+                if cleaned is not None:
+                    lines.append(
+                        f"  {label}: "
+                        + json.dumps(cleaned, sort_keys=True, ensure_ascii=True)
+                    )
+
+        if isinstance(raw_pm, Mapping):
+            if "by_ticker" in raw_pm or "macro" in raw_pm:
+                by_ticker = raw_pm.get("by_ticker")
+                if isinstance(by_ticker, Mapping):
+                    for ticker, items in sorted(by_ticker.items()):
+                        if items:
+                            _append_items(str(ticker), items)
+                macro = raw_pm.get("macro")
+                if isinstance(macro, (list, tuple)) and macro:
+                    _append_items("MACRO", macro)
+            else:
+                for ticker, items in sorted(raw_pm.items()):
+                    if ticker == "meta" or not items:
+                        continue
+                    _append_items(str(ticker), items)
+        elif isinstance(raw_pm, (list, tuple)):
+            for entry in raw_pm:
+                if isinstance(entry, Mapping):
+                    label = str(entry.get("ticker") or "MACRO")
+                    _append_items(label, [entry])
+        return lines
+
+    @staticmethod
+    def _has_nonempty_evidence(value: Any) -> bool:
+        if value is None:
+            return False
+        if isinstance(value, str):
+            return bool(value.strip())
+        if isinstance(value, (list, tuple)):
+            return any(PortfolioCommittee._has_nonempty_evidence(v) for v in value)
+        if isinstance(value, Mapping):
+            if not value:
+                return False
+            if "items" in value and not value.get("items") and not value.get("summary") and not value.get("outputs"):
+                return False
+            return any(PortfolioCommittee._has_nonempty_evidence(v) for v in value.values())
+        return True
+
+    @classmethod
+    def _format_pull_evidence_lines(
+        cls, raw_pull: Any, signals: list[dict]
+    ) -> list[str]:
+        lines: list[str] = []
+
+        def _emit(label: str, value: Any) -> None:
+            if not cls._has_nonempty_evidence(value):
+                return
+            if isinstance(value, str):
+                text = value.strip()[:1024]
+            else:
+                text = json.dumps(value, sort_keys=True, ensure_ascii=True, default=str)[:1024]
+            lines.append(f"  {label}: {text}")
+
+        seen_tickers: set[str] = set()
+        if cls._has_nonempty_evidence(raw_pull):
+            if isinstance(raw_pull, Mapping):
+                if "by_ticker" in raw_pull and isinstance(raw_pull["by_ticker"], Mapping):
+                    for ticker, val in sorted(raw_pull["by_ticker"].items()):
+                        if cls._has_nonempty_evidence(val):
+                            seen_tickers.add(str(ticker))
+                            _emit(str(ticker), val)
+                elif any(k in raw_pull for k in ("bundle_sha256", "items", "outputs", "summary")):
+                    _emit("session", raw_pull)
+                else:
+                    for key, val in sorted(raw_pull.items()):
+                        if cls._has_nonempty_evidence(val):
+                            seen_tickers.add(str(key))
+                            _emit(str(key), val)
+            elif isinstance(raw_pull, (list, tuple)):
+                for idx, val in enumerate(raw_pull):
+                    _emit(f"item_{idx}", val)
+            else:
+                _emit("session", raw_pull)
+
+        for sig in signals:
+            meta = sig.get("metadata") if isinstance(sig.get("metadata"), Mapping) else None
+            if not meta or "pull_evidence" not in meta:
+                continue
+            ticker = str(sig.get("ticker", "?"))
+            val = meta.get("pull_evidence")
+            if ticker not in seen_tickers and cls._has_nonempty_evidence(val):
+                seen_tickers.add(ticker)
+                _emit(ticker, val)
+        return lines
+
     def _build_prompt(
         self,
         signals: list[dict],
@@ -793,6 +935,7 @@ class PortfolioCommittee:
         enrichment: dict | None = None,
         *,
         horizon: str = "30d",
+        pull_evidence: Any = None,
     ) -> str:
         """Build synthesis prompt with strictly clean economic fields."""
         enrichment = enrichment or {}
@@ -883,6 +1026,20 @@ class PortfolioCommittee:
                 pctl = meta.get("cot_percentile", "N/A")
                 commodity_lines.append(f"  {ticker}: COT speculative percentile={pctl}")
             enrichment_str += "\nCommodity context:\n" + "\n".join(commodity_lines)
+
+        pm_lines = self._format_prediction_markets_lines(
+            enrichment.get("prediction_markets")
+        )
+        if pm_lines:
+            enrichment_str += "\nPrediction markets:\n" + "\n".join(pm_lines)
+        pull_source = (
+            pull_evidence
+            if pull_evidence is not None
+            else enrichment.get("pull_evidence")
+        )
+        pull_lines = self._format_pull_evidence_lines(pull_source, signals)
+        if pull_lines:
+            enrichment_str += "\nPull-search evidence:\n" + "\n".join(pull_lines)
 
         header = f"Horizon: {horizon}\nSizing: Deterministic downstream PortfolioPolicy"
         return f"""{header}
