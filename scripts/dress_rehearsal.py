@@ -268,13 +268,21 @@ def run_rehearsal(args: argparse.Namespace, *, run_proc: Any = subprocess.run) -
                     continue
                 rep = json.loads(rp.read_text(encoding="utf-8"))
                 outcome = rep.get("outcome")
+                inv_present = "invariant_violations" in rep
+                inv_violations = rep.get("invariant_violations") if inv_present else None
                 reports[sess] = {
                     "outcome": outcome,
                     "accounting_valid": bool(rep.get("accounting_valid")),
                     "input_coverage_valid": bool(rep.get("input_coverage_valid")),
                     "cohorts": len(rep.get("cohorts") or {}),
                     "source_health_failures": rep.get("source_health_failures") or [],
+                    "invariant_violations": inv_violations,
                 }
+                if not inv_present:
+                    failures.append(f"{sess} missing invariant_violations in operational report")
+                elif inv_violations != []:
+                    count = len(inv_violations) if isinstance(inv_violations, list) else 1
+                    failures.append(f"{sess} invariant_violations={count} (expected [])")
                 if not args.allow_degraded and outcome != "clean":
                     failures.append(f"{sess} outcome={outcome!r} (expected 'clean')")
                 elif args.allow_degraded and outcome not in {"clean", "degraded"}:

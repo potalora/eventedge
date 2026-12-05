@@ -354,14 +354,6 @@ def test_ken_french_csv_multi_table_copyright_and_blank_separators(
     assert list(res["history"]) == ["2026-07-31", "2026-08-31", "2026-09-30", "2026-10-31"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: tradingagents/strategies/data_sources/enrichment_source.py:318-328 "
-        "divides Ken French -99.99 / -999 missing-data sentinels by 100.0 and emits "
-        "-0.9999 / -9.99 as valid factor returns instead of rejecting or masking them."
-    ),
-)
 def test_ken_french_csv_missing_data_sentinels_not_treated_as_returns(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -458,15 +450,6 @@ def test_fred_vintage_ordered_with_dot_missing_value(monkeypatch: pytest.MonkeyP
     assert series.attrs["observation_records"][1]["value"] is None
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG: tradingagents/strategies/data_sources/fred_source.py:208-235 "
-        "does not sort observations by observation_date before constructing the "
-        "Series and checking usable.iloc[-1], so out-of-order observations with "
-        "a '.' missing value at the array tail fail with invalid_response."
-    ),
-)
 def test_fred_vintage_out_of_order_observations_sorted(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = _load_json("fred_vintage_observations.json")["out_of_order_with_dot"]
     _install_httpx_mock(monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=payload))

@@ -90,6 +90,9 @@ def _fake_runner(
     stderr_with_secret_url: str = "",
     expected_acq_s1: str = "2026-12-03T20:55:00+00:00",
     tamper_live_path: Path | None = None,
+    invariant_violations_s1: Any = (),
+    invariant_violations_s2: Any = (),
+    omit_invariant_violations_s1: bool = False,
 ) -> tuple[Any, list[dict[str, Any]]]:
     calls: list[dict[str, Any]] = []
     seen_s2 = {"count": 0}
@@ -110,16 +113,31 @@ def _fake_runner(
                 raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 1))
             if stderr_with_secret_url:
                 return SimpleNamespace(returncode=1, stdout="", stderr=stderr_with_secret_url)
+            rep_s1: dict[str, Any] = {
+                "outcome": outcome_s1,
+                "accounting_valid": True,
+                "input_coverage_valid": outcome_s1 == "clean",
+                "cohorts": {"a": {}},
+            }
+            if not omit_invariant_violations_s1:
+                rep_s1["invariant_violations"] = list(invariant_violations_s1)
             (work_repo / "docs" / "reports" / f"{sess}-gen_001-operational-report.json").write_text(
-                json.dumps({"outcome": outcome_s1, "accounting_valid": True, "input_coverage_valid": outcome_s1 == "clean", "cohorts": {"a": {}}}),
+                json.dumps(rep_s1),
                 encoding="utf-8",
             )
             return SimpleNamespace(returncode=0, stdout=stdout_on_s1, stderr="")
         seen_s2["count"] += 1
         if seen_s2["count"] == 1:
             _init_fake_db(db_path, fills_s2=fills_s2, fills_s1=fills_s1, open_lots=fills_s2)
+            rep_s2: dict[str, Any] = {
+                "outcome": outcome_s2,
+                "accounting_valid": True,
+                "input_coverage_valid": outcome_s2 == "clean",
+                "cohorts": {"a": {}},
+                "invariant_violations": list(invariant_violations_s2),
+            }
             (work_repo / "docs" / "reports" / f"{sess}-gen_001-operational-report.json").write_text(
-                json.dumps({"outcome": outcome_s2, "accounting_valid": True, "input_coverage_valid": outcome_s2 == "clean", "cohorts": {"a": {}}}),
+                json.dumps(rep_s2),
                 encoding="utf-8",
             )
             if tamper_live_path is not None:
@@ -186,6 +204,49 @@ def test_fails_closed_on_gate_violations(
     src = _make_source_repo(tmp_path / label)
     runner, _ = _fake_runner(**kwargs)
     res = mod.run_rehearsal(_base_args(src, tmp_path / f"tmp_{label}"), run_proc=runner)
+    assert res["ok"] is False and res["live_unchanged"] is True
+    assert any(expected_substr in f for f in res["failures"]), res["failures"]
+
+
+@pytest.mark.parametrize(
+    "label,kwargs,allow_degraded,expected_substr",
+    [
+        (
+            "nonempty_invariants_rejected_even_allow_degraded",
+            {
+                "outcome_s1": "degraded",
+                "outcome_s2": "degraded",
+                "invariant_violations_s1": [{"code": "equity_conservation", "cohort": "a"}],
+            },
+            True,
+            "invariant_violations=1",
+        ),
+        (
+            "missing_invariants_key_rejected_even_allow_degraded",
+            {
+                "outcome_s1": "clean",
+                "outcome_s2": "clean",
+                "omit_invariant_violations_s1": True,
+            },
+            True,
+            "missing invariant_violations",
+        ),
+    ],
+)
+def test_fails_closed_on_invariant_violations_even_with_allow_degraded(
+    tmp_path: Path,
+    label: str,
+    kwargs: dict[str, Any],
+    allow_degraded: bool,
+    expected_substr: str,
+) -> None:
+    mod = _load_module()
+    src = _make_source_repo(tmp_path / label)
+    runner, _ = _fake_runner(**kwargs)
+    res = mod.run_rehearsal(
+        _base_args(src, tmp_path / f"tmp_{label}", allow_degraded=allow_degraded),
+        run_proc=runner,
+    )
     assert res["ok"] is False and res["live_unchanged"] is True
     assert any(expected_substr in f for f in res["failures"]), res["failures"]
 

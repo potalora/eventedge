@@ -228,10 +228,6 @@ def test_cli_entrypoint_json_contract(tmp_path: Path) -> None:
     assert payload["closures"]["isolated"]["ok"] is True
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG #1 (fixed on invariants-core branch): daily_pipeline.py:381-390 fails to strip nested NOAA coverage.files acquired_at/cache_hit on same-day retry",
-)
 def test_apr_sep_noaa_volatile_same_day_retry_bug(tmp_path: Path) -> None:
     """Apr-Sep same-day Phase-3/4 retry with mutated NOAA acquired_at/cache_hit should succeed cleanly."""
     faults = FaultSchedule.from_events([FaultEvent(session_index=3, kind="noaa_volatile_retry", target="noaa")])
@@ -242,10 +238,6 @@ def test_apr_sep_noaa_volatile_same_day_retry_bug(tmp_path: Path) -> None:
     assert report.ok, f"violations={report.violations[:3]}"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG #2 (fixed on fix-ledger-exec branch): post-midnight ET catch-up dividend enrichment trips corporate_actions.py:350 backdate guard",
-)
 def test_post_midnight_catchup_unsettled_dividend_bug(tmp_path: Path) -> None:
     """Running a catch-up session past midnight ET with an unsettled dividend should not invalidate the epoch."""
     # Delayed dividend accrues on session 3 (AAPL held from session 1) and enriches on session 5
@@ -290,7 +282,10 @@ def test_soak_full_year_layout(tmp_path: Path, layout: str, expected_cohorts: in
     assert report.total_signals > 0 and report.total_fills > 0
     assert report.stop_fills > 0 and report.open_chase_rejections > 0
     assert report.dividends_paid > 0 and report.splits_applied > 0 and report.outcomes_scored > 0
-    assert report.scaling_ratio < 12.0, f"catastrophic latency degradation ratio={report.scaling_ratio}"
+    max_scaling_ratio = 5.0 if layout == "matrix" else 3.5
+    assert report.scaling_ratio < max_scaling_ratio, (
+        f"latency degradation ratio={report.scaling_ratio} >= {max_scaling_ratio} ({layout})"
+    )
     assert report.sqlite_bytes < 100 * 1024 * 1024 and report.wal_bytes < 100 * 1024 * 1024
 
     closure = run_pipeline_closure(
@@ -313,13 +308,6 @@ def test_soak_same_seed_determinism(tmp_path: Path) -> None:
 
 
 @pytest.mark.soak
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "BUG #15 (fixed on fix-ledger-exec + invariants-core): O(N^2) per-session scaling in "
-        "session_executor.py:343 due_outcome_signals + daily_pipeline.py:1301,2047"
-    ),
-)
 def test_soak_session_latency_no_quadratic_growth_bug(tmp_path: Path) -> None:
     """Per-session p50 latency should stay bounded (<1.8x) over 60 sessions without O(N^2) scans."""
     report = run_soak(tmp_path, SoakConfig(seed=2026, sessions=60, layout="matrix", use_llm=False))

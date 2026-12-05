@@ -13,7 +13,7 @@ import sqlite3
 from typing import Iterable, Sequence
 
 from tradingagents.strategies.execution.cost_model import quantize_cash
-from tradingagents.strategies.orchestration.trading_calendar import previous_session
+from tradingagents.strategies.orchestration.operational_report import check_session_invariants
 from tradingagents.strategies.state.generation_db import V3_TABLES
 
 
@@ -39,13 +39,6 @@ def _dec(raw: object) -> Decimal:
     return Decimal(str(raw))
 
 
-def _cooldown_start(session: date, cooldown_sessions: int) -> date:
-    day = session
-    for _ in range(max(0, cooldown_sessions - 1)):
-        day = previous_session(day)
-    return day
-
-
 class SessionOracle:
     """Fast, exact-Decimal invariant checker over a GenerationDB SQLite file."""
 
@@ -68,7 +61,7 @@ class SessionOracle:
         expected_cohorts: Sequence[str] | None = None,
         require_staging: bool = True,
     ) -> list[InvariantViolation]:
-        """Verify all accounting, lot, fill, stop, cooldown, and DB invariants."""
+        """Verify canonical production invariants plus test-only fill/exposure/SQLite checks."""
         sess_str = session.isoformat()
         violations: list[InvariantViolation] = []
 
@@ -90,20 +83,8 @@ class SessionOracle:
                 )
             )
 
-        # 2. Load marks for this session
-        marks: dict[str, tuple[Decimal, Decimal, Decimal, Decimal]] = {}
-        for row in conn.execute(
-            "SELECT ticker, open, high, low, close FROM marks WHERE session = ?",
-            (sess_str,),
-        ):
-            marks[str(row[0])] = (
-                _dec(row[1]),
-                _dec(row[2]),
-                _dec(row[3]),
-                _dec(row[4]),
-            )
-
-        # 3. Discover cohorts to check
+        # 2. Discover cohorts and delegate Tier-1 accounting/lot/exit/cooldown/dedupe checks
+        #    directly to operational_report.check_session_invariants(..., strict_ledger=True).
         if expected_cohorts is not None:
             cohorts = list(expected_cohorts)
         else:
@@ -114,270 +95,100 @@ class SessionOracle:
                 )
             ]
 
-        # Pre-fetch per-cohort aggregates in single passes to keep 252-session checks O(N)
-        cash_by_cohort: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
-        div_cash_by_cohort: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
-        for cohort_id, ev_type, amt in conn.execute(
-            "SELECT cohort_id, event_type, amount FROM cash_events"
+        for item in check_session_invariants(
+            conn,
+            session=sess_str,
+            epoch_id=None,
+            cohorts=cohorts,
+            reentry_cooldown_days=self.reentry_cooldown_days,
+            staged_cohorts=None if require_staging else (),
+            strict_ledger=True,
         ):
-            cid = str(cohort_id)
-            val = _dec(amt)
-            cash_by_cohort[cid] += val
-            if ev_type == "dividend":
-                div_cash_by_cohort[cid] += val
-
-        realized_by_cohort: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
-        for cohort_id, rpnl in conn.execute(
-            "SELECT cohort_id, realized_pnl FROM lot_closures"
-        ):
-            realized_by_cohort[str(cohort_id)] += _dec(rpnl)
-
-        slippage_by_cohort: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
-        comm_by_cohort: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
-        fees_by_cohort: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
-        for cohort_id, slip, comm, fees in conn.execute(
-            "SELECT cohort_id, slippage, commission, other_fees FROM fills"
-        ):
-            cid = str(cohort_id)
-            slippage_by_cohort[cid] += _dec(slip)
-            comm_by_cohort[cid] += _dec(comm)
-            fees_by_cohort[cid] += _dec(fees)
-
-        borrow_by_cohort: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
-        for cohort_id, amt in conn.execute("SELECT cohort_id, amount FROM borrow_accruals"):
-            borrow_by_cohort[str(cohort_id)] += _dec(amt)
-
-        fin_by_cohort: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
-        for cohort_id, amt in conn.execute("SELECT cohort_id, amount FROM financing_accruals"):
-            fin_by_cohort[str(cohort_id)] += _dec(amt)
-
-        div_recv_by_cohort: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
-        for cohort_id, amt in conn.execute(
-            "SELECT cohort_id, amount FROM dividend_receivables WHERE settled_session IS NULL"
-        ):
-            div_recv_by_cohort[str(cohort_id)] += _dec(amt)
-
-        # 4. Lot bounds + open lot inventory
-        open_lots_by_cohort: dict[str, list[tuple[str, str, str, Decimal, int]]] = defaultdict(list)
-        for lot_id, cohort_id, ticker, direction, entry_price, orig_qty, open_qty in conn.execute(
-            "SELECT lot_id, cohort_id, ticker, direction, entry_price, original_qty, open_qty FROM lots"
-        ):
-            cid = str(cohort_id)
-            lid = str(lot_id)
-            oq = int(open_qty)
-            orig = int(orig_qty)
-            ep = _dec(entry_price)
-            if orig <= 0 or oq < 0 or oq > orig:
-                violations.append(
-                    InvariantViolation(
-                        sess_str,
-                        cid,
-                        "lot_quantity_bounds",
-                        f"lot {lid} invalid qty open_qty={oq} original_qty={orig}",
-                    )
+            violations.append(
+                InvariantViolation(
+                    sess_str,
+                    str(item.get("cohort", "*")),
+                    str(item.get("code", "invariant_violation")),
+                    json.dumps(item, sort_keys=True, separators=(",", ":")),
                 )
+            )
+
+        # 3. Test-only checks not in check_session_invariants:
+        #    (a) lot entry_price > 0, snapshot gross/net exposure & unrealized_pnl conservation
+        marks: dict[str, tuple[Decimal, Decimal, Decimal, Decimal]] = {
+            str(row[0]): (_dec(row[1]), _dec(row[2]), _dec(row[3]), _dec(row[4]))
+            for row in conn.execute(
+                "SELECT ticker, open, high, low, close FROM marks WHERE session = ?",
+                (sess_str,),
+            )
+        }
+
+        open_lots_by_cohort: dict[str, list[tuple[str, str, Decimal, int]]] = defaultdict(list)
+        for lot_id, cohort_id, ticker, direction, entry_price, open_qty in conn.execute(
+            "SELECT lot_id, cohort_id, ticker, direction, entry_price, open_qty FROM lots"
+        ):
+            cid = str(cohort_id)
+            ep = _dec(entry_price)
             if not ep.is_finite() or ep <= 0:
                 violations.append(
                     InvariantViolation(
                         sess_str,
                         cid,
                         "lot_entry_price_positive",
-                        f"lot {lid} non-positive entry_price={ep}",
+                        f"lot {lot_id} non-positive entry_price={ep}",
                     )
                 )
+            oq = int(open_qty)
             if oq > 0:
-                open_lots_by_cohort[cid].append((lid, str(ticker), str(direction), ep, oq))
+                open_lots_by_cohort[cid].append((str(ticker), str(direction), ep, oq))
 
-        # 5. Exact Decimal accounting conservation on account_snapshots for `session`
         snapshots = {
             str(row[0]): row
             for row in conn.execute(
-                """SELECT cohort_id, cash, long_market_value, short_liability,
-                          gross_exposure, net_exposure, realized_pnl, unrealized_pnl,
-                          gross_equity, slippage_cost, commission_cost, other_fees,
-                          borrow_cost, financing_cost, dividend_cash, net_equity,
-                          high_water_mark, dividend_receivable, valid
+                """SELECT cohort_id, long_market_value, short_liability,
+                          gross_exposure, net_exposure, unrealized_pnl, valid
                    FROM account_snapshots
                    WHERE session = ?""",
                 (sess_str,),
             )
         }
-
         for cid in cohorts:
             snap = snapshots.get(cid)
-            if snap is None:
+            if snap is None or int(snap[6]) != 1:
                 continue
-            if int(snap[18]) != 1:
-                continue
-            snap_cash = _dec(snap[1])
-            snap_lmv = _dec(snap[2])
-            snap_sl = _dec(snap[3])
-            snap_gross_exp = _dec(snap[4])
-            snap_net_exp = _dec(snap[5])
-            snap_rpnl = _dec(snap[6])
-            snap_upnl = _dec(snap[7])
-            snap_gross_eq = _dec(snap[8])
-            snap_slip = _dec(snap[9])
-            snap_comm = _dec(snap[10])
-            snap_other = _dec(snap[11])
-            snap_borrow = _dec(snap[12])
-            snap_fin = _dec(snap[13])
-            snap_div_cash = _dec(snap[14])
-            snap_net_eq = _dec(snap[15])
-            snap_hwm = _dec(snap[16])
-            snap_div_recv = _dec(snap[17])
-
-            calc_lmv = Decimal("0")
-            calc_sl = Decimal("0")
+            snap_lmv, snap_sl = _dec(snap[1]), _dec(snap[2])
+            snap_gross_exp, snap_net_exp = _dec(snap[3]), _dec(snap[4])
+            snap_upnl = _dec(snap[5])
+            if snap_gross_exp != snap_lmv + snap_sl or snap_net_exp != snap_lmv - snap_sl:
+                violations.append(
+                    InvariantViolation(
+                        sess_str,
+                        cid,
+                        "exposure_conservation",
+                        f"gross/net exposure mismatch ({snap_gross_exp}, {snap_net_exp})",
+                    )
+                )
             calc_upnl = Decimal("0")
             missing_mark = False
-            for lid, tk, direction, ep, oq in open_lots_by_cohort.get(cid, ()):
+            for tk, direction, ep, oq in open_lots_by_cohort.get(cid, ()):
                 bar = marks.get(tk)
                 if bar is None:
                     missing_mark = True
-                    violations.append(
-                        InvariantViolation(
-                            sess_str, cid, "open_lot_mark_missing", f"lot {lid} ticker {tk} has no mark"
-                        )
-                    )
-                    continue
+                    break
                 close = bar[3]
                 qty_d = Decimal(oq)
-                if direction == "long":
-                    calc_lmv += qty_d * close
-                    calc_upnl += (close - ep) * qty_d
-                else:
-                    calc_sl += qty_d * close
-                    calc_upnl += (ep - close) * qty_d
-
-            calc_cash = cash_by_cohort[cid]
-            calc_div_recv = div_recv_by_cohort[cid]
-            calc_div_cash = div_cash_by_cohort[cid]
-            calc_rpnl = realized_by_cohort[cid]
-            calc_costs = (
-                slippage_by_cohort[cid]
-                + comm_by_cohort[cid]
-                + fees_by_cohort[cid]
-                + borrow_by_cohort[cid]
-                + fin_by_cohort[cid]
-            )
-            snap_costs = snap_slip + snap_comm + snap_other + snap_borrow + snap_fin
-
-            if snap_cash != calc_cash:
-                violations.append(
-                    InvariantViolation(
-                        sess_str, cid, "cash_conservation", f"snap={snap_cash} != sum(cash_events)={calc_cash}"
-                    )
-                )
-            if snap_div_recv != calc_div_recv:
+                calc_upnl += (close - ep) * qty_d if direction == "long" else (ep - close) * qty_d
+            if not missing_mark and snap_upnl != calc_upnl:
                 violations.append(
                     InvariantViolation(
                         sess_str,
                         cid,
-                        "dividend_receivable_conservation",
-                        f"snap={snap_div_recv} != sum(unsettled)={calc_div_recv}",
+                        "unrealized_pnl_conservation",
+                        f"snap={snap_upnl} != calc={calc_upnl}",
                     )
                 )
-            if snap_div_cash != calc_div_cash:
-                violations.append(
-                    InvariantViolation(
-                        sess_str,
-                        cid,
-                        "dividend_cash_conservation",
-                        f"snap={snap_div_cash} != sum(div_cash)={calc_div_cash}",
-                    )
-                )
-            if snap_rpnl != calc_rpnl:
-                violations.append(
-                    InvariantViolation(
-                        sess_str,
-                        cid,
-                        "realized_pnl_conservation",
-                        f"snap={snap_rpnl} != sum(lot_closures)={calc_rpnl}",
-                    )
-                )
-            if snap_costs != calc_costs:
-                violations.append(
-                    InvariantViolation(
-                        sess_str,
-                        cid,
-                        "cumulative_cost_conservation",
-                        f"snap={snap_costs} != computed={calc_costs}",
-                    )
-                )
-            if not missing_mark:
-                if snap_lmv != calc_lmv or snap_sl != calc_sl:
-                    violations.append(
-                        InvariantViolation(
-                            sess_str,
-                            cid,
-                            "holdings_conservation",
-                            f"snap=(long={snap_lmv}, short={snap_sl}) != calc=(long={calc_lmv}, short={calc_sl})",
-                        )
-                    )
-                if snap_upnl != calc_upnl:
-                    violations.append(
-                        InvariantViolation(
-                            sess_str,
-                            cid,
-                            "unrealized_pnl_conservation",
-                            f"snap={snap_upnl} != calc={calc_upnl}",
-                        )
-                    )
-                expected_net = calc_cash + calc_lmv - calc_sl + calc_div_recv
-                if snap_net_eq != expected_net:
-                    violations.append(
-                        InvariantViolation(
-                            sess_str,
-                            cid,
-                            "equity_conservation",
-                            f"net_equity={snap_net_eq} != cash+holdings+receivables={expected_net}",
-                        )
-                    )
-                if snap_gross_eq != snap_net_eq + snap_costs:
-                    violations.append(
-                        InvariantViolation(
-                            sess_str,
-                            cid,
-                            "gross_equity_conservation",
-                            f"gross_equity={snap_gross_eq} != net_equity+costs={snap_net_eq + snap_costs}",
-                        )
-                    )
-                if snap_gross_exp != snap_lmv + snap_sl or snap_net_exp != snap_lmv - snap_sl:
-                    violations.append(
-                        InvariantViolation(
-                            sess_str,
-                            cid,
-                            "exposure_conservation",
-                            f"gross/net exposure mismatch ({snap_gross_exp}, {snap_net_exp})",
-                        )
-                    )
-                if snap_hwm < snap_net_eq:
-                    violations.append(
-                        InvariantViolation(
-                            sess_str,
-                            cid,
-                            "high_water_mark_monotonic",
-                            f"hwm={snap_hwm} < net_equity={snap_net_eq}",
-                        )
-                    )
 
-        # 6. Fill price validity vs bar range + slippage & 7-day cooldown dedupe
-        cooldown_start = _cooldown_start(session, self.reentry_cooldown_days).isoformat()
-        recent_stop_fills: set[tuple[str, str]] = set()
-        if self.reentry_cooldown_days > 0:
-            for cid, tk in conn.execute(
-                """SELECT DISTINCT f.cohort_id, s.ticker
-                   FROM fills f
-                   JOIN order_intents i ON i.intent_id = f.intent_id
-                   JOIN intent_signals isig ON isig.intent_id = f.intent_id AND isig.signal_order = 0
-                   JOIN signals s ON s.signal_id = isig.signal_id
-                   WHERE i.price_rule = 'resting_stop'
-                     AND f.session >= ? AND f.session < ?""",
-                (cooldown_start, sess_str),
-            ):
-                recent_stop_fills.add((str(cid), str(tk)))
-
+        #    (b) Fill price validity vs bar range + exact slippage formula
         for (
             fill_id,
             cohort_id,
@@ -399,13 +210,8 @@ class SessionOracle:
                WHERE f.session = ?""",
             (sess_str,),
         ):
-            cid = str(cohort_id)
-            tk = str(ticker)
-            fid = str(fill_id)
-            ref_px = _dec(ref_px_s)
-            fill_px = _dec(fill_px_s)
-            slip = _dec(slip_s)
-            q_int = int(qty)
+            cid, tk, fid = str(cohort_id), str(ticker), str(fill_id)
+            ref_px, fill_px, slip, q_int = _dec(ref_px_s), _dec(fill_px_s), _dec(slip_s), int(qty)
 
             if q_int <= 0:
                 violations.append(
@@ -441,10 +247,11 @@ class SessionOracle:
                         )
                     if stop_px_s is not None:
                         stop_px = _dec(stop_px_s)
-                        if side == "sell":
-                            expected_ref = b_open if b_open <= stop_px else stop_px
-                        else:
-                            expected_ref = b_open if b_open >= stop_px else stop_px
+                        expected_ref = (
+                            (b_open if b_open <= stop_px else stop_px)
+                            if side == "sell"
+                            else (b_open if b_open >= stop_px else stop_px)
+                        )
                         if ref_px != expected_ref:
                             violations.append(
                                 InvariantViolation(
@@ -477,73 +284,7 @@ class SessionOracle:
                     )
                 )
 
-            if side in {"buy", "short"} and (cid, tk) in recent_stop_fills:
-                violations.append(
-                    InvariantViolation(
-                        sess_str,
-                        cid,
-                        "reentry_cooldown_violation",
-                        f"entry fill {fid} on {tk} inside {self.reentry_cooldown_days}-session stop cooldown",
-                    )
-                )
-
-        # 7. Resting-stop / exit coverage on every open lot after completed staging
-        if require_staging:
-            staged_cohorts = {
-                str(r[0])
-                for r in conn.execute(
-                    "SELECT DISTINCT cohort_id FROM staging_runs WHERE session = ?",
-                    (sess_str,),
-                )
-            }
-            pending_exit_qty: dict[str, int] = defaultdict(int)
-            pending_exit_rules: dict[str, set[str]] = defaultdict(set)
-            for lot_id, qty, rule, stop_px_s, side in conn.execute(
-                """SELECT e.lot_id, e.quantity, i.price_rule, i.stop_price, i.side
-                   FROM exit_intent_lots e
-                   JOIN order_intents i ON i.intent_id = e.intent_id
-                   WHERE i.status = 'pending'"""
-            ):
-                lid = str(lot_id)
-                pending_exit_qty[lid] += int(qty)
-                pending_exit_rules[lid].add(str(rule))
-                if rule == "resting_stop":
-                    if stop_px_s is None or _dec(stop_px_s) <= 0:
-                        violations.append(
-                            InvariantViolation(
-                                sess_str,
-                                "*",
-                                "resting_stop_price_invalid",
-                                f"lot {lid} resting_stop has invalid stop_price={stop_px_s!r}",
-                            )
-                        )
-
-            for cid in cohorts:
-                if cid not in staged_cohorts:
-                    continue
-                for lid, tk, direction, ep, oq in open_lots_by_cohort.get(cid, ()):
-                    covered = pending_exit_qty.get(lid, 0)
-                    if covered != oq:
-                        violations.append(
-                            InvariantViolation(
-                                sess_str,
-                                cid,
-                                "open_lot_exit_coverage",
-                                f"open lot {lid} ({tk} {direction} qty={oq}) has pending exit qty={covered}",
-                            )
-                        )
-                    rules = pending_exit_rules.get(lid, set())
-                    if not (rules & {"resting_stop", "next_session_open"}):
-                        violations.append(
-                            InvariantViolation(
-                                sess_str,
-                                cid,
-                                "open_lot_stop_missing",
-                                f"open lot {lid} ({tk}) lacks pending resting_stop or next_session_open exit",
-                            )
-                        )
-
-        # 8. Duplicate-key sanity (beyond SQLite PKs: signal logical uniqueness per epoch/policy/event_key/direction/session)
+        #    (c) Signal logical uniqueness per epoch/policy/event_key/direction/session
         dup_signals = conn.execute(
             """SELECT epoch_id, policy_id, strategy, event_key, direction, reference_session, COUNT(*)
                FROM signals

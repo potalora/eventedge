@@ -11,7 +11,6 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-import inspect
 import json
 import logging
 import math
@@ -1373,15 +1372,6 @@ class DailyRunner:
             due = book.executor.due_outcome_signals(state.session, state.epoch_id)
             if not due:
                 continue
-            # integrator-2: simplify inspect guard once fix-ledger-exec adds caches & due= to record_due_outcomes.
-            extra_kwargs: dict[str, Any] = {}
-            params = inspect.signature(book.executor.record_due_outcomes).parameters
-            if "fetched_actions_cache" in params:
-                extra_kwargs["fetched_actions_cache"] = fetched_actions_cache
-            if "fetched_action_errors_cache" in params:
-                extra_kwargs["fetched_action_errors_cache"] = fetched_action_errors_cache
-            if "due" in params:
-                extra_kwargs["due"] = due
             try:
                 book.executor.record_due_outcomes(
                     state.session,
@@ -1393,7 +1383,9 @@ class DailyRunner:
                     current_actions=current_actions,
                     fetched_bars_cache=fetched_bars_cache,
                     fetched_errors_cache=fetched_errors_cache,
-                    **extra_kwargs,
+                    fetched_actions_cache=fetched_actions_cache,
+                    fetched_action_errors_cache=fetched_action_errors_cache,
+                    due=due,
                 )
             except Exception as error:
                 _log_boundary_failure("due_outcomes", state.session, error)
@@ -1428,12 +1420,6 @@ class DailyRunner:
                 for action in book.ledger.pending_dividend_actions():
                     pending_dividends.setdefault(action.action_id, action)
             try:
-                # integrator-2: pass max_fetch_age unconditionally once fix-ledger-exec (#11) is merged.
-                bundle_kwargs: dict[str, Any] = {}
-                if "max_fetch_age" in inspect.signature(SessionExecutor.fetch_input_bundle).parameters:
-                    bundle_kwargs["max_fetch_age"] = timedelta(
-                        hours=float(self.config.paper_ledger.bar_max_age_hours)
-                    )
                 state.bundle = SessionExecutor.fetch_input_bundle(
                     session,
                     governed_tickers,
@@ -1448,7 +1434,9 @@ class DailyRunner:
                         d: tuple(sorted(ts)) for d, ts in continuity_requirements.items()
                     },
                     dividend_actions=tuple(pending_dividends[k] for k in sorted(pending_dividends)),
-                    **bundle_kwargs,
+                    max_fetch_age=timedelta(
+                        hours=float(self.config.paper_ledger.bar_max_age_hours)
+                    ),
                 )
                 if state.bundle.governed_failure_map:
                     raise GovernedMarketDataError(state.bundle.governed_failure_map)
@@ -3594,26 +3582,9 @@ class DailyRunner:
             for intent, lot_quantities in exit_specs:
                 reason = exit_reasons.get(intent.intent_id)
                 if reason:
-                    exit_meta: dict[str, str] = {"exit_reason": reason}
-                    stage_exit = book.ledger.stage_exit_intent
-                    if "meta" in inspect.signature(stage_exit).parameters:
-                        stage_exit(intent, lot_quantities, meta=exit_meta)
-                    else:
-                        stage_exit(intent, lot_quantities)
-                        book.ledger.connection.execute(
-                            "UPDATE order_intents SET meta_json = ? "
-                            "WHERE intent_id = ? AND cohort_id = ? AND meta_json = '{}'",
-                            (
-                                json.dumps(
-                                    exit_meta,
-                                    sort_keys=True,
-                                    separators=(",", ":"),
-                                    allow_nan=False,
-                                ),
-                                intent.intent_id,
-                                book.ledger.cohort_id,
-                            ),
-                        )
+                    book.ledger.stage_exit_intent(
+                        intent, lot_quantities, meta={"exit_reason": reason}
+                    )
                 else:
                     book.ledger.stage_exit_intent(intent, lot_quantities)
                 staged_ids.append(intent.intent_id)
