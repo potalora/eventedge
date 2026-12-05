@@ -220,14 +220,18 @@ def _install_mock_http_and_yf(
     def _fake_download(tickers, start=None, end=None, **_kwargs):
         if yfinance_fail:
             raise RuntimeError("yfinance blocked")
-        dates = pd.date_range("2026-12-01", periods=3, freq="D")
+        start_ts = pd.Timestamp(start) if start else pd.Timestamp("2026-12-01")
+        end_ts = (pd.Timestamp(end) - timedelta(days=1)) if end else start_ts
+        if end_ts < start_ts:
+            end_ts = start_ts
+        dates = pd.date_range(start_ts, end=end_ts, freq="D")
         return pd.DataFrame(
             {
-                "Open": [580.0, 581.0, 582.0],
-                "High": [585.0, 586.0, 587.0],
-                "Low": [579.0, 580.0, 581.0],
-                "Close": [584.0, 585.0, 586.0],
-                "Volume": [1000, 1100, 1200],
+                "Open": [580.0] * len(dates),
+                "High": [585.0] * len(dates),
+                "Low": [579.0] * len(dates),
+                "Close": [584.0] * len(dates),
+                "Volume": [1000] * len(dates),
             },
             index=dates,
         )
@@ -271,6 +275,8 @@ def test_probe_live_all_pass_with_off_season_noaa_usda(
     assert "gemini" not in payload
     assert payload["tier1"]["alpaca_sip"]["ok"] is True
     assert payload["tier1"]["alpaca_sip"]["symbol"] == "SPY"
+    assert payload["tier1"]["yfinance_actions_benchmarks"]["ok"] is True
+    assert payload["tier1"]["yfinance_actions_benchmarks"]["symbol"] == "SPY"
     assert set(payload["tier2"]) == {
         "cftc",
         "drought_monitor",
@@ -552,6 +558,65 @@ def test_probe_live_dotenv_allowlist_and_secret_query_redaction(
     payload = json.loads(captured.out)
     assert payload["failed"] == ["tier2:fred"]
     assert payload["tier2"]["fred"]["ok"] is False
+
+
+def test_probe_live_respects_enabled_strategies_and_mapping_usaspending_and_shared_deadline(
+    monkeypatch,
+) -> None:
+    _set_all_credentials(monkeypatch)
+    winter_date = "2026-01-15"
+    seen_yf_ranges: list[tuple[str, str]] = []
+    seen_usa_amounts: list[float] = []
+
+    transport = _build_mock_transport(
+        alpaca_session=date.fromisoformat(winter_date),
+        tier2_end=winter_date,
+    )
+    _install_mock_http_and_yf(monkeypatch, transport)
+
+    import yfinance as yf
+
+    orig_dl = yf.download
+
+    def _recording_dl(tickers, start=None, end=None, **kwargs):
+        seen_yf_ranges.append((str(start), str(end)))
+        return orig_dl(tickers, start=start, end=end, **kwargs)
+
+    monkeypatch.setattr(yf, "download", _recording_dl)
+
+    from tradingagents.strategies.data_sources.usaspending_source import USASpendingSource
+
+    orig_usa = USASpendingSource.get_recent_large_contracts
+
+    def _recording_usa(self, min_amount=50_000_000, **kwargs):
+        seen_usa_amounts.append(float(min_amount))
+        return orig_usa(self, min_amount=min_amount, **kwargs)
+
+    monkeypatch.setattr(USASpendingSource, "get_recent_large_contracts", _recording_usa)
+
+    # 1. Subset enabled_strategies only probes cftc, fred, yfinance (plus both Tier-1 sources)
+    subset_cfg = {
+        "autoresearch": {
+            "enabled_strategies": ["commodity_macro"],
+        }
+    }
+    res_subset = probe_live_sources(subset_cfg, winter_date, timeout_s=5.0)
+    assert res_subset["ok"] is True
+    assert set(res_subset["tier2"]) == {"cftc", "fred", "yfinance"}
+    # yfinance Tier-2 end_date is exclusive: (2026-01-15 + 1d) == 2026-01-16
+    assert any(end == "2026-01-16" for _, end in seen_yf_ranges)
+
+    # 2. Mapping config passes usaspending.min_fetch_amount cleanly
+    usa_cfg = {
+        "autoresearch": {
+            "enabled_strategies": ["govt_contracts"],
+            "usaspending": {"min_fetch_amount": 12_345_678.0},
+        }
+    }
+    res_usa = probe_live_sources(usa_cfg, winter_date, timeout_s=5.0)
+    assert res_usa["ok"] is True
+    assert set(res_usa["tier2"]) == {"fred", "usaspending", "yfinance"}
+    assert seen_usa_amounts == [12_345_678.0]
 
 
 def test_python310_ast_compatibility_for_modified_modules() -> None:
