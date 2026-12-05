@@ -1821,3 +1821,168 @@ def test_pm_error_details_invalid_dict_shape_and_multi_entry_same_venue(tmp_path
             ], label
         finally:
             runner.close()
+
+
+def test_govt_contracts_verified_no_listed_target_is_not_data_failure(
+    tmp_path: Path,
+) -> None:
+    """Reviewed private contractors (verified_no_listed_target) must not trigger data_failure."""
+    assert_worktree_import()
+    tickers, verified = _sample_verified_contracts(1, [40e6])
+    private_award = {
+        "award_id": "PRIV-REV-1",
+        "award_key": "KEY-PRIV-REV-1",
+        "award_scope": "new_awards_only",
+        "amount_basis": "cumulative_award_obligations",
+        "base_obligation_date": SESSION.isoformat(),
+        "observed_at": f"{SESSION.isoformat()}T14:00:00Z",
+        "recipient_name": "REVIEWED PRIVATE ENTITY",
+        "recipient_uei": "SQLVDBFQ4SD8",
+        "recipient_identity_status": "native_award_verified",
+        "amount": 95e6,
+    }
+    unverified_award = {
+        **private_award,
+        "award_id": "UNV-1",
+        "award_key": "KEY-UNV-1",
+        "recipient_name": "UNKNOWN LLC",
+        "recipient_uei": "ZZZZZZZZZZZZ",
+    }
+    complete_cov = {
+        "mode": "exhaustive_window",
+        "complete": True,
+        "issuer_attribution": {"complete": True, "lookup_failures": 0, "unresolved": 0},
+    }
+    caps = {t: {"market_cap": 1e9, "as_of_date": SESSION.isoformat()} for t in tickers}
+
+    class StaticProfiles:
+        def is_available(self) -> bool:
+            return True
+
+        def fetch_profiles(self, _req: list[str]) -> dict[str, Any]:
+            return {"profiles": dict(caps)}
+
+    cohort = CohortConfig("c_3m_100k", str(tmp_path / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
+    leg_cfg = GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(scoring_mode="absolute_legacy"))
+    cap_cfg = GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(scoring_mode="cap_normalized"))
+
+    # 1. absolute_legacy: listed + reviewed private -> healthy 'signals' (actionable=1)
+    r_mix, _ = _seed_runner(tmp_path / "mix", [cohort], leg_cfg, {}, tickers, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
+    # 2. absolute_legacy: reviewed private only -> healthy 'signals' (actionable=0)
+    r_priv, _ = _seed_runner(tmp_path / "priv", [cohort], leg_cfg, {}, [], strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
+    # 3. cap_normalized deferred: listed + reviewed private -> healthy 'signals' after finalization
+    r_cap, s_cap = _seed_runner(
+        tmp_path / "cap", [cohort], cap_cfg, {}, tickers,
+        registry=SimpleNamespace(get=lambda n: StaticProfiles() if n == "enrichment" else None),
+        strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION),
+    )
+    # 4. unverified_recipient_issuer -> still fails closed as data_failure
+    r_unv, _ = _seed_runner(tmp_path / "unv", [cohort], leg_cfg, {}, tickers, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
+    # 5. incomplete issuer_attribution coverage (lookup_failures > 0 or complete=False) -> fails closed
+    r_inc, _ = _seed_runner(tmp_path / "inc", [cohort], leg_cfg, {}, tickers, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
+    try:
+        _, _, h_mix = r_mix._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": [*verified, private_award]}, "coverage": complete_cov}},
+            SESSION.isoformat(), "3m",
+        )
+        assert h_mix[0].status == "signals"
+        assert "provider_errors" not in h_mix[0].evidence
+        assert h_mix[0].evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
+        assert h_mix[0].evidence["actionable_candidate_count"] == 1
+
+        _, _, h_priv = r_priv._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": [private_award]}, "coverage": complete_cov}},
+            SESSION.isoformat(), "3m",
+        )
+        assert h_priv[0].status == "signals"
+        assert "provider_errors" not in h_priv[0].evidence
+        assert h_priv[0].evidence["actionable_candidate_count"] == 0
+
+        cap_sigs, cap_reg, cap_h = r_cap._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": [*verified, private_award]}, "coverage": complete_cov}},
+            SESSION.isoformat(), "3m",
+        )
+        assert cap_h[0].status == "signals"
+        s_cap.horizon_signals["3m"] = (cap_sigs, cap_reg, cap_h)
+        r_cap._prefetch_and_apply_govt_cap_normalization(s_cap)
+        fin_h = s_cap.horizon_signals["3m"][2][0]
+        assert fin_h.status == "signals"
+        assert "provider_errors" not in fin_h.evidence
+        assert fin_h.evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
+        assert fin_h.evidence["actionable_candidate_count"] == 1
+
+        _, _, h_unv = r_unv._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": [*verified, unverified_award]}, "coverage": complete_cov}},
+            SESSION.isoformat(), "3m",
+        )
+        assert h_unv[0].status == "data_failure"
+        assert h_unv[0].evidence["provider_errors"] == {"analysis": "required_evidence_unavailable"}
+
+        bad_cov = {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 1}}
+        _, _, h_inc = r_inc._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": [*verified, private_award]}, "coverage": bad_cov}},
+            SESSION.isoformat(), "3m",
+        )
+        assert h_inc[0].status == "data_failure"
+        assert h_inc[0].evidence["provider_errors"]["analysis"] == "required_evidence_unavailable"
+    finally:
+        for r in (r_mix, r_priv, r_cap, r_unv, r_inc):
+            r.close()
+
+
+@pytest.mark.parametrize(
+    "label,mutate",
+    [
+        ("non_empty_ticker", lambda c: setattr(c, "ticker", "FAKE")),
+        ("not_journal_only", lambda c: setattr(c, "journal_only", False)),
+        ("wrong_source", lambda c: c.metadata.__setitem__("source", "other")),
+        ("analysis_failure_reason", lambda c: c.metadata.__setitem__("analysis_failure_reason", "timeout")),
+        ("unresolved_attr", lambda c: c.metadata["issuer_attribution"].__setitem__("resolved", False)),
+        ("verified_true", lambda c: c.metadata["issuer_attribution"].__setitem__("verified", True)),
+        ("wrong_attr_status", lambda c: c.metadata["issuer_attribution"].__setitem__("status", "unresolved")),
+        ("empty_crosswalk_version", lambda c: c.metadata["issuer_attribution"].__setitem__("crosswalk_version", "")),
+    ],
+)
+def test_tampered_verified_no_listed_target_fails_closed(tmp_path: Path, label: str, mutate: Any) -> None:
+    """Any malformed/tampered verified_no_listed_target metadata must stay data_failure."""
+    assert_worktree_import()
+    from tradingagents.strategies.modules.base import Candidate
+
+    class StubGovt:
+        name = "govt_contracts"
+        data_sources = ("usaspending",)
+
+        def get_default_params(self, horizon: str = "3m") -> dict[str, Any]:
+            return {}
+
+        def screen(self, _data: Any, trading_date: str, _params: Any) -> list[Candidate]:
+            cand = Candidate(
+                ticker="",
+                date=trading_date,
+                direction="long",
+                score=0.2,
+                journal_only=True,
+                metadata={
+                    "source": "usaspending",
+                    "non_actionable_reason": "verified_no_listed_target",
+                    "issuer_attribution": {
+                        "status": "verified_no_listed_target",
+                        "resolved": True,
+                        "verified": False,
+                        "reason": "verified_no_listed_target",
+                        "crosswalk_version": "reviewed_2026-10-22",
+                    },
+                },
+            )
+            mutate(cand)
+            return [cand]
+
+    cohort = CohortConfig("c_3m_100k", str(tmp_path / label), "3m", "100k", use_llm=False, committee_mode="formula")
+    cfg = GenerationConfig(enabled_strategies=("govt_contracts",))
+    runner, _ = _seed_runner(tmp_path / label, [cohort], cfg, {}, [], strategies=[StubGovt()], processed_at=session_close(SESSION))
+    try:
+        _, _, health = runner._screen_for_horizon({"usaspending": {"data": {"contracts": []}}}, SESSION.isoformat(), "3m")
+        assert health[0].status == "data_failure", label
+        assert health[0].evidence["provider_errors"] == {"analysis": "required_evidence_unavailable"}, label
+    finally:
+        runner.close()
