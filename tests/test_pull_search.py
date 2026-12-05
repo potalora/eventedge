@@ -31,8 +31,10 @@ from tradingagents.strategies.experiments.pull_search import (
     filter_causal_payload,
     normalize_sec_submissions,
     normalize_utc,
+    resolve_prev_args,
     run_pull_search,
     session_close_cutoff_utc,
+    truncate_payload_to_bytes,
 )
 from tradingagents.strategies.runtime_deadline import model_budget
 from tradingagents.strategies.state.generation_db import GenerationDB
@@ -915,3 +917,232 @@ def test_r2_build_local_db_tool_registry_reuses_preloaded_corpus(tmp_path: Path,
         registry=reg,
     )
     assert res.receipts[0].status == "ok" and res.outputs["r1"]["items"][0]["total_return"] == pytest.approx(120.0 / 110.0 - 1.0, abs=1e-6)
+
+
+def test_r3_sec_causal_filter_top_level_env_multi_keys_and_seq_envelope() -> None:
+    """R3 P1 #1: top-level env checks SEC keys, all SEC/datetime/date keys checked, _filter_seq checks envelope keys."""
+    cutoff = datetime(2025, 1, 2, 21, 0, tzinfo=timezone.utc)
+
+    # Top-level has_env_ts=True MUST still fail closed on future, invalid, or missing acceptanceDateTime.
+    fut_top, nf, nu = filter_causal_payload(
+        {"recorded_at": "2025-01-02T20:00:00Z", "acceptanceDateTime": "2025-01-03T15:00:00Z", "form": "8-K", "secret": "LEAKED"},
+        tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2025-01-02", is_historical=True,
+    )
+    assert (fut_top, nf, nu) == ({}, 1, 0)
+
+    bad_top, nf2, nu2 = filter_causal_payload(
+        {"recorded_at": "2025-01-02T20:00:00Z", "acceptanceDateTime": "not-a-date", "form": "8-K", "secret": "LEAKED"},
+        tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2025-01-02", is_historical=True,
+    )
+    assert (bad_top, nf2, nu2) == ({}, 0, 1)
+
+    missing_sec_top, nf3, nu3 = filter_causal_payload(
+        {"recorded_at": "2025-01-02T20:00:00Z", "form": "8-K", "secret": "LEAKED"},
+        tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2025-01-02", is_historical=True,
+    )
+    assert (missing_sec_top, nf3, nu3) == ({}, 0, 1)
+
+    ok_top, nf4, nu4 = filter_causal_payload(
+        {"recorded_at": "2025-01-02T20:00:00Z", "acceptanceDateTime": "2025-01-02T14:00:00Z", "form": "8-K"},
+        tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2025-01-02", is_historical=True,
+    )
+    assert ok_top["form"] == "8-K" and (nf4, nu4) == (0, 0)
+
+    # Top-level list envelope with future acceptanceDateTime (without recorded_at) also fails closed.
+    env_sec_fut, nf_env, nu_env = filter_causal_payload(
+        {"acceptanceDateTime": "2025-01-03T15:00:00Z", "items": [{"acceptanceDateTime": "2025-01-02T14:00:00Z", "form": "8-K"}]},
+        tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2025-01-02", is_historical=True,
+    )
+    assert (env_sec_fut, nf_env, nu_env) == ({}, 1, 0)
+
+    # Sequence items check BOTH acceptanceDateTime and acceptance_datetime.
+    both_fut, f_b, u_b = filter_causal_payload(
+        {"items": [{"acceptanceDateTime": "2025-01-02T14:00:00Z", "acceptance_datetime": "2099-01-01T00:00:00Z", "form": "8-K"}]},
+        tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2025-01-02", is_historical=True,
+    )
+    assert both_fut == {"items": []} and (f_b, u_b) == (1, 0)
+
+    both_bad, f_bb, u_bb = filter_causal_payload(
+        {"items": [{"acceptanceDateTime": "2025-01-02T14:00:00Z", "acceptance_datetime": "not-a-date", "form": "8-K"}]},
+        tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2025-01-02", is_historical=True,
+    )
+    assert both_bad == {"items": []} and (f_bb, u_bb) == (0, 1)
+
+    # Sequence items also check all envelope/datetime keys and date fallback keys fail-closed.
+    for ek in ("recorded_at", "observed_at", "published_at", "timestamp", "available_at", "captured_at"):
+        out_f, ff, uu = filter_causal_payload(
+            {"items": [{"acceptanceDateTime": "2025-01-02T14:00:00Z", ek: "2099-01-01T00:00:00Z", "form": "8-K"}]},
+            tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2025-01-02", is_historical=True,
+        )
+        assert out_f == {"items": []} and (ff, uu) == (1, 0), ek
+        out_u, ff2, uu2 = filter_causal_payload(
+            {"items": [{"acceptanceDateTime": "2025-01-02T14:00:00Z", ek: "not-a-date", "form": "8-K"}]},
+            tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2025-01-02", is_historical=True,
+        )
+        assert out_u == {"items": []} and (ff2, uu2) == (0, 1), ek
+
+    date_fut, fd, ud = filter_causal_payload(
+        {"items": [
+            {"acceptanceDateTime": "2025-01-02T14:00:00Z", "date": "2099-01-01", "form": "8-K"},
+            {"acceptanceDateTime": "2025-01-02T14:00:00Z", "session": "bad-date", "form": "8-K"},
+            {"acceptanceDateTime": "2025-01-02T14:00:00Z", "date": "2024-12-31", "recorded_at": "2025-01-02T20:00:00Z", "form": "10-K"},
+        ]},
+        tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2025-01-02", is_historical=True,
+    )
+    assert [x["form"] for x in date_fut["items"]] == ["10-K"] and (fd, ud) == (1, 1)
+
+
+def test_r3_snapshot_envelope_checks_all_env_ts_keys() -> None:
+    """R3 P2 #2: wrapped {payload, recorded_at} snapshots check ALL sibling _ENV_TS_KEYS via max() fail-closed."""
+    ckey = compute_cache_key("get_company_profile", {"ticker": "AAPL"}, "2025-01-02")
+    plan = [PullCallSpec("p1", "get_company_profile", {"ticker": "AAPL"}, hop=1)]
+    inner = {"sector": "Tech", "available_at": "2025-01-02T12:00:00Z"}
+
+    bad_snaps = [
+        {"recorded_at": "2025-01-02T12:00:00Z", "observed_at": "2099-01-01T00:00:00Z", "payload": inner},
+        {"recorded_at": "2025-01-02T12:00:00Z", "published_at": "2099-01-01T00:00:00Z", "payload": inner},
+        {"recorded_at": "2025-01-02T12:00:00Z", "timestamp": "2099-01-01T00:00:00Z", "payload": inner},
+        {"recorded_at": "2025-01-02T12:00:00Z", "observed_at": "not-a-date", "payload": inner},
+        {"recorded_at": "2025-01-02T12:00:00Z", "observed_at": "2025-01-02T12:00:00", "payload": inner},  # naive
+        {"recorded_at": None, "observed_at": "2025-01-02T12:00:00Z", "payload": inner},
+    ]
+    for snap in bad_snaps:
+        res = run_pull_search(plan, as_of_session="2025-01-02", now_utc="2025-01-10T00:00:00Z", snapshots={ckey: snap})
+        assert res.receipts[0].status == "non_pit_endpoint_blocked", snap
+
+    ok_snap = {
+        "recorded_at": "2025-01-02T12:00:00Z",
+        "observed_at": "2025-01-02T18:30:00Z",
+        "published_at": "2025-01-02T15:00:00Z",
+        "payload": inner,
+    }
+    ok_res = run_pull_search(plan, as_of_session="2025-01-02", now_utc="2025-01-10T00:00:00Z", snapshots={ckey: ok_snap})
+    assert ok_res.receipts[0].status == "ok"
+    assert ok_res.receipts[0].recorded_at == "2025-01-02T18:30:00.000000Z"
+
+
+def test_r3_truncated_live_sec_output_deepcopies_allowed_keys() -> None:
+    """R3 P2 #3: truncated live SEC output never aliases raw input allowed metadata (e.g. tickers)."""
+    raw_live_sec: dict[str, Any] = {
+        "cik": "0000320193",
+        "tickers": ["AAPL"],
+        "items": [
+            {"form": "8-K", "primaryDocDescription": "X" * 300, "acceptanceDateTime": "2026-06-15T14:00:00-04:00"}
+        ],
+    }
+    filtered, nf, nu = filter_causal_payload(
+        raw_live_sec, tool="get_sec_submissions",
+        as_of_cutoff_utc=session_close_cutoff_utc("2026-06-15"),
+        as_of_session="2026-06-15", is_historical=False,
+    )
+    assert (nf, nu) == (0, 0) and filtered["tickers"] == ["AAPL"]
+    assert filtered["tickers"] is not raw_live_sec["tickers"]
+
+    bundle = run_pull_search(
+        [PullCallSpec("c1", "get_sec_submissions", {"cik": "320193"}, hop=1)],
+        as_of_session="2026-06-15",
+        now_utc="2026-06-15T19:00:00Z",
+        max_output_bytes=120,
+        handlers={"get_sec_submissions": lambda _a, _c: raw_live_sec},
+    )
+    assert bundle.receipts[0].status == "ok" and bundle.receipts[0].truncated is True
+    assert bundle.outputs["c1"]["tickers"] == ["AAPL"]
+    assert bundle.outputs["c1"]["tickers"] is not raw_live_sec["tickers"]
+    bundle.outputs["c1"]["tickers"].append("MUTATED")
+    assert raw_live_sec["tickers"] == ["AAPL"]
+
+
+def test_r3_trailing_returns_preserves_history_when_cutoff_multi_sessions_before_session(tmp_path: Path) -> None:
+    """R3 P2 #4 + Material #1: latest_completed_session preserves valid returns when cutoff >1 session before as_of_session."""
+    sessions = list(xnys_sessions_between("2024-12-23", "2025-01-06"))
+    db_path = tmp_path / "year_end.sqlite3"
+    with GenerationDB(db_path) as db, db.connect() as conn:
+        conn.execute("INSERT INTO metric_epochs (epoch_id, generation_id, schema_version, status, start_session, payload_json) VALUES ('ep1', 'g', 3, 'active', ?, '{}')", (sessions[0],))
+        for i, s in enumerate(sessions):
+            px = 100.0 + 10.0 * i
+            conn.execute(
+                "INSERT INTO marks (mark_id, ticker, session, open, high, low, close, source, observed_at, adjusted) VALUES (?, 'MSFT', ?, ?, ?, ?, ?, 'test', ?, 1)",
+                (f"m-{s}", s, f"{px}", f"{px}", f"{px}", f"{px}", f"{s}T21:00:00Z"),
+            )
+
+    reg = build_local_db_tool_registry(db_path, include_sec=False)
+    plan = [PullCallSpec("r1", "get_trailing_returns", {"ticker": "MSFT", "windows": [2]}, hop=1)]
+
+    # Exact #83 repro: as_of_session=2025-01-06, as_of_cutoff=2024-12-31T21:00:00Z (>1 session earlier).
+    res = run_pull_search(plan, as_of_session="2025-01-06", as_of_cutoff="2024-12-31T21:00:00Z", now_utc="2025-02-01T00:00:00Z", registry=reg)
+    assert res.receipts[0].status == "ok" and res.receipts[0].dropped_future_items == 0
+    items = res.outputs["r1"]["items"]
+    assert len(items) == 1 and items[0]["end_session"] == "2024-12-31"
+    idx_end = sessions.index("2024-12-31")
+    expected_ret = round((100.0 + 10.0 * idx_end) / (100.0 + 10.0 * (idx_end - 2)) - 1.0, 6)
+    assert items[0]["total_return"] == pytest.approx(expected_ret)
+
+    # New Year's Day holiday cutoff also resolves back to 2024-12-31.
+    hol = run_pull_search(plan, as_of_session="2025-01-06", as_of_cutoff="2025-01-01T15:00:00Z", now_utc="2025-02-01T00:00:00Z", registry=reg)
+    assert hol.outputs["r1"]["items"][0]["end_session"] == "2024-12-31" and hol.receipts[0].dropped_future_items == 0
+
+    # Far-past cutoff before calendar bounds returns empty cleanly; far-future cutoff clamps to as_of_session.
+    ancient = run_pull_search(plan, as_of_session="2025-01-06", as_of_cutoff="1900-01-01T00:00:00Z", now_utc="2025-02-01T00:00:00Z", registry=reg)
+    assert ancient.receipts[0].status == "ok" and ancient.outputs["r1"]["items"] == []
+    future_cut = run_pull_search(plan, as_of_session="2025-01-06", as_of_cutoff="2099-01-01T00:00:00Z", now_utc="2025-02-01T00:00:00Z", registry=reg)
+    assert future_cut.outputs["r1"]["items"][0]["end_session"] == "2025-01-06"
+
+
+def test_r3_deeply_nested_args_and_cached_payloads_avoid_recursion_error(tmp_path: Path) -> None:
+    """R3 P2 #5: 1,200-deep nested lists/dicts in call.args, handler outputs, and cache files never raise RecursionError."""
+    deep: Any = "leaf"
+    for _ in range(1200):
+        deep = [deep]
+    cyclic: list[Any] = []
+    cyclic.append(cyclic)
+
+    with pytest.raises(ValueError, match="nesting depth"):
+        resolve_prev_args({"x": deep}, current_call_id="c1", current_hop=1, known_hops={"c1": 1}, completed_outputs={}, cyclic_ids=set())
+    with pytest.raises(ValueError, match="nesting depth"):
+        compute_cache_key("get_prior_journal", {"x": deep}, "2026-06-15")
+    with pytest.raises(ValueError, match="nesting depth"):
+        truncate_payload_to_bytes(deep)
+
+    bundle = run_pull_search(
+        [
+            PullCallSpec("c_deep", "get_prior_journal", {"x": deep}, hop=1),
+            PullCallSpec("c_cyc", "get_prior_journal", {"x": cyclic}, hop=1),
+            PullCallSpec("c_ok", "get_prior_journal", {"ticker": "AAPL"}, hop=1),
+            PullCallSpec("c_over", "get_prior_journal", {"x": deep}, hop=1),
+        ],
+        as_of_session="2026-06-15",
+        now_utc="2026-06-16T00:00:00Z",
+        max_calls=3,
+        handlers={"get_prior_journal": lambda _a, _c: {"items": [{"ok": True, "available_at": "2026-06-15T12:00:00Z"}]}},
+    )
+    assert [r.status for r in bundle.receipts] == ["invalid_payload", "invalid_payload", "ok", "call_limit_exceeded"]
+    assert bundle.executed_calls == 1
+    assert isinstance(bundle.to_dict()["receipts"], list)
+
+    # Handler returning 1,200-deep payload with cache_dir enabled yields structured invalid_payload receipt.
+    cache_dir = tmp_path / "deep_cache"
+    b_cache_write = run_pull_search(
+        [PullCallSpec("c1", "get_company_news", {"ticker": "AAPL"}, hop=1)],
+        as_of_session="2026-06-15",
+        now_utc="2026-06-16T00:00:00Z",
+        cache_dir=cache_dir,
+        handlers={"get_company_news": lambda _a, _c: {"recorded_at": "2026-06-15T12:00:00Z", "data": deep}},
+    )
+    assert b_cache_write.receipts[0].status == "invalid_payload"
+
+    # Pre-existing 1,200-deep cache JSON file degrades cleanly to a cache miss.
+    ckey = compute_cache_key("get_company_news", {"ticker": "MSFT"}, "2026-06-15")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    deep_json = "[" * 1200 + "1" + "]" * 1200
+    (cache_dir / f"{ckey}.json").write_text(
+        f'{{"cache_key":"{ckey}","tool":"get_company_news","as_of_session":"2026-06-15","as_of_cutoff":"2026-06-15T20:00:00.000000Z","recorded_at":"2026-06-15T12:00:00Z","payload":{deep_json}}}',
+        encoding="utf-8",
+    )
+    b_cache_read = run_pull_search(
+        [PullCallSpec("c1", "get_company_news", {"ticker": "MSFT"}, hop=1)],
+        as_of_session="2026-06-15",
+        now_utc="2026-06-16T00:00:00Z",
+        cache_dir=cache_dir,
+        handlers={"get_company_news": lambda _a, _c: {"items": [{"ok": True, "available_at": "2026-06-15T12:00:00Z"}]}},
+    )
+    assert b_cache_read.receipts[0].status == "ok" and b_cache_read.receipts[0].cache_hit is False

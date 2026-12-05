@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 import hashlib
 import json
 from pathlib import Path
@@ -230,12 +231,14 @@ def test_paired_contrasts_bh_fdr_math_and_live_sqlite_trial_ledger(tmp_path: Pat
     assert summary.total_records == 4 and summary.total_trials == 4
     assert all(e.record.git_commit == "abc1234" and e.record.metadata["dry_run"] is False for e in summary.entries)
 
-    # Identical replay rejected as duplicate trial_id; newer timestamp appends cleanly with distinct IDs.
-    with pytest.raises(ValueError, match="duplicate trial_id"):
-        run_paired_ablation(db_path, horizon="30d", horizon_sessions=2, seed=5, dry_run=False, llm_fn=_selector, n_resamples=300, ledger_path=ledger, git_commit="abc1234", now_utc="2026-06-01T00:00:00Z")
+    # Repeated replay with fixed now_utc appends cleanly via monotonic _TRIAL_SEQ; newer timestamp also gets distinct IDs.
+    rep_same = run_paired_ablation(db_path, horizon="30d", horizon_sessions=2, seed=5, dry_run=False, llm_fn=_selector, n_resamples=300, ledger_path=ledger, git_commit="abc1234", now_utc="2026-06-01T00:00:00Z")
+    assert set(rep["ledger_entries"]).isdisjoint(rep_same["ledger_entries"])
+    assert read_trial_ledger(ledger).total_records == 8
     rep_next = run_paired_ablation(db_path, horizon="30d", horizon_sessions=2, seed=5, dry_run=False, llm_fn=_selector, n_resamples=300, ledger_path=ledger, git_commit="abc1234", now_utc="2026-06-02T00:00:00Z")
     assert set(rep["ledger_entries"]).isdisjoint(rep_next["ledger_entries"])
-    assert read_trial_ledger(ledger).total_records == 8
+    assert set(rep_same["ledger_entries"]).isdisjoint(rep_next["ledger_entries"])
+    assert read_trial_ledger(ledger).total_records == 12
 
 
 def test_live_arm_c_local_db_handlers_and_unconfigured_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -705,3 +708,169 @@ def test_r2_live_ablation_loads_corpus_only_once(tmp_path: Path, monkeypatch: py
     assert rep["arm_summaries"]["pull"]["sessions_ok"] == 4
     assert rep["arm_summaries"]["pull"]["total_pull_calls"] > 0
     assert load_count == 1
+
+
+def test_r3_stored_pull_metadata_stripped_from_push_b_and_placebo_d(tmp_path: Path) -> None:
+    """R3 P2 #6: stored signal metadata.pull_evidence and pull_* keys never leak into Push B or Placebo D."""
+    clean_db, _ = _build_synthetic_db(tmp_path / "clean.sqlite3", n_sessions=2)
+    tainted_db, _ = _build_synthetic_db(tmp_path / "tainted.sqlite3", n_sessions=2)
+    with GenerationDB(tainted_db) as db, db.connect() as conn:
+        rows = conn.execute("SELECT signal_id, payload_json FROM signal_candidate_contexts").fetchall()
+        for r in rows:
+            blob = json.loads(r["payload_json"])
+            meta = blob["signal"]["metadata"]
+            meta["pull_evidence"] = {"summary": f"STORED_PULL_EVIDENCE_{r['signal_id']}"}
+            meta["pull_score"] = 0.99
+            meta["pull_llm_conviction"] = 0.99
+            meta["pull_direction"] = "long"
+            meta["pull_custom_leak"] = "secret"
+            conn.execute("UPDATE signal_candidate_contexts SET payload_json = ? WHERE signal_id = ?", (json.dumps(blob), r["signal_id"]))
+
+    clean_prompts: dict[tuple[str, str], str] = {}
+    tainted_prompts: dict[tuple[str, str], str] = {}
+    tainted_pull_keys: list[str] = []
+
+    def _cap_clean(arm: str, sess: str, prompt: str, _sigs: list[dict[str, Any]], _e: dict[str, Any]) -> list[dict[str, Any]]:
+        clean_prompts[(arm, sess)] = prompt
+        return []
+
+    def _cap_tainted(arm: str, sess: str, prompt: str, sigs: list[dict[str, Any]], _e: dict[str, Any]) -> list[dict[str, Any]]:
+        tainted_prompts[(arm, sess)] = prompt
+        for s in sigs:
+            for k in (s.get("metadata") or {}):
+                if isinstance(k, str) and k.startswith("pull_"):
+                    tainted_pull_keys.append(f"{arm}:{k}")
+        return []
+
+    run_paired_ablation(clean_db, horizon="3m", horizon_sessions=2, arms="rule,push,placebo", seed=7, dry_run=True, n_resamples=50, llm_fn=_cap_clean)
+    run_paired_ablation(tainted_db, horizon="3m", horizon_sessions=2, arms="rule,push,placebo", seed=7, dry_run=True, n_resamples=50, llm_fn=_cap_tainted)
+
+    assert tainted_pull_keys == []
+    assert clean_prompts and tainted_prompts == clean_prompts
+    for (arm, _sess), prompt in tainted_prompts.items():
+        assert "STORED_PULL_EVIDENCE" not in prompt, arm
+        assert "Pull-search evidence" not in prompt, arm
+
+    # Direct shuffle_session_candidates also strips pull_* metadata keys.
+    shuf, st, _ = shuffle_session_candidates(
+        [
+            {"ticker": "AAPL", "direction": "long", "metadata": {"thesis": "a", "pull_evidence": {"summary": "LEAK_A"}, "pull_score": 0.9}},
+            {"ticker": "MSFT", "direction": "long", "metadata": {"thesis": "m", "pull_evidence": {"summary": "LEAK_M"}, "pull_score": 0.1}},
+        ],
+        seed=1,
+    )
+    assert st == "ok"
+    assert all(not any(k.startswith("pull_") for k in row["metadata"]) for row in shuf)
+
+
+def test_r3_trial_id_monotonic_and_config_sha_includes_pull_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R3 P2 #7: repeated fixed-now_utc runs never collide; config_sha covers pull_handlers, pull_snapshots, cache_dir."""
+    deny_live_sockets(monkeypatch)
+    db_path, _ = _build_synthetic_db(tmp_path / "ledger.sqlite3", n_sessions=2)
+    ledger = tmp_path / "trials.sqlite3"
+    noop = lambda *_a: []
+
+    r1 = run_paired_ablation(db_path, horizon="30d", horizon_sessions=2, arms="rule,push", dry_run=False, llm_fn=noop, n_resamples=50, ledger_path=ledger, now_utc="2025-03-01T00:00:00Z")
+    r2 = run_paired_ablation(db_path, horizon="30d", horizon_sessions=2, arms="rule,push", dry_run=False, llm_fn=noop, n_resamples=50, ledger_path=ledger, now_utc="2025-03-01T00:00:00Z")
+    assert len(r1["ledger_entries"]) == 1 and len(r2["ledger_entries"]) == 1
+    assert r1["ledger_entries"] != r2["ledger_entries"]
+    assert read_trial_ledger(ledger).total_records == 2
+
+    def _h_a(_a: dict[str, Any], _c: Any) -> dict[str, Any]:
+        return {"items": []}
+
+    def _h_b(_a: dict[str, Any], _c: Any) -> dict[str, Any]:
+        return {"items": []}
+
+    def _snap_fn(_t: str, _a: dict[str, Any], _s: str) -> None:
+        return None
+
+    kw: dict[str, Any] = {"horizon": "30d", "horizon_sessions": 2, "arms": "rule", "dry_run": True, "n_resamples": 50, "llm_fn": noop}
+    shas = [
+        run_paired_ablation(db_path, **kw)["config_sha256"],
+        run_paired_ablation(db_path, pull_handlers={}, **kw)["config_sha256"],
+        run_paired_ablation(db_path, pull_handlers={"get_prior_journal": _h_a}, **kw)["config_sha256"],
+        run_paired_ablation(db_path, pull_handlers={"get_prior_journal": _h_b}, **kw)["config_sha256"],
+        run_paired_ablation(db_path, pull_handlers={"get_trailing_returns": _h_a}, **kw)["config_sha256"],
+        run_paired_ablation(db_path, pull_snapshots={}, **kw)["config_sha256"],
+        run_paired_ablation(db_path, pull_snapshots={"k1": {}}, **kw)["config_sha256"],
+        run_paired_ablation(db_path, pull_snapshots={"k2": {}}, **kw)["config_sha256"],
+        run_paired_ablation(db_path, pull_snapshots=_snap_fn, **kw)["config_sha256"],
+        run_paired_ablation(db_path, cache_dir=tmp_path / "cache_a", **kw)["config_sha256"],
+    ]
+    assert len(set(shas)) == len(shas)
+    # cache_dir is encoded as a boolean presence flag, not an environment-specific path.
+    sha_cache_b = run_paired_ablation(db_path, cache_dir=tmp_path / "cache_b", **kw)["config_sha256"]
+    assert sha_cache_b == shas[-1]
+
+
+def test_r3_portfolio_committee_islice_and_formatter_short_circuit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R3 Material #2: islice avoids O(N) dict materialization; formatters short-circuit and avoid duplicate fitting."""
+    class _GuardedMapping(Mapping[str, int]):
+        def __init__(self, size: int, limit: int) -> None:
+            self._size, self._limit = size, limit
+            self.yielded = 0
+
+        def __len__(self) -> int:
+            return self._size
+
+        def __getitem__(self, key: str) -> int:
+            return int(key[1:])
+
+        def __iter__(self) -> Iterator[str]:
+            for i in range(self._size):
+                if i >= self._limit:
+                    raise AssertionError(f"iterated past slice cap at index {i}")
+                self.yielded += 1
+                yield f"k{i}"
+
+    gm = _GuardedMapping(size=100_000, limit=20)
+    sanitized = PortfolioCommittee._sanitize_untrusted(gm)
+    assert len(sanitized) == 20 and gm.yielded == 20
+
+    # PM formatter calls _fit_string_payload once per packed line (no redundant pre-fit) and stops at _MAX_LINES.
+    fit_calls = 0
+    orig_fit = PortfolioCommittee._fit_string_payload
+
+    @classmethod  # type: ignore[misc]
+    def _spy_fit(cls: type[PortfolioCommittee], clean: dict[str, Any], budget: int) -> dict[str, Any]:
+        nonlocal fit_calls
+        fit_calls += 1
+        return orig_fit.__func__(cls, clean, budget)  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(PortfolioCommittee, "_fit_string_payload", _spy_fit)
+    pm_items = [{"venue": "kalshi", "market_id": f"M{i}", "title": f"Title {i}", "yes_mid": 0.5} for i in range(200)]
+    pm_lines = PortfolioCommittee._format_prediction_markets_lines({"by_ticker": {"NVDA": pm_items}})
+    assert len(pm_lines) == PortfolioCommittee._MAX_LINES
+    assert fit_calls == PortfolioCommittee._MAX_LINES
+
+    # Short-circuit on _MAX_BLOCK_BYTES stops before processing all entries.
+    fit_calls = 0
+    big_pm = [{"venue": "kalshi", "market_id": f"M{i}", "title": "A" * 160, "topic": "B" * 120, "observed_at": "C" * 120} for i in range(200)]
+    big_lines = PortfolioCommittee._format_prediction_markets_lines({"by_ticker": {"NVDA": big_pm}})
+    assert 0 < len(big_lines) < PortfolioCommittee._MAX_LINES
+    assert len("\n".join(big_lines).encode("utf-8")) <= PortfolioCommittee._MAX_BLOCK_BYTES
+    assert fit_calls == len(big_lines) + 1
+
+    # Pull formatter stops calling _fit_pull_payload as soon as _MAX_LINES is reached.
+    pull_fit_calls = 0
+    orig_pull_fit = PortfolioCommittee._fit_pull_payload
+
+    @classmethod  # type: ignore[misc]
+    def _spy_pull_fit(cls: type[PortfolioCommittee], clean: dict[str, Any], budget: int) -> dict[str, Any]:
+        nonlocal pull_fit_calls
+        pull_fit_calls += 1
+        return orig_pull_fit.__func__(cls, clean, budget)  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(PortfolioCommittee, "_fit_pull_payload", _spy_pull_fit)
+    pull_entries = [{"call_id": f"c{i}", "tool": "get_prior_journal", "summary": f"note {i}"} for i in range(200)]
+    pull_lines = PortfolioCommittee._format_pull_evidence_lines({"by_ticker": {"NVDA": pull_entries}}, [])
+    assert len(pull_lines) == PortfolioCommittee._MAX_LINES
+    assert pull_fit_calls == PortfolioCommittee._MAX_LINES
+
+    # Push B byte-for-byte identity preserved when prediction_markets/pull_evidence are empty.
+    comm = PortfolioCommittee(DEFAULT_GENERATION_CONFIG, enabled=False)
+    sig = [{"ticker": "NVDA", "direction": "long", "strategy": "earnings_call", "score": 0.9, "llm_conviction": 0.9, "metadata": {}}]
+    base_prompt = comm._build_prompt(sig, {"overall_regime": "normal"}, {}, [], enrichment={}, horizon="3m")
+    empty_prompt = comm._build_prompt(sig, {"overall_regime": "normal"}, {}, [], enrichment={"prediction_markets": {}, "pull_evidence": {}}, horizon="3m")
+    assert empty_prompt == base_prompt

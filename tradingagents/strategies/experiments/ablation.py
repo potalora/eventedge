@@ -13,6 +13,7 @@ import copy
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timezone
 import hashlib
+import itertools
 import json
 from pathlib import Path
 import random
@@ -60,6 +61,7 @@ _SHUFFLED_META_KEYS: tuple[str, ...] = (
 )
 _ACTION_SKIP_REASONS = frozenset({"unadjusted_corporate_action", "adjusted_flag_mismatch"})
 _RUNTIME_PULL_FAILURE_STATUSES = frozenset({"source_error", "timeout", "deadline_exceeded", "invalid_payload", "non_pit_endpoint_blocked"})
+_TRIAL_SEQ = itertools.count(1)
 LlmSelectorFn = Callable[[str, str, str, list[dict[str, Any]], dict[str, Any]], str | list[dict[str, Any]]]
 PullPlanBuilderFn = Callable[[str, list[dict[str, Any]], int], list[PullCallSpec]]
 
@@ -156,7 +158,7 @@ def shuffle_session_candidates(signals: Sequence[Mapping[str, Any]], *, seed: in
         donor_tkr = donor_map[tkr]
         donor = by_ticker[donor_tkr][seen[tkr] % len(by_ticker[donor_tkr])]
         seen[tkr] += 1
-        t_meta = dict(target.get("metadata") or {})
+        t_meta = {k: v for k, v in (target.get("metadata") or {}).items() if not (isinstance(k, str) and k.startswith("pull_"))}
         d_meta = donor.get("metadata") if isinstance(donor.get("metadata"), Mapping) else {}
         for k in _SHUFFLED_META_KEYS:
             t_meta.pop(k, None)
@@ -168,10 +170,20 @@ def shuffle_session_candidates(signals: Sequence[Mapping[str, Any]], *, seed: in
     return shuffled, "ok", donor_map
 
 
-def _strip_llm_fields(signals: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _strip_pull_fields(signals: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for sig in signals:
-        row, meta = copy.deepcopy(dict(sig)), copy.deepcopy(dict(sig.get("metadata") or {}))
+        row = copy.deepcopy(dict(sig))
+        if isinstance(row.get("metadata"), Mapping):
+            row["metadata"] = {k: v for k, v in row["metadata"].items() if not (isinstance(k, str) and k.startswith("pull_"))}
+        out.append(row)
+    return out
+
+
+def _strip_llm_fields(signals: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for row in _strip_pull_fields(signals):
+        meta = dict(row.get("metadata") or {})
         if meta.get("raw_direction") in {"long", "short", "neutral"}:
             row["direction"] = meta["raw_direction"]
         try:
@@ -181,8 +193,7 @@ def _strip_llm_fields(signals: Sequence[Mapping[str, Any]]) -> list[dict[str, An
         if rs is not None:
             row["score"] = rs
         row["llm_conviction"] = None
-        for k in ("llm_analysis", "pull_llm_conviction", "pull_score", "pull_direction", "pull_evidence"):
-            meta.pop(k, None)
+        meta.pop("llm_analysis", None)
         row["metadata"] = meta
         out.append(row)
     return out
@@ -498,7 +509,7 @@ def run_paired_ablation(
             else:
                 arm_outcomes["rule"][snap.session] = _score_outcome("rule", snap.session, rule_recs, snap.forward_returns, disclosures)
         if "push" in selected_arms:
-            arm_outcomes["push"][snap.session] = _run_llm_arm("push", snap, [copy.deepcopy(s) for s in snap.signals], {}, committee=llm_comm, selector=selector, disclosures=disclosures)
+            arm_outcomes["push"][snap.session] = _run_llm_arm("push", snap, _strip_pull_fields(snap.signals), {}, committee=llm_comm, selector=selector, disclosures=disclosures)
         if "pull" in selected_arms:
             arm_outcomes["pull"][snap.session] = _run_pull_arm(snap, now_dt=now_dt, max_calls=max_calls, cache_dir=cache_dir, dry_run=dry_run, plan_builder=plan_builder, tool_registry=tool_reg, pull_snapshots=pull_snapshots, committee=llm_comm, selector=selector, disclosures=disclosures)
         if "placebo_shuffled" in selected_arms:
@@ -509,7 +520,7 @@ def run_paired_ablation(
                 arm_outcomes["placebo_shuffled"][snap.session] = ArmSessionOutcome("placebo_shuffled", snap.session, "research_hold", None, 0, (), reason=hold)
             else:
                 s_seed = int.from_bytes(hashlib.sha256(f"{seed}:{snap.session}".encode()).digest()[:8], "big")
-                shuffled, st, dmap = shuffle_session_candidates(_actionable(snap.signals), seed=s_seed)
+                shuffled, st, dmap = shuffle_session_candidates(_strip_pull_fields(_actionable(snap.signals)), seed=s_seed)
                 if st != "ok":
                     reason = "fewer_than_2_distinct_tickers_for_derangement"
                     disclosures.append({"arm": "placebo_shuffled", "session": snap.session, "status": "insufficient_candidates", "reason": reason, "candidate_count": len(snap.signals)})
@@ -526,12 +537,23 @@ def run_paired_ablation(
             r["q_value"], r["bh_rejected"] = bh.q_values[pos], bh.rejected[pos]
             r["meets_hurdle"] = bool(r["mean"] is not None and r["mean"] >= r["decision_threshold"] and bh.rejected[pos])
 
+    handlers_fp: dict[str, Any] = (
+        {"custom": True, "handlers": {str(k): _callable_id(v) for k, v in sorted(pull_handlers.items(), key=lambda kv: str(kv[0]))}}
+        if pull_handlers is not None
+        else {"custom": False, "mode": "dry_run" if dry_run else "local_db"}
+    )
+    snapshots_fp: dict[str, Any] = (
+        {"present": False} if pull_snapshots is None
+        else ({"present": True, "kind": "callable", "id": _callable_id(pull_snapshots)} if callable(pull_snapshots)
+              else {"present": True, "kind": "mapping", "keys": sorted(str(k) for k in pull_snapshots)})
+    )
     config_sha = sha256_canonical({
         "horizon": horizon, "horizon_sessions": h_sessions, "arms": list(selected_arms), "max_calls": max_calls,
         "seed": seed, "dry_run": dry_run, "alpha": alpha_f, "n_resamples": n_resamples, "decision_hurdles": hurdles,
         "return_basis": RETURN_BASIS, "model": llm_comm._model_name, "effort": llm_comm._effort,
         "temperature": llm_comm._temperature, "short_conviction_threshold": llm_comm._short_conviction_threshold,
         "long_conviction_threshold": llm_comm._long_conviction_threshold, "pull_plan_builder": _callable_id(plan_builder),
+        "pull_handlers": handlers_fp, "pull_snapshots": snapshots_fp, "use_cache_dir": cache_dir is not None,
         "selector": _callable_id(llm_fn) if llm_fn is not None else ("dry_run" if dry_run else "committee"),
     })[1]
 
@@ -547,6 +569,7 @@ def run_paired_ablation(
                 + sha256_canonical({
                     "horizon": horizon, "contrast": lbl, "config_sha": config_sha,
                     "dataset_fp": dfp, "git_commit": git_commit, "recorded_at": now_iso,
+                    "seq": next(_TRIAL_SEQ),
                 })[1][:16]
             )
             append_trial_record(
