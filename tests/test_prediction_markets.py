@@ -989,3 +989,87 @@ def test_r3_long_url_error_strings_preserve_reason_code_suffix(monkeypatch: pyte
     )
     huge_fmt = pm._format_error_text(huge_exc)
     assert len(huge_fmt) <= 200 and huge_fmt.startswith("[batch_failure;") and huge_fmt.endswith("]")
+
+
+def test_r4_error_suffix_regex_no_redos() -> None:
+    # Bug #6: unmatched bracket strings with repeated ';' or ';  ' must run in linear time (<1 ms typical).
+    adversarial = (
+        "err [a" + ";a" * 30 + "?",
+        "err [a" + ";a" * 60 + "?",
+        "err [a" + ";  " * 30 + "?",
+        "err [a" + "; a " * 30 + "?",
+    )
+    for sample in adversarial:
+        t0 = time.perf_counter()
+        assert pm._ERROR_SUFFIX_RE.search(sample) is None
+        formatted = pm._format_error_text(sample)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.05, f"unexpected backtracking delay ({elapsed:.4f}s) on {sample[:32]!r}"
+        assert len(formatted) <= 200 and "?..." in formatted
+
+    # Valid suffixes still match and survive prefix truncation; blank trailing clause is ignored.
+    assert pm._ERROR_SUFFIX_RE.search("err [timeout]") is not None
+    assert pm._ERROR_SUFFIX_RE.search("err [http_error; http_status=503]") is not None
+    assert pm._ERROR_SUFFIX_RE.search("err [batch_failure; op_0:timeout:http_status=504; op_1:http_error]") is not None
+    assert pm._ERROR_SUFFIX_RE.search("err [a;   ]") is None
+    long_msg = "failed https://host/" + ("p" * 240) + "?secret=HIDE [http_error; http_status=503]"
+    out = pm._format_error_text(long_msg)
+    assert len(out) <= 200 and out.endswith("[http_error; http_status=503]") and "HIDE" not in out
+
+
+def test_r4_custom_map_prefix_precedes_static_exact_series_ticker() -> None:
+    # Bug #8: custom_map (exact -> prefix) must beat STATIC_MARKET_TOPIC_MAP exact series_ticker/eventSlug.
+    custom = {("kalshi", "KXFED-26DEC-"): TopicMapping("custom_dec", ("SHY",), is_macro=False)}
+    assert resolve_static_mapping(
+        "kalshi", "KXFED-26DEC-H25", keys=("KXFED",), custom_map=custom
+    ) == ("custom_dec", ("SHY",), False)
+
+    dec_quote = normalize_kalshi_market(
+        {
+            "ticker": "KXFED-26DEC-H25",
+            "series_ticker": "KXFED",
+            "yes_bid": 44,
+            "yes_ask": 46,
+            "updated_time": "2026-05-01T12:00:00Z",
+        },
+        custom_map=custom,
+    )
+    assert (dec_quote.topic, dec_quote.tickers, dec_quote.is_macro) == ("custom_dec", ("SHY",), False)
+
+    # Non-matching sub-series still falls back to built-in STATIC_MARKET_TOPIC_MAP exact series_ticker.
+    jun_quote = normalize_kalshi_market(
+        {
+            "ticker": "KXFED-26JUN-H25",
+            "series_ticker": "KXFED",
+            "yes_bid": 44,
+            "yes_ask": 46,
+            "updated_time": "2026-05-01T12:00:00Z",
+        },
+        custom_map=custom,
+    )
+    assert (jun_quote.topic, jun_quote.tickers, jun_quote.is_macro) == ("fed_rates", ("TLT", "SHY", "SPY"), True)
+
+    # Within custom_map, exact beats prefix and longer prefix beats shorter prefix.
+    layered = {
+        ("kalshi", "KXFED-"): TopicMapping("custom_all_fed", ("TLT",), is_macro=True),
+        ("kalshi", "KXFED-26DEC-"): TopicMapping("custom_dec", ("SHY",), is_macro=False),
+        ("kalshi", "KXFED-26DEC-H25"): TopicMapping("custom_exact", ("BIL",), is_macro=False),
+    }
+    assert resolve_static_mapping("kalshi", "KXFED-26DEC-H25", keys=("KXFED",), custom_map=layered) == ("custom_exact", ("BIL",), False)
+    assert resolve_static_mapping("kalshi", "KXFED-26DEC-C25", keys=("KXFED",), custom_map=layered) == ("custom_dec", ("SHY",), False)
+    assert resolve_static_mapping("kalshi", "KXFED-26NOV-H25", keys=("KXFED",), custom_map=layered) == ("custom_all_fed", ("TLT",), True)
+
+    # Polymarket parity: custom slug prefix beats built-in exact eventSlug ("fed-decision").
+    pm_custom = {("polymarket", "fed-decision-special-"): TopicMapping("custom_pm", ("IEF",), is_macro=False)}
+    pm_quote = normalize_polymarket_market(
+        {
+            "conditionId": "pm-dec-special",
+            "eventSlug": "fed-decision",
+            "slug": "fed-decision-special-june",
+            "bestBid": "0.40",
+            "bestAsk": "0.44",
+            "updatedAt": "2026-05-01T12:00:00Z",
+        },
+        custom_map=pm_custom,
+    )
+    assert (pm_quote.topic, pm_quote.tickers, pm_quote.is_macro) == ("custom_pm", ("IEF",), False)

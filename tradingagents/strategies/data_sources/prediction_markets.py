@@ -40,7 +40,7 @@ POLYMARKET_CLOB_MIDPOINT_URL: str = "https://clob.polymarket.com/midpoint"
 
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _NUMERIC_TS_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
-_ERROR_SUFFIX_RE = re.compile(r"\s+(\[[a-z_]+(?:;\s*[^\[\]?]+)*\])$")
+_ERROR_SUFFIX_RE = re.compile(r"\s+(\[[a-z_]+(?:;\s*[^\[\]?;\s][^\[\]?;]*)*\])$")
 _ERROR_MAX_LEN: int = 200
 _PRICE_DIGITS: int = 10
 
@@ -278,6 +278,10 @@ def _build_validated_book(
     raise ValueError("missing book prices and midpoint")
 
 
+def _format_topic_mapping(mapped: TopicMapping) -> tuple[str, tuple[str, ...], bool]:
+    return mapped.topic, tuple(t.strip().upper() for t in mapped.tickers if t.strip()), bool(mapped.is_macro)
+
+
 def resolve_static_mapping(
     venue: str, market_id: str, *, keys: Iterable[str | None] = (),
     topic: str | None = None, custom_map: Mapping[tuple[str, str], TopicMapping] | None = None,
@@ -285,21 +289,24 @@ def resolve_static_mapping(
     """Resolve explicit exact or trailing-``-`` prefix static topic mapping (zero fuzzy match)."""
     v_norm = venue.strip().lower()
     candidates = [k.strip() for k in (market_id, *keys) if isinstance(k, str) and k.strip()]
-    tables = (custom_map, STATIC_MARKET_TOPIC_MAP) if custom_map else (STATIC_MARKET_TOPIC_MAP,)
-    for table in tables:
+    layers: tuple[tuple[Mapping[tuple[str, str], TopicMapping], tuple[tuple[str, TopicMapping], ...] | None], ...] = (
+        ((custom_map, None), (STATIC_MARKET_TOPIC_MAP, _STATIC_PREFIXES.get(v_norm, ())))
+        if custom_map
+        else ((STATIC_MARKET_TOPIC_MAP, _STATIC_PREFIXES.get(v_norm, ())),)
+    )
+    for table, precomputed_prefixes in layers:
         for clean in candidates:
             if clean.endswith("-"):
                 continue
             for variant in (clean, clean.upper(), clean.lower()):
                 if (mapped := table.get((v_norm, variant))) is not None:
-                    return mapped.topic, tuple(t.strip().upper() for t in mapped.tickers if t.strip()), bool(mapped.is_macro)
-    prefix_lists = ((_sorted_prefixes(custom_map, v_norm), _STATIC_PREFIXES.get(v_norm, ())) if custom_map else (_STATIC_PREFIXES.get(v_norm, ()),))
-    for prefixes in prefix_lists:
+                    return _format_topic_mapping(mapped)
+        prefixes = _sorted_prefixes(table, v_norm) if precomputed_prefixes is None else precomputed_prefixes
         for clean in candidates:
             low = clean.lower()
             for prefix, mapped in prefixes:
                 if low.startswith(prefix) and any(ch.isalnum() for ch in low[len(prefix):]):
-                    return mapped.topic, tuple(t.strip().upper() for t in mapped.tickers if t.strip()), bool(mapped.is_macro)
+                    return _format_topic_mapping(mapped)
     if topic and (tk := topic.strip().lower()) and (tk in STATIC_TOPIC_TICKERS or tk in STATIC_MACRO_TOPICS):
         return tk, STATIC_TOPIC_TICKERS.get(tk, ()), tk in STATIC_MACRO_TOPICS
     return None, (), False

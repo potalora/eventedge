@@ -34,6 +34,8 @@ from tradingagents.strategies.experiments._common import (
     SQLITE_MAGIC,
     TIER1_FORBIDDEN_TABLES,
     assert_not_tier1_db,
+    assert_sqlite_quick_check,
+    classify_sqlite_error,
     fmt_num,
     format_utc_iso,
     from_epoch_us,
@@ -55,11 +57,12 @@ LAB_TABLES: frozenset[str] = frozenset(
     {"schema_metadata", "market_snapshots", "forecasts", "clv_observations", "resolutions"}
 )
 _APPEND_TABLES: tuple[str, ...] = ("forecasts", "clv_observations", "resolutions")
+_ROWID_GUARD_TABLES: tuple[str, ...] = ("market_snapshots", *_APPEND_TABLES)
 _EXPECTED_TRIGGERS: frozenset[str] = frozenset({
     "trg_snapshots_referenced_immutable", "trg_snapshots_referenced_no_delete",
     "trg_snapshots_no_replace",
     "trg_forecasts_forward_only", "trg_clv_forward_only",
-    "trg_resolutions_no_rowid_replace", "trg_resolutions_positive_rowid",
+    *(f"trg_{t}_{s}" for t in _ROWID_GUARD_TABLES for s in ("no_rowid_replace", "positive_rowid")),
     *(f"trg_{t}_{s}" for t in _APPEND_TABLES for s in ("immutable", "no_delete", "no_replace")),
 })
 DEFAULT_LAB_THRESHOLDS: dict[str, Any] = {
@@ -131,6 +134,22 @@ _APPEND_ONLY_TRIGGERS: tuple[str, ...] = tuple(
     f"BEGIN SELECT RAISE(ABORT, 'forward_only: {tbl} are append-only'); END"
     for tbl in _APPEND_TABLES for sfx, act in (("immutable", "UPDATE"), ("no_delete", "DELETE"))
 )
+def _make_rowid_guard_triggers(tables: Sequence[str]) -> tuple[str, ...]:
+    """Generate uniform positive-rowid BEFORE/AFTER INSERT triggers for every lab data table."""
+    stmts: list[str] = []
+    for tbl in tables:
+        dup = f" OR EXISTS (SELECT 1 FROM {tbl} WHERE rowid = NEW.rowid)" if tbl in _APPEND_TABLES else ""
+        stmts.extend((
+            f"CREATE TRIGGER IF NOT EXISTS trg_{tbl}_no_rowid_replace BEFORE INSERT ON {tbl} "
+            f"WHEN NEW.rowid < -1 OR NEW.rowid = 0{dup} "
+            f"BEGIN SELECT RAISE(ABORT, 'forward_only: rowid guard in {tbl}'); END",
+            f"CREATE TRIGGER IF NOT EXISTS trg_{tbl}_positive_rowid AFTER INSERT ON {tbl} "
+            f"WHEN NEW.rowid < 1 "
+            f"BEGIN SELECT RAISE(ABORT, 'forward_only: non-positive rowid in {tbl}'); END",
+        ))
+    return tuple(stmts)
+
+
 _APPEND_NO_REPLACE_TRIGGERS: tuple[str, ...] = (
     "CREATE TRIGGER IF NOT EXISTS trg_forecasts_no_replace BEFORE INSERT ON forecasts "
     "WHEN EXISTS ("
@@ -153,17 +172,12 @@ _APPEND_NO_REPLACE_TRIGGERS: tuple[str, ...] = (
     "       OR (NEW.resolution_id IS NOT NULL AND resolution_id = NEW.resolution_id)"
     ") "
     "BEGIN SELECT RAISE(ABORT, 'forward_only: append-only duplicate in resolutions'); END",
-    "CREATE TRIGGER IF NOT EXISTS trg_resolutions_no_rowid_replace BEFORE INSERT ON resolutions "
-    "WHEN NEW.rowid < -1 OR NEW.rowid = 0 OR EXISTS (SELECT 1 FROM resolutions WHERE rowid = NEW.rowid) "
-    "BEGIN SELECT RAISE(ABORT, 'forward_only: append-only rowid guard in resolutions'); END",
-    "CREATE TRIGGER IF NOT EXISTS trg_resolutions_positive_rowid AFTER INSERT ON resolutions "
-    "WHEN NEW.rowid < 1 "
-    "BEGIN SELECT RAISE(ABORT, 'forward_only: non-positive rowid in resolutions'); END",
+    *_make_rowid_guard_triggers(_ROWID_GUARD_TABLES),
 )
 _DDL_STATEMENTS: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS schema_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     f"""CREATE TABLE IF NOT EXISTS market_snapshots (
-    snapshot_id INTEGER PRIMARY KEY,
+    snapshot_id INTEGER PRIMARY KEY CHECK (snapshot_id >= 1),
     venue TEXT NOT NULL CHECK (venue IN ('kalshi', 'polymarket')),
     market_id TEXT NOT NULL CHECK (length(trim(market_id)) > 0),
     title TEXT NOT NULL, topic TEXT,
@@ -182,7 +196,7 @@ _DDL_STATEMENTS: tuple[str, ...] = (
 )""",
     "CREATE INDEX IF NOT EXISTS idx_market_snapshots_lookup ON market_snapshots (venue, market_id, observed_at_us)",
     f"""CREATE TABLE IF NOT EXISTS forecasts (
-    forecast_id INTEGER PRIMARY KEY,
+    forecast_id INTEGER PRIMARY KEY CHECK (forecast_id >= 1),
     snapshot_id INTEGER NOT NULL REFERENCES market_snapshots(snapshot_id) ON DELETE RESTRICT,
     venue TEXT NOT NULL CHECK (venue IN ('kalshi', 'polymarket')),
     market_id TEXT NOT NULL CHECK (length(trim(market_id)) > 0),
@@ -206,7 +220,7 @@ _DDL_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_forecasts_market ON forecasts (venue, market_id, created_at_us)",
     "CREATE INDEX IF NOT EXISTS idx_forecasts_model ON forecasts (model_id, created_at_us)",
     f"""CREATE TABLE IF NOT EXISTS clv_observations (
-    clv_id INTEGER PRIMARY KEY,
+    clv_id INTEGER PRIMARY KEY CHECK (clv_id >= 1),
     forecast_id INTEGER NOT NULL REFERENCES forecasts(forecast_id) ON DELETE RESTRICT,
     ref_snapshot_id INTEGER NOT NULL REFERENCES market_snapshots(snapshot_id) ON DELETE RESTRICT,
     horizon_hours INTEGER NOT NULL CHECK (horizon_hours IN (1, 24)),
@@ -222,7 +236,7 @@ _DDL_STATEMENTS: tuple[str, ...] = (
 )""",
     "CREATE INDEX IF NOT EXISTS idx_clv_horizon ON clv_observations (horizon_hours, forecast_id)",
     f"""CREATE TABLE IF NOT EXISTS resolutions (
-    resolution_id INTEGER PRIMARY KEY,
+    resolution_id INTEGER PRIMARY KEY CHECK (resolution_id >= 1),
     venue TEXT NOT NULL CHECK (venue IN ('kalshi', 'polymarket')),
     market_id TEXT NOT NULL CHECK (length(trim(market_id)) > 0),
     outcome INTEGER NOT NULL CHECK (outcome IN (0, 1)),
@@ -286,6 +300,7 @@ def _inspect_lab_schema(conn: sqlite3.Connection, label: Path) -> tuple[bool, se
         views = sorted({str(r["name"]).lower() for r in rows if r["type"] == "view"})
         triggers = {str(r["name"]) for r in rows if r["type"] == "trigger"}
         if not tables and not views:
+            assert_sqlite_quick_check(conn, label, label="SQLite database")
             return False, triggers
         missing = sorted(LAB_TABLES - tables)
         extra = sorted(tables - LAB_TABLES)
@@ -296,9 +311,10 @@ def _inspect_lab_schema(conn: sqlite3.Connection, label: Path) -> tuple[bool, se
                 + ([f"unexpected views {views}"] if views else [])
             )
             raise ValueError(f"incompatible prediction_lab schema in {label}: {', '.join(parts)}")
+        assert_sqlite_quick_check(conn, label, label="SQLite database")
         row = conn.execute("SELECT value FROM schema_metadata WHERE key = 'schema_version'").fetchone()
     except sqlite3.DatabaseError as exc:
-        raise ValueError(f"corrupt SQLite database {label}: {exc}") from exc
+        raise classify_sqlite_error(exc, label, label="SQLite database") from exc
     ver = str(row["value"]) if row is not None else None
     if ver != str(SCHEMA_VERSION):
         raise ValueError(f"unsupported prediction_lab schema_version {ver!r} in {label}; expected {SCHEMA_VERSION}")
@@ -325,28 +341,28 @@ def validate_lab_db_path(db_path: str | Path, *, readonly: bool = False) -> Path
 
 
 @contextmanager
+def _open_lab_ro(target: Path) -> Iterator[tuple[sqlite3.Connection, bool]]:
+    resolved = target.resolve(strict=False)
+    try:
+        with open_sqlite(
+            target, readonly=True, immutable=effective_immutable(resolved, True), isolation_level=None
+        ) as conn:
+            ready, _ = _inspect_lab_schema(conn, target)
+            yield conn, ready
+    except sqlite3.DatabaseError as exc:
+        raise classify_sqlite_error(exc, target, label="SQLite database") from exc
+
+
+@contextmanager
 def _open_lab_db(db_path: str | Path, *, readonly: bool = False, init_schema: bool = True) -> Iterator[sqlite3.Connection]:
     target, file_size = _validate_path_and_size(db_path, readonly=readonly)
-    resolved = target.resolve(strict=False)
     if readonly:
-        try:
-            with open_sqlite(
-                target, readonly=True, immutable=effective_immutable(resolved, True), isolation_level=None
-            ) as conn:
-                conn.execute("PRAGMA recursive_triggers = ON")
-                _inspect_lab_schema(conn, target)
-                yield conn
-        except sqlite3.DatabaseError as exc:
-            raise ValueError(f"corrupt SQLite database {target}: {exc}") from exc
+        with _open_lab_ro(target) as (conn, _):
+            yield conn
         return
     if file_size is not None and file_size > 0:
-        try:
-            with open_sqlite(
-                target, readonly=True, immutable=effective_immutable(resolved, True), isolation_level=None
-            ) as ro_conn:
-                _inspect_lab_schema(ro_conn, target)
-        except sqlite3.DatabaseError as exc:
-            raise ValueError(f"corrupt SQLite database {target}: {exc}") from exc
+        with _open_lab_ro(target):
+            pass
     try:
         with open_sqlite(target, readonly=False, isolation_level=None) as conn:
             conn.execute("PRAGMA recursive_triggers = ON")
@@ -373,7 +389,7 @@ def _open_lab_db(db_path: str | Path, *, readonly: bool = False, init_schema: bo
     except sqlite3.IntegrityError:
         raise
     except sqlite3.DatabaseError as exc:
-        raise ValueError(f"corrupt SQLite database {target}: {exc}") from exc
+        raise classify_sqlite_error(exc, target, label="SQLite database") from exc
 
 
 def init_prediction_lab_db(db_path: str | Path) -> Path:
@@ -733,29 +749,24 @@ def score_prediction_lab(
     clv_rows: list[sqlite3.Row] = []
     uninitialized = file_size is None or file_size == 0
     if not uninitialized:
-        resolved = target.resolve(strict=False)
-        try:
-            with open_sqlite(target, readonly=True, immutable=effective_immutable(resolved, True)) as conn:
-                ready, _ = _inspect_lab_schema(conn, target)
-                if not ready:
-                    uninitialized = True
-                else:
-                    snap_count = int(conn.execute(f"SELECT COUNT(*) FROM market_snapshots{v_where}", v_params).fetchone()[0])
-                    res_count = int(conn.execute(f"SELECT COUNT(*) FROM resolutions{v_where}", v_params).fetchone()[0])
-                    forecasts = conn.execute(
-                        f"SELECT f.*, r.outcome, r.resolved_at_us FROM forecasts f "
-                        f"LEFT JOIN resolutions r ON r.venue = f.venue AND r.market_id = f.market_id "
-                        f"{where_sql} ORDER BY f.created_at_us, f.forecast_id", params,
-                    ).fetchall()
-                    clv_rows = conn.execute(
-                        f"SELECT c.forecast_id, c.horizon_hours, c.ref_observed_at_us, c.clv_vs_mid, c.clv_vs_book, "
-                        f"f.close_time_us, r.resolved_at_us FROM clv_observations c "
-                        f"JOIN forecasts f ON f.forecast_id = c.forecast_id "
-                        f"LEFT JOIN resolutions r ON r.venue = f.venue AND r.market_id = f.market_id "
-                        f"{where_sql} ORDER BY c.clv_id", params,
-                    ).fetchall()
-        except sqlite3.DatabaseError as exc:
-            raise ValueError(f"corrupt SQLite database {target}: {exc}") from exc
+        with _open_lab_ro(target) as (conn, ready):
+            if not ready:
+                uninitialized = True
+            else:
+                snap_count = int(conn.execute(f"SELECT COUNT(*) FROM market_snapshots{v_where}", v_params).fetchone()[0])
+                res_count = int(conn.execute(f"SELECT COUNT(*) FROM resolutions{v_where}", v_params).fetchone()[0])
+                forecasts = conn.execute(
+                    f"SELECT f.*, r.outcome, r.resolved_at_us FROM forecasts f "
+                    f"LEFT JOIN resolutions r ON r.venue = f.venue AND r.market_id = f.market_id "
+                    f"{where_sql} ORDER BY f.created_at_us, f.forecast_id", params,
+                ).fetchall()
+                clv_rows = conn.execute(
+                    f"SELECT c.forecast_id, c.horizon_hours, c.ref_observed_at_us, c.clv_vs_mid, c.clv_vs_book, "
+                    f"f.close_time_us, r.resolved_at_us FROM clv_observations c "
+                    f"JOIN forecasts f ON f.forecast_id = c.forecast_id "
+                    f"LEFT JOIN resolutions r ON r.venue = f.venue AND r.market_id = f.market_id "
+                    f"{where_sql} ORDER BY c.clv_id", params,
+                ).fetchall()
 
     excluded_ids = {int(r["forecast_id"]) for r in forecasts if r["outcome"] is not None and int(r["resolved_at_us"]) <= int(r["created_at_us"])}
     valid_forecasts = [r for r in forecasts if int(r["forecast_id"]) not in excluded_ids]

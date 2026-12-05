@@ -979,7 +979,12 @@ def test_r3_rowid_insert_or_replace_and_nonpositive_rowid_blocked_all_tables(tmp
         conn.execute("PRAGMA recursive_triggers = OFF")
         conn.execute("PRAGMA foreign_keys = OFF")
         triggers = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
-        assert {"trg_resolutions_no_rowid_replace", "trg_resolutions_positive_rowid"} <= triggers
+        expected_rowid_trgs = {
+            f"trg_{t}_{s}"
+            for t in ("market_snapshots", "forecasts", "clv_observations", "resolutions")
+            for s in ("no_rowid_replace", "positive_rowid")
+        }
+        assert expected_rowid_trgs <= triggers
 
         # INSERT OR REPLACE via rowid / _rowid_ / oid blocked on all 4 lab tables.
         for alias in ("rowid", "_rowid_", "oid"):
@@ -1011,10 +1016,10 @@ def test_r3_rowid_insert_or_replace_and_nonpositive_rowid_blocked_all_tables(tmp
             with pytest.raises(sqlite3.IntegrityError, match="forward_only"):
                 conn.execute(sql, params)
 
-        # Non-positive rowid / resolution_id (-2, -1, 0) blocked by BEFORE/AFTER INSERT rowid guards.
+        # Non-positive rowid / resolution_id (-2, -1, 0) blocked by BEFORE/AFTER INSERT rowid guards & CHECK.
         for bad_rid in (-2, -1, 0):
             for col in ("rowid", "resolution_id"):
-                with pytest.raises(sqlite3.IntegrityError, match="forward_only"):
+                with pytest.raises(sqlite3.IntegrityError, match="forward_only|CHECK constraint failed"):
                     conn.execute(
                         f"INSERT INTO resolutions ({col}, venue, market_id, outcome, resolved_at_us) "
                         "VALUES (?, 'kalshi', ?, 0, ?)",
@@ -1040,3 +1045,226 @@ def test_r3_rowid_insert_or_replace_and_nonpositive_rowid_blocked_all_tables(tmp
     res2 = record_resolution(db, venue="polymarket", market_id="M2", outcome=0, resolved_at="2026-05-05T14:00:00Z")
     assert res2["resolution_id"] >= 100
     assert score_prediction_lab(db)["counts"]["resolutions"] == 3
+
+
+def test_r4_nonpositive_pk_all_tables_and_legacy_v2_trigger_heal(tmp_path: Path) -> None:
+    # P1 #2 + Material #2: CHECK (<pk> >= 1) + uniform BEFORE/AFTER INSERT rowid guards on all 4 tables.
+    db = tmp_path / "pk_guard.sqlite3"
+    sids = snapshot_markets(
+        db,
+        [
+            _sample_quote(market_id="M1", yes_bid=0.40, yes_ask=0.44, observed_at="2026-05-01T12:00:00Z", close_time="2026-05-05T12:00:00Z"),
+            _sample_quote(market_id="M1", yes_bid=0.50, yes_ask=0.54, observed_at="2026-05-01T13:00:00Z", close_time="2026-05-05T12:00:00Z"),
+        ],
+    )["snapshot_ids"]
+    fc = record_forecast(db, snapshot_id=sids[0], model_id="m1", side="yes", p_model=0.80, created_at="2026-05-01T12:00:00Z")
+
+    t0 = to_epoch_us("2026-05-01T12:00:00Z")
+    t1 = to_epoch_us("2026-05-01T13:00:00Z")
+    t_close = to_epoch_us("2026-05-05T12:00:00Z")
+    t_res = to_epoch_us("2026-05-05T13:00:00Z")
+
+    def _assert_nonpositive_blocked(conn: sqlite3.Connection, *, match: str) -> None:
+        conn.execute("PRAGMA recursive_triggers = OFF")
+        conn.execute("PRAGMA foreign_keys = OFF")
+        for bad_id in (-2, -1, 0):
+            for col in ("snapshot_id", "rowid"):
+                with pytest.raises(sqlite3.IntegrityError, match=match):
+                    conn.execute(
+                        f"INSERT INTO market_snapshots ({col}, venue, market_id, title, yes_bid, yes_ask, yes_mid, spread, observed_at_us, close_time_us) "
+                        "VALUES (?, 'kalshi', ?, 'bad', 0.4, 0.5, 0.45, 0.1, ?, ?)",
+                        (bad_id, f"MS-{col}-{bad_id}", t0, t_close),
+                    )
+            for col in ("forecast_id", "rowid"):
+                with pytest.raises(sqlite3.IntegrityError, match=match):
+                    conn.execute(
+                        f"INSERT INTO forecasts ({col}, snapshot_id, venue, market_id, model_id, side, p_model, yes_bid, yes_ask, yes_mid, "
+                        "edge_vs_book, edge_vs_mid, snapshot_observed_at_us, close_time_us, created_at_us) "
+                        "VALUES (?, ?, 'kalshi', 'M1', ?, 'yes', 0.7, 0.40, 0.44, 0.42, 0.26, 0.28, ?, ?, ?)",
+                        (bad_id, sids[0], f"mbad-{col}-{bad_id}", t0, t_close, t0),
+                    )
+            for col in ("clv_id", "rowid"):
+                with pytest.raises(sqlite3.IntegrityError, match=match):
+                    conn.execute(
+                        f"INSERT INTO clv_observations ({col}, forecast_id, ref_snapshot_id, horizon_hours, forecast_created_at_us, "
+                        "ref_observed_at_us, entry_yes_mid, ref_yes_mid, entry_book_price, clv_vs_mid, clv_vs_book) "
+                        "VALUES (?, ?, ?, 1, ?, ?, 0.42, 0.52, 0.44, 0.10, 0.08)",
+                        (bad_id, fc["forecast_id"], sids[1], t0, t1),
+                    )
+            for col in ("resolution_id", "rowid"):
+                with pytest.raises(sqlite3.IntegrityError, match=match):
+                    conn.execute(
+                        f"INSERT INTO resolutions ({col}, venue, market_id, outcome, resolved_at_us) "
+                        "VALUES (?, 'kalshi', ?, 1, ?)",
+                        (bad_id, f"MR-{col}-{bad_id}", t_res),
+                    )
+
+    with closing(sqlite3.connect(str(db))) as conn:
+        ddl_by_tbl = dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table'").fetchall())
+        for tbl, pk in (
+            ("market_snapshots", "snapshot_id"),
+            ("forecasts", "forecast_id"),
+            ("clv_observations", "clv_id"),
+            ("resolutions", "resolution_id"),
+        ):
+            assert f"CHECK ({pk} >= 1)" in ddl_by_tbl[tbl]
+        _assert_nonpositive_blocked(conn, match="forward_only|CHECK constraint failed")
+        # Even with CHECK constraints disabled, BEFORE/AFTER INSERT rowid triggers still reject -2, -1, 0.
+        conn.execute("PRAGMA ignore_check_constraints = ON")
+        _assert_nonpositive_blocked(conn, match="forward_only")
+
+    # Subsequent auto-ID API inserts must NOT be bricked.
+    s_new = snapshot_markets(
+        db, [_sample_quote(market_id="M-AFTER", observed_at="2026-05-01T14:00:00Z", close_time="2026-05-05T12:00:00Z")]
+    )["snapshot_ids"][0]
+    assert s_new >= 1
+    fc_new = record_forecast(db, snapshot_id=sids[0], model_id="m2", side="no", p_model=0.35, created_at="2026-05-01T12:05:00Z")
+    assert fc_new["forecast_id"] >= 1
+    clv_new = record_clv(db, forecast_id=fc["forecast_id"], ref_snapshot_id=sids[1], horizon_hours=1)
+    assert clv_new["clv_id"] >= 1
+    res_new = record_resolution(db, venue="kalshi", market_id="M1", outcome=1, resolved_at="2026-05-05T13:00:00Z")
+    assert res_new["resolution_id"] >= 1
+
+    # Simulated legacy v2 DB (tables created WITHOUT CHECK (<pk> >= 1) and WITHOUT rowid triggers) auto-heals cleanly.
+    legacy = tmp_path / "legacy_v2.sqlite3"
+    with closing(sqlite3.connect(str(legacy))) as conn:
+        conn.execute("CREATE TABLE schema_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        conn.execute("INSERT INTO schema_metadata VALUES ('schema_version', '2')")
+        conn.execute(
+            "CREATE TABLE market_snapshots (snapshot_id INTEGER PRIMARY KEY, venue TEXT NOT NULL, market_id TEXT NOT NULL, "
+            "title TEXT NOT NULL, topic TEXT, yes_bid REAL, yes_ask REAL, yes_mid REAL NOT NULL, spread REAL, "
+            "last_price REAL, volume REAL, open_interest REAL, status TEXT NOT NULL DEFAULT 'open', "
+            "observed_at_us INTEGER NOT NULL, close_time_us INTEGER, UNIQUE (venue, market_id, observed_at_us))"
+        )
+        conn.execute(
+            "CREATE TABLE forecasts (forecast_id INTEGER PRIMARY KEY, snapshot_id INTEGER NOT NULL, venue TEXT NOT NULL, "
+            "market_id TEXT NOT NULL, model_id TEXT NOT NULL, side TEXT NOT NULL, p_model REAL NOT NULL, "
+            "yes_bid REAL, yes_ask REAL, yes_mid REAL NOT NULL, edge_vs_book REAL NOT NULL, edge_vs_mid REAL NOT NULL, "
+            "snapshot_observed_at_us INTEGER NOT NULL, close_time_us INTEGER NOT NULL, created_at_us INTEGER NOT NULL, "
+            "rationale TEXT, UNIQUE (snapshot_id, model_id, side))"
+        )
+        conn.execute(
+            "CREATE TABLE clv_observations (clv_id INTEGER PRIMARY KEY, forecast_id INTEGER NOT NULL, ref_snapshot_id INTEGER NOT NULL, "
+            "horizon_hours INTEGER NOT NULL, forecast_created_at_us INTEGER NOT NULL, ref_observed_at_us INTEGER NOT NULL, "
+            "entry_yes_mid REAL NOT NULL, ref_yes_mid REAL NOT NULL, entry_book_price REAL NOT NULL, "
+            "clv_vs_mid REAL NOT NULL, clv_vs_book REAL NOT NULL, UNIQUE (forecast_id, horizon_hours))"
+        )
+        conn.execute(
+            "CREATE TABLE resolutions (resolution_id INTEGER PRIMARY KEY, venue TEXT NOT NULL, market_id TEXT NOT NULL, "
+            "outcome INTEGER NOT NULL, resolved_at_us INTEGER NOT NULL, source TEXT, UNIQUE (venue, market_id))"
+        )
+        conn.commit()
+
+    init_prediction_lab_db(legacy)
+    lsids = snapshot_markets(
+        legacy,
+        [
+            _sample_quote(market_id="M1", yes_bid=0.40, yes_ask=0.44, observed_at="2026-05-01T12:00:00Z", close_time="2026-05-05T12:00:00Z"),
+            _sample_quote(market_id="M1", yes_bid=0.50, yes_ask=0.54, observed_at="2026-05-01T13:00:00Z", close_time="2026-05-05T12:00:00Z"),
+        ],
+    )["snapshot_ids"]
+    lfc = record_forecast(legacy, snapshot_id=lsids[0], model_id="m1", side="yes", p_model=0.80, created_at="2026-05-01T12:00:00Z")
+    with closing(sqlite3.connect(str(legacy))) as conn:
+        healed = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        assert pl._EXPECTED_TRIGGERS <= healed
+        sids, fc = lsids, lfc
+        _assert_nonpositive_blocked(conn, match="forward_only")
+    assert snapshot_markets(
+        legacy, [_sample_quote(market_id="M-OK", observed_at="2026-05-01T14:00:00Z", close_time="2026-05-05T12:00:00Z")]
+    )["inserted_count"] == 1
+    assert record_forecast(legacy, snapshot_id=lsids[0], model_id="m2", side="no", p_model=0.30, created_at="2026-05-01T12:10:00Z")["forecast_id"] >= 1
+    assert record_clv(legacy, forecast_id=lfc["forecast_id"], ref_snapshot_id=lsids[1], horizon_hours=1)["clv_id"] >= 1
+
+
+def test_r4_quick_check_all_nonheader_pages_and_operational_error_classification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # P2 #3 + Material #1: PRAGMA quick_check(1) catches corruption on EVERY non-header page (including rootpages 4..19).
+    pop = tmp_path / "populated.sqlite3"
+    quotes = [
+        _sample_quote(
+            market_id=f"M-{i:03d}",
+            yes_bid=0.40,
+            yes_ask=0.44,
+            observed_at=f"2026-05-01T{i // 60:02d}:{i % 60:02d}:00Z",
+            close_time="2026-05-10T12:00:00Z",
+        )
+        for i in range(60)
+    ]
+    ref_quotes = [
+        _sample_quote(
+            market_id=f"M-{i:03d}",
+            yes_bid=0.50,
+            yes_ask=0.54,
+            observed_at=f"2026-05-02T{i // 60:02d}:{i % 60:02d}:00Z",
+            close_time="2026-05-10T12:00:00Z",
+        )
+        for i in range(60)
+    ]
+    sids = snapshot_markets(pop, quotes)["snapshot_ids"]
+    rsids = snapshot_markets(pop, ref_quotes)["snapshot_ids"]
+    for i in range(30):
+        fci = record_forecast(
+            pop,
+            snapshot_id=sids[i],
+            model_id="m1",
+            side="yes",
+            p_model=0.65,
+            created_at=f"2026-05-01T{i // 60:02d}:{i % 60:02d}:00Z",
+            rationale="r" * 120,
+        )
+        record_clv(pop, forecast_id=fci["forecast_id"], ref_snapshot_id=rsids[i], horizon_hours=1)
+        record_resolution(pop, venue="kalshi", market_id=f"M-{i:03d}", outcome=i % 2, resolved_at="2026-05-10T13:00:00Z")
+
+    with closing(sqlite3.connect(str(pop))) as conn:
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA journal_mode = DELETE")
+    base_bytes = pop.read_bytes()
+    n_pages = len(base_bytes) // page_size
+    assert n_pages >= 15
+
+    probe = tmp_path / "probe.sqlite3"
+    for page_no in range(2, n_pages + 1):
+        buf = bytearray(base_bytes)
+        off = (page_no - 1) * page_size
+        buf[off : off + page_size] = b"\xff" * page_size
+        corrupted = bytes(buf)
+        probe.write_bytes(corrupted)
+        with pytest.raises(ValueError, match="corrupt SQLite database"):
+            init_prediction_lab_db(probe)
+        assert probe.read_bytes() == corrupted, f"init mutated corrupt page {page_no}"
+        with pytest.raises(ValueError, match="corrupt SQLite database"):
+            score_prediction_lab(probe)
+
+    # classify_sqlite_error: real 0555 dir RW open raises OperationalError (not ValueError("corrupt ...")).
+    ro_dir = tmp_path / "corrupt_named_ro_dir"
+    ro_dir.mkdir()
+    ro_db = ro_dir / "lab.sqlite3"
+    snapshot_markets(ro_db, [_sample_quote(market_id="M-RO")])
+    os.chmod(ro_dir, 0o555)
+    try:
+        assert score_prediction_lab(ro_db)["counts"]["snapshots"] == 1
+        with pytest.raises(sqlite3.OperationalError, match="cannot access SQLite database") as rw_err:
+            init_prediction_lab_db(ro_db)
+        assert "corrupt SQLite database" not in str(rw_err.value)
+    finally:
+        os.chmod(ro_dir, 0o755)
+    assert sorted(p.name for p in ro_dir.iterdir()) == ["lab.sqlite3"]
+
+    # Transient lock/busy/readonly/permission OperationalErrors are never mislabeled corrupt or double-prefixed.
+    for msg, expected in (
+        ("database is locked", "SQLite database busy/locked"),
+        ("database table is locked", "SQLite database busy/locked"),
+        ("attempt to write a readonly database", "cannot access SQLite database"),
+        ("unable to open database file", "cannot access SQLite database"),
+    ):
+        def _raise_op(*_args: Any, _msg: str = msg, **_kwargs: Any) -> Any:
+            raise sqlite3.OperationalError(_msg)
+
+        monkeypatch.setattr(pl, "open_sqlite", _raise_op)
+        for fn in (lambda: score_prediction_lab(ro_db), lambda: init_prediction_lab_db(ro_db)):
+            with pytest.raises(sqlite3.OperationalError, match=expected) as op_err:
+                fn()
+            assert str(op_err.value).count(expected) == 1
+            assert "corrupt SQLite database" not in str(op_err.value)
