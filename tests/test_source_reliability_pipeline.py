@@ -103,12 +103,24 @@ class TransportFixture:
         if url.endswith('/CommitmentsofTraders/ReleaseSchedule/index.htm'):
             from test_cftc_freshness import calendar
             return self.response(calendar(self.session.year))
-        if url.startswith('https://cftc.gov/files/dea/history/fut_disagg_txt_'):
-            year = int(url.rsplit('_', 1)[1].removesuffix('.zip'))
-            archive = io.BytesIO()
-            with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as output:
-                output.writestr('f_year.txt', self.cot(year).to_csv(index=False))
-            return self.response(archive.getvalue())
+        if url == 'https://publicreporting.cftc.gov/resource/72hh-3qpy.json':
+            import re
+            dates = re.findall(r"'(\d{4}-\d{2}-\d{2})T", params.get('$where', ''))
+            start_day = dates[0] if dates else f"{self.session.year - 1}-01-01"
+            end_day = dates[1] if len(dates) > 1 else self.session.isoformat()
+            frames = [self.cot(y) for y in range(int(start_day[:4]), int(end_day[:4]) + 1)]
+            combined = pd.concat(frames, ignore_index=True)
+            mask = (combined['Report_Date_as_YYYY-MM-DD'] >= start_day) & (combined['Report_Date_as_YYYY-MM-DD'] <= end_day)
+            rows = [
+                {
+                    'market_and_exchange_names': row['Market_and_Exchange_Names'],
+                    'report_date_as_yyyy_mm_dd': f"{row['Report_Date_as_YYYY-MM-DD']}T00:00:00.000",
+                    'm_money_positions_long_all': str(row['M_Money_Positions_Long_All']),
+                    'm_money_positions_short_all': str(row['M_Money_Positions_Short_All']),
+                }
+                for row in combined[mask].to_dict(orient='records')
+            ]
+            return self.response(rows)
         if "data.alpaca.markets" in url:
             requested = params["start"][:10]
             opening = 184 if requested == "2026-10-05" else 182

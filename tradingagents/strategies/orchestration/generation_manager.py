@@ -26,6 +26,9 @@ from tradingagents.strategies.orchestration._io import (
     atomic_write_json,
     atomic_write_text,
 )
+from tradingagents.strategies.orchestration.operational_report import (
+    read_generation_session_status,
+)
 from tradingagents.strategies.state.generation_db import (
     GENERATION_DB_FILENAME,
     GenerationDB,
@@ -83,30 +86,58 @@ def _resolve_state_dir(repo_root: Path, raw_state_dir: str) -> Path:
 
 
 def _count_completed_sessions(repo_root: Path, row: Mapping[str, Any]) -> int:
-    """Count distinct completed sessions from ``generation.sqlite3`` or ``run_history``."""
-    db_count = 0
+    """Count distinct completed sessions, excluding failed latest ``run_history`` dates.
+
+    Reuses ``read_generation_session_status`` so partially written legacy/crashed
+    sessions (e.g. ``session_runs.valid=1`` without full ``staging_runs`` and
+    ``account_snapshots``) do not inflate the count, and ensures an explicit
+    non-completed latest ``run_history`` outcome (e.g. ``outcome='failed'`` on
+    legacy ``gen_007`` ``2026-12-01``) overrides stale DB rows for that date.
+    """
+    latest_history: dict[str, bool] = {}
+    for entry in row.get("run_history") or []:
+        if not isinstance(entry, Mapping):
+            continue
+        raw_date = entry.get("date")
+        if not isinstance(raw_date, str):
+            continue
+        session_date = raw_date.strip()
+        if not session_date:
+            continue
+        latest_history[session_date] = _is_completed_history_entry(entry)
+
+    completed_history = {d for d, ok in latest_history.items() if ok}
+    failed_history = {d for d, ok in latest_history.items() if not ok}
+
+    db_complete: set[str] = set()
     state_dir = _resolve_state_dir(repo_root, str(row.get("state_dir", "")))
     db_path = state_dir / GENERATION_DB_FILENAME
     if db_path.is_file():
+        raw_cfg = row.get("config_file")
+        cfg_path = (
+            _resolve_state_dir(repo_root, raw_cfg)
+            if isinstance(raw_cfg, str) and raw_cfg.strip()
+            else None
+        )
+        raw_sha = row.get("config_sha256")
+        cfg_sha = raw_sha if isinstance(raw_sha, str) and raw_sha.strip() else None
         try:
-            db = GenerationDB.open_readonly(db_path)
-            with db.connect(readonly=True) as conn:
-                rec = conn.execute(
-                    "SELECT COUNT(DISTINCT session) AS n FROM session_runs WHERE valid = 1"
-                ).fetchone()
-                db_count = int(rec["n"]) if rec is not None else 0
+            status = read_generation_session_status(
+                db_path,
+                str(row.get("gen_id", "")),
+                sessions_limit=None,
+                config_path=cfg_path,
+                expected_config_sha256=cfg_sha,
+            )
+            db_complete = {
+                str(item["session"]).strip()
+                for item in status.get("recent_sessions", ())
+                if item.get("complete") and str(item.get("session", "")).strip()
+            }
         except Exception:
-            db_count = 0
+            db_complete = set()
 
-    history_dates = {
-        str(entry["date"])
-        for entry in (row.get("run_history") or [])
-        if isinstance(entry, Mapping)
-        and isinstance(entry.get("date"), str)
-        and entry["date"]
-        and _is_completed_history_entry(entry)
-    }
-    return max(db_count, len(history_dates))
+    return len((db_complete - failed_history) | completed_history)
 
 
 class GenerationManager:

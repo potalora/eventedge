@@ -68,19 +68,6 @@ def _ff_zip(csv_text: str, filename: str = "F-F_Research_Data_Factors.csv") -> b
     return buf.getvalue()
 
 
-def _cftc_zip(rows: list[tuple[str, str, int, int]]) -> bytes:
-    lines = [
-        "Market_and_Exchange_Names,Report_Date_as_YYYY-MM-DD,"
-        "M_Money_Positions_Long_All,M_Money_Positions_Short_All"
-    ]
-    for market, day, mm_long, mm_short in rows:
-        lines.append(f"{market},{day},{mm_long},{mm_short}")
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("f_year.txt", "\n".join(lines) + "\n")
-    return buf.getvalue()
-
-
 # ---------------------------------------------------------------------------
 # Bug #1 & #4: EnrichmentSource deadline inheritance, ZIP bomb, error classes
 # ---------------------------------------------------------------------------
@@ -307,35 +294,37 @@ def test_drought_monitor_wraps_request_and_stream_in_provider_budget(monkeypatch
 
 
 # ---------------------------------------------------------------------------
-# Bug #3: CFTC early-January 404 vs late-January 404
+# Bug #3: CFTC January year-boundary handling via Socrata Open Data API
 # ---------------------------------------------------------------------------
 
 
-def _cftc_rows_for_year(year: int, end_date: str) -> bytes:
-    dates = pd.date_range(start=f"{year}-01-01", end=end_date, freq="W-TUE")
+def _cftc_socrata_rows(start_date: str, end_date: str) -> bytes:
+    dates = pd.date_range(start=start_date, end=end_date, freq="W-TUE")
     gold = cftc_source.COMMODITY_CODES["gold"]
-    rows = [(gold, d.date().isoformat(), 100 + i, 40) for i, d in enumerate(dates)]
-    return _cftc_zip(rows)
+    payload = [
+        {
+            "market_and_exchange_names": gold,
+            "report_date_as_yyyy_mm_dd": f"{d.date().isoformat()}T00:00:00.000",
+            "m_money_positions_long_all": str(100 + i),
+            "m_money_positions_short_all": "40",
+        }
+        for i, d in enumerate(dates)
+    ]
+    return json.dumps(payload).encode("utf-8")
 
 
-def test_cftc_early_january_tolerates_unpublished_new_year_404(monkeypatch):
+def test_cftc_early_january_succeeds_in_single_query_before_first_new_year_release(monkeypatch):
     monkeypatch.setattr(cftc_source, "current_session_date", lambda: "2027-01-03")
     monkeypatch.setattr(cftc_source, "acquisition_time", lambda: "2027-01-03T16:00:00+00:00")
     monkeypatch.setattr(request_policy, "PROVIDER_LIMITS", {})
-    zip_2025 = _cftc_rows_for_year(2025, "2025-12-30")
-    zip_2026 = _cftc_rows_for_year(2026, "2026-12-29")
+    body = _cftc_socrata_rows("2025-12-01", "2026-12-29")
 
-    requested: list[str] = []
+    requested: list[tuple[str, dict]] = []
 
     def fake_httpx(method, url, **kwargs):
-        requested.append(url)
-        if url.endswith("2025.zip"):
-            return httpx.Response(200, content=zip_2025)
-        if url.endswith("2026.zip"):
-            return httpx.Response(200, content=zip_2026)
-        if url.endswith("2027.zip"):
-            return httpx.Response(404)
-        raise AssertionError(f"unexpected url: {url}")
+        requested.append((url, dict(kwargs.get("params") or {})))
+        assert url == "https://publicreporting.cftc.gov/resource/72hh-3qpy.json"
+        return httpx.Response(200, content=body)
 
     monkeypatch.setattr(http_client, "httpx_request", fake_httpx)
     src = cftc_source.CFTCSource()
@@ -344,47 +333,45 @@ def test_cftc_early_january_tolerates_unpublished_new_year_404(monkeypatch):
     )
     assert "error" not in result
     assert result["gold"]["observation_date"] == "2026-12-29"
-    assert any(u.endswith("2027.zip") for u in requested)
+    assert len(requested) == 1
 
 
-def test_cftc_early_january_non_404_still_fails_closed(monkeypatch):
+@pytest.mark.parametrize("status", [403, 404])
+def test_cftc_early_january_http_errors_fail_closed(monkeypatch, status):
     monkeypatch.setattr(cftc_source, "current_session_date", lambda: "2027-01-03")
     monkeypatch.setattr(cftc_source, "acquisition_time", lambda: "2027-01-03T16:00:00+00:00")
     monkeypatch.setattr(request_policy, "PROVIDER_LIMITS", {})
-    zip_2026 = _cftc_rows_for_year(2026, "2026-12-29")
 
     def fake_httpx(method, url, **kwargs):
-        if url.endswith("2026.zip"):
-            return httpx.Response(200, content=zip_2026)
-        return httpx.Response(403)
+        assert url == "https://publicreporting.cftc.gov/resource/72hh-3qpy.json"
+        return httpx.Response(status)
 
     monkeypatch.setattr(http_client, "httpx_request", fake_httpx)
     src = cftc_source.CFTCSource()
     with pytest.raises(SourceFetchError) as exc:
         src._fetch_raw_report(lookback_weeks=4, as_of="2027-01-03")
     assert exc.value.reason_code == "http_error"
-    assert exc.value.http_status == 403
+    assert exc.value.http_status == status
 
 
-def test_cftc_late_january_404_fails_closed_once_release_is_due(monkeypatch):
+def test_cftc_late_january_stale_prior_year_rows_fail_closed_once_release_is_due(monkeypatch):
     monkeypatch.setattr(cftc_source, "current_session_date", lambda: "2027-01-15")
     monkeypatch.setattr(cftc_source, "acquisition_time", lambda: "2027-01-15T21:00:00+00:00")
     monkeypatch.setattr(request_policy, "PROVIDER_LIMITS", {})
-    zip_2026 = _cftc_rows_for_year(2026, "2026-12-29")
+    body = _cftc_socrata_rows("2025-12-01", "2026-12-29")
 
-    def fake_httpx(method, url, **kwargs):
-        if url.endswith("2026.zip"):
-            return httpx.Response(200, content=zip_2026)
-        if url.endswith("2027.zip"):
-            return httpx.Response(404)
-        raise AssertionError(f"unexpected url: {url}")
-
-    monkeypatch.setattr(http_client, "httpx_request", fake_httpx)
+    monkeypatch.setattr(
+        http_client,
+        "httpx_request",
+        lambda method, url, **kwargs: httpx.Response(200, content=body),
+    )
     src = cftc_source.CFTCSource()
-    with pytest.raises(SourceFetchError) as exc:
-        src._fetch_raw_report(lookback_weeks=4, as_of="2027-01-15")
-    assert exc.value.reason_code == "http_error"
-    assert exc.value.http_status == 404
+    result = src.fetch(
+        {"method": "cot_positioning", "commodities": ["gold"], "lookback_weeks": 52, "as_of": "2027-01-15"}
+    )
+    assert result.get("error")
+    assert result["coverage"]["complete"] is False
+    assert result["coverage"]["expected_observation_date"] == "2027-01-12"
 
 
 # ---------------------------------------------------------------------------
