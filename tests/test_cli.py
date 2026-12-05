@@ -730,3 +730,64 @@ def test_run_closes_orchestrator_in_finally_even_on_exception(
     assert rc == 1
     assert closed == [True]
 
+
+def test_run_retry_on_complete_session_fails_closed_on_tier1_invariant_violations(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    """Retrying an already-complete session with Tier-1 violations must exit 1 without mutating SQLite."""
+    import sqlite3
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    (repo / ".env").write_text("GEMINI_API_KEY=test-secret\n", encoding="utf-8")
+    assert cli.main(["start", "retry invariant test", "--config-file", str(GEMINI4_PROFILE), "--repo-root", str(repo)]) == 0
+    capsys.readouterr()
+
+    session = "2026-10-14"
+    gen = GenerationManager(repo).get_generation("gen_001")
+    assert gen is not None
+    state_dir = Path(gen.state_dir)
+    _seed_complete_session(state_dir, gen_id="gen_001", session=session, degraded=False)
+
+    db_path = state_dir / "generation.sqlite3"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            "UPDATE account_snapshots SET net_equity = '999999' WHERE session = ? AND cohort_id = (SELECT cohort_id FROM account_snapshots WHERE session = ? LIMIT 1)",
+            (session, session),
+        )
+        conn.commit()
+    db_bytes_before = db_path.read_bytes()
+
+    # Never invoke DailyRunner when session_already_complete() is True.
+    def _boom(*_args, **_kwargs):
+        raise AssertionError("DailyRunner should not run on already-complete session")
+
+    monkeypatch.setattr(cli, "DailyRunner", _boom)
+
+    # First retry (no report on disk yet): builds report read-only, records failed history, exits 1.
+    rc1 = cli.main(["run", "--repo-root", str(repo), "--date", session])
+    cap1 = capsys.readouterr()
+    assert rc1 == 1
+    assert cap1.out == ""
+    assert "equity_conservation" in cap1.err
+    assert db_path.read_bytes() == db_bytes_before
+
+    report_json = repo / "docs" / "reports" / f"{session}-gen_001-operational-report.json"
+    assert report_json.is_file()
+    payload = json.loads(report_json.read_text(encoding="utf-8"))
+    assert payload["outcome"] == "failed"
+    assert any(v.get("code") == "equity_conservation" for v in payload["invariant_violations"])
+    gen1 = GenerationManager(repo).get_generation("gen_001")
+    assert gen1 is not None and len(gen1.run_history) == 1
+    assert gen1.run_history[0]["success"] is False
+
+    # Second retry (failed report already on disk): still exits 1, zero SQLite mutation, no duplicate history.
+    rc2 = cli.main(["run", "--repo-root", str(repo), "--date", session])
+    cap2 = capsys.readouterr()
+    assert rc2 == 1
+    assert cap2.out == ""
+    assert "equity_conservation" in cap2.err
+    assert db_path.read_bytes() == db_bytes_before
+    gen2 = GenerationManager(repo).get_generation("gen_001")
+    assert gen2 is not None and len(gen2.run_history) == 1
+

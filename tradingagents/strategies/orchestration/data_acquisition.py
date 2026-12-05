@@ -371,17 +371,17 @@ def _credential_status(config: Any, env: Mapping[str, str]) -> dict[str, bool]:
 
 
 def _sanitize_probe_error(text: Any) -> str:
-    """Strip URL query strings first, then redact allowlisted secret values once."""
+    """Redact allowlisted secret values before stripping URL query strings and truncating."""
     from tradingagents.cli import SECRET_ENV_ALLOWLIST
 
-    cleaned = strip_url_query(str(text or ""))
+    cleaned = str(text or "")
     for key in SECRET_ENV_ALLOWLIST:
         if key == "GEMINI_BASE_URL":
             continue
         secret = str(os.environ.get(key, "") or "").strip()
         if secret:
             cleaned = cleaned.replace(secret, "[REDACTED]")
-    return cleaned
+    return strip_url_query(cleaned)
 
 
 def _probe_fail(

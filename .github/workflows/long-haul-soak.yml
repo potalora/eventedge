@@ -37,6 +37,7 @@ jobs:
     env:
       EVENTEDGE_SOAK_SEED: ${{ inputs.seed || '2026' }}
       EVENTEDGE_SOAK_SESSIONS: ${{ inputs.sessions || '252' }}
+      SOAK_LAYOUT: ${{ inputs.layout || 'both' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -52,12 +53,23 @@ jobs:
           python -m pytest -q --durations=10 -m soak tests/test_long_haul_soak.py
       - name: Run generation-cutover CLI soak gate
         run: |
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            CLI_SESSIONS="12"
+            CLI_LAYOUT="isolated"
+          else
+            CLI_SESSIONS="${EVENTEDGE_SOAK_SESSIONS}"
+            CLI_LAYOUT="${SOAK_LAYOUT}"
+          fi
+          set +e
           python -m tests.long_haul \
-            --sessions "${EVENTEDGE_SOAK_SESSIONS}" \
+            --sessions "${CLI_SESSIONS}" \
             --seed "${EVENTEDGE_SOAK_SEED}" \
-            --layout "${{ inputs.layout || 'both' }}" \
+            --layout "${CLI_LAYOUT}" \
             --json > /tmp/eventedge-long-haul-soak.json
-          cat /tmp/eventedge-long-haul-soak.json
+          rc=$?
+          set -e
+          cat /tmp/eventedge-long-haul-soak.json || true
+          exit "${rc}"
       - name: Upload long-haul soak telemetry
         if: always()
         uses: actions/upload-artifact@v4

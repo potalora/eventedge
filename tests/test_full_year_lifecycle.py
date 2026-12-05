@@ -43,7 +43,7 @@ import pytest
 import requests
 import yfinance
 
-from conftest import deny_live_sockets
+from tests.conftest import deny_live_sockets
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies import http_client
 from tradingagents.strategies.config import CohortConfig, HORIZON_PARAMS, RiskDisciplineConfig, RiskGateSettings

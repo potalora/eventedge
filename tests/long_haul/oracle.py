@@ -101,7 +101,7 @@ class SessionOracle:
             epoch_id=None,
             cohorts=cohorts,
             reentry_cooldown_days=self.reentry_cooldown_days,
-            staged_cohorts=None if require_staging else (),
+            staged_cohorts=cohorts if require_staging else (),
             strict_ledger=True,
         ):
             violations.append(

@@ -613,3 +613,54 @@ def test_stage_cohort_persists_lowercase_exit_reason_in_order_intents_meta_json(
         assert rows == {"AAA": ("next_session_open", "stop_loss"), "BBB": ("next_session_open", "hold_period"), "CCC": ("resting_stop", None)}
     finally:
         runner.close()
+
+
+def test_v2_order_intents_without_terminal_at_or_meta_json_is_read_only_safe(tmp_path: Path) -> None:
+    """Legacy v2 DBs lacking order_intents.terminal_at / meta_json must not raise OperationalError."""
+    s1, s2 = _xnys_sessions("2026-10-05", 2)
+    repo, db_path = _seed_db(tmp_path, [s1, s2])
+    c0 = COHORTS[0]
+    with sqlite3.connect(db_path) as conn:
+        _insert(conn, "signals", signal_id="s-stop", ticker="NVDA", event_key="ev-stop", reference_session=s1)
+        _insert(conn, "signals", signal_id="s-re", ticker="NVDA", event_key="ev-re", reference_session=s2)
+        _insert(conn, "order_intents", intent_id="i-stop", cohort_id=c0, side="sell", requested_qty=5, created_at=f"{s1}T20:00:00+00:00", eligible_session=s1, price_rule="resting_stop", status="filled", stop_price="95")
+        _insert(conn, "intent_signals", intent_id="i-stop", cohort_id=c0, signal_id="s-stop")
+        _insert(conn, "fills", fill_id="f-stop", cohort_id=c0, intent_id="i-stop", side="sell", session=s1, quantity=5)
+        _insert(conn, "order_intents", intent_id="i-re", cohort_id=c0, side="buy", requested_qty=5, created_at=f"{s2}T14:00:00+00:00", eligible_session=s2, price_rule="next_session_open", status="filled")
+        _insert(conn, "intent_signals", intent_id="i-re", cohort_id=c0, signal_id="s-re")
+        _insert(conn, "fills", fill_id="f-re", cohort_id=c0, intent_id="i-re", side="buy", session=s2, quantity=5)
+        # Rebuild order_intents without v3 terminal_at / meta_json columns (v2 schema).
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute(
+            """CREATE TABLE order_intents_v2 (
+                intent_id TEXT PRIMARY KEY,
+                cohort_id TEXT NOT NULL,
+                side TEXT NOT NULL,
+                requested_qty INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                eligible_session TEXT NOT NULL,
+                price_rule TEXT NOT NULL,
+                status TEXT NOT NULL,
+                stop_price TEXT
+            )"""
+        )
+        conn.execute(
+            """INSERT INTO order_intents_v2
+               SELECT intent_id, cohort_id, side, requested_qty, created_at,
+                      eligible_session, price_rule, status, stop_price
+               FROM order_intents"""
+        )
+        conn.execute("DROP TABLE order_intents")
+        conn.execute("ALTER TABLE order_intents_v2 RENAME TO order_intents")
+        # Also verify original_qty == 0 is rejected by check_session_invariants.
+        _insert(conn, "lots", lot_id="lot-zero", cohort_id=c0, ticker="AAPL", direction="long", opened_session=s2, original_qty=0, open_qty=0)
+
+    rep = build_operational_report(repo, GEN_ID, s2, expected_cohorts=COHORTS)
+    codes = {v["code"] for v in rep["invariant_violations"]}
+    assert "reentry_cooldown_violation" in codes
+    assert "lot_quantity_invalid" in codes
+    assert any(v.get("reason") == "non_positive_original_qty" for v in rep["invariant_violations"])
+    assert rep["outcome"] == "failed"
+    assert rep["cohorts"][c0]["order_intents"]["filled"] == 1
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        assert isinstance(detect_quiet_anomalies(conn, session=s2, epoch_id=EPOCH, cohorts=COHORTS), list)

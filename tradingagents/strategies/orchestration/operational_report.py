@@ -212,9 +212,21 @@ def _collect_intents_by_cohort(
     ph = ",".join("?" for _ in cohorts)
     # 23:59:59 EST is session+1 04:59:59Z, so substr(created_at,1,10) <= session+1 bounds ET <= session.
     utc_created_upper = (date.fromisoformat(session) + timedelta(days=1)).isoformat()
+    has_terminal_at = _column_exists(conn, "order_intents", "terminal_at")
+    term_select = "i.terminal_at" if has_terminal_at else "NULL"
+    term_pred = (
+        "OR i.terminal_at >= ? OR (i.eligible_session > ? AND i.terminal_at IS NULL AND f.session IS NULL)"
+        if has_terminal_at
+        else "OR (i.eligible_session > ? AND f.session IS NULL)"
+    )
+    params = (
+        (*cohorts, session, utc_created_upper, session, session, session)
+        if has_terminal_at
+        else (*cohorts, session, utc_created_upper, session, session)
+    )
     rows = conn.execute(
         f"""SELECT i.cohort_id, i.status, i.price_rule, i.created_at,
-                   i.eligible_session, i.terminal_at, f.session
+                   i.eligible_session, {term_select}, f.session
             FROM order_intents i
             LEFT JOIN fills f
               ON f.intent_id = i.intent_id AND f.cohort_id = i.cohort_id
@@ -226,12 +238,11 @@ def _collect_intents_by_cohort(
                       (i.created_at = '0' OR substr(i.created_at, 1, 10) <= ?)
                       AND (
                           f.session >= ?
-                          OR i.terminal_at >= ?
-                          OR (i.eligible_session > ? AND i.terminal_at IS NULL AND f.session IS NULL)
+                          {term_pred}
                       )
                   )
               )""",
-        (*cohorts, session, utc_created_upper, session, session, session),
+        params,
     ).fetchall()
     out: dict[str, dict[str, int]] = {}
     for cid, status, price_rule, created_at, elig_sess, term_at, fill_sess in rows:
@@ -711,8 +722,13 @@ def check_session_invariants(
             base = {"code": "lot_quantity_invalid", "cohort": cid, "lot_id": lid, "ticker": tkr, "original_qty": orig, "open_qty": open_q}
             if open_q < 0:
                 violations.append({**base, "reason": "negative_open_qty"})
-            if orig < 0:
-                violations.append({**base, "reason": "negative_original_qty"})
+            if orig <= 0:
+                violations.append(
+                    {
+                        **base,
+                        "reason": "non_positive_original_qty" if orig == 0 else "negative_original_qty",
+                    }
+                )
             elif open_q > orig:
                 violations.append({**base, "reason": "open_qty_exceeds_original_qty"})
             if has_lot_actions and orig > 0:
@@ -852,9 +868,14 @@ def check_session_invariants(
                     start_d = previous_session(start_d)
                 window_start = start_d.isoformat()
                 stops_by_ct: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
+                meta_select = (
+                    "i.meta_json"
+                    if _column_exists(conn, "order_intents", "meta_json")
+                    else "'{}'"
+                )
                 for r_cid, r_tkr, r_sess, r_iid, r_fid, r_rule, r_meta in conn.execute(
                     f"""SELECT DISTINCT f.cohort_id, s.ticker, f.session, f.intent_id,
-                               f.fill_id, i.price_rule, i.meta_json
+                               f.fill_id, i.price_rule, {meta_select}
                         FROM fills f
                         JOIN order_intents i ON i.intent_id = f.intent_id AND i.cohort_id = f.cohort_id
                         JOIN intent_signals isg ON isg.intent_id = f.intent_id AND isg.cohort_id = f.cohort_id
