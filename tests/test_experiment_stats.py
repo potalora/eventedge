@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import sqlite3
 from statistics import NormalDist
+import threading
 from types import MappingProxyType
 from typing import Any
 
@@ -29,9 +30,12 @@ from tradingagents.strategies.experiments._common import (
     BENCHMARK_RETURN_BASIS,
     AuditCorpus,
     _assert_finite_numbers,
+    _parse_text_float,
     assert_not_tier1_db,
+    assert_sqlite_quick_check,
     build_return_grid,
     classify_cap_tier,
+    classify_sqlite_error,
     compute_total_return,
     compute_total_return_components,
     fetch_strict_json,
@@ -1539,3 +1543,181 @@ def test_r3_readonly_wal_no_sidecars_0555_live_wal_fetch_json_and_tags(tmp_path:
     for raw_b, expected in ((b"null", None), (b"false", False), (b"0", 0)):
         got = fetch_strict_json("prediction_markets", "https://example.com/v", timeout=1.0, transport=lambda u, _b=raw_b, **o: _Resp(200, _b))
         assert got is expected if expected in (None, False) else got == expected
+
+
+def test_r4_wal_retry_sqlite_error_classification_quick_check_seed_and_np_bool(tmp_path: Path) -> None:
+    """Round 4 regressions (#99 Bugs #1, #4, #6 + #97 Material #1)."""
+    from tradingagents.strategies.orchestration import _io as io_mod
+
+    assert_worktree_import(io_mod)
+
+    # P1 #1: _configure_writable_wal skips PRAGMA journal_mode=WAL when already WAL and retries transient locks.
+    class _FakeCursor:
+        def __init__(self, row: tuple[str, ...] | None = ("wal",)) -> None:
+            self._row = row
+
+        def fetchone(self) -> tuple[str, ...] | None:
+            return self._row
+
+    class _FakeConn:
+        def __init__(self, modes: list[str], fail_wal_times: int = 0) -> None:
+            self.calls: list[str] = []
+            self._modes = list(modes)
+            self._fail_wal_times = fail_wal_times
+
+        def execute(self, sql: str) -> _FakeCursor:
+            self.calls.append(sql)
+            if sql == "PRAGMA journal_mode":
+                mode = self._modes.pop(0) if len(self._modes) > 1 else self._modes[0]
+                return _FakeCursor((mode,))
+            if sql == "PRAGMA journal_mode=WAL":
+                if self._fail_wal_times > 0:
+                    self._fail_wal_times -= 1
+                    raise sqlite3.OperationalError("database is locked")
+                return _FakeCursor(("wal",))
+            return _FakeCursor(None)
+
+    already_wal = _FakeConn(["wal"])
+    io_mod._configure_writable_wal(already_wal, 1000)  # type: ignore[arg-type]
+    assert already_wal.calls == ["PRAGMA journal_mode", "PRAGMA synchronous=FULL"]
+
+    raced_wal = _FakeConn(["delete", "wal"], fail_wal_times=1)
+    io_mod._configure_writable_wal(raced_wal, 2000)  # type: ignore[arg-type]
+    assert raced_wal.calls == [
+        "PRAGMA journal_mode",
+        "PRAGMA journal_mode=WAL",
+        "PRAGMA journal_mode",
+        "PRAGMA synchronous=FULL",
+    ]
+
+    no_retry = _FakeConn(["delete"], fail_wal_times=1)
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        io_mod._configure_writable_wal(no_retry, 0)  # type: ignore[arg-type]
+    assert no_retry.calls == ["PRAGMA journal_mode", "PRAGMA journal_mode=WAL"]
+
+    # Simultaneous 6-thread Barrier opens & appends on brand-new SQLite files hit 0 lock errors.
+    for trial in range(10):
+        db_open = tmp_path / f"barrier_open_{trial}.sqlite3"
+        barrier_o = threading.Barrier(6)
+        errs_o: list[BaseException] = []
+
+        def _worker_open() -> None:
+            try:
+                barrier_o.wait(timeout=5.0)
+                with io_mod.open_sqlite(db_open, readonly=False) as c:
+                    assert str(c.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+            except BaseException as exc:
+                errs_o.append(exc)
+
+        ts_o = [threading.Thread(target=_worker_open) for _ in range(6)]
+        for t in ts_o:
+            t.start()
+        for t in ts_o:
+            t.join(timeout=15.0)
+        assert not errs_o, errs_o
+
+        db_led = tmp_path / f"barrier_led_{trial}.sqlite3"
+        barrier_l = threading.Barrier(6)
+        errs_l: list[BaseException] = []
+
+        def _worker_led(idx: int) -> None:
+            try:
+                barrier_l.wait(timeout=5.0)
+                append_trial_record(db_led, _make_record(f"b{trial}_{idx}", p=0.2))
+            except BaseException as exc:
+                errs_l.append(exc)
+
+        ts_l = [threading.Thread(target=_worker_led, args=(i,)) for i in range(6)]
+        for t in ts_l:
+            t.start()
+        for t in ts_l:
+            t.join(timeout=15.0)
+        assert not errs_l, errs_l
+        assert read_trial_ledger(db_led).total_records == 6
+
+    # P1 #1: classify_sqlite_error preserves non-corruption OperationalErrors (even inside a path containing "corrupt").
+    tricky_path = tmp_path / "corrupt_named_dir" / "ledger.sqlite3"
+    for msg in (
+        "database is locked",
+        "database is busy",
+        "attempt to write a readonly database",
+        "unable to open database file",
+        "disk I/O error",
+        "access permission denied",
+    ):
+        raw_err = sqlite3.OperationalError(msg)
+        classified = classify_sqlite_error(raw_err, tricky_path, label="trial ledger database")
+        assert isinstance(classified, sqlite3.OperationalError), (msg, classified)
+        assert not str(classified).startswith("corrupt "), classified
+        # Re-classifying an already-classified OperationalError neither flips to ValueError nor double-prefixes.
+        re_classified = classify_sqlite_error(classified, tricky_path, label="trial ledger database")
+        assert isinstance(re_classified, sqlite3.OperationalError)
+        assert str(re_classified) == str(classified)
+
+    for corrupt_err in (
+        sqlite3.DatabaseError("database disk image is malformed"),
+        sqlite3.DatabaseError("file is not a database"),
+        sqlite3.DatabaseError("file is encrypted or is not a database"),
+        sqlite3.OperationalError("malformed database schema (trials)"),
+    ):
+        classified = classify_sqlite_error(corrupt_err, tricky_path, label="trial ledger database")
+        assert isinstance(classified, ValueError) and str(classified).startswith("corrupt trial ledger database ")
+
+    # Appending to a VALID ledger inside a 0555 dir raises OperationalError (never "corrupt trial ledger database").
+    ro_dir = tmp_path / "valid_ro_dir"
+    ro_dir.mkdir()
+    ro_ledger = ro_dir / "ledger.sqlite3"
+    append_trial_record(ro_ledger, _make_record("ok1", p=0.1))
+    ro_ledger.chmod(0o444)
+    ro_dir.chmod(0o555)
+    try:
+        with pytest.raises(sqlite3.OperationalError) as exc_ro:
+            append_trial_record(ro_ledger, _make_record("ok2", p=0.2))
+        assert "corrupt" not in str(exc_ro.value).lower()
+    finally:
+        ro_dir.chmod(0o755)
+        ro_ledger.chmod(0o644)
+
+    # Material #1: shared assert_sqlite_quick_check checks healthy, corrupt page-2, and transient lock error.
+    with io_mod.open_sqlite(ro_ledger, readonly=True) as ok_conn:
+        assert_sqlite_quick_check(ok_conn, ro_ledger, label="trial ledger database")
+    bad_qc = tmp_path / "bad_qc.sqlite3"
+    append_trial_record(bad_qc, _make_record("qc1"))
+    raw_bytes = bytearray(bad_qc.read_bytes())
+    raw_bytes[4096:8192] = b"\xff" * 4096
+    bad_qc.write_bytes(bytes(raw_bytes))
+    with io_mod.open_sqlite(bad_qc, readonly=True, immutable=True) as bad_conn:
+        with pytest.raises(ValueError, match="corrupt custom lab"):
+            assert_sqlite_quick_check(bad_conn, bad_qc, label="custom lab")
+
+    class _LockedConn:
+        def execute(self, _sql: str) -> Any:
+            raise sqlite3.OperationalError("database is locked")
+
+    with pytest.raises(sqlite3.OperationalError, match="busy/locked"):
+        assert_sqlite_quick_check(_LockedConn(), ro_ledger, label="custom lab")  # type: ignore[arg-type]
+
+    # P2 #4: negative seed raises ValueError everywhere (including constant arrays & summarize_sample).
+    for fn in (
+        lambda: bootstrap_ci([1.0, 1.0], n_resamples=10, seed=-1),
+        lambda: bootstrap_ci([1.0, 2.0, 3.0], n_resamples=10, seed=-1),
+        lambda: matched_random_null([], [], n_draws=10, seed=-1),
+        lambda: summarize_sample([0.01, 0.02, 0.03], n_resamples=20, seed=-1),
+    ):
+        with pytest.raises(ValueError, match="seed must be >= 0"):
+            fn()
+    assert bootstrap_ci([1.0, 1.0], n_resamples=10, seed=0).seed == 0
+    assert summarize_sample([0.01, 0.02, 0.03], n_resamples=20, seed=0)["bootstrap_ci"] is not None
+
+    # P2 #6: _parse_text_float and classify_cap_tier reject np.bool_ while keeping np.float64/np.int64/Decimal/bytes.
+    assert _parse_text_float(np.bool_(True)) is None
+    assert _parse_text_float(np.bool_(False)) is None
+    assert _parse_text_float(True) is None
+    assert _parse_text_float(1 + 2j) is None
+    assert _parse_text_float(object()) is None
+    assert classify_cap_tier(np.bool_(True)) == "etf_or_unknown"  # type: ignore[arg-type]
+    assert _parse_text_float(np.float64(2.5)) == pytest.approx(2.5)
+    assert _parse_text_float(np.int64(7)) == pytest.approx(7.0)
+    assert _parse_text_float(Decimal("3.25")) == pytest.approx(3.25)
+    assert _parse_text_float(b"1.5") == pytest.approx(1.5)
+    assert _parse_text_float(bytearray(b"4.5")) == pytest.approx(4.5)

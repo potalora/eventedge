@@ -13,9 +13,11 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import sqlite3
 import stat
 import tempfile
+import time
 from typing import Any, Iterator
 from urllib.parse import quote
 
@@ -284,6 +286,43 @@ def load_json_strict(
     return parsed
 
 
+_SQLITE_LOCK_RETRY_ATTEMPTS = 20
+
+
+def _is_transient_sqlite_lock(exc: sqlite3.OperationalError) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and (code & 0xFF) in (5, 6):  # SQLITE_BUSY, SQLITE_LOCKED
+        return True
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+def _configure_writable_wal(conn: sqlite3.Connection, timeout_ms: int) -> None:
+    """Switch a writable SQLite DB to WAL (if not already WAL) with jittered lock retry.
+
+    Simultaneous opens on a brand-new SQLite file can hit an instant DELETE->WAL
+    SHARED-to-EXCLUSIVE upgrade deadlock that bypasses ``busy_timeout``.
+    """
+    max_attempts = _SQLITE_LOCK_RETRY_ATTEMPTS if timeout_ms > 0 else 1
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    for attempt in range(1, max_attempts + 1):
+        try:
+            row = conn.execute("PRAGMA journal_mode").fetchone()
+            cur_mode = str(row[0]).strip().lower() if row is not None else ""
+            if cur_mode != "wal":
+                conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            conn.execute("PRAGMA synchronous=FULL")
+            return
+        except sqlite3.OperationalError as exc:
+            if not _is_transient_sqlite_lock(exc) or attempt >= max_attempts:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise
+            delay = 0.01 * (1.0 + random.random()) * min(attempt, 8)
+            time.sleep(min(delay, remaining))
+
+
 def connect_sqlite(
     path: str | Path,
     *,
@@ -327,8 +366,7 @@ def connect_sqlite(
         if readonly:
             conn.execute("PRAGMA query_only=ON")
         else:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=FULL")
+            _configure_writable_wal(conn, timeout_ms)
     except BaseException:
         conn.close()
         raise
