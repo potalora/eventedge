@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from collections import defaultdict, deque
+from copy import deepcopy
+from dataclasses import replace
 from datetime import date as calendar_date, datetime, timedelta
 import logging
 import math
 from pathlib import Path
 import re
-from typing import Any, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from tradingagents.strategies.data_sources.award_identity import (
     CROSSWALK_SHA256,
@@ -15,24 +18,313 @@ from tradingagents.strategies.data_sources.award_identity import (
     native_uei,
     resolve_award_issuer,
 )
+from tradingagents.strategies.data_sources.fetch_errors import source_number
+from tradingagents.strategies.data_sources.sec_issuer_crosswalk import (
+    canonical_legal_name as _canonical_legal_name,
+)
 
 from .base import Candidate
-from .admission import admit_candidates
+from .admission import CandidatePopulation, admit_candidates
 
 logger = logging.getLogger(__name__)
 
+SCORING_MODE_LEGACY = "absolute_legacy"
+SCORING_MODE_CAP_NORMALIZED = "cap_normalized"
+VALID_SCORING_MODES = frozenset({SCORING_MODE_LEGACY, SCORING_MODE_CAP_NORMALIZED})
+LEGACY_MIN_AWARD_AMOUNT = 10_000_000.0
+CAP_NORM_DEFAULT_MIN_AWARD_AMOUNT = 1_000_000.0
+DEFAULT_MIN_AWARD_TO_MCAP = 0.005
+DEFAULT_FULL_SCORE_RATIO = 0.05
+_LEGACY_ADMISSION_POLICY = "verified_issuer_first_score_desc_ticker_source_identity_v1"
+_STRATIFIED_ADMISSION_POLICY = (
+    "verified_issuer_first_cap_tier_stratified_score_desc_ticker_source_identity_v1"
+)
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
-def _canonical_legal_name(value: object) -> str:
-    """Normalize exact legal entity name for deterministic lookup (never substring)."""
-    if not isinstance(value, str):
-        return ""
-    text = value.strip().upper()
-    if not text:
-        return ""
-    text = re.sub(r"[,]", " ", text)
-    text = re.sub(r"\s+-\s+", " ", text)
-    tokens = [tok.rstrip(".") for tok in text.split() if tok.rstrip(".")]
-    return " ".join(tokens)
+
+def _positive_finite_float(value: Any) -> float | None:
+    if not source_number(value, minimum=0):
+        return None
+    numeric = float(value)
+    return numeric if numeric > 0.0 else None
+
+
+def _validate_threshold(name: str, value: Any, *, strictly_positive: bool = False) -> float:
+    if not source_number(value, minimum=0) or (strictly_positive and float(value) <= 0.0):
+        raise ValueError(f"{name} must be finite and {'> 0' if strictly_positive else '>= 0'}")
+    return float(value)
+
+
+def _validate_max_per_cap_tier(value: Any) -> int | None:
+    if value is not None and (type(value) is not int or value < 0):
+        raise ValueError("max_per_cap_tier must be a nonnegative integer or None")
+    return value
+
+
+def classify_cap_tier(market_cap: Any) -> str:
+    """Classify positive finite USD market cap into deterministic cap tiers."""
+    mc = _positive_finite_float(market_cap)
+    if mc is None:
+        return "unknown"
+    for ceiling, label in (
+        (300_000_000.0, "micro"),
+        (2_000_000_000.0, "small"),
+        (10_000_000_000.0, "mid"),
+        (200_000_000_000.0, "large"),
+    ):
+        if mc < ceiling:
+            return label
+    return "mega"
+
+
+def _resolve_crosswalk(crosswalk_path: Path | str | None, crosswalk_sha256: str | None) -> dict[str, Any]:
+    if crosswalk_path is None and crosswalk_sha256 is None:
+        return load_govt_contracts_crosswalk()
+    if not isinstance(crosswalk_path, (str, Path)) or not str(crosswalk_path).strip():
+        raise ValueError("crosswalk_path and crosswalk_sha256 must both be provided for an external crosswalk")
+    digest = crosswalk_sha256.strip().lower() if isinstance(crosswalk_sha256, str) else ""
+    if not _SHA256_RE.fullmatch(digest):
+        raise ValueError("crosswalk_sha256 must be a valid 64-character hex SHA-256 digest when overriding crosswalk")
+    return load_govt_contracts_crosswalk(crosswalk_path, expected_sha256=digest)
+
+
+def _lookup_market_cap(
+    ticker: str,
+    market_caps: Mapping[str, Any] | None,
+    *,
+    fallback_metadata: Mapping[str, Any] | None = None,
+    candidate_metadata: Mapping[str, Any] | None = None,
+) -> float | None:
+    def _from_mapping(mapping: Mapping[str, Any]) -> tuple[bool, float | None]:
+        for field in ("pre_session_market_cap", "market_cap"):
+            if field in mapping:
+                return True, _positive_finite_float(mapping[field])
+        return False, None
+
+    if ticker and market_caps is not None:
+        key = ticker if ticker in market_caps else (ticker.upper() if ticker.upper() in market_caps else None)
+        if key is not None:
+            entry = market_caps[key]
+            return _from_mapping(entry)[1] if isinstance(entry, Mapping) else _positive_finite_float(entry)
+
+    nested = fallback_metadata.get("metadata") if isinstance(fallback_metadata, Mapping) else None
+    for source in (fallback_metadata, nested, candidate_metadata):
+        if isinstance(source, Mapping):
+            found, val = _from_mapping(source)
+            if found:
+                return val
+    return None
+
+
+def _is_verified_issuer(candidate: Candidate) -> bool:
+    attribution = candidate.metadata.get("issuer_attribution")
+    if isinstance(attribution, Mapping):
+        return bool(attribution.get("verified"))
+    prev_reason = candidate.metadata.get("non_actionable_reason")
+    return bool(candidate.ticker) and (
+        not candidate.journal_only or prev_reason == "missing_market_cap"
+    )
+
+
+def _normalize_cap_candidate(
+    candidate: Candidate,
+    market_caps: Mapping[str, Any] | None,
+    *,
+    min_award_amount: float,
+    min_award_to_mcap: float,
+    full_score_ratio: float,
+    fallback_metadata: Mapping[str, Any] | None = None,
+) -> Candidate | None:
+    meta = deepcopy(candidate.metadata)
+    raw_amount = meta["contract_amount"] if "contract_amount" in meta else meta.get("amount")
+    if not source_number(raw_amount, minimum=min_award_amount):
+        return None
+    amount = float(raw_amount)
+
+    verified = _is_verified_issuer(candidate)
+    prev_reason = meta.get("non_actionable_reason")
+    meta["scoring_mode"] = SCORING_MODE_CAP_NORMALIZED
+
+    if not verified:
+        meta["cap_norm_status"] = "unverified_issuer"
+        meta["market_cap"] = None
+        meta["award_to_mcap"] = None
+        meta["cap_tier"] = "unknown"
+        return replace(
+            candidate,
+            score=0.0,
+            raw_signal_score=0.0,
+            journal_only=True,
+            metadata=meta,
+        )
+
+    market_cap = _lookup_market_cap(
+        candidate.ticker,
+        market_caps,
+        fallback_metadata=fallback_metadata,
+        candidate_metadata=meta,
+    )
+    ratio = (amount / market_cap) if market_cap is not None else None
+    if market_cap is None or ratio is None or not math.isfinite(ratio):
+        meta["cap_norm_status"] = "missing_market_cap"
+        meta["market_cap"] = None
+        meta["award_to_mcap"] = None
+        meta["cap_tier"] = "unknown"
+        if not prev_reason or prev_reason == "missing_market_cap":
+            meta["non_actionable_reason"] = "missing_market_cap"
+        return replace(
+            candidate,
+            score=0.0,
+            raw_signal_score=0.0,
+            journal_only=True,
+            metadata=meta,
+        )
+
+    if ratio < min_award_to_mcap:
+        return None
+
+    score = min(1.0, ratio / full_score_ratio)
+    keep_journal_only = candidate.journal_only and prev_reason != "missing_market_cap"
+    if prev_reason == "missing_market_cap":
+        meta.pop("non_actionable_reason", None)
+    meta["cap_norm_status"] = "scored"
+    meta["award_to_mcap"] = ratio
+    meta["market_cap"] = market_cap
+    meta["cap_tier"] = classify_cap_tier(market_cap)
+    return replace(
+        candidate,
+        score=score,
+        raw_signal_score=score,
+        journal_only=keep_journal_only,
+        metadata=meta,
+    )
+
+
+def _admit_with_optional_tier_cap(
+    strategy: str,
+    candidates: list[Candidate],
+    budget: int | dict[str, int] | None,
+    *,
+    rank_key: Callable[[Candidate], tuple],
+    max_per_cap_tier: int | None = None,
+) -> CandidatePopulation:
+    if max_per_cap_tier is None:
+        return admit_candidates(
+            strategy,
+            candidates,
+            budget,
+            rank_key=rank_key,
+            policy=_LEGACY_ADMISSION_POLICY,
+        )
+
+    limits = budget.values() if isinstance(budget, dict) else (() if budget is None else (budget,))
+    if any(type(limit) is not int or limit < 0 for limit in limits):
+        raise ValueError("analysis admission budget must be a nonnegative integer")
+
+    full = admit_candidates(
+        strategy,
+        candidates,
+        budget=None,
+        rank_key=rank_key,
+        policy=_STRATIFIED_ADMISSION_POLICY,
+    )
+    by_id: dict[str, deque[Candidate]] = defaultdict(deque)
+    for candidate in candidates:
+        by_id[candidate.metadata["discovery_id"]].append(candidate)
+
+    selected: list[Candidate] = []
+    discovered: list[dict[str, Any]] = []
+    admitted: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+    direction_counts: dict[str, int] = {}
+    tier_counts: dict[str, int] = {}
+
+    for row in full.admission_manifest["discovered"]:
+        candidate = by_id[row["discovery_id"]].popleft()
+        candidate.metadata.pop("analysis_admitted", None)
+        tier = str(candidate.metadata.get("cap_tier") or "unknown")
+        limit = budget.get(candidate.direction, 0) if isinstance(budget, dict) else budget
+        used = direction_counts.get(candidate.direction, 0) if isinstance(budget, dict) else len(selected)
+        if row["reason"] == "invalid_score":
+            reason = "invalid_score"
+        elif limit is not None and used >= limit:
+            reason = "analysis_budget"
+        elif tier_counts.get(tier, 0) >= max_per_cap_tier:
+            reason = "cap_tier_quota"
+        else:
+            reason = "admitted"
+        snapshot = dict(row, cap_tier=tier, reason=reason)
+        discovered.append(snapshot)
+        if reason == "admitted":
+            candidate.metadata["analysis_admitted"] = True
+            selected.append(candidate)
+            direction_counts[candidate.direction] = direction_counts.get(candidate.direction, 0) + 1
+            tier_counts[tier] = tier_counts.get(tier, 0) + 1
+            admitted.append(snapshot)
+        else:
+            excluded.append(snapshot)
+
+    manifest = {
+        "version": 1,
+        "strategy": strategy,
+        "budget": budget,
+        "max_per_cap_tier": max_per_cap_tier,
+        "population": "screen_qualifying_hypotheses",
+        "policy": _STRATIFIED_ADMISSION_POLICY,
+        "discovered": discovered,
+        "admitted": admitted,
+        "excluded": excluded,
+    }
+    return CandidatePopulation(selected, manifest)
+
+
+def apply_cap_normalization(
+    candidates: Iterable[Candidate],
+    market_caps: Mapping[str, Any] | None = None,
+    *,
+    min_award_amount: float = CAP_NORM_DEFAULT_MIN_AWARD_AMOUNT,
+    min_award_to_mcap: float = DEFAULT_MIN_AWARD_TO_MCAP,
+    full_score_ratio: float = DEFAULT_FULL_SCORE_RATIO,
+    budget: int | dict[str, int] | None = None,
+    max_per_cap_tier: int | None = None,
+) -> CandidatePopulation:
+    """Pure helper applying pre-session market-cap normalization and admission.
+
+    Does not mutate input ``Candidate`` instances and never fetches live data.
+    Intended for both ``GovtContractsStrategy.screen()`` and post-screen
+    pre-session enrichment hooks in ``daily_pipeline.py``.
+    """
+    if market_caps is not None and not isinstance(market_caps, Mapping):
+        raise ValueError("market_caps must be a mapping or None")
+    min_amt = _validate_threshold("min_award_amount", min_award_amount)
+    min_ratio = _validate_threshold("min_award_to_mcap", min_award_to_mcap)
+    full_ratio = _validate_threshold("full_score_ratio", full_score_ratio, strictly_positive=True)
+    tier_cap = _validate_max_per_cap_tier(max_per_cap_tier)
+
+    normalized: list[Candidate] = []
+    for candidate in candidates:
+        updated = _normalize_cap_candidate(
+            candidate,
+            market_caps,
+            min_award_amount=min_amt,
+            min_award_to_mcap=min_ratio,
+            full_score_ratio=full_ratio,
+        )
+        if updated is not None:
+            normalized.append(updated)
+
+    return _admit_with_optional_tier_cap(
+        "govt_contracts",
+        normalized,
+        budget,
+        rank_key=lambda c: (
+            c.journal_only,
+            not _is_verified_issuer(c),
+            -float(c.score),
+            c.ticker,
+        ),
+        max_per_cap_tier=tier_cap,
+    )
 
 
 def load_govt_contracts_crosswalk(
@@ -149,7 +441,7 @@ class GovtContractsStrategy:
 
     name = "govt_contracts"
     track = "paper_trade"
-    data_sources = ["yfinance", "usaspending"]
+    data_sources = ["usaspending"]
 
     def get_default_params(self, horizon: str = "30d") -> dict[str, Any]:
         from tradingagents.strategies.config import HORIZON_PARAMS
@@ -167,13 +459,53 @@ class GovtContractsStrategy:
 
         Requires a source-native USASpending award; no momentum substitute.
         """
+        scoring_mode = params.get("scoring_mode")
+        if scoring_mode is None:
+            scoring_mode = SCORING_MODE_LEGACY
+        if scoring_mode not in VALID_SCORING_MODES:
+            raise ValueError(f"Unsupported govt_contracts scoring_mode: {scoring_mode!r}")
+
+        is_cap_norm = scoring_mode == SCORING_MODE_CAP_NORMALIZED
+        default_min_amount = (
+            CAP_NORM_DEFAULT_MIN_AWARD_AMOUNT if is_cap_norm else LEGACY_MIN_AWARD_AMOUNT
+        )
+        raw_min_amount = params.get("min_award_amount")
+        min_award_amount = (
+            default_min_amount
+            if raw_min_amount is None
+            else _validate_threshold("min_award_amount", raw_min_amount)
+        )
+        raw_min_ratio = params.get("min_award_to_mcap")
+        min_award_to_mcap = (
+            DEFAULT_MIN_AWARD_TO_MCAP
+            if raw_min_ratio is None
+            else _validate_threshold("min_award_to_mcap", raw_min_ratio)
+        )
+        raw_full_ratio = params.get("full_score_ratio")
+        full_score_ratio = (
+            DEFAULT_FULL_SCORE_RATIO
+            if raw_full_ratio is None
+            else _validate_threshold("full_score_ratio", raw_full_ratio, strictly_positive=True)
+        )
+        max_per_cap_tier = _validate_max_per_cap_tier(params.get("max_per_cap_tier"))
+        market_caps = (
+            data.get("market_caps")
+            if data.get("market_caps") is not None
+            else params.get("market_caps")
+        )
+        if is_cap_norm and market_caps is not None and not isinstance(market_caps, Mapping):
+            raise ValueError("market_caps must be a mapping or None")
+
         candidates = []
 
         # Try USASpending contract data first
         usaspending = data.get("usaspending", {})
         contracts = usaspending.get("data", {}).get("contracts", [])
 
-        crosswalk = load_govt_contracts_crosswalk()
+        crosswalk = _resolve_crosswalk(
+            params.get("crosswalk_path"),
+            params.get("crosswalk_sha256"),
+        )
 
         if contracts:
             for contract in contracts:
@@ -208,57 +540,84 @@ class GovtContractsStrategy:
 
                 attribution = resolve_govt_contract_issuer(contract, crosswalk=crosswalk)
                 ticker = attribution.get("ticker", "")
-                if not award_id or amount < 10_000_000:  # $10M minimum
+                if not award_id or amount < min_award_amount:
                     continue
 
                 score = min(amount / 1_000_000_000, 1.0)  # Observed cumulative obligations on the new award.
-                candidates.append(
-                    Candidate(
-                        ticker=ticker,
-                        date=date,
-                        direction="long",
-                        score=score,
-                        raw_signal_score=score,
-                        journal_only=not attribution["verified"],
-                        metadata={
-                            "contractor": recipient,
-                            "contract_amount": amount,
-                            "source": "usaspending",
-                            "award_id": award_id,
-                            "award_key": contract["award_key"],
-                            "base_obligation_date": base_date,
-                            "amount_basis": contract["amount_basis"],
-                            "award_scope": contract["award_scope"],
-                            "observed_at": contract["observed_at"],
-                            "recipient_uei": contract.get("recipient_uei", ""),
-                            "recipient_id": contract.get("recipient_id", ""),
-                            "parent_recipient_uei": contract.get("parent_recipient_uei", ""),
-                            "parent_recipient_name": contract.get("parent_recipient_name", ""),
-                            "recipient_identity_status": contract.get(
-                                "recipient_identity_status", "missing_native_recipient"
-                            ),
-                            "recipient_identity_source": contract.get(
-                                "recipient_identity_source", ""
-                            ),
-                            "issuer_attribution": attribution,
-                            **(
-                                {"non_actionable_reason": attribution["reason"]}
-                                if not attribution["verified"]
-                                else {}
-                            ),
-                            "thesis": "Newly originated award; amount is cumulative obligations observed at acquisition, not initial obligation or incremental modification.",
-                        },
-                    )
+                candidate = Candidate(
+                    ticker=ticker,
+                    date=date,
+                    direction="long",
+                    score=score,
+                    raw_signal_score=score,
+                    journal_only=not attribution["verified"],
+                    metadata={
+                        "contractor": recipient,
+                        "contract_amount": amount,
+                        "source": "usaspending",
+                        "award_id": award_id,
+                        "award_key": contract["award_key"],
+                        "base_obligation_date": base_date,
+                        "amount_basis": contract["amount_basis"],
+                        "award_scope": contract["award_scope"],
+                        "observed_at": contract["observed_at"],
+                        "recipient_uei": contract.get("recipient_uei", ""),
+                        "recipient_id": contract.get("recipient_id", ""),
+                        "parent_recipient_uei": contract.get("parent_recipient_uei", ""),
+                        "parent_recipient_name": contract.get("parent_recipient_name", ""),
+                        "recipient_identity_status": contract.get(
+                            "recipient_identity_status", "missing_native_recipient"
+                        ),
+                        "recipient_identity_source": contract.get(
+                            "recipient_identity_source", ""
+                        ),
+                        "issuer_attribution": attribution,
+                        **(
+                            {"non_actionable_reason": attribution["reason"]}
+                            if not attribution["verified"]
+                            else {}
+                        ),
+                        "thesis": "Newly originated award; amount is cumulative obligations observed at acquisition, not initial obligation or incremental modification.",
+                    },
                 )
+                if is_cap_norm:
+                    normalized = _normalize_cap_candidate(
+                        candidate,
+                        market_caps,
+                        min_award_amount=min_award_amount,
+                        min_award_to_mcap=min_award_to_mcap,
+                        full_score_ratio=full_score_ratio,
+                        fallback_metadata=contract,
+                    )
+                    if normalized is None:
+                        continue
+                    candidates.append(normalized)
+                else:
+                    candidates.append(candidate)
+
+        budget = params.get("analysis_budget", params.get("max_positions", 3))
+        if is_cap_norm:
+            return _admit_with_optional_tier_cap(
+                self.name,
+                candidates,
+                budget,
+                rank_key=lambda c: (
+                    c.journal_only,
+                    not _is_verified_issuer(c),
+                    -float(c.score),
+                    c.ticker,
+                ),
+                max_per_cap_tier=max_per_cap_tier,
+            )
 
         # Unknown issuers stay in discovery and may use remaining journal slots,
         # but must not crowd verified issuers out of the bounded admission set.
         population = admit_candidates(
             self.name,
             candidates,
-            params.get("analysis_budget", params.get("max_positions", 3)),
+            budget,
             rank_key=lambda candidate: (candidate.journal_only, -float(candidate.score), candidate.ticker),
-            policy="verified_issuer_first_score_desc_ticker_source_identity_v1",
+            policy=_LEGACY_ADMISSION_POLICY,
         )
         return population
 

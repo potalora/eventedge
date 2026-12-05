@@ -20,6 +20,21 @@ from .request_policy import (
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://api.usaspending.gov/api/v2/"
+DEFAULT_MIN_AMOUNT = 50_000_000
+DEFAULT_MAX_PAGES = 200
+MAX_PAGES_LIMIT = 1000
+
+
+def _validate_min_amount(min_amount: float | None) -> float | None:
+    if min_amount is not None and not source_number(min_amount, minimum=0):
+        raise SourceFetchError("USASpending min_amount invalid", reason_code="invalid_response")
+    return min_amount
+
+
+def _validate_max_pages(max_pages: int) -> int:
+    if type(max_pages) is not int or not (1 <= max_pages <= MAX_PAGES_LIMIT):
+        raise SourceFetchError("USASpending max_pages invalid", reason_code="invalid_response")
+    return max_pages
 
 
 def _normalize_award_date(value: object) -> str:
@@ -107,12 +122,15 @@ class USASpendingSource:
 
     def search_contracts(self, keywords: list[str] | None = None, recipient: str | None = None,
                          date_from: str | None = None, date_to: str | None = None,
-                         min_amount: float | None = None) -> list[dict[str, Any]]:
+                         min_amount: float | None = None,
+                         max_pages: int = DEFAULT_MAX_PAGES) -> list[dict[str, Any]]:
         """Exhaust new-award windows; budget failures retain incomplete evidence."""
         date_from, date_to = _new_award_window(date_from, date_to)
+        min_amount = _validate_min_amount(min_amount)
+        max_pages = _validate_max_pages(max_pages)
         if current_provider_deadline("usaspending") is None:
             with provider_budget("usaspending", time.monotonic() + 120):
-                return self.search_contracts(keywords, recipient, date_from, date_to, min_amount)
+                return self.search_contracts(keywords, recipient, date_from, date_to, min_amount, max_pages)
         records, seen, page = [], set(), 1
         while True:
             try:
@@ -132,7 +150,7 @@ class USASpendingSource:
                     "returned":len(records), "date_from":date_from, "date_to":date_to, "pages":page,
                     "date_type":"new_awards_only", "amount_basis":"cumulative_award_obligations",
                     "issuer_attribution": self._identity_coverage(records)})
-            if not rows or page >= 200:
+            if not rows or page >= max_pages:
                 raise SourceFetchError("USASpending window incomplete", reason_code="invalid_response",
                                        partial_data={"contracts":records})
             page += 1
@@ -165,6 +183,7 @@ class USASpendingSource:
             last_modified_date, description.
         """
         date_from, date_to = _new_award_window(date_from, date_to)
+        min_amount = _validate_min_amount(min_amount)
         filters: dict[str, Any] = {
             "award_type_codes": ["A", "B", "C", "D"],  # Contract types
         }
@@ -346,21 +365,25 @@ class USASpendingSource:
 
     def get_recent_large_contracts(
         self,
-        min_amount: float = 100_000_000,
+        min_amount: float = DEFAULT_MIN_AMOUNT,
         days_back: int = 30,
         as_of: str | None = None,
+        max_pages: int = DEFAULT_MAX_PAGES,
     ) -> list[dict[str, Any]]:
         """Find recent large federal contract awards.
 
         Args:
-            min_amount: Minimum award amount in USD (default $100M).
+            min_amount: Minimum award amount in USD (default $50M).
             days_back: How many days back to search.
             as_of: Reference date string (YYYY-MM-DD). Defaults to today if None.
+            max_pages: Bounded page cap for exhaustive window pagination (default 200).
 
         Returns:
             List of contract dicts (same format as search_contracts).
         """
-        cache_key = f"recent_large|{min_amount}|{days_back}|{as_of}"
+        min_amount = _validate_min_amount(min_amount)
+        max_pages = _validate_max_pages(max_pages)
+        cache_key = f"recent_large|{min_amount}|{days_back}|{as_of}|{max_pages}"
         if cache_key in self._cache:
             return self._cache[cache_key]
 
@@ -372,6 +395,7 @@ class USASpendingSource:
             date_from=date_from,
             date_to=date_to,
             min_amount=min_amount,
+            max_pages=max_pages,
         )
         self._cache[cache_key] = results
         return results
@@ -389,12 +413,15 @@ class USASpendingSource:
     # ------------------------------------------------------------------
 
     def _dispatch_search_contracts(self, params: dict[str, Any]) -> dict[str, Any]:
+        max_pages = DEFAULT_MAX_PAGES if params.get("max_pages") is None else params["max_pages"]
         return collection_envelope(self.search_contracts(
             keywords=params.get("keywords"), recipient=params.get("recipient"),
             date_from=params.get("date_from"), date_to=params.get("date_to"),
-            min_amount=params.get("min_amount")))
+            min_amount=params.get("min_amount"), max_pages=max_pages))
 
     def _dispatch_recent_large(self, params: dict[str, Any]) -> dict[str, Any]:
+        min_amount = DEFAULT_MIN_AMOUNT if params.get("min_amount") is None else params["min_amount"]
+        max_pages = DEFAULT_MAX_PAGES if params.get("max_pages") is None else params["max_pages"]
         return collection_envelope(self.get_recent_large_contracts(
-            min_amount=params.get("min_amount",100_000_000),
-            days_back=params.get("days_back",30), as_of=params.get("as_of")))
+            min_amount=min_amount,
+            days_back=params.get("days_back", 30), as_of=params.get("as_of"), max_pages=max_pages))
