@@ -191,9 +191,9 @@ class SessionExecutor:
             short_cfg = ar_cfg.get("short_selling", {}) if isinstance(ar_cfg, Mapping) else {}
             risk_gate_cfg = ar_cfg.get("risk_gate", {}) if isinstance(ar_cfg, Mapping) else {}
             force_long_only = (
-                bool(risk_gate_cfg.get("long_only", False))
+                bool(risk_gate_cfg.get("long_only", True))
                 if isinstance(risk_gate_cfg, Mapping)
-                else False
+                else True
             )
             state_dir_raw = ar_cfg.get("state_dir") if isinstance(ar_cfg, Mapping) else None
         else:
@@ -202,7 +202,7 @@ class SessionExecutor:
             ledger_cfg = config.paper_ledger.to_dict()
             short_cfg = config.short_selling.to_dict()
             risk_gate_obj = getattr(config, "risk_gate", None)
-            force_long_only = bool(getattr(risk_gate_obj, "long_only", False))
+            force_long_only = bool(getattr(risk_gate_obj, "long_only", True))
             state_dir_raw = None
 
         if mode != "paper":

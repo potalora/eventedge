@@ -15,7 +15,10 @@ import re
 import sqlite3
 from typing import Any
 
-from tradingagents.strategies.config import read_generation_config_bytes
+from tradingagents.strategies.config import (
+    build_cohorts_for_config,
+    read_generation_config_bytes,
+)
 from tradingagents.strategies.orchestration._io import (
     CANONICAL_COHORTS,
     atomic_write_text,
@@ -85,8 +88,21 @@ def read_generation_session_status(
     *,
     sessions_limit: int = 5,
     expected_cohorts: Sequence[str] | None = None,
+    config_path: str | Path | None = None,
+    expected_config_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Read deterministic generation status & recent sessions via one read-only SQL pass."""
+    frozen_profile_invalid = False
+    if expected_cohorts is None and config_path is not None:
+        try:
+            _, loaded_cfg, _ = read_generation_config_bytes(
+                config_path,
+                expected_file_sha256=expected_config_sha256,
+                allow_legacy_keys=True,
+            )
+            expected_cohorts = tuple(c.name for c in build_cohorts_for_config(loaded_cfg))
+        except (OSError, ValueError, TypeError, KeyError):
+            frozen_profile_invalid = True
     cohorts = _resolve_expected_cohorts(expected_cohorts)
     result: dict[str, Any] = {
         "epoch_id": None,
@@ -96,6 +112,8 @@ def read_generation_session_status(
         "latest_session": None,
         "recent_sessions": [],
     }
+    if frozen_profile_invalid:
+        result["diagnostics"] = [{"code": "frozen_profile_invalid"}]
     target = Path(db_path)
     if not target.is_file():
         return result
@@ -114,65 +132,44 @@ def read_generation_session_status(
             result["epoch_status"] = str(epoch["status"])
 
         if expected_cohorts is None:
-            run_rows = conn.execute(
-                """SELECT session,
-                          SUM(CASE WHEN valid = 1 THEN 1 ELSE 0 END) AS valid_cohorts,
-                          SUM(CASE WHEN valid = 0 THEN 1 ELSE 0 END) AS failed_cohorts
-                   FROM session_runs
-                   GROUP BY session
-                   ORDER BY session DESC"""
-            ).fetchall()
-            staged_map = {
-                str(r["session"]): int(r["n"])
-                for r in conn.execute(
-                    "SELECT session, COUNT(DISTINCT cohort_id) AS n FROM staging_runs GROUP BY session"
-                ).fetchall()
-            }
-            fills_map = {
-                str(r["session"]): int(r["n"])
-                for r in conn.execute(
-                    "SELECT session, COUNT(*) AS n FROM fills GROUP BY session"
-                ).fetchall()
-            }
-            snap_valid_map = {
-                str(r["session"]): int(r["n"])
-                for r in conn.execute(
-                    "SELECT session, COUNT(*) AS n FROM account_snapshots WHERE valid = 1 GROUP BY session"
-                ).fetchall()
-            }
+            where, snap_and, params = "", "", ()
         else:
             placeholders = ",".join("?" for _ in cohorts)
-            run_rows = conn.execute(
-                f"""SELECT session,
-                           SUM(CASE WHEN valid = 1 THEN 1 ELSE 0 END) AS valid_cohorts,
-                           SUM(CASE WHEN valid = 0 THEN 1 ELSE 0 END) AS failed_cohorts
-                    FROM session_runs
-                    WHERE cohort_id IN ({placeholders})
-                    GROUP BY session
-                    ORDER BY session DESC""",
-                cohorts,
+            where = f"WHERE cohort_id IN ({placeholders})"
+            snap_and = f"AND cohort_id IN ({placeholders})"
+            params = cohorts
+
+        run_rows = conn.execute(
+            f"""SELECT session,
+                       SUM(CASE WHEN valid = 1 THEN 1 ELSE 0 END) AS valid_cohorts,
+                       SUM(CASE WHEN valid = 0 THEN 1 ELSE 0 END) AS failed_cohorts
+                FROM session_runs
+                {where}
+                GROUP BY session
+                ORDER BY session DESC""",
+            params,
+        ).fetchall()
+        staged_map = {
+            str(r["session"]): int(r["n"])
+            for r in conn.execute(
+                f"SELECT session, COUNT(DISTINCT cohort_id) AS n FROM staging_runs {where} GROUP BY session",
+                params,
             ).fetchall()
-            staged_map = {
-                str(r["session"]): int(r["n"])
-                for r in conn.execute(
-                    f"SELECT session, COUNT(DISTINCT cohort_id) AS n FROM staging_runs WHERE cohort_id IN ({placeholders}) GROUP BY session",
-                    cohorts,
-                ).fetchall()
-            }
-            fills_map = {
-                str(r["session"]): int(r["n"])
-                for r in conn.execute(
-                    f"SELECT session, COUNT(*) AS n FROM fills WHERE cohort_id IN ({placeholders}) GROUP BY session",
-                    cohorts,
-                ).fetchall()
-            }
-            snap_valid_map = {
-                str(r["session"]): int(r["n"])
-                for r in conn.execute(
-                    f"SELECT session, COUNT(*) AS n FROM account_snapshots WHERE valid = 1 AND cohort_id IN ({placeholders}) GROUP BY session",
-                    cohorts,
-                ).fetchall()
-            }
+        }
+        fills_map = {
+            str(r["session"]): int(r["n"])
+            for r in conn.execute(
+                f"SELECT session, COUNT(*) AS n FROM fills {where} GROUP BY session",
+                params,
+            ).fetchall()
+        }
+        snap_valid_map = {
+            str(r["session"]): int(r["n"])
+            for r in conn.execute(
+                f"SELECT session, COUNT(*) AS n FROM account_snapshots WHERE valid = 1 {snap_and} GROUP BY session",
+                params,
+            ).fetchall()
+        }
 
     total_cohorts = len(cohorts)
     result["total_sessions"] = len(run_rows)
@@ -352,6 +349,10 @@ def build_operational_report(
                 allow_legacy_keys=True,
             )
             report["profile_sha256"] = digest
+            if expected_cohorts is None:
+                cohorts = _resolve_expected_cohorts(
+                    tuple(c.name for c in build_cohorts_for_config(loaded_cfg))
+                )
             if getattr(loaded_cfg, "enabled_strategies", None):
                 configured_strategies = tuple(sorted(str(s) for s in loaded_cfg.enabled_strategies))
         except (OSError, ValueError, TypeError, KeyError):

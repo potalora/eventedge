@@ -251,7 +251,7 @@ def build_isolated_cohorts(
     horizon: str = "3m",
     use_llm: bool = True,
 ) -> list[CohortConfig]:
-    """Build the 9-book $100k one-change-at-a-time isolated experiment layout."""
+    """Build the 8-book $100k one-change-at-a-time isolated experiment layout."""
     _check_str(horizon, "isolated_horizon", allowed=VALID_COHORT_HORIZONS)
     base = str(state_dir)
     cohorts: list[CohortConfig] = []
@@ -272,7 +272,6 @@ def build_isolated_cohorts(
     ladder = (
         ("iso_rule_baseline", False, "formula", "push"),
         ("iso_push_formula", use_llm, "formula", "push"),
-        ("iso_pull_formula", use_llm, "formula", "pull"),
         ("iso_full_ai_pm", use_llm, "committee", "push"),
     )
     for name, book_use_llm, committee_mode, search_mode in ladder:
@@ -728,16 +727,34 @@ class FinnhubReliabilityConfig:
 
 @dataclass(frozen=True)
 class USASpendingConfig:
-    min_fetch_amount: float = 50_000_000.0
+    min_fetch_amount: float | None = None
     max_pages: int = 200
     scoring_mode: str = "absolute_legacy"
-    min_award_amount: float = 10_000_000.0
+    min_award_amount: float | None = None
     min_award_to_mcap: float = 0.005
     full_score_ratio: float = 0.05
     crosswalk_path: str | None = None
     crosswalk_sha256: str | None = None
 
     def __post_init__(self) -> None:
+        _check_str(
+            self.scoring_mode,
+            "usaspending.scoring_mode",
+            allowed=VALID_USASPENDING_SCORING_MODES,
+        )
+        is_cap_norm = self.scoring_mode == "cap_normalized"
+        if self.min_fetch_amount is None:
+            object.__setattr__(
+                self,
+                "min_fetch_amount",
+                1_000_000.0 if is_cap_norm else 50_000_000.0,
+            )
+        if self.min_award_amount is None:
+            object.__setattr__(
+                self,
+                "min_award_amount",
+                1_000_000.0 if is_cap_norm else 10_000_000.0,
+            )
         _validate_section(
             self,
             "usaspending",
@@ -769,6 +786,10 @@ class USASpendingConfig:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> USASpendingConfig:
+        if isinstance(data, Mapping):
+            for key in ("min_fetch_amount", "min_award_amount"):
+                if key in data and data[key] is None:
+                    raise ConfigValidationError(f"usaspending.{key} must be a finite number")
         return _from_mapping(cls, data, "usaspending")
 
     def to_dict(self) -> dict[str, Any]:
