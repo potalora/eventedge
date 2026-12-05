@@ -1,0 +1,66 @@
+name: Long-haul soak
+
+on:
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: "Deterministic RNG seed"
+        required: false
+        default: "2026"
+        type: string
+      sessions:
+        description: "Number of XNYS sessions to simulate (default: 252 = 1 year)"
+        required: false
+        default: "252"
+        type: string
+      layout:
+        description: "CLI gate layout (matrix | isolated | both)"
+        required: false
+        default: "both"
+        type: choice
+        options:
+          - both
+          - matrix
+          - isolated
+  schedule:
+    # Weekly Sunday 05:00 UTC offline 1-year soak regression check (zero secrets)
+    - cron: "0 5 * * 0"
+
+permissions:
+  contents: read
+
+jobs:
+  long-haul-soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      EVENTEDGE_SOAK_SEED: ${{ inputs.seed || '2026' }}
+      EVENTEDGE_SOAK_SESSIONS: ${{ inputs.sessions || '252' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install application and test runner
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e . pytest
+      - name: Run full long-haul soak pytest suite
+        run: |
+          python -m pytest -q --durations=10 -m soak tests/test_long_haul_soak.py
+      - name: Run generation-cutover CLI soak gate
+        run: |
+          python -m tests.long_haul \
+            --sessions "${EVENTEDGE_SOAK_SESSIONS}" \
+            --seed "${EVENTEDGE_SOAK_SEED}" \
+            --layout "${{ inputs.layout || 'both' }}" \
+            --json > /tmp/eventedge-long-haul-soak.json
+          cat /tmp/eventedge-long-haul-soak.json
+      - name: Upload long-haul soak telemetry
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: long-haul-soak-report
+          path: /tmp/eventedge-long-haul-soak.json
+          retention-days: 14

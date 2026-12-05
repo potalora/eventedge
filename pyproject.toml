@@ -24,6 +24,7 @@ markers = [
     "live: marks tests that hit real APIs (deselect with '-m \"not live\"')",
     "scheduled_acceptance: isolated scheduled-entrypoint rehearsal with external IO fixtures",
     "document_qualification: deferred full-document workflow qualification, selected explicitly",
+    "soak: long-haul 252-session (1-year) offline simulation & invariant soak suite (deselect with '-m \"not soak\"')",
 ]
 
 [tool.setuptools.packages.find]
