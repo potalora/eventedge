@@ -4,13 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 import hashlib
+import itertools
 import json
+import os
 from pathlib import Path
+import re
+import subprocess
+import sys
+import time
 from typing import Any
 
 import pytest
 
-from tests.conftest import assert_worktree_import, deny_live_sockets
+from tests.conftest import REPO_ROOT, assert_worktree_import, deny_live_sockets
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.experiments import ablation as ablation_mod
@@ -874,3 +880,197 @@ def test_r3_portfolio_committee_islice_and_formatter_short_circuit(monkeypatch: 
     base_prompt = comm._build_prompt(sig, {"overall_regime": "normal"}, {}, [], enrichment={}, horizon="3m")
     empty_prompt = comm._build_prompt(sig, {"overall_regime": "normal"}, {}, [], enrichment={"prediction_markets": {}, "pull_evidence": {}}, horizon="3m")
     assert empty_prompt == base_prompt
+
+
+def test_r4_live_pull_ablation_in_0555_wal_dir_and_zero_sidecars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 P1 #1: live Arm C ablation succeeds in a 0555 WAL directory and leaves 0 stray sidecars when writable."""
+    deny_live_sockets(monkeypatch)
+    wal_dir = tmp_path / "wal_ablate"
+    wal_dir.mkdir()
+    db_path, _ = _build_synthetic_db(wal_dir / "generation.sqlite3", n_sessions=3)
+    assert sorted(p.name for p in wal_dir.iterdir()) == ["generation.sqlite3"]
+
+    rep_rw = run_paired_ablation(
+        db_path, horizon="3m", horizon_sessions=2, arms=("pull",), dry_run=False,
+        llm_fn=lambda *_a: [], n_resamples=50, now_utc="2026-06-01T00:00:00Z",
+    )
+    assert rep_rw["arm_summaries"]["pull"]["sessions_ok"] == 3
+    assert rep_rw["arm_summaries"]["pull"]["total_pull_calls"] > 0
+    assert sorted(p.name for p in wal_dir.iterdir()) == ["generation.sqlite3"]
+
+    os.chmod(db_path, 0o444)
+    os.chmod(wal_dir, 0o555)
+    try:
+        rep_ro = run_paired_ablation(
+            db_path, horizon="3m", horizon_sessions=2, arms=("pull",), dry_run=False,
+            llm_fn=lambda *_a: [], n_resamples=50, now_utc="2026-06-01T00:00:00Z",
+        )
+        assert rep_ro["arm_summaries"]["pull"]["sessions_ok"] == 3
+        assert rep_ro["arm_summaries"]["pull"]["total_pull_calls"] == rep_rw["arm_summaries"]["pull"]["total_pull_calls"]
+    finally:
+        os.chmod(wal_dir, 0o755)
+        os.chmod(db_path, 0o644)
+
+
+def test_r4_arm_c_strips_stored_db_pull_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 P2 #4: _run_pull_arm strips pre-existing metadata.pull_* so stale DB evidence never leaks into Arm C."""
+    deny_live_sockets(monkeypatch)
+    tainted_db, _ = _build_synthetic_db(tmp_path / "tainted_pull.sqlite3", n_sessions=2)
+    with GenerationDB(tainted_db) as db, db.connect() as conn:
+        for r in conn.execute("SELECT signal_id, payload_json FROM signal_candidate_contexts").fetchall():
+            blob = json.loads(r["payload_json"])
+            meta = blob["signal"]["metadata"]
+            meta["pull_evidence"] = {"summary": f"STORED_FUTURE_LEAK_{r['signal_id']}"}
+            meta["pull_score"] = 0.99
+            meta["pull_llm_conviction"] = 0.99
+            meta["pull_direction"] = "long"
+            meta["pull_custom_leak"] = "secret"
+            conn.execute(
+                "UPDATE signal_candidate_contexts SET payload_json = ? WHERE signal_id = ?",
+                (json.dumps(blob), r["signal_id"]),
+            )
+
+    prompts: dict[tuple[str, str], str] = {}
+    leaked_keys: list[str] = []
+
+    def _capture(arm: str, sess: str, prompt: str, sigs: list[dict[str, Any]], _e: dict[str, Any]) -> list[dict[str, Any]]:
+        prompts[(arm, sess)] = prompt
+        for s in sigs:
+            for k in (s.get("metadata") or {}):
+                if isinstance(k, str) and k.startswith("pull_"):
+                    leaked_keys.append(f"{arm}:{k}")
+        return []
+
+    def _plan_spy(sess: str, sigs: list[dict[str, Any]], max_calls: int) -> list[PullCallSpec]:
+        for s in sigs:
+            for k in (s.get("metadata") or {}):
+                if isinstance(k, str) and k.startswith("pull_"):
+                    leaked_keys.append(f"plan:{k}")
+        return [PullCallSpec("j1", "get_prior_journal", {"ticker": "AAPL"}, hop=1)]
+
+    empty_handlers = {"get_prior_journal": lambda _a, _c: {"items": []}}
+    rep_empty = run_paired_ablation(
+        tainted_db, horizon="3m", horizon_sessions=2, arms="push,pull", dry_run=False,
+        pull_handlers=empty_handlers, pull_plan_builder=_plan_spy,
+        llm_fn=_capture, n_resamples=50, now_utc="2026-06-01T00:00:00Z",
+    )
+    assert rep_empty["arm_summaries"]["pull"]["sessions_ok"] == 2
+    assert leaked_keys == []
+    for sess in rep_empty["sessions"]:
+        assert "STORED_FUTURE_LEAK" not in prompts[("pull", sess)]
+        assert "Pull-search evidence" not in prompts[("pull", sess)]
+        assert prompts[("pull", sess)] == prompts[("push", sess)]
+
+    # Fresh handler evidence appears without merging stale DB pull_evidence.
+    fresh_prompts: list[str] = []
+    fresh_handlers = {
+        "get_prior_journal": lambda _a, ctx: {
+            "items": [{"note": "FRESH_EVIDENCE_OK", "available_at": ctx.as_of_cutoff_utc.isoformat()}]
+        }
+    }
+    run_paired_ablation(
+        tainted_db, horizon="3m", horizon_sessions=2, arms=("pull",), dry_run=False,
+        pull_handlers=fresh_handlers, pull_plan_builder=_plan_spy,
+        llm_fn=lambda _a, _s, p, _sigs, _e: (fresh_prompts.append(p) or []),
+        n_resamples=50, now_utc="2026-06-01T00:00:00Z",
+    )
+    assert len(fresh_prompts) == 2
+    assert all("FRESH_EVIDENCE_OK" in p and "STORED_FUTURE_LEAK" not in p for p in fresh_prompts)
+
+
+def test_r4_sanitize_untrusted_bounds_cyclic_and_diamond_dag_inputs() -> None:
+    """R4 P2 #7: _sanitize_untrusted enforces active-id cycle check + shared 4096-node budget."""
+    for k in (5, 10, 20):
+        cyc_dict: dict[str, Any] = {}
+        cyc_dict.update({f"k{i}": cyc_dict for i in range(k)})
+        t0 = time.perf_counter()
+        out = PortfolioCommittee._sanitize_untrusted(cyc_dict)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 50.0, f"k={k} took {elapsed_ms:.2f} ms"
+        assert out == {f"k{i}": "[truncated]" for i in range(k)}
+        json.dumps(out, allow_nan=False)
+
+    # Cyclic list and mutual dict<->list cycle terminate cleanly with "[truncated]".
+    cyc_list: list[Any] = []
+    cyc_list.append(cyc_list)
+    assert PortfolioCommittee._sanitize_untrusted(cyc_list) == ["[truncated]"]
+    mut_a: dict[str, Any] = {}
+    mut_b: list[Any] = [mut_a]
+    mut_a["b"] = mut_b
+    assert PortfolioCommittee._sanitize_untrusted(mut_a) == {"b": ["[truncated]"]}
+
+    # Harmless shared acyclic container is restored on exit (not falsely marked truncated).
+    leaf = {"note": "shared-ok", "score": 0.5}
+    assert PortfolioCommittee._sanitize_untrusted({"first": leaf, "second": leaf}) == {
+        "first": {"note": "shared-ok", "score": 0.5},
+        "second": {"note": "shared-ok", "score": 0.5},
+    }
+
+    # Exponential acyclic diamond DAG (20^7 virtual nodes) is capped by the shared 4096-node budget.
+    dag: Any = {"v": 1}
+    for _ in range(7):
+        dag = {f"k{i}": dag for i in range(20)}
+    t0 = time.perf_counter()
+    dag_out = PortfolioCommittee._sanitize_untrusted(dag)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 250.0, f"diamond DAG took {elapsed_ms:.2f} ms"
+    assert "[truncated]" in json.dumps(dag_out, allow_nan=False)
+
+    # End-to-end _format_pull_evidence_lines handles cyclic entry cleanly within byte budget.
+    lines = PortfolioCommittee._format_pull_evidence_lines(
+        {"by_ticker": {"NVDA": [{"call_id": "c1", "summary": "cyclic", "items": [cyc_dict]}]}},
+        [],
+    )
+    assert len(lines) == 1 and len(lines[0].encode("utf-8")) <= PortfolioCommittee._MAX_ENTRY_BYTES
+    json.loads(lines[0].split(": ", 1)[1])
+
+
+def test_r4_trial_id_unique_across_subprocesses_and_seq_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 P2 #10: random nonce prevents cross-process trial_id collisions with identical fixed now_utc."""
+    deny_live_sockets(monkeypatch)
+    db_path, _ = _build_synthetic_db(tmp_path / "xproc.sqlite3", n_sessions=2)
+    ledger = tmp_path / "xproc_ledger.sqlite3"
+    fixed_ts = "2026-01-01T00:00:00Z"
+    tid_re = re.compile(r"^ablation-30d-B-A-[0-9a-f]{16}$")
+
+    # (a) Resetting _TRIAL_SEQ in-process still produces distinct trial_ids.
+    monkeypatch.setattr(ablation_mod, "_TRIAL_SEQ", itertools.count(1))
+    r1 = run_paired_ablation(db_path, horizon="30d", horizon_sessions=2, arms="rule,push", dry_run=False, llm_fn=lambda *_a: [], n_resamples=50, ledger_path=ledger, now_utc=fixed_ts)
+    monkeypatch.setattr(ablation_mod, "_TRIAL_SEQ", itertools.count(1))
+    r2 = run_paired_ablation(db_path, horizon="30d", horizon_sessions=2, arms="rule,push", dry_run=False, llm_fn=lambda *_a: [], n_resamples=50, ledger_path=ledger, now_utc=fixed_ts)
+    assert len(r1["ledger_entries"]) == 1 and len(r2["ledger_entries"]) == 1
+    assert r1["ledger_entries"] != r2["ledger_entries"]
+
+    # (b) Two separate Python subprocesses with identical fixed now_utc write distinct trial_ids cleanly.
+    code = (
+        "import json, sys; "
+        "from tradingagents.strategies.experiments.ablation import run_paired_ablation; "
+        "rep = run_paired_ablation(sys.argv[1], horizon='30d', horizon_sessions=2, arms='rule,push', "
+        "dry_run=False, llm_fn=lambda *_a: [], n_resamples=50, ledger_path=sys.argv[2], now_utc=sys.argv[3]); "
+        "print(json.dumps(rep['ledger_entries']))"
+    )
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(REPO_ROOT)
+
+    proc_tids: list[str] = []
+    for _ in range(2):
+        res = subprocess.run(
+            [sys.executable, "-c", code, str(db_path), str(ledger), fixed_ts],
+            capture_output=True, text=True, env=env, timeout=30,
+        )
+        assert res.returncode == 0, f"stderr={res.stderr}"
+        entries = json.loads(res.stdout.strip())
+        assert len(entries) == 1
+        proc_tids.append(entries[0])
+
+    all_tids = r1["ledger_entries"] + r2["ledger_entries"] + proc_tids
+    assert len(set(all_tids)) == 4
+    assert all(tid_re.fullmatch(t) for t in all_tids)
+    assert read_trial_ledger(ledger).total_records == 4

@@ -5,7 +5,9 @@ from __future__ import annotations
 from datetime import date, datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
+import sqlite3
 import time
 from typing import Any
 
@@ -1146,3 +1148,223 @@ def test_r3_deeply_nested_args_and_cached_payloads_avoid_recursion_error(tmp_pat
         handlers={"get_company_news": lambda _a, _c: {"items": [{"ok": True, "available_at": "2026-06-15T12:00:00Z"}]}},
     )
     assert b_cache_read.receipts[0].status == "ok" and b_cache_read.receipts[0].cache_hit is False
+
+
+def test_r4_prior_journal_immutable_0555_zero_sidecars_and_live_wal_visibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4 P1 #1: _prior_journal resolves symlinks and passes immutable=True (0555 dir, 0 sidecars, live WAL)."""
+    deny_live_sockets(monkeypatch)
+    cal = list(xnys_sessions_between("2026-05-01", "2026-05-20"))
+    ro_dir = tmp_path / "wal_dir"
+    ro_dir.mkdir()
+    db_path = ro_dir / "generation.sqlite3"
+    with GenerationDB(db_path) as db, db.connect() as conn:
+        conn.execute(
+            "INSERT INTO metric_epochs (epoch_id, generation_id, schema_version, status, start_session, payload_json) "
+            "VALUES ('ep1', 'g', 3, 'active', ?, '{}')",
+            (cal[0],),
+        )
+        conn.execute(
+            "INSERT INTO signals (signal_id, epoch_id, policy_id, event_key, strategy, ticker, direction, "
+            "event_at, observed_at, reference_session, reference_close, decision_at, evidence_hash) "
+            "VALUES ('sig_prior', 'ep1', 'p', 'ev-1', 'earnings_call', 'AAPL', 'long', ?, ?, ?, '100', ?, 'eh')",
+            (f"{cal[1]}T15:00:00Z", f"{cal[1]}T15:05:00Z", cal[1], f"{cal[1]}T20:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO signal_candidate_contexts (signal_id, payload_json, payload_hash, captured_at) "
+            "VALUES ('sig_prior', ?, 'ph', ?)",
+            (json.dumps({"signal": {"ticker": "AAPL", "score": 0.8, "metadata": {"thesis": "clean"}}}), f"{cal[1]}T20:00:00Z"),
+        )
+
+    assert sorted(p.name for p in ro_dir.iterdir()) == ["generation.sqlite3"]
+    plan = [PullCallSpec("j1", "get_prior_journal", {"ticker": "AAPL"}, hop=1)]
+
+    # (a) Writable directory: cleanly-closed WAL DB produces ZERO stray -wal/-shm sidecars.
+    reg_rw = build_local_db_tool_registry(db_path, include_sec=False)
+    res_rw = run_pull_search(plan, as_of_session=cal[3], now_utc="2026-06-01T00:00:00Z", registry=reg_rw)
+    assert res_rw.receipts[0].status == "ok"
+    assert [x["signal_id"] for x in res_rw.outputs["j1"]["items"]] == ["sig_prior"]
+    assert sorted(p.name for p in ro_dir.iterdir()) == ["generation.sqlite3"]
+
+    # (b) 0555 directory + 0444 file: direct path AND symlink both succeed without OperationalError.
+    link_ro = tmp_path / "ro_link.sqlite3"
+    link_ro.symlink_to(db_path)
+    os.chmod(db_path, 0o444)
+    os.chmod(ro_dir, 0o555)
+    try:
+        for target in (db_path, link_ro):
+            reg_ro = build_local_db_tool_registry(target, include_sec=False)
+            res_ro = run_pull_search(plan, as_of_session=cal[3], now_utc="2026-06-01T00:00:00Z", registry=reg_ro)
+            assert res_ro.receipts[0].status == "ok"
+            assert [x["signal_id"] for x in res_ro.outputs["j1"]["items"]] == ["sig_prior"]
+    finally:
+        os.chmod(ro_dir, 0o755)
+        os.chmod(db_path, 0o644)
+
+    # (c) Live uncheckpointed WAL: both direct path AND symlink resolve real sidecars and observe new committed row.
+    writer = sqlite3.connect(str(db_path))
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "INSERT INTO signals (signal_id, epoch_id, policy_id, event_key, strategy, ticker, direction, "
+            "event_at, observed_at, reference_session, reference_close, decision_at, evidence_hash) "
+            "VALUES ('sig_wal_live', 'ep1', 'p', 'ev-2', 'earnings_call', 'AAPL', 'long', ?, ?, ?, '105', ?, 'eh2')",
+            (f"{cal[2]}T15:00:00Z", f"{cal[2]}T15:05:00Z", cal[2], f"{cal[2]}T20:00:00Z"),
+        )
+        writer.execute(
+            "INSERT INTO signal_candidate_contexts (signal_id, payload_json, payload_hash, captured_at) "
+            "VALUES ('sig_wal_live', ?, 'ph2', ?)",
+            (json.dumps({"signal": {"ticker": "AAPL", "score": 0.9, "metadata": {"thesis": "live wal"}}}), f"{cal[2]}T20:00:00Z"),
+        )
+        writer.commit()
+        wal_file = Path(f"{db_path}-wal")
+        assert wal_file.exists() and wal_file.stat().st_size > 0
+
+        for target in (db_path, link_ro):
+            reg_live = build_local_db_tool_registry(target, include_sec=False)
+            res_live = run_pull_search(plan, as_of_session=cal[3], now_utc="2026-06-01T00:00:00Z", registry=reg_live)
+            assert res_live.receipts[0].status == "ok"
+            assert [x["signal_id"] for x in res_live.outputs["j1"]["items"]] == ["sig_wal_live", "sig_prior"]
+    finally:
+        writer.close()
+
+
+def test_r4_sec_allowed_metadata_validates_primitive_types_fail_closed() -> None:
+    """R4 P2 #5: filter_causal_payload rejects unexpected types/nested containers under allowed SEC metadata keys."""
+    cutoff = session_close_cutoff_utc("2026-06-15")
+
+    # Exact #97 Bug #5 repro (historical mode).
+    out_fut, nf, nu = filter_causal_payload(
+        {"cik": {"available_at": "2099-01-01T00:00:00Z", "leak": "future"}, "items": []},
+        tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2026-06-15", is_historical=True,
+    )
+    assert out_fut == {"items": []} and (nf, nu) == (1, 0)
+
+    # Undated nested dicts/lists under safe SEC metadata keys are dropped fail-closed.
+    out_und, nf2, nu2 = filter_causal_payload(
+        {
+            "cik": {"leak": "undated"},
+            "has_archived_filings": [{"leak": "undated"}],
+            "archived_file_count": {"nested": 2},
+            "items": [],
+        },
+        tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2026-06-15", is_historical=True,
+    )
+    assert out_und == {"items": []} and (nf2, nu2) == (0, 3)
+
+    # Wrong scalar types (int for cik, int for bool, bool for int) are rejected.
+    out_scalar, nf3, nu3 = filter_causal_payload(
+        {"cik": 320193, "has_archived_filings": 1, "archived_file_count": True, "items": []},
+        tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2026-06-15", is_historical=True,
+    )
+    assert out_scalar == {"items": []} and (nf3, nu3) == (0, 3)
+
+    # Live mode retains exact expected primitive types and deep-copies tickers list.
+    live_tickers = ["AAPL", "AAPLW"]
+    out_ok, nf4, nu4 = filter_causal_payload(
+        {
+            "cik": "0000320193", "has_archived_filings": False, "archived_file_count": 0,
+            "name": "Apple Inc.", "sic": "3571", "sicDescription": "Electronic Computers",
+            "tickers": live_tickers, "items": [],
+        },
+        tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2026-06-15", is_historical=False,
+    )
+    assert (nf4, nu4) == (0, 0)
+    assert out_ok["cik"] == "0000320193" and out_ok["has_archived_filings"] is False and out_ok["archived_file_count"] == 0
+    assert out_ok["name"] == "Apple Inc." and out_ok["sic"] == "3571" and out_ok["sicDescription"] == "Electronic Computers"
+    assert out_ok["tickers"] == ["AAPL", "AAPLW"] and out_ok["tickers"] is not live_tickers
+
+    # Live mode drops unexpected containers under _SEC_LIVE_META_KEYS (including non-str tickers).
+    out_live_bad, nf5, nu5 = filter_causal_payload(
+        {
+            "name": {"available_at": "2099-01-01T00:00:00Z", "leak": "future"},
+            "sic": ["3571"],
+            "sicDescription": {"leak": "undated"},
+            "tickers": ["AAPL", {"available_at": "2099-01-01T00:00:00Z", "leak": "future"}],
+            "items": [],
+        },
+        tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2026-06-15", is_historical=False,
+    )
+    assert out_live_bad == {"items": []} and (nf5, nu5) == (2, 2)
+
+    # Raw SEC filings.recent envelope must not stringify nested dicts inside tickers.
+    out_raw_sec, nf6, nu6 = filter_causal_payload(
+        {
+            "cik": "0000320193",
+            "tickers": ["AAPL", {"available_at": "2099-01-01T00:00:00Z", "leak": "future"}],
+            "filings": {"recent": {"accessionNumber": []}, "files": []},
+        },
+        tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2026-06-15", is_historical=False,
+    )
+    assert "tickers" not in out_raw_sec and "leak" not in json.dumps(out_raw_sec)
+    assert (nf6, nu6) == (1, 0)
+
+    # Deeply nested (1,200) and cyclic containers under cik do not raise RecursionError.
+    deep: Any = "x"
+    for _ in range(1200):
+        deep = {"k": deep}
+    cyc: dict[str, Any] = {}
+    cyc["self"] = cyc
+    for bad in (deep, cyc):
+        cleaned, nf_d, nu_d = filter_causal_payload(
+            {"cik": bad, "items": []},
+            tool="get_sec_submissions", as_of_cutoff_utc=cutoff, as_of_session="2026-06-15", is_historical=True,
+        )
+        assert cleaned == {"items": []} and (nf_d, nu_d) == (0, 1)
+
+
+def test_r4_find_cyclic_call_ids_iterative_handles_1200_call_chain_and_cycle() -> None:
+    """R4 P2 #9: iterative 3-color DFS avoids RecursionError on 1,200-call chains and cycles."""
+    n = 1200
+    forward_chain = [
+        PullCallSpec(f"c{i}", "get_prior_journal", {"x": f"prev:c{i + 1}.items.0.v"} if i + 1 < n else {"ticker": "AAPL"}, hop=1)
+        for i in range(n)
+    ]
+    assert pull_search_mod._find_cyclic_call_ids(forward_chain) == set()
+    bundle = run_pull_search(
+        forward_chain,
+        as_of_session="2026-06-15",
+        now_utc="2026-06-16T00:00:00Z",
+        max_calls=6,
+        handlers={"get_prior_journal": lambda _a, _c: {"items": [{"v": 1, "available_at": "2026-06-15T12:00:00Z"}]}},
+    )
+    assert len(bundle.receipts) == n
+    assert [r.status for r in bundle.receipts[:6]] == ["invalid_ref"] * 6
+    assert all(r.status == "call_limit_exceeded" for r in bundle.receipts[6:])
+
+    # Reverse chain (c1199 -> c1198 -> ... -> c0).
+    rev_chain = [
+        PullCallSpec(f"c{i}", "get_prior_journal", {"ticker": "AAPL"} if i == 0 else {"x": f"prev:c{i - 1}.items.0.v"}, hop=1)
+        for i in range(n)
+    ]
+    assert pull_search_mod._find_cyclic_call_ids(rev_chain) == set()
+
+    # Full 1,200-node cycle detects every node without RecursionError.
+    big_cycle = [
+        PullCallSpec(f"c{i}", "get_prior_journal", {"x": f"prev:c{(i + 1) % n}.items.0.v"}, hop=1)
+        for i in range(n)
+    ]
+    found = pull_search_mod._find_cyclic_call_ids(big_cycle)
+    assert found == {f"c{i}" for i in range(n)}
+    cyc_bundle = run_pull_search(
+        big_cycle,
+        as_of_session="2026-06-15",
+        now_utc="2026-06-16T00:00:00Z",
+        max_calls=6,
+        handlers={"get_prior_journal": lambda _a, _c: {"items": []}},
+    )
+    assert [r.status for r in cyc_bundle.receipts[:6]] == ["invalid_ref"] * 6
+    assert all("cyclic" in (r.error or "") for r in cyc_bundle.receipts[:6])
+
+    # Mixed graph preserves exact cycle membership (self-loop + 2-cycle; excludes entry node and acyclic pair).
+    mixed = [
+        PullCallSpec("s1", "get_prior_journal", {"x": "prev:s1.items.0"}, hop=1),
+        PullCallSpec("entry", "get_prior_journal", {"x": "prev:a.items.0"}, hop=1),
+        PullCallSpec("a", "get_prior_journal", {"x": "prev:b.items.0"}, hop=1),
+        PullCallSpec("b", "get_prior_journal", {"x": "prev:a.items.0"}, hop=2),
+        PullCallSpec("ok1", "get_prior_journal", {"ticker": "AAPL"}, hop=1),
+        PullCallSpec("ok2", "get_prior_journal", {"x": "prev:ok1.items.0"}, hop=2),
+    ]
+    assert pull_search_mod._find_cyclic_call_ids(mixed) == {"s1", "a", "b"}

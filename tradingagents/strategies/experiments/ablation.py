@@ -17,6 +17,7 @@ import itertools
 import json
 from pathlib import Path
 import random
+import secrets
 from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
@@ -380,7 +381,7 @@ def _run_pull_arm(
     pull_snapshots: Mapping[str, Any] | SnapshotLookup | None,
     committee: PortfolioCommittee, selector: LlmSelectorFn | None, disclosures: list[dict[str, Any]],
 ) -> ArmSessionOutcome:
-    pull_sigs = [copy.deepcopy(s) for s in snap.signals]
+    pull_sigs = _strip_pull_fields(snap.signals)
     if _has_deadline_exhausted(pull_sigs):
         return ArmSessionOutcome("pull", snap.session, "failed", None, 0, (), reason="model_deadline_exhausted")
     if (hold := _check_research_hold(snap.regime)) is not None:
@@ -569,7 +570,7 @@ def run_paired_ablation(
                 + sha256_canonical({
                     "horizon": horizon, "contrast": lbl, "config_sha": config_sha,
                     "dataset_fp": dfp, "git_commit": git_commit, "recorded_at": now_iso,
-                    "seq": next(_TRIAL_SEQ),
+                    "seq": next(_TRIAL_SEQ), "nonce": secrets.token_hex(8),
                 })[1][:16]
             )
             append_trial_record(

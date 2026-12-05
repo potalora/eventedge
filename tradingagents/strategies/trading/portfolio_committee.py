@@ -791,7 +791,7 @@ class PortfolioCommittee:
     _PM_NUM = frozenset({"yes_mid", "yes_bid", "yes_ask", "spread"})
     _PULL_KEYS = ("call_id", "tool", "items", "summary", "bundle_sha256")
     _MAX_LINES, _MAX_ENTRY_BYTES, _MAX_BLOCK_BYTES = 25, 1024, 8 * 1024
-    _MAX_SANITIZE_DEPTH, _MAX_INT_BITS, _MAX_LABEL_JSON_BYTES = 7, 1000, 64
+    _MAX_SANITIZE_DEPTH, _MAX_SANITIZE_NODES, _MAX_INT_BITS, _MAX_LABEL_JSON_BYTES = 7, 4096, 1000, 64
 
     @staticmethod
     def _dumps_strict(obj: Any) -> str:
@@ -892,9 +892,18 @@ class PortfolioCommittee:
         return clean
 
     @classmethod
-    def _sanitize_untrusted(cls, val: Any, depth: int = 0) -> Any:
-        if depth > cls._MAX_SANITIZE_DEPTH:
+    def _sanitize_untrusted(
+        cls,
+        val: Any,
+        depth: int = 0,
+        *,
+        _active: set[int] | None = None,
+        _budget: list[int] | None = None,
+    ) -> Any:
+        budget = [cls._MAX_SANITIZE_NODES] if _budget is None else _budget
+        if budget[0] <= 0 or depth > cls._MAX_SANITIZE_DEPTH:
             return "[truncated]"
+        budget[0] -= 1
         if val is None or isinstance(val, bool):
             return val
         if isinstance(val, int):
@@ -902,12 +911,33 @@ class PortfolioCommittee:
         if isinstance(val, float):
             return round(val, 6) if math.isfinite(val) else None
         if isinstance(val, Mapping):
-            return {
-                (k[:64] if isinstance(k, str) else cls._safe_str(k, 64)): cls._sanitize_untrusted(v, depth + 1)
-                for k, v in itertools.islice(val.items(), 20)
-            }
+            active = set() if _active is None else _active
+            vid = id(val)
+            if vid in active:
+                return "[truncated]"
+            active.add(vid)
+            try:
+                return {
+                    (k[:64] if isinstance(k, str) else cls._safe_str(k, 64)): cls._sanitize_untrusted(
+                        v, depth + 1, _active=active, _budget=budget
+                    )
+                    for k, v in itertools.islice(val.items(), 20)
+                }
+            finally:
+                active.discard(vid)
         if isinstance(val, (list, tuple)):
-            return [cls._sanitize_untrusted(v, depth + 1) for v in val[:10]]
+            active = set() if _active is None else _active
+            vid = id(val)
+            if vid in active:
+                return "[truncated]"
+            active.add(vid)
+            try:
+                return [
+                    cls._sanitize_untrusted(v, depth + 1, _active=active, _budget=budget)
+                    for v in val[:10]
+                ]
+            finally:
+                active.discard(vid)
         return cls._safe_str(val, 200)
 
     @classmethod
@@ -1047,7 +1077,12 @@ class PortfolioCommittee:
                     for entry in seq:
                         if not cls._has_nonempty_entry(entry):
                             continue
-                        clean = {k: cls._sanitize_untrusted(entry[k]) for k in cls._PULL_KEYS if entry.get(k) is not None}
+                        entry_budget = [cls._MAX_SANITIZE_NODES]
+                        clean = {
+                            k: cls._sanitize_untrusted(entry[k], _budget=entry_budget)
+                            for k in cls._PULL_KEYS
+                            if entry.get(k) is not None
+                        }
                         if not clean:
                             continue
                         fitted = cls._fit_pull_payload(clean, budget)

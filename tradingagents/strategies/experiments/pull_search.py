@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 import re
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
@@ -66,6 +66,7 @@ _ENVELOPE_LIST_KEYS = ("items", "filings", "articles", "news", "markets", "retur
 _SEC_FILING_COLS = ("accessionNumber", "form", "filingDate", "acceptanceDateTime", "primaryDocument", "primaryDocDescription")
 _SEC_LIVE_META_KEYS = ("name", "tickers", "sic", "sicDescription")
 _SEC_SAFE_META_KEYS = frozenset({"cik", "has_archived_filings", "archived_file_count"})
+_SEC_STR_META_KEYS = frozenset({"cik", "name", "sic", "sicDescription"})
 _VALID_DIRECTIONS = frozenset({"long", "short", "neutral"})
 _THESIS_KEYS = ("thesis", "rationale", "reasoning", "summary", "evidence_claim", "headline")
 
@@ -222,7 +223,7 @@ def normalize_sec_submissions(raw: Mapping[str, Any], *, is_historical: bool = F
         if not is_historical:
             out.update({k: raw[k] for k in ("name", "sic", "sicDescription") if raw.get(k) is not None})
             if isinstance(raw.get("tickers"), list):
-                out["tickers"] = [str(t) for t in raw["tickers"][:8]]
+                out["tickers"] = list(raw["tickers"][:8])
         return out
     return {k: v for k, v in raw.items() if not (is_historical and k in _SEC_LIVE_META_KEYS)}
 
@@ -283,7 +284,8 @@ def _build_local_db_handlers(db_file: Path, *, corpus: AuditCorpus | None = None
         ticker, lim = _require_ticker(args, "get_prior_journal"), args.get("limit", 10)
         if type(lim) is not int or not 1 <= lim <= 25:
             raise ValueError(f"limit must be an int in [1, 25], got {lim!r}")
-        with GenerationDB.open_readonly(db_file) as db, db.connect(readonly=True) as conn:
+        open_path = db_file.resolve() if db_file.exists() else db_file
+        with GenerationDB.open_readonly(open_path, immutable=True) as db, db.connect(readonly=True) as conn:
             rows = conn.execute(
                 "SELECT s.signal_id, s.strategy, s.direction, s.observed_at, s.reference_session, "
                 "s.decision_at, c.payload_json AS context_json FROM signals s "
@@ -585,12 +587,36 @@ def filter_causal_payload(
             _SEC_SAFE_META_KEYS | (frozenset() if is_historical else frozenset(_SEC_LIVE_META_KEYS))
             if tool == "get_sec_submissions" else frozenset()
         )
-        try:
-            out = {k: copy.deepcopy(payload[k]) for k in payload if k in allowed}
-        except RecursionError as exc:
-            raise ValueError("allowed metadata field exceeds maximum nesting depth") from exc
+        def _mapping_has_future_ts(m: Mapping[str, Any]) -> bool:
+            return "future" in (
+                _check_envelope_timestamps(m, cutoff=cutoff)[1],
+                _check_sec_timestamps(m, cutoff=cutoff)[1],
+                _check_date_fallback_keys(m, cutoff=cutoff, cutoff_ex_date=cutoff_ex_date)[1],
+            )
+
+        out: dict[str, Any] = {}
         total_fut = 0
-        total_und = sum(1 for k in payload if k not in list_keys and k not in allowed)
+        total_und = 0
+        for k, val in payload.items():
+            if k in list_keys:
+                continue
+            if k not in allowed:
+                total_und += 1
+                continue
+            if k in _SEC_STR_META_KEYS and type(val) is str:
+                out[k] = val
+            elif k == "has_archived_filings" and type(val) is bool:
+                out[k] = val
+            elif k == "archived_file_count" and type(val) is int:
+                out[k] = val
+            elif k == "tickers" and isinstance(val, list) and all(type(t) is str for t in val):
+                out[k] = list(val)
+            elif isinstance(val, Mapping) and _mapping_has_future_ts(val):
+                total_fut += 1
+            elif isinstance(val, (list, tuple)) and any(isinstance(el, Mapping) and _mapping_has_future_ts(el) for el in val):
+                total_fut += 1
+            else:
+                total_und += 1
         for key in list_keys:
             kept, fut, und = _filter_seq(payload[key], 1)
             out[key] = kept; total_fut += fut; total_und += und
@@ -668,22 +694,35 @@ def _find_cyclic_call_ids(calls: Sequence[PullCallSpec]) -> set[str]:
                     edges[c.call_id].add(tgt)
             except InvalidRefError:
                 pass
-    cyclic, state, stack = set(), {}, []
-
-    def _dfs(node: str) -> None:
-        state[node] = 1; stack.append(node)
-        for nxt in sorted(edges[node]):
+    cyclic: set[str] = set()
+    state: dict[str, int] = {}
+    path: list[str] = []
+    pos_in_path: dict[str, int] = {}
+    for start in edges:
+        if state.get(start, 0) != 0:
+            continue
+        state[start] = 1
+        pos_in_path[start] = len(path)
+        path.append(start)
+        frames: list[tuple[str, Iterator[str]]] = [(start, iter(sorted(edges[start])))]
+        while frames:
+            node, it = frames[-1]
+            nxt = next(it, None)
+            if nxt is None:
+                frames.pop()
+                path.pop()
+                pos_in_path.pop(node, None)
+                state[node] = 2
+                continue
             if nxt == node:
                 cyclic.add(node)
             elif state.get(nxt, 0) == 1:
-                cyclic.update(stack[stack.index(nxt) :])
+                cyclic.update(path[pos_in_path[nxt] :])
             elif state.get(nxt, 0) == 0:
-                _dfs(nxt)
-        stack.pop(); state[node] = 2
-
-    for cid in edges:
-        if state.get(cid, 0) == 0:
-            _dfs(cid)
+                state[nxt] = 1
+                pos_in_path[nxt] = len(path)
+                path.append(nxt)
+                frames.append((nxt, iter(sorted(edges[nxt]))))
     return cyclic
 
 
