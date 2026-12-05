@@ -130,27 +130,34 @@ def _lookup_market_cap_entry(
         date_keys: tuple[str, ...],
         *,
         fallback_date_keys: tuple[str, ...] = (),
+        date_fallback: Mapping[str, Any] | None = None,
         promote_observed_at: bool = False,
     ) -> tuple[bool, float | None, dict[str, Any]]:
         for field in ("pre_session_market_cap", "market_cap"):
             if mapping.get(field) is not None:
+                all_keys = (*date_keys, *fallback_date_keys)
+                date_source = (
+                    mapping
+                    if any(key in mapping for key in all_keys) or date_fallback is None
+                    else date_fallback
+                )
                 effective_keys = (
                     date_keys
-                    if any(key in mapping for key in date_keys)
+                    if any(key in date_source for key in date_keys)
                     else fallback_date_keys
                 )
-                if effective_keys and not _mapping_is_causal(mapping, candidate_date, effective_keys):
+                if effective_keys and not _mapping_is_causal(date_source, candidate_date, effective_keys):
                     return True, None, {}
                 val = _positive_finite_float(mapping[field])
                 if val is None:
                     return True, None, {}
                 dates = {
-                    key: _serialize_causal_marker(mapping[key])
+                    key: _serialize_causal_marker(date_source[key])
                     for key in _METADATA_DATE_KEYS
-                    if key in mapping
+                    if key in date_source
                 }
-                if promote_observed_at and not dates and "observed_at" in mapping:
-                    obs_day = _parse_causal_date(mapping["observed_at"])
+                if promote_observed_at and date_source is mapping and not dates and "observed_at" in date_source:
+                    obs_day = _parse_causal_date(date_source["observed_at"])
                     if obs_day is not None:
                         dates["as_of_date"] = obs_day.isoformat()
                 return True, val, dates
@@ -172,6 +179,7 @@ def _lookup_market_cap_entry(
                 source,
                 _METADATA_DATE_KEYS,
                 fallback_date_keys=_METADATA_FALLBACK_DATE_KEYS,
+                date_fallback=fallback_metadata if source is nested else None,
                 promote_observed_at=(source is nested),
             )
             if found:
@@ -515,13 +523,14 @@ class GovtContractsStrategy:
                         calendar_date.fromisoformat(date)
                         - timedelta(days=params.get("award_days_back", 30))
                     ).isoformat()
-                    observed = datetime.fromisoformat(contract.get("observed_at", ""))
+                    raw_observed = contract.get("observed_at")
+                    parse_utc_timestamp(raw_observed, field_name="observed_at")
                     valid = (
-                        contract.get("award_scope") == "new_awards_only"
+                        isinstance(raw_observed, str)
+                        and contract.get("award_scope") == "new_awards_only"
                         and contract.get("amount_basis") == "cumulative_award_obligations"
                         and bool(contract.get("award_key"))
                         and recent <= calendar_date.fromisoformat(base_date).isoformat() <= date
-                        and observed.tzinfo is not None and observed.utcoffset() is not None
                         and not isinstance(amount, bool) and math.isfinite(amount)
                     )
                 except (ValueError, TypeError):
