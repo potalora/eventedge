@@ -58,6 +58,7 @@ class SourceTaxonomy:
             "yfinance_profile",
             "finra_short_interest",
             "ken_french",
+            "prediction_markets",
         }
     )
 
