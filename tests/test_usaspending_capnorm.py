@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import hashlib
 import inspect
 import json
 import math
@@ -498,10 +499,11 @@ def test_sec_crosswalk_builder_omits_ambiguous_preserves_base_and_guards_repo_ro
     with pytest.raises(ValueError, match="symlink"):
         sec_cw.write_sec_crosswalk(doc, escape_link)
 
-    # Write outside repo -> loads directly in GovtContractsStrategy with SHA-256 verification
+    # Write outside repo -> raw file SHA-256 matches canonical digest & sidecar (sha256sum -c compatible)
     out_path, sidecar, digest = sec_cw.write_sec_crosswalk(doc, tmp_path / "sec_cw.json")
     assert out_path.exists() and sidecar.exists()
-    assert sidecar.read_text(encoding="utf-8").startswith(digest)
+    assert hashlib.sha256(out_path.read_bytes()).hexdigest() == digest
+    assert sidecar.read_text(encoding="utf-8") == f"{digest}  {out_path.name}\n"
 
     screened = GovtContractsStrategy().screen(
         {
@@ -616,3 +618,92 @@ def test_usaspending_rejects_invalid_max_pages(bad_pages):
         source.search_contracts(date_from="2026-10-01", date_to=SESSION_DATE, max_pages=bad_pages)
     assert err.value.reason_code == "invalid_response"
     assert "error" in source.fetch({"method": "search_contracts", "max_pages": bad_pages})
+
+
+# ---------------------------------------------------------------------------
+# Regressions for #17 review findings (duplicate discovery_id, dated mcap, tie-break)
+# ---------------------------------------------------------------------------
+
+
+def test_duplicate_discovery_id_tier_cap_matches_manifest_and_is_order_invariant():
+    c_low = Candidate(
+        ticker="LMT",
+        date="2026-10-10",
+        event_key="ev1",
+        metadata={"contract_amount": 10_000_000, "issuer_attribution": {"verified": True, "ticker": "LMT"}},
+    )
+    c_high = Candidate(
+        ticker="LMT",
+        date="2026-10-10",
+        event_key="ev1",
+        metadata={"contract_amount": 50_000_000, "issuer_attribution": {"verified": True, "ticker": "LMT"}},
+    )
+    fwd = apply_cap_normalization([c_low, c_high], {"LMT": 1_000_000_000}, max_per_cap_tier=1)
+    rev = apply_cap_normalization([c_high, c_low], {"LMT": 1_000_000_000}, max_per_cap_tier=1)
+
+    assert len(fwd) == 1 and len(rev) == 1
+    assert fwd[0].score == pytest.approx(1.0)
+    assert rev[0].score == pytest.approx(1.0)
+    assert fwd[0].score == fwd.admission_manifest["admitted"][0]["score"]
+    assert fwd.admission_manifest == rev.admission_manifest
+    assert fwd.admission_manifest["excluded"][0]["reason"] == "cap_tier_quota"
+    assert fwd.admission_manifest["excluded"][0]["score"] == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize(
+    "entry,expect_scored",
+    [
+        (1_000_000_000, True),
+        ({"market_cap": 1_000_000_000}, True),
+        ({"market_cap": 1_000_000_000, "as_of_date": "2026-10-10"}, True),
+        ({"market_cap": 1_000_000_000, "as_of_date": "2026-10-09"}, True),
+        ({"market_cap": 1_000_000_000, "observed_at": "2026-10-10T18:00:00Z"}, True),
+        ({"market_cap": 1_000_000_000, "as_of": "2026-10-10T15:00:00-04:00"}, True),
+        ({"market_cap": 1_000_000_000, "as_of_date": "2026-10-11"}, False),
+        ({"market_cap": 1_000_000_000, "as_of_date": "2026-12-01"}, False),
+        ({"market_cap": 1_000_000_000, "observed_at": "2026-10-11T00:00:01Z"}, False),
+        ({"market_cap": 1_000_000_000, "as_of": "2026-10-10T12:00:00"}, False),  # naive
+        ({"market_cap": 1_000_000_000, "as_of_date": "not-a-date"}, False),
+        ({"market_cap": 1_000_000_000, "as_of_date": ""}, False),
+        ({"market_cap": 1_000_000_000, "as_of_date": None}, False),
+    ],
+)
+def test_dated_market_cap_dicts_reject_future_naive_or_malformed_timestamps(entry, expect_scored):
+    cand = Candidate(
+        ticker="LMT",
+        date="2026-10-10",
+        metadata={
+            "contract_amount": 25_000_000,
+            "award_id": "A1",
+            "award_key": "CONT_AWD_A1",
+            "source": "usaspending",
+            "base_obligation_date": "2026-10-09",
+            "observed_at": "2026-10-09T18:00:00+00:00",
+            "issuer_attribution": {"verified": True, "ticker": "LMT"},
+        },
+    )
+    out = apply_cap_normalization([cand], {"LMT": entry})
+    assert len(out) == 1
+    if expect_scored:
+        assert out[0].journal_only is False
+        assert out[0].metadata["cap_norm_status"] == "scored"
+        assert out[0].score == pytest.approx(0.5)
+    else:
+        assert out[0].journal_only is True
+        assert out[0].metadata["cap_norm_status"] == "missing_market_cap"
+        assert out[0].metadata["non_actionable_reason"] == "missing_market_cap"
+        assert out[0].metadata["market_cap"] is None
+
+
+def test_missing_market_cap_ties_rank_by_contract_amount_descending():
+    strategy = GovtContractsStrategy()
+    contracts = [
+        _contract(award_id="SMALL-BA", amount=10_000_000, recipient_name="THE BOEING COMPANY", recipient_uei="WZWRLY4G3PL8"),
+        _contract(award_id="LARGE-LMT", amount=250_000_000, recipient_name="LOCKHEED MARTIN CORP", recipient_uei="H7PNSVNN5827"),
+    ]
+    res = strategy.screen(
+        {"usaspending": {"data": {"contracts": contracts}}},
+        SESSION_DATE,
+        {"scoring_mode": "cap_normalized", "analysis_budget": 2},
+    )
+    assert [c.ticker for c in res] == ["LMT", "BA"]

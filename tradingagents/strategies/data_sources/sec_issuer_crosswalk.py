@@ -129,8 +129,9 @@ def write_sec_crosswalk(
     if sidecar.is_symlink():
         raise ValueError(f"Refusing to write SHA-256 sidecar through symlink: {sidecar}")
     digest = canonical_crosswalk_sha256(doc)
+    payload = json.dumps(doc, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(doc, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
+    target.write_bytes(payload)
     sidecar.write_text(f"{digest}  {target.name}\n", encoding="utf-8")
     return target, sidecar, digest
 

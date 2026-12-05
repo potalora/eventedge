@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-from collections import defaultdict, deque
 from copy import deepcopy
 from dataclasses import replace
-from datetime import date as calendar_date, datetime, timedelta
+from datetime import date as calendar_date, datetime, timedelta, timezone
 import logging
 import math
 from pathlib import Path
@@ -40,6 +39,9 @@ _STRATIFIED_ADMISSION_POLICY = (
     "verified_issuer_first_cap_tier_stratified_score_desc_ticker_source_identity_v1"
 )
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_MARKET_CAP_DATE_KEYS = ("as_of_date", "as_of", "observed_at")
+_METADATA_DATE_KEYS = ("as_of_date", "as_of")
 
 
 def _positive_finite_float(value: Any) -> float | None:
@@ -88,16 +90,53 @@ def _resolve_crosswalk(crosswalk_path: Path | str | None, crosswalk_sha256: str 
     return load_govt_contracts_crosswalk(crosswalk_path, expected_sha256=digest)
 
 
+def _parse_causal_date(value: Any) -> calendar_date | None:
+    if type(value) is calendar_date:
+        return value
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            return None
+        return value.astimezone(timezone.utc).date()
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        if _ISO_DATE_RE.fullmatch(text):
+            return calendar_date.fromisoformat(text)
+        dt = datetime.fromisoformat(text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text)
+    except ValueError:
+        return None
+    return dt.astimezone(timezone.utc).date() if dt.tzinfo is not None and dt.utcoffset() is not None else None
+
+
+def _mapping_is_causal(mapping: Mapping[str, Any], candidate_date: str, keys: tuple[str, ...]) -> bool:
+    present = [key for key in keys if key in mapping]
+    if not present:
+        return True
+    if not isinstance(candidate_date, str) or not _ISO_DATE_RE.fullmatch(candidate_date.strip()):
+        return False
+    try:
+        session_day = calendar_date.fromisoformat(candidate_date.strip())
+    except ValueError:
+        return False
+    return all((obs := _parse_causal_date(mapping[key])) is not None and obs <= session_day for key in present)
+
+
 def _lookup_market_cap(
     ticker: str,
     market_caps: Mapping[str, Any] | None,
     *,
+    candidate_date: str,
     fallback_metadata: Mapping[str, Any] | None = None,
     candidate_metadata: Mapping[str, Any] | None = None,
 ) -> float | None:
-    def _from_mapping(mapping: Mapping[str, Any]) -> tuple[bool, float | None]:
+    def _from_mapping(mapping: Mapping[str, Any], date_keys: tuple[str, ...]) -> tuple[bool, float | None]:
         for field in ("pre_session_market_cap", "market_cap"):
             if field in mapping:
+                if not _mapping_is_causal(mapping, candidate_date, date_keys):
+                    return True, None
                 return True, _positive_finite_float(mapping[field])
         return False, None
 
@@ -105,12 +144,18 @@ def _lookup_market_cap(
         key = ticker if ticker in market_caps else (ticker.upper() if ticker.upper() in market_caps else None)
         if key is not None:
             entry = market_caps[key]
-            return _from_mapping(entry)[1] if isinstance(entry, Mapping) else _positive_finite_float(entry)
+            if isinstance(entry, Mapping):
+                return _from_mapping(entry, _MARKET_CAP_DATE_KEYS)[1]
+            return _positive_finite_float(entry)
 
     nested = fallback_metadata.get("metadata") if isinstance(fallback_metadata, Mapping) else None
-    for source in (fallback_metadata, nested, candidate_metadata):
+    for source, date_keys in (
+        (fallback_metadata, _METADATA_DATE_KEYS),
+        (nested, _MARKET_CAP_DATE_KEYS),
+        (candidate_metadata, _METADATA_DATE_KEYS),
+    ):
         if isinstance(source, Mapping):
-            found, val = _from_mapping(source)
+            found, val = _from_mapping(source, date_keys)
             if found:
                 return val
     return None
@@ -123,6 +168,18 @@ def _is_verified_issuer(candidate: Candidate) -> bool:
     prev_reason = candidate.metadata.get("non_actionable_reason")
     return bool(candidate.ticker) and (
         not candidate.journal_only or prev_reason == "missing_market_cap"
+    )
+
+
+def _cap_norm_rank_key(candidate: Candidate) -> tuple:
+    raw_amount = candidate.metadata.get("contract_amount")
+    amount = float(raw_amount) if source_number(raw_amount, minimum=0) else 0.0
+    return (
+        candidate.journal_only,
+        not _is_verified_issuer(candidate),
+        -float(candidate.score),
+        -amount,
+        candidate.ticker,
     )
 
 
@@ -140,46 +197,28 @@ def _normalize_cap_candidate(
     if not source_number(raw_amount, minimum=min_award_amount):
         return None
     amount = float(raw_amount)
-
-    verified = _is_verified_issuer(candidate)
     prev_reason = meta.get("non_actionable_reason")
     meta["scoring_mode"] = SCORING_MODE_CAP_NORMALIZED
 
-    if not verified:
-        meta["cap_norm_status"] = "unverified_issuer"
-        meta["market_cap"] = None
-        meta["award_to_mcap"] = None
-        meta["cap_tier"] = "unknown"
-        return replace(
-            candidate,
-            score=0.0,
-            raw_signal_score=0.0,
-            journal_only=True,
-            metadata=meta,
-        )
+    def _fail_closed(status: str, *, reason: str | None = None) -> Candidate:
+        meta.update(cap_norm_status=status, market_cap=None, award_to_mcap=None, cap_tier="unknown")
+        if reason is not None and (not prev_reason or prev_reason == reason):
+            meta["non_actionable_reason"] = reason
+        return replace(candidate, score=0.0, raw_signal_score=0.0, journal_only=True, metadata=meta)
+
+    if not _is_verified_issuer(candidate):
+        return _fail_closed("unverified_issuer")
 
     market_cap = _lookup_market_cap(
         candidate.ticker,
         market_caps,
+        candidate_date=candidate.date,
         fallback_metadata=fallback_metadata,
         candidate_metadata=meta,
     )
     ratio = (amount / market_cap) if market_cap is not None else None
     if market_cap is None or ratio is None or not math.isfinite(ratio):
-        meta["cap_norm_status"] = "missing_market_cap"
-        meta["market_cap"] = None
-        meta["award_to_mcap"] = None
-        meta["cap_tier"] = "unknown"
-        if not prev_reason or prev_reason == "missing_market_cap":
-            meta["non_actionable_reason"] = "missing_market_cap"
-        return replace(
-            candidate,
-            score=0.0,
-            raw_signal_score=0.0,
-            journal_only=True,
-            metadata=meta,
-        )
-
+        return _fail_closed("missing_market_cap", reason="missing_market_cap")
     if ratio < min_award_to_mcap:
         return None
 
@@ -187,17 +226,13 @@ def _normalize_cap_candidate(
     keep_journal_only = candidate.journal_only and prev_reason != "missing_market_cap"
     if prev_reason == "missing_market_cap":
         meta.pop("non_actionable_reason", None)
-    meta["cap_norm_status"] = "scored"
-    meta["award_to_mcap"] = ratio
-    meta["market_cap"] = market_cap
-    meta["cap_tier"] = classify_cap_tier(market_cap)
-    return replace(
-        candidate,
-        score=score,
-        raw_signal_score=score,
-        journal_only=keep_journal_only,
-        metadata=meta,
+    meta.update(
+        cap_norm_status="scored",
+        award_to_mcap=ratio,
+        market_cap=market_cap,
+        cap_tier=classify_cap_tier(market_cap),
     )
+    return replace(candidate, score=score, raw_signal_score=score, journal_only=keep_journal_only, metadata=meta)
 
 
 def _admit_with_optional_tier_cap(
@@ -210,11 +245,7 @@ def _admit_with_optional_tier_cap(
 ) -> CandidatePopulation:
     if max_per_cap_tier is None:
         return admit_candidates(
-            strategy,
-            candidates,
-            budget,
-            rank_key=rank_key,
-            policy=_LEGACY_ADMISSION_POLICY,
+            strategy, candidates, budget, rank_key=rank_key, policy=_LEGACY_ADMISSION_POLICY,
         )
 
     limits = budget.values() if isinstance(budget, dict) else (() if budget is None else (budget,))
@@ -222,16 +253,9 @@ def _admit_with_optional_tier_cap(
         raise ValueError("analysis admission budget must be a nonnegative integer")
 
     full = admit_candidates(
-        strategy,
-        candidates,
-        budget=None,
-        rank_key=rank_key,
-        policy=_STRATIFIED_ADMISSION_POLICY,
+        strategy, candidates, budget=None, rank_key=rank_key, policy=_STRATIFIED_ADMISSION_POLICY,
     )
-    by_id: dict[str, deque[Candidate]] = defaultdict(deque)
-    for candidate in candidates:
-        by_id[candidate.metadata["discovery_id"]].append(candidate)
-
+    valid_iter = iter(full)
     selected: list[Candidate] = []
     discovered: list[dict[str, Any]] = []
     admitted: list[dict[str, Any]] = []
@@ -240,14 +264,17 @@ def _admit_with_optional_tier_cap(
     tier_counts: dict[str, int] = {}
 
     for row in full.admission_manifest["discovered"]:
-        candidate = by_id[row["discovery_id"]].popleft()
+        if row["reason"] == "invalid_score":
+            snapshot = dict(row, cap_tier="unknown", reason="invalid_score")
+            discovered.append(snapshot)
+            excluded.append(snapshot)
+            continue
+        candidate = next(valid_iter)
         candidate.metadata.pop("analysis_admitted", None)
         tier = str(candidate.metadata.get("cap_tier") or "unknown")
         limit = budget.get(candidate.direction, 0) if isinstance(budget, dict) else budget
         used = direction_counts.get(candidate.direction, 0) if isinstance(budget, dict) else len(selected)
-        if row["reason"] == "invalid_score":
-            reason = "invalid_score"
-        elif limit is not None and used >= limit:
+        if limit is not None and used >= limit:
             reason = "analysis_budget"
         elif tier_counts.get(tier, 0) >= max_per_cap_tier:
             reason = "cap_tier_quota"
@@ -292,7 +319,8 @@ def apply_cap_normalization(
 
     Does not mutate input ``Candidate`` instances and never fetches live data.
     Intended for both ``GovtContractsStrategy.screen()`` and post-screen
-    pre-session enrichment hooks in ``daily_pipeline.py``.
+    pre-session enrichment hooks in ``daily_pipeline.py`` (pass
+    ``analysis_budget=None`` to ``screen()`` before calling this post-screen).
     """
     if market_caps is not None and not isinstance(market_caps, Mapping):
         raise ValueError("market_caps must be a mapping or None")
@@ -301,29 +329,22 @@ def apply_cap_normalization(
     full_ratio = _validate_threshold("full_score_ratio", full_score_ratio, strictly_positive=True)
     tier_cap = _validate_max_per_cap_tier(max_per_cap_tier)
 
-    normalized: list[Candidate] = []
-    for candidate in candidates:
-        updated = _normalize_cap_candidate(
-            candidate,
-            market_caps,
-            min_award_amount=min_amt,
-            min_award_to_mcap=min_ratio,
-            full_score_ratio=full_ratio,
+    normalized = [
+        updated
+        for candidate in candidates
+        if (
+            updated := _normalize_cap_candidate(
+                candidate,
+                market_caps,
+                min_award_amount=min_amt,
+                min_award_to_mcap=min_ratio,
+                full_score_ratio=full_ratio,
+            )
         )
-        if updated is not None:
-            normalized.append(updated)
-
+        is not None
+    ]
     return _admit_with_optional_tier_cap(
-        "govt_contracts",
-        normalized,
-        budget,
-        rank_key=lambda c: (
-            c.journal_only,
-            not _is_verified_issuer(c),
-            -float(c.score),
-            c.ticker,
-        ),
-        max_per_cap_tier=tier_cap,
+        "govt_contracts", normalized, budget, rank_key=_cap_norm_rank_key, max_per_cap_tier=tier_cap,
     )
 
 
@@ -598,16 +619,7 @@ class GovtContractsStrategy:
         budget = params.get("analysis_budget", params.get("max_positions", 3))
         if is_cap_norm:
             return _admit_with_optional_tier_cap(
-                self.name,
-                candidates,
-                budget,
-                rank_key=lambda c: (
-                    c.journal_only,
-                    not _is_verified_issuer(c),
-                    -float(c.score),
-                    c.ticker,
-                ),
-                max_per_cap_tier=max_per_cap_tier,
+                self.name, candidates, budget, rank_key=_cap_norm_rank_key, max_per_cap_tier=max_per_cap_tier,
             )
 
         # Unknown issuers stay in discovery and may use remaining journal slots,
