@@ -847,8 +847,7 @@ def test_r3_foreign_db_byte_identical_and_wal_immutable_0555(
         assert score_prediction_lab(live_db)["counts"]["snapshots"] == 2
         assert score_prediction_lab(live_link)["counts"]["snapshots"] == 2
 
-    # Cleanly-closed WAL DBs: prediction_lab passes immutable=True, works in 0555 dir, and creates 0 sidecars.
-    # Isolate pl.open_sqlite from _common.assert_not_tier1_db (which receives the same immutable fix independently).
+    # Cleanly-closed WAL DBs: prediction_lab and _common.assert_not_tier1_db pass immutable=True, work in 0555 dir, and create 0 sidecars.
     wal_dir = tmp_path / "wal_ro"
     wal_dir.mkdir()
     lab_wal = wal_dir / "lab.sqlite3"
@@ -870,7 +869,6 @@ def test_r3_foreign_db_byte_identical_and_wal_immutable_0555(
         return real_open_sqlite(path, **kwargs)
 
     monkeypatch.setattr(pl, "open_sqlite", _spy_open_sqlite)
-    monkeypatch.setattr(pl, "assert_not_tier1_db", lambda p, **_kw: Path(p).expanduser())
     os.chmod(wal_dir, 0o555)
     try:
         assert score_prediction_lab(lab_wal)["counts"]["snapshots"] == 1
