@@ -8,6 +8,7 @@ require caller snapshots or explicit handler overrides; ``get_company_profile`` 
 
 from __future__ import annotations
 
+import copy
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timezone
 import json
@@ -19,13 +20,13 @@ from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
-from tradingagents.strategies.execution.ids import sha256_canonical
+from tradingagents.strategies.execution.ids import canonical_json_value, sha256_canonical
 from tradingagents.strategies.experiments._common import (
     AuditCorpus, compute_total_return, fetch_strict_json, format_utc_iso,
     load_readonly_corpus, parse_utc_timestamp, require_finite_float, xnys_sessions_between,
 )
 from tradingagents.strategies.http_client import strip_url_query
-from tradingagents.strategies.orchestration._io import atomic_write_json, load_json_strict
+from tradingagents.strategies.orchestration._io import atomic_write_text, load_json_strict
 from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar, exchange_date, session_close
 from tradingagents.strategies.runtime_deadline import ModelDeadlineExceeded, current_model_deadline, model_timeout
 from tradingagents.strategies.state.generation_db import GenerationDB
@@ -33,6 +34,8 @@ from tradingagents.strategies.state.ledger.book import _unpack_signal_context
 
 MAX_HOPS, MIN_CALLS, DEFAULT_MAX_CALLS, MAX_CALLS_HARD_CAP = 2, 3, 6, 6
 MAX_CALL_OUTPUT_BYTES, DEFAULT_SEC_MAX_BYTES = 8 * 1024, 4 * 1024 * 1024
+_MAX_CACHE_ENTRY_BYTES = DEFAULT_SEC_MAX_BYTES + 64 * 1024
+_MAX_CAUSAL_DEPTH = 32
 SEC_USER_AGENT_ENV = "EVENTEDGE_SEC_USER_AGENT"
 SEC_SUBMISSIONS_URL_TEMPLATE = "https://data.sec.gov/submissions/CIK{cik}.json"
 EASTERN_TZ = ZoneInfo("America/New_York")
@@ -46,13 +49,16 @@ SNAPSHOT_ONLY_TOOLS: frozenset[str] = frozenset({
 })
 ALLOWLISTED_TOOLS: frozenset[str] = frozenset(TOOL_POINT_IN_TIME)
 
-_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_DATE_ONLY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_ASCII_DIGITS_RE = re.compile(r"^[0-9]{1,10}$")
 _INDEX_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 _CALL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _ZERO_OFFSET_RE = re.compile(r"(?:[Zz]|[+-]00(?::?00)?)$")
 _DATETIME_KEYS = ("available_at", "observed_at", "published_at", "timestamp", "recorded_at", "captured_at")
-_ENV_TS_KEYS = ("recorded_at", "observed_at", "available_at", "captured_at")
+_ENV_TS_KEYS = ("recorded_at", "observed_at", "available_at", "captured_at", "published_at", "timestamp")
 _DATE_FALLBACK_KEYS = ("date", "session", "settlement_date")
+_ALL_TS_KEYS = _DATETIME_KEYS + _DATE_FALLBACK_KEYS
+_SEC_TS_KEYS = ("acceptanceDateTime", "acceptance_datetime")
 _ENVELOPE_LIST_KEYS = ("items", "filings", "articles", "news", "markets", "returns", "entries", "records")
 _SEC_FILING_COLS = ("accessionNumber", "form", "filingDate", "acceptanceDateTime", "primaryDocument", "primaryDocDescription")
 _SEC_LIVE_META_KEYS = ("name", "tickers", "sic", "sicDescription")
@@ -121,7 +127,13 @@ class PullSearchBundle:
 
 
 def _utf8_bytes(value: Any) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return json.dumps(
+        canonical_json_value(value),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def normalize_utc(value: datetime | str, *, name: str = "timestamp") -> datetime:
@@ -153,18 +165,35 @@ def session_close_cutoff_utc(session: str | date) -> datetime:
     return session_close(_parse_session_date(session)).astimezone(timezone.utc)
 
 
-def compute_cache_key(tool: str, args: Mapping[str, Any], as_of_session: str) -> str:
-    """Compute deterministic ``sha256(tool, canonical_args, as_of_session)``."""
-    return sha256_canonical({"tool": tool, "args": dict(args), "as_of_session": as_of_session})[1]
+def compute_cache_key(
+    tool: str,
+    args: Mapping[str, Any],
+    as_of_session: str | date,
+    as_of_cutoff: datetime | str | None = None,
+) -> str:
+    """Compute deterministic ``sha256(tool, canonical_args, as_of_session, as_of_cutoff)``."""
+    sd = _parse_session_date(as_of_session)
+    cutoff_dt = session_close_cutoff_utc(sd) if as_of_cutoff is None else parse_utc_timestamp(as_of_cutoff, field_name="as_of_cutoff")
+    return sha256_canonical({
+        "tool": tool,
+        "args": dict(args),
+        "as_of_session": sd.isoformat(),
+        "as_of_cutoff": format_utc_iso(cutoff_dt),
+    })[1]
 
 
 def _normalize_cik(raw_cik: Any) -> str:
     if isinstance(raw_cik, bool) or not isinstance(raw_cik, (int, str)):
-        raise ValueError(f"cik must be 1-10 decimal digits, got {raw_cik!r}")
-    digits = str(raw_cik).strip()
+        raise ValueError(f"cik must be 1-10 ASCII decimal digits, got {raw_cik!r}")
+    if isinstance(raw_cik, int):
+        if raw_cik < 0 or raw_cik > 9_999_999_999:
+            disp = f"<int:{raw_cik.bit_length()}b>" if raw_cik.bit_length() > 64 else repr(raw_cik)
+            raise ValueError(f"cik must be 1-10 ASCII decimal digits, got {disp}")
+        return f"{raw_cik:010d}"
+    digits = raw_cik.strip()
     digits = digits[3:].strip() if digits.upper().startswith("CIK") else digits
-    if not digits.isdigit() or not 1 <= len(digits) <= 10:
-        raise ValueError(f"cik must be 1-10 decimal digits, got {raw_cik!r}")
+    if not _ASCII_DIGITS_RE.fullmatch(digits):
+        raise ValueError(f"cik must be 1-10 ASCII decimal digits, got {raw_cik!r}")
     return f"{int(digits):010d}"
 
 
@@ -221,14 +250,19 @@ def fetch_sec_submissions(
 
 
 def _require_ticker(args: Mapping[str, Any], tool: str) -> str:
-    tkr = str(args.get("ticker", "")).strip().upper()
+    raw = args.get("ticker")
+    if not isinstance(raw, str):
+        disp = f"<int:{raw.bit_length()}b>" if isinstance(raw, int) and not isinstance(raw, bool) and raw.bit_length() > 64 else repr(raw)
+        raise ValueError(f"ticker must be a non-empty string for {tool}, got {disp}")
+    tkr = raw.strip().upper()
     if not tkr:
         raise ValueError(f"ticker is required for {tool}")
     return tkr
 
 
-def _build_local_db_handlers(db_file: Path) -> dict[str, PullToolHandler]:
-    cal, corpus_box = XNYSCalendar(), []
+def _build_local_db_handlers(db_file: Path, *, corpus: AuditCorpus | None = None) -> dict[str, PullToolHandler]:
+    cal = XNYSCalendar()
+    corpus_box: list[AuditCorpus] = [corpus] if corpus is not None else []
 
     def _opt_num(val: Any) -> float | None:
         try:
@@ -343,10 +377,11 @@ def build_default_tool_registry(
 def build_local_db_tool_registry(
     db_path: Path | str | None = None, *, include_sec: bool = True,
     extra_handlers: Mapping[str, PullToolHandler] | None = None,
+    corpus: AuditCorpus | None = None,
 ) -> dict[str, PullToolSpec]:
     """Build allowlisted registry wired to read-only local SQLite DB handlers."""
     extras = dict(extra_handlers or {})
-    wired: dict[str, PullToolHandler | None] = _build_local_db_handlers(Path(db_path)) if db_path is not None else {}
+    wired: dict[str, PullToolHandler | None] = _build_local_db_handlers(Path(db_path), corpus=corpus) if db_path is not None else {}
     if include_sec:
         wired["get_sec_submissions"] = _sec_default
     wired.update(extras)
@@ -373,32 +408,62 @@ def _item_causality(item: Mapping[str, Any], *, tool: str, cutoff: datetime, cut
         raw = item.get("acceptanceDateTime")
         ts = _parse_sec_acceptance_utc(item.get("acceptance_datetime") if raw is None else raw)
         return "undated" if ts is None else ("future" if ts > cutoff else "keep")
-    seen_dt = False
+    seen_dt = dt_undated = False
     for key in _DATETIME_KEYS:
         if item.get(key) is None:
             continue
         seen_dt = True
         ts = _safe_utc(item[key], key)
         if ts is None:
-            return "undated"
-        if ts > cutoff:
+            dt_undated = True
+        elif ts > cutoff:
             return "future"
     if seen_dt:
-        return "keep"
+        return "undated" if dt_undated else "keep"
+    seen_date = date_undated = False
     for key in _DATE_FALLBACK_KEYS:
         val = item.get(key)
         if val is None:
             continue
+        seen_date = True
         if isinstance(val, date) and not isinstance(val, datetime):
-            return "keep" if val < cutoff_ex_date else "future"
+            if val >= cutoff_ex_date:
+                return "future"
+            continue
         if isinstance(val, str) and _DATE_ONLY_RE.fullmatch(val.strip()):
             try:
-                return "keep" if date.fromisoformat(val.strip()) < cutoff_ex_date else "future"
+                if date.fromisoformat(val.strip()) >= cutoff_ex_date:
+                    return "future"
             except ValueError:
-                return "undated"
+                date_undated = True
+            continue
         ts = _safe_utc(val, key)
-        return "undated" if ts is None else ("future" if ts > cutoff else "keep")
+        if ts is None:
+            date_undated = True
+        elif ts > cutoff:
+            return "future"
+    if seen_date:
+        return "undated" if date_undated else "keep"
     return "undated"
+
+
+def _check_envelope_timestamps(mapping: Mapping[str, Any], *, cutoff: datetime) -> tuple[bool, str]:
+    has_ts = saw_undated = False
+    for ek in _ENV_TS_KEYS:
+        if mapping.get(ek) is not None:
+            has_ts = True
+            ets = _safe_utc(mapping[ek], ek)
+            if ets is None:
+                saw_undated = True
+            elif ets > cutoff:
+                return True, "future"
+    return has_ts, ("undated" if saw_undated else "keep")
+
+
+def _has_explicit_ts_key(item: Mapping[str, Any], *, tool: str) -> bool:
+    if tool == "get_sec_submissions" and any(item.get(k) is not None for k in _SEC_TS_KEYS):
+        return True
+    return any(item.get(k) is not None for k in _ALL_TS_KEYS)
 
 
 def filter_causal_payload(
@@ -416,47 +481,94 @@ def filter_causal_payload(
             payload = normalize_sec_submissions(payload, is_historical=is_historical)
     cutoff_ex_date = exchange_date(cutoff)
 
-    def _filter_seq(seq: Sequence[Any]) -> tuple[list[Any], int, int]:
+    def _filter_children(mapping: Mapping[str, Any], depth: int) -> tuple[dict[str, Any], int, int]:
+        out: dict[str, Any] = {}
+        fut = und = 0
+        for key, val in mapping.items():
+            if isinstance(val, (list, tuple)):
+                if depth >= _MAX_CAUSAL_DEPTH:
+                    und += max(1, len(val))
+                    continue
+                kept, f, u = _filter_seq(val, depth + 1)
+                out[key] = kept; fut += f; und += u
+            elif isinstance(val, Mapping):
+                if depth >= _MAX_CAUSAL_DEPTH:
+                    und += 1
+                    continue
+                kept_m, f, u = _filter_nested_mapping(val, depth + 1)
+                fut += f; und += u
+                if kept_m is not None:
+                    out[key] = kept_m
+            else:
+                out[key] = val
+        return out, fut, und
+
+    def _filter_nested_mapping(mapping: Mapping[str, Any], depth: int) -> tuple[dict[str, Any] | None, int, int]:
+        sub_raw = sum(len(v) for v in mapping.values() if isinstance(v, (list, tuple)))
+        has_ets, ets_verdict = _check_envelope_timestamps(mapping, cutoff=cutoff)
+        if has_ets and ets_verdict != "keep":
+            return None, (max(1, sub_raw) if ets_verdict == "future" else 0), (max(1, sub_raw) if ets_verdict == "undated" else 0)
+        if _has_explicit_ts_key(mapping, tool=tool):
+            verdict = _item_causality(mapping, tool=tool, cutoff=cutoff, cutoff_ex_date=cutoff_ex_date)
+            if verdict != "keep":
+                return None, (max(1, sub_raw) if verdict == "future" else 0), (max(1, sub_raw) if verdict == "undated" else 0)
+        return _filter_children(mapping, depth)
+
+    def _filter_seq(seq: Sequence[Any], depth: int) -> tuple[list[Any], int, int]:
         kept, fut, und = [], 0, 0
         for elem in seq:
-            v = _item_causality(elem, tool=tool, cutoff=cutoff, cutoff_ex_date=cutoff_ex_date) if isinstance(elem, Mapping) else "undated"
-            if v == "keep":
-                kept.append(dict(elem))
-            elif v == "future":
-                fut += 1
+            if isinstance(elem, Mapping):
+                if depth >= _MAX_CAUSAL_DEPTH:
+                    und += 1
+                    continue
+                v = _item_causality(elem, tool=tool, cutoff=cutoff, cutoff_ex_date=cutoff_ex_date)
+                if v == "keep":
+                    cleaned, f, u = _filter_children(elem, depth)
+                    kept.append(cleaned); fut += f; und += u
+                elif v == "future":
+                    fut += 1
+                else:
+                    und += 1
+            elif isinstance(elem, (list, tuple)) and depth < _MAX_CAUSAL_DEPTH:
+                sub_kept, f, u = _filter_seq(elem, depth + 1)
+                fut += f; und += u
+                if sub_kept:
+                    kept.append(sub_kept)
+                elif f == 0 and u == 0:
+                    und += 1
             else:
                 und += 1
         return kept, fut, und
 
     if isinstance(payload, (list, tuple)):
-        return _filter_seq(payload)
+        return _filter_seq(payload, 0)
     if not isinstance(payload, Mapping):
         return None, 0, 1
     list_keys = [k for k in _ENVELOPE_LIST_KEYS if isinstance(payload.get(k), (list, tuple))]
-    total_raw = sum(len(payload[k]) for k in list_keys)
-    has_env_ts = False
-    for ek in _ENV_TS_KEYS:
-        if payload.get(ek) is not None:
-            has_env_ts = True
-            ets = _safe_utc(payload[ek], ek)
-            if ets is None:
-                return {}, 0, max(1, total_raw)
-            if ets > cutoff:
-                return {}, max(1, total_raw), 0
+    total_raw = sum(len(v) for v in payload.values() if isinstance(v, (list, tuple)))
+    has_env_ts, env_verdict = _check_envelope_timestamps(payload, cutoff=cutoff)
+    if has_env_ts:
+        if env_verdict == "future":
+            return {}, max(1, total_raw), 0
+        if env_verdict == "undated":
+            return {}, 0, max(1, total_raw)
+        return _filter_children(payload, 0)
     if list_keys:
         allowed = (
             _SEC_SAFE_META_KEYS | (frozenset() if is_historical else frozenset(_SEC_LIVE_META_KEYS))
             if tool == "get_sec_submissions" else frozenset()
         )
-        out = dict(payload) if has_env_ts else {k: payload[k] for k in payload if k in allowed}
+        out = {k: payload[k] for k in payload if k in allowed}
         total_fut = 0
-        total_und = 0 if has_env_ts else sum(1 for k in payload if k not in list_keys and k not in allowed)
+        total_und = sum(1 for k in payload if k not in list_keys and k not in allowed)
         for key in list_keys:
-            kept, fut, und = _filter_seq(payload[key])
+            kept, fut, und = _filter_seq(payload[key], 1)
             out[key] = kept; total_fut += fut; total_und += und
         return out, total_fut, total_und
     v = _item_causality(payload, tool=tool, cutoff=cutoff, cutoff_ex_date=cutoff_ex_date)
-    return (dict(payload), 0, 0) if v == "keep" else (({}, 1, 0) if v == "future" else ({}, 0, 1))
+    if v == "keep":
+        return _filter_children(payload, 0)
+    return ({}, 1, 0) if v == "future" else ({}, 0, 1)
 
 
 def truncate_payload_to_bytes(payload: Any, *, max_bytes: int = MAX_CALL_OUTPUT_BYTES) -> tuple[Any, bool, int, int]:
@@ -561,16 +673,37 @@ def resolve_prev_args(
                 node = node[int(seg)]
             else:
                 raise InvalidRefError(f"cannot traverse scalar at {seg!r} in {expr!r}")
-        return node
+        return copy.deepcopy(node)
 
     def _walk(v: Any) -> Any:
         if isinstance(v, str) and v.startswith("prev:"):
             return _one(v)
         if isinstance(v, Mapping):
             return {str(k): _walk(x) for k, x in v.items()}
-        return [_walk(x) for x in v] if isinstance(v, (list, tuple)) else v
+        return [_walk(x) for x in v] if isinstance(v, (list, tuple)) else copy.deepcopy(v)
 
     return {str(k): _walk(v) for k, v in args.items()}
+
+
+def _bound_resolved_args(resolved: Mapping[str, Any], *, max_bytes: int) -> dict[str, Any]:
+    """Keep ``receipt.resolved_args`` strictly bounded to ``<= max_bytes`` UTF-8 bytes."""
+    raw = _utf8_bytes(resolved)
+    if len(raw) <= max_bytes:
+        return copy.deepcopy(dict(resolved))
+    digest = sha256_canonical(resolved)[1][:16]
+    raw_tkr = resolved.get("ticker")
+    candidates: list[dict[str, Any]] = []
+    if isinstance(raw_tkr, str) and 1 <= len(raw_tkr.strip()) <= 16:
+        candidates.append({"ticker": raw_tkr.strip(), "truncated": True, "raw_bytes": len(raw), "resolved_args_sha256": digest})
+    candidates.extend([
+        {"truncated": True, "raw_bytes": len(raw), "resolved_args_sha256": digest},
+        {"truncated": True, "args_sha256": digest},
+        {"truncated": True},
+    ])
+    for cand in candidates:
+        if len(_utf8_bytes(cand)) <= max_bytes:
+            return cand
+    return {}
 
 
 def _no_symlink(path: Path) -> Path:
@@ -579,15 +712,24 @@ def _no_symlink(path: Path) -> Path:
     return path
 
 
-def _read_cache_entry(cache_dir: Path, cache_key: str, *, tool: str, as_of_session: str) -> tuple[datetime, Any] | None:
+def _read_cache_entry(
+    cache_dir: Path, cache_key: str, *, tool: str, as_of_session: str, as_of_cutoff: str,
+) -> tuple[datetime, Any] | None:
     entry = _no_symlink(_no_symlink(cache_dir) / f"{cache_key}.json")
     if not entry.exists():
         return None
     try:
-        raw = load_json_strict(entry, max_bytes=DEFAULT_SEC_MAX_BYTES, reject_symlinks=True)
+        raw = load_json_strict(entry, max_bytes=_MAX_CACHE_ENTRY_BYTES, reject_symlinks=True)
     except (OSError, UnicodeDecodeError, ValueError):
         return None
-    if not isinstance(raw, dict) or raw.get("cache_key") != cache_key or raw.get("tool") != tool or raw.get("as_of_session") != as_of_session or "payload" not in raw:
+    if (
+        not isinstance(raw, dict)
+        or raw.get("cache_key") != cache_key
+        or raw.get("tool") != tool
+        or raw.get("as_of_session") != as_of_session
+        or raw.get("as_of_cutoff") != as_of_cutoff
+        or "payload" not in raw
+    ):
         return None
     ts = _safe_utc(raw.get("recorded_at"), "cache.recorded_at")
     return (ts, raw["payload"]) if ts is not None else None
@@ -597,11 +739,14 @@ def _extract_snapshot_entry(raw: Mapping[str, Any]) -> tuple[datetime, Any] | No
     if "payload" in raw and "recorded_at" in raw:
         ts = _safe_utc(raw["recorded_at"], "snapshot.recorded_at")
         return (ts, raw["payload"]) if ts is not None else None
+    parsed_ts: list[datetime] = []
     for k in _ENV_TS_KEYS:
         if raw.get(k) is not None:
             ts = _safe_utc(raw[k], f"snapshot.{k}")
-            return (ts, dict(raw)) if ts is not None else None
-    return None
+            if ts is None:
+                return None
+            parsed_ts.append(ts)
+    return (max(parsed_ts), dict(raw)) if parsed_ts else None
 
 
 def _validate_bounds(max_hops: int, max_calls: int, max_output_bytes: int) -> None:
@@ -614,16 +759,16 @@ def _validate_bounds(max_hops: int, max_calls: int, max_output_bytes: int) -> No
 
 
 def _err_receipt(call: PullCallSpec, status: str, error: str, recorded_at: str, resolved: dict[str, Any] | None = None, cache_key: str | None = None) -> PullCallReceipt:
-    return PullCallReceipt(call.call_id, call.hop, call.tool, dict(call.args), resolved, cache_key, False, status, False, 0, 0, None, 0, 0, recorded_at, error)
+    return PullCallReceipt(call.call_id, call.hop, call.tool, copy.deepcopy(dict(call.args)), resolved, cache_key, False, status, False, 0, 0, None, 0, 0, recorded_at, error)
 
 
 def _fetch_or_load_payload(
-    call: PullCallSpec, spec: PullToolSpec, resolved: dict[str, Any], cache_key: str, *,
+    call: PullCallSpec, spec: PullToolSpec, resolved: dict[str, Any], receipt_resolved: dict[str, Any], cache_key: str, *,
     ctx: PullExecutionContext, cutoff_iso: str, now_iso: str,
     cache_path: Path | None, snapshots: Mapping[str, Any] | SnapshotLookup | None,
 ) -> tuple[Any, str, bool, PullCallReceipt | None]:
     cached_post = False
-    cached = _read_cache_entry(cache_path, cache_key, tool=call.tool, as_of_session=ctx.as_of_session) if cache_path else None
+    cached = _read_cache_entry(cache_path, cache_key, tool=call.tool, as_of_session=ctx.as_of_session, as_of_cutoff=cutoff_iso) if cache_path else None
     if cached is not None:
         if ctx.is_historical and not spec.point_in_time and cached[0] > ctx.as_of_cutoff_utc:
             cached_post = True
@@ -631,43 +776,58 @@ def _fetch_or_load_payload(
             return cached[1], format_utc_iso(cached[0]), True, None
 
     raw_snap = (
-        snapshots(call.tool, resolved, ctx.as_of_session) if callable(snapshots)
+        snapshots(call.tool, copy.deepcopy(resolved), ctx.as_of_session) if callable(snapshots)
         else (snapshots.get(cache_key) or snapshots.get(f"{call.tool}:{ctx.as_of_session}:{_utf8_bytes(resolved).decode()}") or snapshots.get(f"{call.tool}:{_utf8_bytes(resolved).decode()}"))
         if snapshots is not None else None
     )
     snap = _extract_snapshot_entry(raw_snap) if isinstance(raw_snap, Mapping) else None
     if snap is not None:
         if ctx.is_historical and not spec.point_in_time and snap[0] > ctx.as_of_cutoff_utc:
-            return None, now_iso, False, _err_receipt(call, "non_pit_endpoint_blocked", "non-PIT snapshot recorded after as_of_cutoff", now_iso, resolved, cache_key)
+            return None, now_iso, False, _err_receipt(call, "non_pit_endpoint_blocked", "non-PIT snapshot recorded after as_of_cutoff", now_iso, receipt_resolved, cache_key)
         rec_iso, raw_payload = format_utc_iso(snap[0]), snap[1]
     elif cached_post:
-        return None, now_iso, False, _err_receipt(call, "non_pit_endpoint_blocked", "cached non-PIT snapshot recorded after as_of_cutoff", now_iso, resolved, cache_key)
+        return None, now_iso, False, _err_receipt(call, "non_pit_endpoint_blocked", "cached non-PIT snapshot recorded after as_of_cutoff", now_iso, receipt_resolved, cache_key)
     elif ctx.is_historical and not spec.point_in_time and not spec.is_snapshot_backed:
-        return None, now_iso, False, _err_receipt(call, "non_pit_endpoint_blocked", f"live non-point-in-time tool {call.tool!r} blocked on historical replay", now_iso, resolved, cache_key)
+        return None, now_iso, False, _err_receipt(call, "non_pit_endpoint_blocked", f"live non-point-in-time tool {call.tool!r} blocked on historical replay", now_iso, receipt_resolved, cache_key)
     elif spec.handler is None:
-        return None, now_iso, False, _err_receipt(call, "unconfigured_tool", f"no handler configured for tool {call.tool!r}", now_iso, resolved, cache_key)
+        return None, now_iso, False, _err_receipt(call, "unconfigured_tool", f"no handler configured for tool {call.tool!r}", now_iso, receipt_resolved, cache_key)
     else:
         try:
-            raw_payload = spec.handler(dict(resolved), ctx)
+            raw_payload = spec.handler(copy.deepcopy(resolved), ctx)
         except ModelDeadlineExceeded:
-            return None, now_iso, False, _err_receipt(call, "deadline_exceeded", "wall-clock deadline exhausted during tool call", now_iso, resolved, cache_key)
+            return None, now_iso, False, _err_receipt(call, "deadline_exceeded", "wall-clock deadline exhausted during tool call", now_iso, receipt_resolved, cache_key)
         except SourceFetchError as exc:
-            return None, now_iso, False, _err_receipt(call, "timeout" if exc.reason_code == "timeout" else "source_error", strip_url_query(str(exc)), now_iso, resolved, cache_key)
+            return None, now_iso, False, _err_receipt(call, "timeout" if exc.reason_code == "timeout" else "source_error", strip_url_query(str(exc)), now_iso, receipt_resolved, cache_key)
         except ValueError as exc:
-            return None, now_iso, False, _err_receipt(call, "source_error", strip_url_query(str(exc)), now_iso, resolved, cache_key)
+            return None, now_iso, False, _err_receipt(call, "source_error", strip_url_query(str(exc)), now_iso, receipt_resolved, cache_key)
         rec_iso = now_iso
         if ctx.is_historical and not spec.point_in_time:
             parsed = _extract_snapshot_entry(raw_payload) if isinstance(raw_payload, Mapping) else None
             if parsed is None or parsed[0] > ctx.as_of_cutoff_utc:
-                return None, now_iso, False, _err_receipt(call, "non_pit_endpoint_blocked", "snapshot-backed non-PIT payload missing or post-cutoff timestamp", now_iso, resolved, cache_key)
+                return None, now_iso, False, _err_receipt(call, "non_pit_endpoint_blocked", "snapshot-backed non-PIT payload missing or post-cutoff timestamp", now_iso, receipt_resolved, cache_key)
             rec_iso, raw_payload = format_utc_iso(parsed[0]), parsed[1]
 
     if cache_path is not None:
         try:
             entry = _no_symlink(_no_symlink(cache_path) / f"{cache_key}.json")
-            atomic_write_json(entry, {"cache_key": cache_key, "tool": call.tool, "as_of_session": ctx.as_of_session, "as_of_cutoff": cutoff_iso, "recorded_at": rec_iso, "payload": raw_payload}, indent=None)
+            serialized = json.dumps(
+                canonical_json_value({
+                    "cache_key": cache_key,
+                    "tool": call.tool,
+                    "as_of_session": ctx.as_of_session,
+                    "as_of_cutoff": cutoff_iso,
+                    "recorded_at": rec_iso,
+                    "payload": raw_payload,
+                }),
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                allow_nan=False,
+            ) + "\n"
+            if len(serialized.encode("utf-8")) <= _MAX_CACHE_ENTRY_BYTES:
+                atomic_write_text(entry, serialized)
         except (TypeError, ValueError) as exc:
-            return None, now_iso, False, _err_receipt(call, "invalid_payload", str(exc), now_iso, resolved, cache_key)
+            return None, now_iso, False, _err_receipt(call, "invalid_payload", str(exc), now_iso, receipt_resolved, cache_key)
     return raw_payload, rec_iso, False, None
 
 
@@ -732,13 +892,14 @@ def run_pull_search(
             receipts.append(_err_receipt(call, "deadline_exceeded", "wall-clock deadline exhausted", now_iso)); continue
         try:
             resolved = resolve_prev_args(call.args, current_call_id=call.call_id, current_hop=call.hop, known_hops=known_hops, completed_outputs=res_outputs, cyclic_ids=cyclic_ids)
-            ckey = compute_cache_key(call.tool, resolved, session_str)
+            ckey = compute_cache_key(call.tool, resolved, session_str, cutoff_utc)
+            receipt_resolved = _bound_resolved_args(resolved, max_bytes=max_output_bytes)
         except InvalidRefError as exc:
             receipts.append(_err_receipt(call, "invalid_ref", str(exc), now_iso)); continue
         except (TypeError, ValueError) as exc:
             receipts.append(_err_receipt(call, "invalid_payload", str(exc), now_iso)); continue
         ctx = PullExecutionContext(session_str, cutoff_utc, now_dt, is_historical, call_dl)
-        raw_p, rec_iso, hit, err = _fetch_or_load_payload(call, spec, resolved, ckey, ctx=ctx, cutoff_iso=cutoff_iso, now_iso=now_iso, cache_path=cache_path, snapshots=snapshots)
+        raw_p, rec_iso, hit, err = _fetch_or_load_payload(call, spec, resolved, receipt_resolved, ckey, ctx=ctx, cutoff_iso=cutoff_iso, now_iso=now_iso, cache_path=cache_path, snapshots=snapshots)
         if err is not None:
             receipts.append(err); continue
         filtered, nf, nu = filter_causal_payload(raw_p, tool=call.tool, as_of_cutoff_utc=cutoff_utc, as_of_session=session_str, is_historical=is_historical)
@@ -746,9 +907,10 @@ def run_pull_search(
             bounded, trunc, raw_len, out_len = truncate_payload_to_bytes(filtered, max_bytes=max_output_bytes)
             psha = sha256_canonical(bounded)[1]
         except (TypeError, ValueError) as exc:
-            receipts.append(_err_receipt(call, "invalid_payload", str(exc), rec_iso, resolved, ckey)); continue
-        receipts.append(PullCallReceipt(call.call_id, call.hop, call.tool, dict(call.args), resolved, ckey, hit, "ok", trunc, raw_len, out_len, psha, nf, nu, rec_iso, None))
-        outputs[call.call_id], res_outputs[call.call_id] = bounded, filtered
+            receipts.append(_err_receipt(call, "invalid_payload", str(exc), rec_iso, receipt_resolved, ckey)); continue
+        receipts.append(PullCallReceipt(call.call_id, call.hop, call.tool, copy.deepcopy(dict(call.args)), receipt_resolved, ckey, hit, "ok", trunc, raw_len, out_len, psha, nf, nu, rec_iso, None))
+        outputs[call.call_id] = copy.deepcopy(bounded) if bounded is filtered else bounded
+        res_outputs[call.call_id] = filtered
         hits += int(hit); misses += int(not hit); future += nf; undated += nu
 
     rtup = tuple(receipts)
@@ -761,7 +923,11 @@ def build_pull_signal_metadata(
     bundle: PullSearchBundle, *, pull_llm_conviction: float | None = None,
     pull_score: float | None = None, pull_direction: str | None = None,
 ) -> dict[str, Any]:
-    """Build canonical pull-evidence metadata payload from a ``PullSearchBundle``."""
+    """Build canonical per-signal metadata (``signal["metadata"]["pull_evidence"]``) from a ``PullSearchBundle``.
+
+    For top-level committee enrichment (``enrichment["pull_evidence"]`` or ``pull_evidence=``),
+    wrap per-ticker entries under ``{"by_ticker": {ticker: [entry, ...]}}``.
+    """
     conv = require_finite_float(pull_llm_conviction, "pull_llm_conviction", allow_none=True)
     score = require_finite_float(pull_score, "pull_score", allow_none=True)
     for name, fv in (("pull_llm_conviction", conv), ("pull_score", score)):
