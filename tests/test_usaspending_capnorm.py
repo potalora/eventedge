@@ -6,16 +6,17 @@ import hashlib
 import inspect
 import json
 import math
-from pathlib import Path
 from unittest.mock import patch
 
 import httpx
 import pytest
 
+from tests.conftest import assert_worktree_import, deny_live_sockets
 from tradingagents.strategies.data_sources import sec_issuer_crosswalk as sec_cw
 from tradingagents.strategies.data_sources import usaspending_source as usa
 from tradingagents.strategies.data_sources.award_identity import canonical_crosswalk_sha256
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+from tradingagents.strategies.modules import govt_contracts as gc
 from tradingagents.strategies.modules.base import Candidate
 from tradingagents.strategies.modules.govt_contracts import (
     GovtContractsStrategy,
@@ -25,6 +26,11 @@ from tradingagents.strategies.modules.govt_contracts import (
 from tradingagents.strategies.orchestration.data_acquisition import STRATEGY_REQUIRED_SOURCES
 
 SESSION_DATE = "2026-10-15"
+
+
+@pytest.fixture(autouse=True)
+def _no_live_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
+    deny_live_sockets(monkeypatch)
 
 
 def _contract(
@@ -338,34 +344,10 @@ def test_apply_cap_normalization_is_pure_and_promotes_post_screen_candidates():
     assert by_ticker["GD"].score == pytest.approx(0.5)
 
 
-def test_cap_tier_stratified_admission_is_deterministic_and_order_invariant():
-    strategy = GovtContractsStrategy()
-    contracts = [
-        _contract(award_id="MIC-1", amount=10_000_000, recipient_uei="QGUQWSU5AHB4"),  # PRM
-        _contract(award_id="MIC-2", amount=9_000_000, recipient_uei="MT9AATHS7ZB5"),   # TPC
-        _contract(award_id="MIC-3", amount=8_000_000, recipient_uei="RRFJZGASZJ41"),   # VVX
-        _contract(award_id="SML-1", amount=30_000_000, recipient_uei="JMLKZZ1NL2Z6"),  # GEO
-        _contract(award_id="SML-2", amount=25_000_000, recipient_uei="DMPAKJ9N9K66"),  # MDLN
-        _contract(award_id="MID-1", amount=40_000_000, recipient_uei="HV8BH9BPG8Y9"),  # LDOS
-    ]
-    market_caps = {
-        "PRM": 200_000_000,   # micro, ratio 0.05 -> score 1.0
-        "TPC": 200_000_000,   # micro, ratio 0.045 -> score 0.9
-        "VVX": 200_000_000,   # micro, ratio 0.040 -> score 0.8 (quota excluded)
-        "GEO": 1_000_000_000, # small, ratio 0.030 -> score 0.6
-        "MDLN": 1_000_000_000,# small, ratio 0.025 -> score 0.5
-        "LDOS": 4_000_000_000,# mid, ratio 0.010 -> score 0.2 (budget excluded)
-    }
-    params = {"scoring_mode": "cap_normalized", "analysis_budget": 4, "max_per_cap_tier": 2}
-
-    fwd = strategy.screen({"usaspending": {"data": {"contracts": contracts}}, "market_caps": market_caps}, SESSION_DATE, params)
-    rev = strategy.screen({"usaspending": {"data": {"contracts": list(reversed(contracts))}}, "market_caps": market_caps}, SESSION_DATE, params)
-
-    assert [c.ticker for c in fwd] == ["PRM", "TPC", "GEO", "MDLN"]
-    assert [c.ticker for c in rev] == ["PRM", "TPC", "GEO", "MDLN"]
-    assert fwd.admission_manifest == rev.admission_manifest
-    excluded = {row["ticker"]: row["reason"] for row in fwd.admission_manifest["excluded"]}
-    assert excluded == {"VVX": "cap_tier_quota", "LDOS": "analysis_budget"}
+def test_unreachable_tier_cap_helper_removed():
+    assert_worktree_import(gc)
+    assert not hasattr(gc, "_admit_with_optional_tier_cap")
+    assert "max_per_cap_tier" not in inspect.signature(apply_cap_normalization).parameters
 
 
 @pytest.mark.parametrize(
@@ -376,9 +358,6 @@ def test_cap_tier_stratified_admission_is_deterministic_and_order_invariant():
         {"scoring_mode": "cap_normalized", "min_award_to_mcap": float("nan")},
         {"scoring_mode": "cap_normalized", "full_score_ratio": 0},
         {"scoring_mode": "cap_normalized", "full_score_ratio": True},
-        {"scoring_mode": "cap_normalized", "max_per_cap_tier": -1},
-        {"scoring_mode": "cap_normalized", "max_per_cap_tier": True},
-        {"scoring_mode": "cap_normalized", "max_per_cap_tier": 1.5},
     ],
 )
 def test_invalid_cap_norm_params_fail_closed(bad_params):
@@ -542,10 +521,12 @@ def test_sec_fetch_http_and_invalid_json_fail_closed(monkeypatch):
             sec_cw.fetch_sec_company_tickers()
         assert err.value.reason_code == "http_error" and err.value.http_status == 403
 
-    with patch.object(sec_cw, "stream_bounded_bytes", return_value=(200, {}, b"[]")):
-        with pytest.raises(SourceFetchError) as err:
-            sec_cw.fetch_sec_company_tickers()
-        assert err.value.reason_code == "invalid_response"
+    assert not hasattr(sec_cw, "_reject_constant")
+    for raw_bad in (b"[]", b'{"a": NaN}', b'{"0": {}, "0": {}}', b'"/etc/hosts"'):
+        with patch.object(sec_cw, "stream_bounded_bytes", return_value=(200, {}, raw_bad)):
+            with pytest.raises(SourceFetchError) as err:
+                sec_cw.fetch_sec_company_tickers()
+            assert err.value.reason_code == "invalid_response"
 
 
 # ---------------------------------------------------------------------------
@@ -625,7 +606,7 @@ def test_usaspending_rejects_invalid_max_pages(bad_pages):
 # ---------------------------------------------------------------------------
 
 
-def test_duplicate_discovery_id_tier_cap_matches_manifest_and_is_order_invariant():
+def test_duplicate_discovery_id_budget_admission_is_order_invariant():
     c_low = Candidate(
         ticker="LMT",
         date="2026-10-10",
@@ -638,15 +619,15 @@ def test_duplicate_discovery_id_tier_cap_matches_manifest_and_is_order_invariant
         event_key="ev1",
         metadata={"contract_amount": 50_000_000, "issuer_attribution": {"verified": True, "ticker": "LMT"}},
     )
-    fwd = apply_cap_normalization([c_low, c_high], {"LMT": 1_000_000_000}, max_per_cap_tier=1)
-    rev = apply_cap_normalization([c_high, c_low], {"LMT": 1_000_000_000}, max_per_cap_tier=1)
+    fwd = apply_cap_normalization([c_low, c_high], {"LMT": 1_000_000_000}, budget=1)
+    rev = apply_cap_normalization([c_high, c_low], {"LMT": 1_000_000_000}, budget=1)
 
     assert len(fwd) == 1 and len(rev) == 1
     assert fwd[0].score == pytest.approx(1.0)
     assert rev[0].score == pytest.approx(1.0)
     assert fwd[0].score == fwd.admission_manifest["admitted"][0]["score"]
     assert fwd.admission_manifest == rev.admission_manifest
-    assert fwd.admission_manifest["excluded"][0]["reason"] == "cap_tier_quota"
+    assert fwd.admission_manifest["excluded"][0]["reason"] == "analysis_budget"
     assert fwd.admission_manifest["excluded"][0]["score"] == pytest.approx(0.2)
 
 
@@ -655,13 +636,20 @@ def test_duplicate_discovery_id_tier_cap_matches_manifest_and_is_order_invariant
     [
         (1_000_000_000, True),
         ({"market_cap": 1_000_000_000}, True),
+        ({"pre_session_market_cap": None, "market_cap": 1_000_000_000}, True),  # None falls through
+        ({"pre_session_market_cap": -1, "market_cap": 1_000_000_000}, False),  # explicit invalid fails closed
+        ({"pre_session_market_cap": None}, False),
         ({"market_cap": 1_000_000_000, "as_of_date": "2026-10-10"}, True),
         ({"market_cap": 1_000_000_000, "as_of_date": "2026-10-09"}, True),
         ({"market_cap": 1_000_000_000, "observed_at": "2026-10-10T18:00:00Z"}, True),
         ({"market_cap": 1_000_000_000, "as_of": "2026-10-10T15:00:00-04:00"}, True),
+        # 21:00 EDT == 01:00Z next UTC day, still same XNYS exchange date (2026-10-10)!
+        ({"market_cap": 1_000_000_000, "as_of": "2026-10-10T21:00:00-04:00"}, True),
+        ({"market_cap": 1_000_000_000, "observed_at": "2026-10-11T00:00:01Z"}, True),
         ({"market_cap": 1_000_000_000, "as_of_date": "2026-10-11"}, False),
         ({"market_cap": 1_000_000_000, "as_of_date": "2026-12-01"}, False),
-        ({"market_cap": 1_000_000_000, "observed_at": "2026-10-11T00:00:01Z"}, False),
+        # 04:00:01Z == 00:00:01 EDT on 2026-10-11 -> next exchange date -> rejected!
+        ({"market_cap": 1_000_000_000, "observed_at": "2026-10-11T04:00:01Z"}, False),
         ({"market_cap": 1_000_000_000, "as_of": "2026-10-10T12:00:00"}, False),  # naive
         ({"market_cap": 1_000_000_000, "as_of_date": "not-a-date"}, False),
         ({"market_cap": 1_000_000_000, "as_of_date": ""}, False),
@@ -707,3 +695,27 @@ def test_missing_market_cap_ties_rank_by_contract_amount_descending():
         {"scoring_mode": "cap_normalized", "analysis_budget": 2},
     )
     assert [c.ticker for c in res] == ["LMT", "BA"]
+
+
+def test_parse_causal_date_accepts_late_evening_edt_same_session():
+    cand = Candidate(
+        ticker="LMT",
+        date="2026-08-12",
+        metadata={
+            "contract_amount": 25_000_000,
+            "award_id": "EDT1",
+            "award_key": "CONT_AWD_EDT1",
+            "source": "usaspending",
+            "base_obligation_date": "2026-08-12",
+            "observed_at": "2026-08-12T18:00:00+00:00",
+            "issuer_attribution": {"verified": True, "ticker": "LMT"},
+        },
+    )
+    out = apply_cap_normalization(
+        [cand],
+        {"LMT": {"market_cap": 1_000_000_000, "observed_at": "2026-08-12T21:00:00-04:00"}},
+    )
+    assert len(out) == 1
+    assert out[0].journal_only is False
+    assert out[0].metadata["cap_norm_status"] == "scored"
+    assert out[0].score == pytest.approx(0.5)

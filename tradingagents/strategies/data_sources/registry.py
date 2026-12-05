@@ -76,7 +76,15 @@ def build_default_registry(config: Any = None) -> DataSourceRegistry:
         fred_api_key = config.get("fred_api_key")
         usda_api_key = config.get("usda_nass_api_key")
         finnhub_reliability = config.get("finnhub_reliability")
-        raw_pm = config.get("prediction_market_enrichment", False)
+        if "prediction_market_enrichment" in config:
+            raw_pm = config["prediction_market_enrichment"]
+        else:
+            ar_cfg = config.get("autoresearch")
+            raw_pm = (
+                ar_cfg.get("prediction_market_enrichment", False)
+                if isinstance(ar_cfg, Mapping)
+                else False
+            )
         if not isinstance(raw_pm, bool):
             raise ValueError("prediction_market_enrichment must be a bool")
         prediction_market_enrichment = raw_pm

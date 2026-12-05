@@ -18,6 +18,7 @@ from typing import Any, Iterable, Mapping
 from tradingagents.strategies.data_sources.award_identity import canonical_crosswalk_sha256, load_verified_crosswalk
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.http_client import stream_bounded_bytes
+from tradingagents.strategies.orchestration._io import atomic_write_text, load_json_strict
 
 SEC_COMPANY_TICKERS_URL = "https://data.sec.gov/files/company_tickers.json"
 SEC_USER_AGENT_ENV = "EVENTEDGE_SEC_USER_AGENT"
@@ -34,10 +35,6 @@ def canonical_legal_name(value: object) -> str:
     return " ".join(tok.rstrip(".") for tok in text.split() if tok.rstrip("."))
 
 
-def _reject_constant(token: str) -> Any:
-    raise ValueError(f"non-standard JSON constant: {token}")
-
-
 def fetch_sec_company_tickers(
     *, user_agent: str | None = None, timeout: float = 30.0, max_bytes: int = 8 * 1024 * 1024, client: Any = None,
 ) -> dict[str, Any]:
@@ -52,7 +49,10 @@ def fetch_sec_company_tickers(
     if status != 200:
         raise SourceFetchError("SEC company_tickers request failed", reason_code="http_error", http_status=status)
     try:
-        payload = json.loads(body.decode("utf-8"), parse_constant=_reject_constant)
+        decoded = body.decode("utf-8")
+        if not decoded.lstrip().startswith("{"):
+            raise ValueError("expected JSON object")
+        payload = load_json_strict(decoded, max_bytes=max_bytes)
     except (UnicodeDecodeError, ValueError):
         raise SourceFetchError("SEC company_tickers response invalid", reason_code="invalid_response") from None
     if not isinstance(payload, dict):
@@ -129,10 +129,9 @@ def write_sec_crosswalk(
     if sidecar.is_symlink():
         raise ValueError(f"Refusing to write SHA-256 sidecar through symlink: {sidecar}")
     digest = canonical_crosswalk_sha256(doc)
-    payload = json.dumps(doc, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(payload)
-    sidecar.write_text(f"{digest}  {target.name}\n", encoding="utf-8")
+    payload = json.dumps(doc, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    atomic_write_text(target, payload)
+    atomic_write_text(sidecar, f"{digest}  {target.name}\n")
     return target, sidecar, digest
 
 

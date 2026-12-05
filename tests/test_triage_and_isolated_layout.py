@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import date, datetime, timezone
+from datetime import date
 from decimal import Decimal
+import hashlib
+import inspect
 import json
 from pathlib import Path
-import sqlite3
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+from tests.conftest import REPO_ROOT, assert_worktree_import, deny_live_sockets
 
 from tradingagents.strategies.config import (
     ACTIVE_STRATEGIES,
@@ -54,10 +57,7 @@ from tradingagents.strategies.orchestration.operational_report import (
     session_already_complete,
 )
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor
-from tradingagents.strategies.orchestration.trading_calendar import (
-    session_close,
-    session_open,
-)
+from tradingagents.strategies.orchestration.trading_calendar import session_close
 from tradingagents.strategies.state.generation_db import (
     COHORT_TABLES,
     GENERATION_DB_FILENAME,
@@ -77,10 +77,14 @@ from tradingagents.strategies.trading.portfolio_policy import (
     PortfolioRiskContext,
 )
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 README_PATH = REPO_ROOT / "README.md"
 GEMINI4_PROFILE = REPO_ROOT / "config" / "profiles" / "gemini4-clean.json"
 SESSION = date(2026, 8, 12)  # Wednesday XNYS session
+
+
+@pytest.fixture(autouse=True)
+def _no_live_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
+    deny_live_sockets(monkeypatch)
 
 
 def _raw_bar(ticker: str, session: date = SESSION, price: str = "100.00") -> MarketBar:
@@ -315,6 +319,30 @@ class TestT2LongOnlyEnforcement:
             ex_map = SessionExecutor(ledger, mapping_lo, size_profile=profile)
             assert ex_map.portfolio_policy_config is not None
             assert ex_map.portfolio_policy_config.short_eligible is False
+
+            # Omitted risk_gate in dict config must match typed RiskGateSettings(long_only=True)
+            for size_key in ("50k", "100k"):
+                sp = SIZE_PROFILES[size_key]
+                ex_omitted = SessionExecutor(
+                    ledger,
+                    {"autoresearch": {"portfolio_policy": GenerationConfig().portfolio_policy.to_dict()}},
+                    size_profile=sp,
+                )
+                assert ex_omitted.portfolio_policy_config is not None
+                assert ex_omitted.portfolio_policy_config.short_eligible is False
+
+            ex_dict_short = SessionExecutor(
+                ledger,
+                {
+                    "autoresearch": {
+                        "portfolio_policy": GenerationConfig().portfolio_policy.to_dict(),
+                        "risk_gate": {"long_only": False},
+                    }
+                },
+                size_profile=SIZE_PROFILES["50k"],
+            )
+            assert ex_dict_short.portfolio_policy_config is not None
+            assert ex_dict_short.portfolio_policy_config.short_eligible is True
         finally:
             ledger.close()
 
@@ -613,11 +641,14 @@ class TestT5CommodityRulesAndReadmeSchemaCount:
             assert "GLD" not in recs_5k
             assert "COPX" not in recs_5k
             assert recs_5k["XLE"]["contributing_strategies"] == ["supply_chain"]
+            # Confidence strictly re-evaluated from supply_chain=0.80 * 0.85 (normal), not inflated 1.0
+            assert recs_5k["XLE"]["confidence"] == pytest.approx(0.68)
 
             recs_10k = {r["ticker"]: r for r in results["horizon_3m_size_10k"]["recommendations"]}
             assert "GLD" in recs_10k
             assert "COPX" not in recs_10k
             assert recs_10k["XLE"]["contributing_strategies"] == ["supply_chain"]
+            assert recs_10k["XLE"]["confidence"] == pytest.approx(0.68)
 
             recs_50k = {r["ticker"]: r for r in results["horizon_3m_size_50k"]["recommendations"]}
             assert set(recs_50k) == {"XLE", "COPX"}
@@ -636,6 +667,59 @@ class TestT5CommodityRulesAndReadmeSchemaCount:
                 SIZE_PROFILES["50k"].max_commodity_allocation_pct
             )
             assert "GLD" not in recs_50k
+        finally:
+            runner.close()
+
+    def test_t5_cooccurring_weak_signal_dropped_when_commodity_macro_stripped(
+        self, tmp_path: Path
+    ) -> None:
+        cohorts = [
+            CohortConfig(
+                name=f"horizon_3m_size_{sz}",
+                state_dir=str(tmp_path / "state" / sz),
+                horizon="3m",
+                size_profile=sz,
+                use_llm=True,
+                committee_mode="formula",
+            )
+            for sz in ("5k", "10k", "50k")
+        ]
+        # XLE: ineligible commodity_macro=0.80 + weak earnings_call=0.40 (< 0.65 long gate)
+        signals = [
+            _signal_dict(
+                ticker="XLE",
+                strategy="commodity_macro",
+                direction="long",
+                score=0.80,
+                llm_conviction=0.80,
+                event_id="xle-cm",
+            ),
+            _signal_dict(
+                ticker="XLE",
+                strategy="earnings_call",
+                direction="long",
+                score=0.40,
+                llm_conviction=0.40,
+                event_id="xle-ec",
+            ),
+        ]
+        runner, state = _seed_runner_for_staging(
+            tmp_path,
+            cohorts,
+            GenerationConfig(),
+            {"3m": (signals, {"overall_regime": "normal"}, [])},
+            ["XLE"],
+        )
+        try:
+            with patch.object(runner, "_fetch_enrichment", return_value={}):
+                results = runner._stage_daily_results(state)
+            for sz in ("5k", "10k"):
+                res = results[f"horizon_3m_size_{sz}"]
+                assert res["recommendations"] == []
+                assert res["intents_staged"] == []
+            res_50k = results["horizon_3m_size_50k"]
+            assert [r["ticker"] for r in res_50k["recommendations"]] == ["XLE"]
+            assert len(res_50k["intents_staged"]) == 1
         finally:
             runner.close()
 
@@ -685,6 +769,7 @@ class TestIsolatedConfigAndLayout:
         _, loaded_profile, _ = read_generation_config_bytes(GEMINI4_PROFILE)
         default_cfg = GenerationConfig()
         assert loaded_profile == default_cfg
+        assert loaded_profile.canonical_json() == default_cfg.canonical_json()
         assert default_cfg.cohort_layout == "matrix"
         assert default_cfg.isolated_horizon == "3m"
         assert default_cfg.search_mode == "push"
@@ -700,6 +785,17 @@ class TestIsolatedConfigAndLayout:
             crosswalk_path=None,
             crosswalk_sha256=None,
         )
+        # cap_normalized auto-defaults min_fetch_amount & min_award_amount to $1M unless overridden
+        cap_default = USASpendingConfig(scoring_mode="cap_normalized")
+        assert (cap_default.min_fetch_amount, cap_default.min_award_amount) == (1_000_000.0, 1_000_000.0)
+        assert USASpendingConfig.from_dict({"scoring_mode": "cap_normalized"}) == cap_default
+        cap_zero = USASpendingConfig(scoring_mode="cap_normalized", min_fetch_amount=0.0, min_award_amount=0.0)
+        assert (cap_zero.min_fetch_amount, cap_zero.min_award_amount) == (0.0, 0.0)
+        cap_override = USASpendingConfig.from_dict({"scoring_mode": "cap_normalized", "min_fetch_amount": 5_000_000.0})
+        assert (cap_override.min_fetch_amount, cap_override.min_award_amount) == (5_000_000.0, 1_000_000.0)
+        for null_key in ("min_fetch_amount", "min_award_amount"):
+            with pytest.raises(ConfigValidationError):
+                USASpendingConfig.from_dict({"scoring_mode": "cap_normalized", null_key: None})
 
         custom = GenerationConfig(
             cohort_layout="isolated",
@@ -764,17 +860,18 @@ class TestIsolatedConfigAndLayout:
             CohortConfig("c", "s", "3m", "100k", search_mode="stream")
 
     def test_build_isolated_and_dispatch_for_config(self) -> None:
+        assert_worktree_import()
         iso = build_isolated_cohorts("/tmp/state", horizon="3m", use_llm=True)
-        assert len(iso) == 9
+        assert len(iso) == 8
         assert all(c.size_profile == "100k" and c.horizon == "3m" for c in iso)
         by_name = {c.name: c for c in iso}
         expected_names = [f"iso_src_{s}" for s in ACTIVE_STRATEGIES] + [
             "iso_rule_baseline",
             "iso_push_formula",
-            "iso_pull_formula",
             "iso_full_ai_pm",
         ]
         assert [c.name for c in iso] == expected_names
+        assert "iso_pull_formula" not in by_name
         for s in ACTIVE_STRATEGIES:
             c = by_name[f"iso_src_{s}"]
             assert c.allowed_strategies == (s,)
@@ -783,15 +880,45 @@ class TestIsolatedConfigAndLayout:
             assert c.use_llm is (s != "govt_contracts")
         assert (by_name["iso_rule_baseline"].use_llm, by_name["iso_rule_baseline"].committee_mode, by_name["iso_rule_baseline"].search_mode) == (False, "formula", "push")
         assert (by_name["iso_push_formula"].use_llm, by_name["iso_push_formula"].committee_mode, by_name["iso_push_formula"].search_mode) == (True, "formula", "push")
-        assert (by_name["iso_pull_formula"].use_llm, by_name["iso_pull_formula"].committee_mode, by_name["iso_pull_formula"].search_mode) == (True, "formula", "pull")
         assert (by_name["iso_full_ai_pm"].use_llm, by_name["iso_full_ai_pm"].committee_mode, by_name["iso_full_ai_pm"].search_mode) == (True, "committee", "push")
 
         matrix_cfg = GenerationConfig(cohort_layout="matrix")
         assert len(build_cohorts_for_config(matrix_cfg, "/tmp/state")) == 16
         iso_cfg = GenerationConfig(cohort_layout="isolated", isolated_horizon="6m")
         dispatched = build_cohorts_for_config(iso_cfg, "/tmp/state")
-        assert len(dispatched) == 9
+        assert len(dispatched) == 8
         assert all(c.horizon == "6m" for c in dispatched)
+
+    def test_daily_runner_rejects_pull_search_mode_and_drops_dead_pull_kwargs(
+        self, tmp_path: Path
+    ) -> None:
+        sig = inspect.signature(DailyRunner.__init__)
+        for removed in ("pull_handlers", "pull_plan_builder", "pull_snapshots", "pull_cache_dir"):
+            assert removed not in sig.parameters
+
+        pull_cohort = CohortConfig("c_pull", str(tmp_path / "c"), "3m", "100k", search_mode="pull")
+        with pytest.raises(ConfigValidationError, match="eventedge ablate"):
+            DailyRunner(
+                [pull_cohort],
+                GenerationConfig(),
+                generation_id="gen_test",
+                generation_commit="a" * 40,
+                state_dir=tmp_path / "s1",
+                price_source=MagicMock(),
+                strategies=[],
+            )
+        assert not (tmp_path / "s1" / GENERATION_DB_FILENAME).exists()
+
+        with pytest.raises(ConfigValidationError, match="eventedge ablate"):
+            DailyRunner(
+                build_isolated_cohorts(tmp_path / "s2"),
+                GenerationConfig(cohort_layout="isolated", search_mode="pull"),
+                generation_id="gen_test",
+                generation_commit="a" * 40,
+                state_dir=tmp_path / "s2",
+                price_source=MagicMock(),
+                strategies=[],
+            )
 
     def test_enrich_with_llm_snapshots_raw_direction_before_mutation(self, tmp_path: Path) -> None:
         analyzer = SimpleNamespace(
@@ -859,16 +986,17 @@ class TestIsolatedConfigAndLayout:
         finally:
             runner.close()
 
-    def test_isolated_layout_separates_raw_push_pull_source_and_ai_pm(self, tmp_path: Path) -> None:
+    def test_isolated_layout_separates_raw_push_source_and_ai_pm(self, tmp_path: Path) -> None:
         cfg = GenerationConfig(
             cohort_layout="isolated",
             isolated_horizon="3m",
             risk_gate=RiskGateSettings(long_only=False),
         )
         cohorts = build_isolated_cohorts(tmp_path / "state", horizon="3m", use_llm=True)
+        assert len(cohorts) == 8
 
         # AAPL: raw rule signal was LONG 0.82; push LLM flipped it to SHORT 0.90
-        # MSFT: supply_chain LONG raw 0.50 (below 0.65 rule gate); push LLM 0.78; no pull override in run 1
+        # MSFT: supply_chain LONG raw 0.50 (below 0.65 rule gate); push LLM 0.78
         aapl_sig = _signal_dict(
             ticker="AAPL",
             strategy="earnings_call",
@@ -890,9 +1018,8 @@ class TestIsolatedConfigAndLayout:
             extra_meta={"llm_analysis": {"direction": "long", "conviction": 0.78, "rationale": "demand"}},
         )
 
-        # Run 1: NO pull_* metadata -> iso_pull_formula falls back explicitly with pull_evidence_applied=False
         runner, state = _seed_runner_for_staging(
-            tmp_path / "no_pull",
+            tmp_path / "iso",
             cohorts,
             cfg,
             {"3m": ([aapl_sig, msft_sig], {"overall_regime": "normal"}, [])},
@@ -921,83 +1048,31 @@ class TestIsolatedConfigAndLayout:
             ):
                 results = runner._stage_daily_results(state)
 
+            assert len(results) == 8
+            assert "iso_pull_formula" not in results
             assert llm_pm_calls == 1  # Only iso_full_ai_pm uses LLM PM synthesis
 
-            # Source books isolate their single strategy
             ec_recs = results["iso_src_earnings_call"]["recommendations"]
             assert [(r["ticker"], r["direction"]) for r in ec_recs] == [("AAPL", "short")]
             sc_recs = results["iso_src_supply_chain"]["recommendations"]
             assert [(r["ticker"], r["direction"]) for r in sc_recs] == [("MSFT", "long")]
             assert results["iso_src_govt_contracts"]["recommendations"] == []
 
-            # Rule baseline reads unmutated raw_direction="long" (0.82) for AAPL, drops MSFT (raw 0.50 < 0.65),
-            # strips llm_conviction / llm_analysis, AND stages the long intent cleanly!
             rule_res = results["iso_rule_baseline"]
             assert [(r["ticker"], r["direction"]) for r in rule_res["recommendations"]] == [("AAPL", "long")]
             assert len(rule_res["intents_staged"]) == 1
 
-            # Push formula uses push LLM scores/directions (AAPL short 0.90, MSFT long 0.78)
             push_res = results["iso_push_formula"]
             assert {(r["ticker"], r["direction"]) for r in push_res["recommendations"]} == {
                 ("AAPL", "short"),
                 ("MSFT", "long"),
             }
+            assert push_res["committee_decision_status"]["search_mode"] == "push"
 
-            # Pull formula without pull metadata records explicit fallback telemetry
-            pull_status = results["iso_pull_formula"]["committee_decision_status"]
-            assert pull_status["search_mode"] == "pull"
-            assert pull_status["pull_evidence_applied"] is False
-            assert pull_status["pull_evidence_count"] == 0
-            assert pull_status["pull_evidence_fallback"] == "push_scores_no_pull_metadata"
-
-            # AI PM book received fake_llm_synth's MSFT-only decision
             pm_recs = results["iso_full_ai_pm"]["recommendations"]
             assert [(r["ticker"], r["direction"]) for r in pm_recs] == [("MSFT", "long")]
         finally:
             runner.close()
-
-        # Run 2: WITH pull_* metadata -> iso_pull_formula applies pull overrides and diverges from iso_push_formula
-        aapl_pull = {
-            **aapl_sig,
-            "metadata": {
-                **aapl_sig["metadata"],
-                "pull_llm_conviction": 0.86,
-                "pull_direction": "long",
-            },
-        }
-        msft_pull = {
-            **msft_sig,
-            "metadata": {
-                **msft_sig["metadata"],
-                "pull_score": 0.0,  # Explicit downgrade to 0.0 must NOT revive raw_signal_score
-            },
-        }
-        runner2, state2 = _seed_runner_for_staging(
-            tmp_path / "with_pull",
-            build_isolated_cohorts(tmp_path / "with_pull" / "state", horizon="3m", use_llm=True),
-            cfg,
-            {"3m": ([aapl_pull, msft_pull], {"overall_regime": "normal"}, [])},
-            ["AAPL", "MSFT"],
-        )
-        try:
-            with (
-                patch.object(runner2, "_fetch_enrichment", return_value={}),
-                patch.object(PortfolioCommittee, "_llm_synthesize", return_value=[]),
-            ):
-                results2 = runner2._stage_daily_results(state2)
-
-            push_recs2 = {(r["ticker"], r["direction"]) for r in results2["iso_push_formula"]["recommendations"]}
-            assert push_recs2 == {("AAPL", "short"), ("MSFT", "long")}
-
-            pull_res2 = results2["iso_pull_formula"]
-            assert [(r["ticker"], r["direction"]) for r in pull_res2["recommendations"]] == [("AAPL", "long")]
-            assert len(pull_res2["intents_staged"]) == 1
-            pull_status2 = pull_res2["committee_decision_status"]
-            assert pull_status2["pull_evidence_applied"] is True
-            assert pull_status2["pull_evidence_count"] == 2
-            assert "pull_evidence_fallback" not in pull_status2
-        finally:
-            runner2.close()
 
 
 class TestOperationalReportExpectedCohorts:
@@ -1050,14 +1125,14 @@ class TestOperationalReportExpectedCohorts:
         assert len(default_report["cohorts"]) == 16
         assert default_report["outcome"] == "incomplete"
 
-        # Parameterized with the 9 isolated cohorts
+        # Parameterized with the 8 isolated cohorts
         assert session_already_complete(state_dir, sess, expected_cohorts=iso_names) is True
         iso_status = read_generation_session_status(
             db_path, "gen_iso", expected_cohorts=iso_names
         )
         assert iso_status["consecutive_valid_sessions"] == 1
         assert iso_status["recent_sessions"][0]["complete"] is True
-        assert iso_status["recent_sessions"][0]["valid_cohorts"] == 9
+        assert iso_status["recent_sessions"][0]["valid_cohorts"] == 8
         iso_report = build_operational_report(
             tmp_path,
             "gen_iso",
@@ -1069,6 +1144,38 @@ class TestOperationalReportExpectedCohorts:
         assert iso_report["accounting_valid"] is True
         assert iso_report["staging_complete"] is True
         assert iso_report["outcome"] == "clean"
+
+        # Direct build_operational_report (expected_cohorts=None) derives the 8 isolated books from frozen config!
+        cfg_path = state_dir / "generation-config.json"
+        cfg_bytes = GenerationConfig(cohort_layout="isolated", isolated_horizon="3m").canonical_json().encode("utf-8")
+        cfg_path.write_bytes(cfg_bytes)
+        manifest_dir = tmp_path / "data" / "generations"
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+        (manifest_dir / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "generations": [
+                        {
+                            "gen_id": "gen_iso",
+                            "git_commit": "a" * 40,
+                            "state_dir": str(state_dir),
+                            "config_file": str(cfg_path),
+                            "config_sha256": hashlib.sha256(cfg_bytes).hexdigest(),
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        direct_report = build_operational_report(tmp_path, "gen_iso", sess)
+        assert set(direct_report["cohorts"]) == set(iso_names)
+        assert len(direct_report["cohorts"]) == 8
+        assert direct_report["outcome"] == "clean"
+
+        # Tampered frozen config SHA emits frozen_profile_invalid diagnostic instead of raising
+        cfg_path.write_bytes(cfg_bytes + b" ")
+        tampered = build_operational_report(tmp_path, "gen_iso", sess)
+        assert {"code": "frozen_profile_invalid"} in tampered["diagnostics"]
 
         with pytest.raises(ValueError):
             session_already_complete(state_dir, sess, expected_cohorts=())
