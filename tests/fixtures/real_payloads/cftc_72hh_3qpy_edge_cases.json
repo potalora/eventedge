@@ -1,0 +1,31 @@
+{
+  "malformed_position": [
+    {
+      "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+      "report_date_as_yyyy_mm_dd": "2026-12-01T00:00:00.000",
+      "m_money_positions_long_all": "92_294",
+      "m_money_positions_short_all": "35000"
+    }
+  ],
+  "conflicting_duplicate": [
+    {
+      "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+      "report_date_as_yyyy_mm_dd": "2026-12-01T00:00:00.000",
+      "m_money_positions_long_all": "180000",
+      "m_money_positions_short_all": "35000"
+    },
+    {
+      "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+      "report_date_as_yyyy_mm_dd": "2026-12-01T00:00:00.000",
+      "m_money_positions_long_all": "181500",
+      "m_money_positions_short_all": "35000"
+    }
+  ],
+  "missing_required_field": [
+    {
+      "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+      "report_date_as_yyyy_mm_dd": "2026-12-01T00:00:00.000",
+      "m_money_positions_long_all": "180000"
+    }
+  ]
+}

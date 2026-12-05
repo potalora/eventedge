@@ -1,0 +1,15 @@
+{
+  "id": 362900103,
+  "generated_unique_award_id": "CONT_AWD_70B01C27F00000215_7014_-NONE-_-NONE-",
+  "piid": "70B01C27F00000215",
+  "type": "A",
+  "category": "contract",
+  "recipient": {
+    "recipient_hash": "99999999-aaaa-bbbb-cccc-dddddddd0001-C",
+    "recipient_name": "ALPHA FEDERAL LOGISTICS LLC",
+    "recipient_uei": "UNVR9999TEST",
+    "parent_recipient_hash": "99999999-aaaa-bbbb-cccc-dddddddd0001-P",
+    "parent_recipient_name": "ALPHA PRIVATE HOLDINGS GROUP LLC",
+    "parent_recipient_uei": ""
+  }
+}

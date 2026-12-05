@@ -1,0 +1,79 @@
+{
+  "spending_level": "awards",
+  "limit": 50,
+  "results": [
+    {
+      "internal_id": 362900101,
+      "Award ID": "FA868227C0011",
+      "Recipient Name": "LOCKHEED MARTIN CORPORATION",
+      "Recipient UEI": "ZFN2JJXBLZT3",
+      "recipient_id": "11111111-2222-3333-4444-555555555501-C",
+      "Award Amount": 245000000.0,
+      "Base Obligation Date": "2026-11-18",
+      "generated_internal_id": "CONT_AWD_FA868227C0011_9700_-NONE-_-NONE-",
+      "Awarding Agency": "Department of Defense",
+      "Start Date": "2026-11-18 00:00:00",
+      "Last Modified Date": "2026-11-18 14:22:10",
+      "Description": "AEROSPACE SUPPORT EQUIPMENT PRODUCTION LOT 4",
+      "awarding_agency_id": 1173,
+      "agency_slug": "department-of-defense"
+    },
+    {
+      "internal_id": 362900102,
+      "Award ID": "36C10G27K0099",
+      "Recipient Name": "TRIWEST HEALTHCARE ALLIANCE CORP",
+      "Recipient UEI": "J7M9HPTGJ1S9",
+      "recipient_id": "bf1220c1-2373-042a-e8e1-33d5a29639d0-C",
+      "Award Amount": 310500000.5,
+      "Base Obligation Date": "2026-11-20",
+      "generated_internal_id": "CONT_AWD_36C10G27K0099_3600_36C10G19D0038_3600",
+      "Awarding Agency": "Department of Veterans Affairs",
+      "Start Date": null,
+      "Last Modified Date": "2026-11-21T09:15:00",
+      "Description": "REGIONAL HEALTHCARE NETWORK ADMINISTRATION",
+      "awarding_agency_id": 561,
+      "agency_slug": "department-of-veterans-affairs"
+    },
+    {
+      "internal_id": 362900103,
+      "Award ID": "70B01C27F00000215",
+      "Recipient Name": "ALPHA FEDERAL LOGISTICS LLC",
+      "Recipient UEI": "UNVR9999TEST",
+      "recipient_id": "99999999-aaaa-bbbb-cccc-dddddddd0001-C",
+      "Award Amount": 88400000.0,
+      "Base Obligation Date": "2026-11-24",
+      "generated_internal_id": "CONT_AWD_70B01C27F00000215_7014_-NONE-_-NONE-",
+      "Awarding Agency": "Department of Homeland Security",
+      "Start Date": "2026-11-24",
+      "Last Modified Date": "2026-11-25 08:04:19",
+      "Description": null,
+      "awarding_agency_id": 766,
+      "agency_slug": "department-of-homeland-security"
+    },
+    {
+      "internal_id": 362900104,
+      "Award ID": "1333BJ27C00990002",
+      "Recipient Name": "GENERAL DYNAMICS INFORMATION TECHNOLOGY, INC.",
+      "Recipient UEI": "SMNWM6HN79X5",
+      "recipient_id": "455555be-773d-eab1-1e6b-7b94400b757e-C",
+      "Award Amount": 64250000.0,
+      "Base Obligation Date": "2026-11-25",
+      "generated_internal_id": "CONT_AWD_1333BJ27C00990002_1344_-NONE-_-NONE-",
+      "Awarding Agency": "Department of Commerce",
+      "Start Date": "2026-11-25",
+      "Last Modified Date": "2026-11-25 16:40:00",
+      "Description": "ENTERPRISE CLOUD OPERATIONS",
+      "awarding_agency_id": 183,
+      "agency_slug": "department-of-commerce"
+    }
+  ],
+  "page_metadata": {
+    "page": 1,
+    "hasNext": false,
+    "last_record_unique_id": null,
+    "last_record_sort_value": "None"
+  },
+  "messages": [
+    "For searches, time period start and end dates are currently limited to an earliest date of 2007-10-01."
+  ]
+}

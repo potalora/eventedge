@@ -1,0 +1,17 @@
+{
+  "categorical": [
+    {"mapDate": "2026-12-01T00:00:00", "stateAbbreviation": "IA", "none": 72.15, "d0": 18.35, "d1": 9.5, "d2": 0.0, "d3": 0.0, "d4": 0.0, "validStart": "2026-12-01T00:00:00", "validEnd": "2026-12-07T23:59:59", "statisticFormatID": 2},
+    {"mapDate": "2026-12-01T00:00:00", "stateAbbreviation": "IL", "none": 63.13, "d0": 15.97, "d1": 20.9, "d2": 0.0, "d3": 0.0, "d4": 0.0, "validStart": "2026-12-01T00:00:00", "validEnd": "2026-12-07T23:59:59", "statisticFormatID": 2},
+    {"mapDate": "2026-12-01T00:00:00", "stateAbbreviation": "IN", "none": 81.2, "d0": 18.8, "d1": 0.0, "d2": 0.0, "d3": 0.0, "d4": 0.0, "validStart": "2026-12-01T00:00:00", "validEnd": "2026-12-07T23:59:59", "statisticFormatID": 2},
+    {"mapDate": "2026-12-01T00:00:00", "stateAbbreviation": "KS", "none": 51.04, "d0": 18.11, "d1": 20.85, "d2": 10.0, "d3": 0.0, "d4": 0.0, "validStart": "2026-12-01T00:00:00", "validEnd": "2026-12-07T23:59:59", "statisticFormatID": 2},
+    {"mapDate": "2026-12-01T00:00:00", "stateAbbreviation": "MN", "none": 88.5, "d0": 11.5, "d1": 0.0, "d2": 0.0, "d3": 0.0, "d4": 0.0, "validStart": "2026-12-01T00:00:00", "validEnd": "2026-12-07T23:59:59", "statisticFormatID": 2},
+    {"mapDate": "2026-12-01T00:00:00", "stateAbbreviation": "MO", "none": 67.4, "d0": 22.1, "d1": 10.5, "d2": 0.0, "d3": 0.0, "d4": 0.0, "validStart": "2026-12-01T00:00:00", "validEnd": "2026-12-07T23:59:59", "statisticFormatID": 2},
+    {"mapDate": "2026-12-01T00:00:00", "stateAbbreviation": "ND", "none": 79.0, "d0": 15.0, "d1": 6.0, "d2": 0.0, "d3": 0.0, "d4": 0.0, "validStart": "2026-12-01T00:00:00", "validEnd": "2026-12-07T23:59:59", "statisticFormatID": 2},
+    {"mapDate": "2026-12-01T00:00:00", "stateAbbreviation": "NE", "none": 44.0, "d0": 25.0, "d1": 18.0, "d2": 10.0, "d3": 3.0, "d4": 0.0, "validStart": "2026-12-01T00:00:00", "validEnd": "2026-12-07T23:59:59", "statisticFormatID": 2},
+    {"mapDate": "2026-12-01T00:00:00", "stateAbbreviation": "OH", "none": 92.3, "d0": 7.7, "d1": 0.0, "d2": 0.0, "d3": 0.0, "d4": 0.0, "validStart": "2026-12-01T00:00:00", "validEnd": "2026-12-07T23:59:59", "statisticFormatID": 2},
+    {"mapDate": "2026-12-01T00:00:00", "stateAbbreviation": "SD", "none": 58.2, "d0": 21.8, "d1": 14.0, "d2": 6.0, "d3": 0.0, "d4": 0.0, "validStart": "2026-12-01T00:00:00", "validEnd": "2026-12-07T23:59:59", "statisticFormatID": 2}
+  ],
+  "cumulative_invalid": [
+    {"mapDate": "2026-12-01T00:00:00", "stateAbbreviation": "IA", "none": 72.15, "d0": 27.85, "d1": 9.5, "d2": 0.0, "d3": 0.0, "d4": 0.0, "statisticFormatID": 1}
+  ]
+}

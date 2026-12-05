@@ -1,0 +1,38 @@
+{
+  "spending_level": "awards",
+  "limit": 50,
+  "results": [
+    {
+      "internal_id": 362900201,
+      "Award ID": "FA868227C0099",
+      "Recipient Name": "LOCKHEED MARTIN CORPORATION",
+      "Recipient UEI": "ZFN2JJXBLZT3",
+      "recipient_id": "11111111-2222-3333-4444-555555555501-C",
+      "Award Amount": 120000000.0,
+      "Base Obligation Date": "2026-11-20",
+      "generated_internal_id": "CONT_AWD_FA868227C0099_9700_-NONE-_-NONE-",
+      "Awarding Agency": "Department of Defense",
+      "Start Date": "2026-11-20",
+      "Last Modified Date": "2026-11-20 11:00:00",
+      "Description": "VALID PRECEDING ROW"
+    },
+    {
+      "internal_id": 362900202,
+      "Award ID": "FA868227C0100",
+      "Recipient Name": "LOCKHEED MARTIN CORPORATION",
+      "Recipient UEI": "ZFN2JJXBLZT3",
+      "recipient_id": "11111111-2222-3333-4444-555555555501-C",
+      "Award Amount": null,
+      "Base Obligation Date": null,
+      "generated_internal_id": "CONT_AWD_FA868227C0100_9700_-NONE-_-NONE-",
+      "Awarding Agency": "Department of Defense",
+      "Start Date": null,
+      "Last Modified Date": null,
+      "Description": "MISSING OBLIGATION DATE AND AMOUNT"
+    }
+  ],
+  "page_metadata": {
+    "page": 1,
+    "hasNext": false
+  }
+}

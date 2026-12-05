@@ -1,0 +1,13 @@
+This file was created by CMPT_ME_BEME_RETS using the 202610 CRSP database.
+The 1-month TBill return is from Ibbotson and Associates, Inc.
+Copyright 2026 Kenneth R. French
+
+,Mkt-RF,SMB,HML,RF
+202608,  2.00, -0.10,  0.30,  0.42
+202609, -99.99,  0.15, -999,  0.41
+
+ Annual Factors: January-December 
+,Mkt-RF,SMB,HML,RF
+2025, 12.40,  0.85, -0.95,  4.50
+
+Copyright 2026 Kenneth R. French
