@@ -1,6 +1,6 @@
 # EventEdge
 
-An autonomous event-driven paper-trading research system running 5 active strategies across 16 dependent portfolio scenarios (4 time horizons × 4 portfolio sizes). This is a personal research project.
+An autonomous event-driven paper-trading research system running 5 active strategies across a default `matrix` layout of 16 dependent portfolio scenarios (4 time horizons × 4 portfolio sizes) or an optional `isolated` 8-book $100k one-change-at-a-time experiment layout. This is a personal research project.
 
 ## What it does
 
@@ -22,7 +22,7 @@ EventEdge enables 5 event-driven strategies defined in `ACTIVE_STRATEGIES` (`tra
 
 ## Data sources
 
-EventEdge uses 9 direct source integrations plus optional enrichment over a single shared in-process `httpx.Client` (`tradingagents/strategies/http_client.py`, `tradingagents/strategies/orchestration/_io.py`, `tradingagents/strategies/data_sources/registry.py`):
+EventEdge uses 10 direct source integrations (2 Tier-1 accounting + 8 Tier-2 strategy) plus optional enrichment over a single shared in-process `httpx.Client` (`tradingagents/strategies/http_client.py`, `tradingagents/strategies/orchestration/_io.py`, `tradingagents/strategies/data_sources/registry.py`):
 
 - **Tier-1 accounting & execution (fail-closed):**
   - **Alpaca SIP (`alpaca_sip`)**: Primary raw daily bars (`feed=sip`, `adjustment=raw`), requiring session close + 15 minutes and validating symbol, session timestamp, pagination, OHLC, finite volume, and positive trade count. Zero-activity, invalid, or missing bars fail closed with no Yahoo fallback.
@@ -36,10 +36,11 @@ EventEdge uses 9 direct source integrations plus optional enrichment over a sing
   - **US Drought Monitor (`drought_monitor`)**: State-level categorical drought severity.
   - **CFTC COT (`cftc`)**: Commitments of Traders ZIP archives with direct `As_of_Date_in_Form_YYYY-MM-DD` validation.
   - **FRED (`fred`)**: Macro time series with vintage awareness over the shared `httpx.Client` under bounded timeouts and chunk-level wall-clock deadlines.
-- **Tier-2 optional enrichment (`EnrichmentSource`):**
+- **Tier-2 optional enrichment (`EnrichmentSource` & opt-in `PredictionMarketsSource`):**
   - **Yahoo Profiles (`yfinance_profile`)**: Direct company profile metadata.
   - **FINRA Short Interest (`finra_short_interest`)**: Direct FINRA Query API short-interest data with dynamic `settlementDate` freshness validation.
   - **Ken French (`ken_french`)**: Optional factor context.
+  - **Prediction Markets (`prediction_markets`, opt-in)**: Read-only Kalshi and Polymarket public REST enrichment (`prediction_market_enrichment: true`, disabled by default; zero API keys).
 
 ## Models and transport
 
@@ -94,6 +95,15 @@ python -m tradingagents.cli check-sources --repo-root /path/to/repo
 
 # Retire a generation while preserving generation.sqlite3
 python -m tradingagents.cli retire gen_007 --repo-root /path/to/repo --reason "superseded"
+
+# Read-only offline diagnostic audit over generation SQLite DB(s)
+python -m tradingagents.cli audit --db data/state/generation.sqlite3 --json
+
+# Paired 4-arm ablation (rule, push, pull, placebo) over frozen session snapshots
+python -m tradingagents.cli ablate --db data/state/generation.sqlite3 --horizon 3m --dry-run --json
+
+# Standalone forward-only prediction markets paper lab (snapshot|forecast|clv|resolve|score)
+python -m tradingagents.cli prediction-lab score --lab-db /path/to/prediction_lab.sqlite3 --json
 
 # HTML email snapshot
 python scripts/email_dashboard.py

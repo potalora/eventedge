@@ -17,8 +17,8 @@ from typing import Any, Iterable, Mapping
 
 from tradingagents.strategies.data_sources.award_identity import canonical_crosswalk_sha256, load_verified_crosswalk
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
-from tradingagents.strategies.http_client import stream_bounded_bytes
-from tradingagents.strategies.orchestration._io import atomic_write_text, load_json_strict
+from tradingagents.strategies.experiments._common import fetch_strict_json
+from tradingagents.strategies.orchestration._io import atomic_write_text
 
 SEC_COMPANY_TICKERS_URL = "https://data.sec.gov/files/company_tickers.json"
 SEC_USER_AGENT_ENV = "EVENTEDGE_SEC_USER_AGENT"
@@ -36,25 +36,27 @@ def canonical_legal_name(value: object) -> str:
 
 
 def fetch_sec_company_tickers(
-    *, user_agent: str | None = None, timeout: float = 30.0, max_bytes: int = 8 * 1024 * 1024, client: Any = None,
+    *,
+    user_agent: str | None = None,
+    timeout: float = 30.0,
+    max_bytes: int = 8 * 1024 * 1024,
+    transport: Any = None,
+    client: Any = None,
 ) -> dict[str, Any]:
     """Fetch SEC ``company_tickers.json``; requires ``EVENTEDGE_SEC_USER_AGENT``."""
     ua = (user_agent if user_agent is not None else os.environ.get(SEC_USER_AGENT_ENV, "")).strip()
     if not ua:
         raise SourceFetchError(f"{SEC_USER_AGENT_ENV} is required for SEC EDGAR requests", reason_code="provider_error")
-    status, _, body = stream_bounded_bytes(
-        SEC_COMPANY_TICKERS_URL, headers={"User-Agent": ua, "Accept": "application/json"},
-        timeout=timeout, max_bytes=max_bytes, provider="sec_edgar", client=client,
+    payload = fetch_strict_json(
+        "sec_edgar",
+        SEC_COMPANY_TICKERS_URL,
+        headers={"User-Agent": ua, "Accept": "application/json"},
+        timeout=timeout,
+        max_bytes=max_bytes,
+        transport=transport,
+        operation="company_tickers",
+        client=client,
     )
-    if status != 200:
-        raise SourceFetchError("SEC company_tickers request failed", reason_code="http_error", http_status=status)
-    try:
-        decoded = body.decode("utf-8")
-        if not decoded.lstrip().startswith("{"):
-            raise ValueError("expected JSON object")
-        payload = load_json_strict(decoded, max_bytes=max_bytes)
-    except (UnicodeDecodeError, ValueError):
-        raise SourceFetchError("SEC company_tickers response invalid", reason_code="invalid_response") from None
     if not isinstance(payload, dict):
         raise SourceFetchError("SEC company_tickers response invalid", reason_code="invalid_response")
     return payload

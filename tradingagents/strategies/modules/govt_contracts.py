@@ -21,6 +21,7 @@ from tradingagents.strategies.data_sources.sec_issuer_crosswalk import (
     canonical_legal_name as _canonical_legal_name,
 )
 from tradingagents.strategies.experiments._common import (
+    classify_cap_tier as _common_classify_cap_tier,
     parse_utc_timestamp,
     require_finite_float,
 )
@@ -63,18 +64,8 @@ def _validate_threshold(name: str, value: Any, *, strictly_positive: bool = Fals
 
 def classify_cap_tier(market_cap: Any) -> str:
     """Classify positive finite USD market cap into deterministic cap tiers."""
-    mc = _positive_finite_float(market_cap)
-    if mc is None:
-        return "unknown"
-    for ceiling, label in (
-        (300_000_000.0, "micro"),
-        (2_000_000_000.0, "small"),
-        (10_000_000_000.0, "mid"),
-        (200_000_000_000.0, "large"),
-    ):
-        if mc < ceiling:
-            return label
-    return "mega"
+    tier = _common_classify_cap_tier(market_cap)
+    return "unknown" if tier == "etf_or_unknown" else tier
 
 
 def _resolve_crosswalk(crosswalk_path: Path | str | None, crosswalk_sha256: str | None) -> dict[str, Any]:
@@ -122,20 +113,25 @@ def _mapping_is_causal(mapping: Mapping[str, Any], candidate_date: str, keys: tu
     return all((obs := _parse_causal_date(mapping[key])) is not None and obs <= session_day for key in present)
 
 
-def _lookup_market_cap(
+def _serialize_causal_marker(value: Any) -> Any:
+    return value.isoformat() if isinstance(value, (calendar_date, datetime)) else value
+
+
+def _lookup_market_cap_entry(
     ticker: str,
     market_caps: Mapping[str, Any] | None,
     *,
     candidate_date: str,
     fallback_metadata: Mapping[str, Any] | None = None,
     candidate_metadata: Mapping[str, Any] | None = None,
-) -> float | None:
+) -> tuple[float | None, dict[str, Any]]:
     def _from_mapping(
         mapping: Mapping[str, Any],
         date_keys: tuple[str, ...],
         *,
         fallback_date_keys: tuple[str, ...] = (),
-    ) -> tuple[bool, float | None]:
+        promote_observed_at: bool = False,
+    ) -> tuple[bool, float | None, dict[str, Any]]:
         for field in ("pre_session_market_cap", "market_cap"):
             if mapping.get(field) is not None:
                 effective_keys = (
@@ -144,29 +140,60 @@ def _lookup_market_cap(
                     else fallback_date_keys
                 )
                 if effective_keys and not _mapping_is_causal(mapping, candidate_date, effective_keys):
-                    return True, None
-                return True, _positive_finite_float(mapping[field])
-        return False, None
+                    return True, None, {}
+                val = _positive_finite_float(mapping[field])
+                if val is None:
+                    return True, None, {}
+                dates = {
+                    key: _serialize_causal_marker(mapping[key])
+                    for key in _METADATA_DATE_KEYS
+                    if key in mapping
+                }
+                if promote_observed_at and not dates and "observed_at" in mapping:
+                    obs_day = _parse_causal_date(mapping["observed_at"])
+                    if obs_day is not None:
+                        dates["as_of_date"] = obs_day.isoformat()
+                return True, val, dates
+        return False, None, {}
 
     if ticker and market_caps is not None:
         key = ticker if ticker in market_caps else (ticker.upper() if ticker.upper() in market_caps else None)
         if key is not None:
             entry = market_caps[key]
             if isinstance(entry, Mapping):
-                return _from_mapping(entry, _MARKET_CAP_DATE_KEYS)[1]
-            return _positive_finite_float(entry)
+                _, val, dates = _from_mapping(entry, _MARKET_CAP_DATE_KEYS, promote_observed_at=True)
+                return val, dates
+            return _positive_finite_float(entry), {}
 
     nested = fallback_metadata.get("metadata") if isinstance(fallback_metadata, Mapping) else None
-    for source, date_keys, fallback_keys in (
-        (fallback_metadata, _METADATA_DATE_KEYS, _METADATA_FALLBACK_DATE_KEYS),
-        (nested, _MARKET_CAP_DATE_KEYS, ()),
-        (candidate_metadata, _METADATA_DATE_KEYS, _METADATA_FALLBACK_DATE_KEYS),
-    ):
+    for source in (fallback_metadata, nested, candidate_metadata):
         if isinstance(source, Mapping):
-            found, val = _from_mapping(source, date_keys, fallback_date_keys=fallback_keys)
+            found, val, dates = _from_mapping(
+                source,
+                _METADATA_DATE_KEYS,
+                fallback_date_keys=_METADATA_FALLBACK_DATE_KEYS,
+                promote_observed_at=(source is nested),
+            )
             if found:
-                return val
-    return None
+                return val, dates
+    return None, {}
+
+
+def _lookup_market_cap(
+    ticker: str,
+    market_caps: Mapping[str, Any] | None,
+    *,
+    candidate_date: str,
+    fallback_metadata: Mapping[str, Any] | None = None,
+    candidate_metadata: Mapping[str, Any] | None = None,
+) -> float | None:
+    return _lookup_market_cap_entry(
+        ticker,
+        market_caps,
+        candidate_date=candidate_date,
+        fallback_metadata=fallback_metadata,
+        candidate_metadata=candidate_metadata,
+    )[0]
 
 
 def _is_verified_issuer(candidate: Candidate) -> bool:
@@ -217,7 +244,7 @@ def _normalize_cap_candidate(
     if not _is_verified_issuer(candidate):
         return _fail_closed("unverified_issuer")
 
-    market_cap = _lookup_market_cap(
+    market_cap, validated_dates = _lookup_market_cap_entry(
         candidate.ticker,
         market_caps,
         candidate_date=candidate.date,
@@ -234,6 +261,13 @@ def _normalize_cap_candidate(
     keep_journal_only = candidate.journal_only and prev_reason != "missing_market_cap"
     if prev_reason == "missing_market_cap":
         meta.pop("non_actionable_reason", None)
+    for date_key in _METADATA_DATE_KEYS:
+        if date_key in validated_dates:
+            meta[date_key] = validated_dates[date_key]
+        elif validated_dates or (
+            date_key in meta and not _mapping_is_causal(meta, candidate.date, (date_key,))
+        ):
+            meta.pop(date_key, None)
     meta.update(
         cap_norm_status="scored",
         award_to_mcap=ratio,
@@ -305,8 +339,8 @@ def resolve_govt_contract_issuer(
     2. Native UEI matching (verified listed and verified private/no-listed-target)
        always takes precedence, including direct-vs-parent conflict detection.
     3. Exact canonical legal-name matching runs ONLY when a valid native 12-char
-       recipient UEI is present, recipient lookup did not fail, and no UEI rule
-       already resolved the recipient/parent. Substring matching is never used.
+       recipient UEI is present, recipient lookup did not fail or get skipped, and
+       no UEI rule already resolved the recipient/parent. Substring matching is never used.
     """
     cw = crosswalk if crosswalk is not None else load_govt_contracts_crosswalk()
     legal_issuers = cw["verified_legal_name_issuers"]
@@ -332,8 +366,9 @@ def resolve_govt_contract_issuer(
     identity_status = str(contract.get("recipient_identity_status") or "")
 
     # Exact legal-name matching requires a valid native recipient UEI and a
-    # non-failed native lookup so name-only / tampered rows remain unverified.
-    if recipient and identity_status != "lookup_failed":
+    # non-failed, non-skipped native lookup so name-only, tampered, or
+    # budget-skipped rows cannot bypass parent-conflict checking.
+    if recipient and identity_status not in {"lookup_failed", "lookup_skipped"}:
         direct_name = _canonical_legal_name(
             contract.get("recipient_name") or contract.get("recipient")
         )

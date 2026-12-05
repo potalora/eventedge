@@ -279,13 +279,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
             cohort_configs = build_cohorts_for_config(
                 config, state_dir, use_llm=not args.no_llm
             )
-            if config.search_mode == "pull" or any(
-                cfg.search_mode == "pull" for cfg in cohort_configs
-            ):
-                raise ConfigValidationError(
-                    "search_mode='pull' is not supported in live DailyRunner; "
-                    "benchmark Tier B pull via 'eventedge ablate' first"
-                )
+            _reject_live_pull_search_mode(config, cohort_configs)
             expected_cohorts = tuple(c.name for c in cohort_configs)
             if session_already_complete(
                 state_dir, trading_date, expected_cohorts=expected_cohorts
@@ -357,6 +351,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return 1 if any_failed else 0
 
 
+def _reject_live_pull_search_mode(
+    config: GenerationConfig,
+    cohort_configs: Sequence[Any] = (),
+) -> None:
+    """Fail closed before starting or running unsupported live ``search_mode='pull'``."""
+    if config.search_mode == "pull" or any(
+        cfg.search_mode == "pull" for cfg in cohort_configs
+    ):
+        raise ConfigValidationError(
+            "search_mode='pull' is not supported in live DailyRunner; "
+            "benchmark Tier B pull via 'eventedge ablate' first"
+        )
+
+
 def _cmd_start(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
     _configure_logging(repo_root, verbose=args.verbose)
@@ -364,6 +372,9 @@ def _cmd_start(args: argparse.Namespace) -> int:
 
     with _repo_lock(repo_root):
         _, cfg, _ = read_generation_config_bytes(args.config_file, allow_legacy_keys=False)
+        _reject_live_pull_search_mode(
+            cfg, build_cohorts_for_config(cfg, repo_root / "data" / "state")
+        )
         if missing_gemini_credentials(cfg):
             print("error: missing GEMINI_API_KEY / GOOGLE_API_KEY", file=sys.stderr)
             return 1

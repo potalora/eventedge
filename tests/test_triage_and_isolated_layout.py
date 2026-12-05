@@ -1323,3 +1323,16 @@ def test_session_executor_long_only_none_fails_closed() -> None:
         executor = SessionExecutor(ledger, cfg, size_profile=SIZE_PROFILES["100k"])
         assert executor.portfolio_policy_config is not None
         assert executor.portfolio_policy_config.short_eligible is expected_short_eligible
+
+
+def test_readme_documents_live_source_count_enrichment_isolated_layout_and_cli() -> None:
+    from tradingagents.strategies.orchestration._io import SOURCE_TAXONOMY
+
+    readme = README_PATH.read_text(encoding="utf-8")
+    direct_count = len(SOURCE_TAXONOMY.accounting_sources) + len(SOURCE_TAXONOMY.strategy_sources)
+    assert direct_count == 10
+    assert f"{direct_count} direct source integrations" in readme
+    assert "`prediction_markets`" in readme
+    assert "`isolated` 8-book" in readme
+    for subcmd in ("cli audit ", "cli ablate ", "cli prediction-lab "):
+        assert subcmd in readme
