@@ -105,6 +105,8 @@ from tradingagents.strategies.runtime_deadline import (
     model_timeout,
 )
 from tradingagents.strategies.state.generation_db import GenerationDB
+from tradingagents.strategies.state.ledger.book import _unpack_signal_context
+from tradingagents.strategies.state.ledger.connection import _datetime as _parse_ledger_datetime
 from tradingagents.strategies.state.portfolio_ledger import (
     LedgerConflictError,
     PortfolioLedger,
@@ -1361,13 +1363,25 @@ class DailyRunner:
         seen_outcome_ids: set[str] = set()
         fetched_bars_cache: dict[tuple[str, date], Any] = {}
         fetched_errors_cache: dict[tuple[str, date], str] = {}
+        fetched_actions_cache: dict[tuple[str, date], Any] = {}
+        fetched_action_errors_cache: dict[tuple[str, date], str] = {}
         raw_bars = state.bundle.bars if state.bundle is not None else {}
         current_actions = state.bundle.actions if state.bundle is not None else ()
         replay_without_fetch = state.bundle is None and not state.fresh
         price_source = None if replay_without_fetch else self._price_source
         for book in books:
-            if not book.executor.due_outcome_signals(state.session, state.epoch_id):
+            due = book.executor.due_outcome_signals(state.session, state.epoch_id)
+            if not due:
                 continue
+            # integrator-2: simplify inspect guard once fix-ledger-exec adds caches & due= to record_due_outcomes.
+            extra_kwargs: dict[str, Any] = {}
+            params = inspect.signature(book.executor.record_due_outcomes).parameters
+            if "fetched_actions_cache" in params:
+                extra_kwargs["fetched_actions_cache"] = fetched_actions_cache
+            if "fetched_action_errors_cache" in params:
+                extra_kwargs["fetched_action_errors_cache"] = fetched_action_errors_cache
+            if "due" in params:
+                extra_kwargs["due"] = due
             try:
                 book.executor.record_due_outcomes(
                     state.session,
@@ -1379,6 +1393,7 @@ class DailyRunner:
                     current_actions=current_actions,
                     fetched_bars_cache=fetched_bars_cache,
                     fetched_errors_cache=fetched_errors_cache,
+                    **extra_kwargs,
                 )
             except Exception as error:
                 _log_boundary_failure("due_outcomes", state.session, error)
@@ -1413,6 +1428,12 @@ class DailyRunner:
                 for action in book.ledger.pending_dividend_actions():
                     pending_dividends.setdefault(action.action_id, action)
             try:
+                # integrator-2: pass max_fetch_age unconditionally once fix-ledger-exec (#11) is merged.
+                bundle_kwargs: dict[str, Any] = {}
+                if "max_fetch_age" in inspect.signature(SessionExecutor.fetch_input_bundle).parameters:
+                    bundle_kwargs["max_fetch_age"] = timedelta(
+                        hours=float(self.config.paper_ledger.bar_max_age_hours)
+                    )
                 state.bundle = SessionExecutor.fetch_input_bundle(
                     session,
                     governed_tickers,
@@ -1427,6 +1448,7 @@ class DailyRunner:
                         d: tuple(sorted(ts)) for d, ts in continuity_requirements.items()
                     },
                     dividend_actions=tuple(pending_dividends[k] for k in sorted(pending_dividends)),
+                    **bundle_kwargs,
                 )
                 if state.bundle.governed_failure_map:
                     raise GovernedMarketDataError(state.bundle.governed_failure_map)
@@ -2104,39 +2126,81 @@ class DailyRunner:
         )
         consumed: set[tuple[str, str]] = set()
         pending: dict[tuple[str, str], dict[str, Any]] = {}
-        owned_signal_ids = book.ledger.cohort_signal_ids(
-            epoch_id=epoch_id, policy_id=book.policy_id, end_session=session
-        )
-        for record in book.ledger.read_signals(
-            end_session=session, epoch_id=epoch_id, policy_id=book.policy_id
-        ):
-            if record.signal_id not in owned_signal_ids or record.reference_session >= session:
-                continue
-            identity = (record.event_key, record.strategy)
-            observation = book.ledger.signal_observation(record.signal_id)
-            if observation is None:
+        conn = getattr(book.ledger, "connection", None)
+        if conn is not None and book.policy_id is not None:
+            session_iso = session.isoformat()
+            raw_obs: list[tuple[str, str, str, str, datetime, dict[str, object] | None, dict[str, object] | None]] = []
+            for r_sid, r_ek, r_strat, r_dir, r_obs_at, r_ctx_json in conn.execute(
+                """SELECT s.signal_id, s.event_key, s.strategy, s.direction, s.observed_at,
+                          c.payload_json
+                   FROM signals s
+                   LEFT JOIN signal_candidate_contexts c ON c.signal_id = s.signal_id
+                   WHERE s.epoch_id = ? AND s.policy_id = ? AND s.reference_session < ?
+                     AND s.event_key IN (
+                         SELECT DISTINCT s2.event_key
+                         FROM signals s2
+                         JOIN signal_candidate_contexts c2 ON c2.signal_id = s2.signal_id
+                         WHERE s2.epoch_id = ? AND s2.policy_id = ? AND s2.reference_session < ?
+                           AND (c2.payload_json LIKE '%"cutoff-late"%' OR json_valid(c2.payload_json) = 0)
+                     )
+                   ORDER BY s.reference_session, s.signal_id""",
+                (epoch_id, book.policy_id, session_iso, epoch_id, book.policy_id, session_iso),
+            ).fetchall():
+                ctx, jrn = _unpack_signal_context(r_ctx_json)
+                raw_obs.append(
+                    (
+                        str(r_sid),
+                        str(r_ek),
+                        str(r_strat),
+                        str(r_dir),
+                        _parse_ledger_datetime(str(r_obs_at)),
+                        ctx,
+                        jrn,
+                    )
+                )
+        else:
+            owned_signal_ids = book.ledger.cohort_signal_ids(
+                epoch_id=epoch_id, policy_id=book.policy_id, end_session=session
+            )
+            raw_obs = [
+                (
+                    rec.signal_id,
+                    rec.event_key,
+                    rec.strategy,
+                    rec.direction,
+                    rec.observed_at,
+                    ctx,
+                    jrn,
+                )
+                for rec, ctx, jrn in book.ledger.read_signal_observations(
+                    end_session=session, epoch_id=epoch_id, policy_id=book.policy_id
+                )
+                if rec.signal_id in owned_signal_ids and rec.reference_session < session
+            ]
+        for sig_id, event_key, strategy, direction, observed_at, context, journal in raw_obs:
+            identity = (event_key, strategy)
+            if context is None or journal is None:
                 consumed.add(identity)
                 continue
-            _, context, journal = observation
             if journal.get("status", "timely") != "cutoff-late":
                 consumed.add(identity)
                 continue
             signal = context.get("signal")
             if not isinstance(signal, dict):
-                raise ValueError(f"signal {record.signal_id} lacks canonical committee context")
+                raise ValueError(f"signal {sig_id} lacks canonical committee context")
             metadata = signal.get("metadata", {})
             view_direction = (
                 str(
                     _project_signal_for_view(
-                        {**signal, "direction": record.direction},
+                        {**signal, "direction": direction},
                         strip_llm_signal=True,
                     ).get("direction", "")
                 ).strip()
                 if strip_llm
-                else record.direction
+                else direction
             )
             if (
-                record.strategy in disabled
+                strategy in disabled
                 or signal.get("journal_only")
                 or view_direction not in {"long", "short"}
                 or not isinstance(metadata, dict)
@@ -2146,12 +2210,12 @@ class DailyRunner:
                     and metadata.get("analysis_status") != "validated"
                     and not metadata.get("deterministic_evidence_complete")
                 )
-                or record.observed_at > cutoff
+                or observed_at > cutoff
             ):
                 continue
             if identity not in pending:
                 retained = dict(signal)
-                retained["metadata"] = {**metadata, "retained_from_signal_id": record.signal_id}
+                retained["metadata"] = {**metadata, "retained_from_signal_id": sig_id}
                 pending[identity] = retained
         return [pending[key] for key in sorted(pending) if key not in consumed]
 
@@ -3180,15 +3244,56 @@ class DailyRunner:
         timely: list[tuple[dict[str, Any], SignalRecord]] = []
         late_ids: list[str] = []
         seen_signal_ids: set[str] = set()
-        prior_by_event: dict[tuple[str, str], list[SignalRecord]] = {}
-        owned_prior_signal_ids = book.ledger.cohort_signal_ids(
-            epoch_id=epoch_id, policy_id=policy_id, end_session=session
-        )
-        for row in book.ledger.read_signals(
-            end_session=session, epoch_id=epoch_id, policy_id=policy_id
-        ):
-            if row.signal_id in owned_prior_signal_ids and row.reference_session < session:
-                prior_by_event.setdefault((row.event_key, row.strategy), []).append(row)
+        # Query prior rows ONLY for today's candidate event_keys (kills O(N^2) history scan).
+        prior_any: set[tuple[str, str]] = set()
+        prior_timely_set: set[tuple[str, str]] = set()
+        today_event_keys: set[str] = set()
+        for signal in shared_signals:
+            tk = str(signal.get("ticker", "")).strip().upper()
+            st = str(signal.get("strategy", "")).strip()
+            meta = signal.get("metadata") if isinstance(signal.get("metadata"), dict) else {}
+            if tk and st:
+                try:
+                    today_event_keys.add(_resolve_signal_event_key(st, tk, meta, session))
+                except (TypeError, ValueError):
+                    pass
+        if today_event_keys:
+            conn = getattr(book.ledger, "connection", None)
+            if conn is not None and policy_id is not None:
+                sorted_keys = sorted(today_event_keys)
+                session_iso = session.isoformat()
+                for offset in range(0, len(sorted_keys), 500):
+                    chunk = sorted_keys[offset : offset + 500]
+                    ph = ",".join("?" for _ in chunk)
+                    for r_ek, r_strat, r_ctx_json in conn.execute(
+                        f"""SELECT s.event_key, s.strategy, c.payload_json
+                            FROM signals s
+                            LEFT JOIN signal_candidate_contexts c ON c.signal_id = s.signal_id
+                            WHERE s.epoch_id = ? AND s.policy_id = ? AND s.reference_session < ?
+                              AND s.event_key IN ({ph})""",
+                        (epoch_id, policy_id, session_iso, *chunk),
+                    ).fetchall():
+                        key = (str(r_ek), str(r_strat))
+                        prior_any.add(key)
+                        _, jrn = _unpack_signal_context(r_ctx_json)
+                        if jrn is None or jrn.get("status", "timely") != "cutoff-late":
+                            prior_timely_set.add(key)
+            else:
+                owned_prior_signal_ids = book.ledger.cohort_signal_ids(
+                    epoch_id=epoch_id, policy_id=policy_id, end_session=session
+                )
+                for row, _ctx, jrn in book.ledger.read_signal_observations(
+                    end_session=session, epoch_id=epoch_id, policy_id=policy_id
+                ):
+                    if (
+                        row.signal_id in owned_prior_signal_ids
+                        and row.reference_session < session
+                        and row.event_key in today_event_keys
+                    ):
+                        key = (row.event_key, row.strategy)
+                        prior_any.add(key)
+                        if jrn is None or jrn.get("status", "timely") != "cutoff-late":
+                            prior_timely_set.add(key)
 
         for signal in shared_signals:
             ticker = str(signal.get("ticker", "")).strip().upper()
@@ -3208,16 +3313,10 @@ class DailyRunner:
             metadata = signal.get("metadata") if isinstance(signal.get("metadata"), dict) else {}
             event_key = _resolve_signal_event_key(strategy, ticker, metadata, session)
             sig_id = metric_signal_id(epoch_id, strategy, policy_id, direction, event_key)
-            prior_events = prior_by_event.get((event_key, strategy), [])
-            prior_timely = [
-                row
-                for row in prior_events
-                if (obs := book.ledger.signal_observation(row.signal_id)) is None
-                or obs[2].get("status", "timely") != "cutoff-late"
-            ]
-            if prior_timely:
+            event_pair = (event_key, strategy)
+            if event_pair in prior_timely_set:
                 continue
-            if prior_events:
+            if event_pair in prior_any:
                 sig_id = metric_signal_id(
                     epoch_id,
                     strategy,
