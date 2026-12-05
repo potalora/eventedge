@@ -217,7 +217,7 @@ def student_t_two_sided_p(t_stat: float, df: float) -> float:
         return 1.0
     abs_t = abs(t_val)
     if df_f is None:
-        return max(0.0, min(1.0, 2.0 * _STD_NORMAL.cdf(-abs_t)))
+        return max(0.0, min(1.0, math.erfc(abs_t / math.sqrt(2.0))))
     a = 0.5 * df_f
     if a <= 0.0 or df_f < _TINY_DF_LIMIT:
         return 1.0
@@ -255,13 +255,15 @@ def student_t_critical(alpha: float, df: float) -> float:
         if hi > _T_ASYMP_HI:
             raise ValueError(f"student_t_critical overflow for alpha={alpha_f}, df={df_f}")
         lo, hi = hi, hi * 2.0
-    for _ in range(96):
+    for _ in range(128):
         mid = 0.5 * (lo + hi)
+        if mid == lo or mid == hi:
+            break
         if student_t_two_sided_p(mid, df_f) > alpha_f:
             lo = mid
         else:
             hi = mid
-        if hi - lo <= 1e-13 * max(1.0, hi):
+        if hi - lo <= 1e-13 * max(abs(hi), 1e-300):
             break
     return 0.5 * (lo + hi)
 
@@ -299,6 +301,8 @@ def ttest_1samp(values: Sequence[float] | np.ndarray, popmean: float = 0.0) -> T
         return TTestResult(n, mean, None, None, None)
     if s_std <= 0.0:
         return TTestResult(n, mean, 0.0, None, None)
+    if std <= 0.0:
+        return TTestResult(n, mean, None, None, None)
     t_stat = (s_mean - mu0 / scale) / (s_std / math.sqrt(n))
     if not math.isfinite(t_stat):
         return TTestResult(n, mean, std, None, None)
@@ -466,7 +470,8 @@ def matched_random_null(
     obs_mean_s, null_mean_s = float(np.mean(scaled_obs)), float(np.mean(null_means_s))
     null_std_s = (0.0 if np.all(null_means_s == null_means_s[0]) else float(np.std(null_means_s - null_means_s[0], ddof=1))) if draws >= 2 else 0.0
     spread_s = obs_mean_s - null_mean_s
-    tol_s = 1e-15 if scale == 1.0 else 1e-15 * max(1.0, abs(spread_s), abs(null_mean_s))
+    mag_s = max(abs(obs_mean_s), abs(null_mean_s), float(np.max(np.abs(null_means_s))))
+    tol_s = 1e-12 * mag_s
     exceed = int(np.sum(np.abs(null_means_s - null_mean_s) >= abs(spread_s) - tol_s))
     raw_out = (
         obs_mean_s * scale,
@@ -532,10 +537,15 @@ def deflated_sharpe_ratio(
         if n_trials_i == 1:
             exp_max = bench
         else:
-            p1, p2 = 1.0 - 1.0 / n_trials_i, 1.0 - 1.0 / (n_trials_i * math.e)
-            if p1 >= 1.0 or p2 >= 1.0:
+            q1 = 1.0 / n_trials_i
+            q2 = q1 / math.e
+            if not (0.0 < q2 <= q1 < 1.0):
                 return _bad(sr, vf=var_fac)
-            exp_max = bench + sr_scale * ((1.0 - _EULER_MASCHERONI) * _STD_NORMAL.inv_cdf(p1) + _EULER_MASCHERONI * _STD_NORMAL.inv_cdf(p2))
+            try:
+                z1, z2 = -_STD_NORMAL.inv_cdf(q1), -_STD_NORMAL.inv_cdf(q2)
+            except (StatisticsError, ValueError, OverflowError):
+                return _bad(sr, vf=var_fac)
+            exp_max = bench + sr_scale * ((1.0 - _EULER_MASCHERONI) * z1 + _EULER_MASCHERONI * z2)
         sr_se = math.sqrt(var_fac / float(n_obs_i - 1))
     except OverflowError:
         return _bad(sr)
@@ -544,7 +554,8 @@ def deflated_sharpe_ratio(
     z_stat = (sr - exp_max) / sr_se
     if not math.isfinite(z_stat):
         return _bad(sr, exp_max, var_fac, sr_se)
-    return DeflatedSharpeResult(max(0.0, min(1.0, float(_STD_NORMAL.cdf(z_stat)))), "ok", float(z_stat), float(exp_max), float(var_fac), float(sr_se), sr, n_obs_i, n_trials_i)
+    dsr_val = (0.5 * math.erfc(-z_stat / math.sqrt(2.0))) if z_stat < 0.0 else float(_STD_NORMAL.cdf(z_stat))
+    return DeflatedSharpeResult(max(0.0, min(1.0, dsr_val)), "ok", float(z_stat), float(exp_max), float(var_fac), float(sr_se), sr, n_obs_i, n_trials_i)
 
 
 @dataclass(frozen=True)
@@ -620,7 +631,7 @@ def summarize_sample(
     nf = (student_t_critical(alpha_f, n - 1) * tt.std / math.sqrt(n)) if (n >= 2 and tt.std is not None) else None
     status, limiter = (
         ("insufficient_data", "n_lt_2") if n < 2
-        else ("degenerate_variance", "numeric_overflow") if tt.std is None
+        else ("degenerate_variance", "numeric_underflow" if float(np.max(np.abs(arr))) < 1.0 else "numeric_overflow") if tt.std is None
         else ("degenerate_variance", "zero_sample_variance") if tt.t_stat is None
         else ("ok", "none")
     )
