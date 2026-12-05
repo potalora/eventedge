@@ -25,8 +25,10 @@ from tradingagents.strategies.experiments.stats import (
     deflated_sharpe_ratio,
     fit_ols_factor_model,
     matched_random_null,
+    student_t_critical,
     student_t_two_sided_p,
     sum_car,
+    summarize_sample,
     ttest_1samp,
 )
 from tradingagents.strategies.experiments.trial_ledger import (
@@ -35,6 +37,7 @@ from tradingagents.strategies.experiments.trial_ledger import (
     TrialLedgerSummary,
     TrialRecord,
     append_trial_record,
+    export_trial_ledger_jsonl,
     read_trial_ledger,
 )
 
@@ -57,6 +60,7 @@ __all__ = [
     "classify_cap_tier",
     "compute_abnormal_returns",
     "deflated_sharpe_ratio",
+    "export_trial_ledger_jsonl",
     "fit_ols_factor_model",
     "format_audit_json",
     "format_audit_markdown",
@@ -64,8 +68,10 @@ __all__ = [
     "matched_random_null",
     "read_trial_ledger",
     "run_offline_audit",
+    "student_t_critical",
     "student_t_two_sided_p",
     "sum_car",
+    "summarize_sample",
     "ttest_1samp",
     "write_audit_report",
 ]
