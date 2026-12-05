@@ -720,7 +720,10 @@ class TestIsolatedConfigAndLayout:
             {"usaspending": {"scoring_mode": "fuzzy"}},
             {"usaspending": {"min_fetch_amount": -1.0}},
             {"usaspending": {"max_pages": 0}},
+            {"usaspending": {"max_pages": 1001}},
             {"usaspending": {"min_award_to_mcap": 0.10, "full_score_ratio": 0.05}},
+            {"usaspending": {"crosswalk_path": "/var/tmp/crosswalk.json"}},
+            {"usaspending": {"crosswalk_sha256": "a" * 64}},
             {"usaspending": {"crosswalk_sha256": "not-a-sha"}},
             {"usaspending": {"unknown_key": 1}},
         ],
@@ -737,6 +740,8 @@ class TestIsolatedConfigAndLayout:
             CohortConfig("c", "s", "3m", "100k", allowed_strategies=())
         with pytest.raises(ConfigValidationError):
             CohortConfig("c", "s", "3m", "100k", allowed_strategies=("earnings_call", "earnings_call"))
+        with pytest.raises(ConfigValidationError):
+            CohortConfig("c", "s", "3m", "100k", allowed_strategies=("typo_strategy",))
         with pytest.raises(ConfigValidationError):
             CohortConfig("c", "s", "3m", "100k", allowed_strategies="earnings_call")  # type: ignore[arg-type]
         with pytest.raises(ConfigValidationError):

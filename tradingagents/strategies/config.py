@@ -219,6 +219,7 @@ class CohortConfig:
                 self.allowed_strategies,
                 "cohort.allowed_strategies",
                 allow_empty=False,
+                allowed=VALID_STRATEGIES,
             )
         _check_str(self.committee_mode, "cohort.committee_mode", allowed=VALID_COMMITTEE_MODES)
         _check_str(self.search_mode, "cohort.search_mode", allowed=VALID_SEARCH_MODES)
@@ -742,7 +743,7 @@ class USASpendingConfig:
             "usaspending",
             {
                 "min_fetch_amount": ("float", 0.0, None),
-                "max_pages": ("int", 1, 5000),
+                "max_pages": ("int", 1, 1000),
                 "scoring_mode": ("str", VALID_USASPENDING_SCORING_MODES),
                 "min_award_amount": ("float", 0.0, None),
                 "min_award_to_mcap": ("float", 0.0, 1.0),
@@ -754,6 +755,10 @@ class USASpendingConfig:
         if self.full_score_ratio < self.min_award_to_mcap:
             raise ConfigValidationError(
                 "usaspending.full_score_ratio must be >= min_award_to_mcap"
+            )
+        if (self.crosswalk_path is None) != (self.crosswalk_sha256 is None):
+            raise ConfigValidationError(
+                "usaspending.crosswalk_path and crosswalk_sha256 must be set together"
             )
         if self.crosswalk_sha256 is not None and not _SHA256_RE.fullmatch(
             self.crosswalk_sha256
