@@ -695,34 +695,47 @@ def _find_cyclic_call_ids(calls: Sequence[PullCallSpec]) -> set[str]:
             except InvalidRefError:
                 pass
     cyclic: set[str] = set()
-    state: dict[str, int] = {}
-    path: list[str] = []
-    pos_in_path: dict[str, int] = {}
+    next_index = 0
+    indices: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: set[str] = set()
+    scc_stack: list[str] = []
     for start in edges:
-        if state.get(start, 0) != 0:
+        if start in indices:
             continue
-        state[start] = 1
-        pos_in_path[start] = len(path)
-        path.append(start)
+        indices[start] = lowlink[start] = next_index
+        next_index += 1
+        scc_stack.append(start)
+        on_stack.add(start)
         frames: list[tuple[str, Iterator[str]]] = [(start, iter(sorted(edges[start])))]
         while frames:
             node, it = frames[-1]
             nxt = next(it, None)
             if nxt is None:
                 frames.pop()
-                path.pop()
-                pos_in_path.pop(node, None)
-                state[node] = 2
+                if lowlink[node] == indices[node]:
+                    scc: list[str] = []
+                    while True:
+                        member = scc_stack.pop()
+                        on_stack.remove(member)
+                        scc.append(member)
+                        if member == node:
+                            break
+                    if len(scc) > 1 or node in edges[node]:
+                        cyclic.update(scc)
+                if frames:
+                    parent = frames[-1][0]
+                    if lowlink[node] < lowlink[parent]:
+                        lowlink[parent] = lowlink[node]
                 continue
-            if nxt == node:
-                cyclic.add(node)
-            elif state.get(nxt, 0) == 1:
-                cyclic.update(path[pos_in_path[nxt] :])
-            elif state.get(nxt, 0) == 0:
-                state[nxt] = 1
-                pos_in_path[nxt] = len(path)
-                path.append(nxt)
+            if nxt not in indices:
+                indices[nxt] = lowlink[nxt] = next_index
+                next_index += 1
+                scc_stack.append(nxt)
+                on_stack.add(nxt)
                 frames.append((nxt, iter(sorted(edges[nxt]))))
+            elif nxt in on_stack and indices[nxt] < lowlink[node]:
+                lowlink[node] = indices[nxt]
     return cyclic
 
 

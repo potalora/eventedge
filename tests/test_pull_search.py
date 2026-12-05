@@ -1368,3 +1368,71 @@ def test_r4_find_cyclic_call_ids_iterative_handles_1200_call_chain_and_cycle() -
         PullCallSpec("ok2", "get_prior_journal", {"x": "prev:ok1.items.0"}, hop=2),
     ]
     assert pull_search_mod._find_cyclic_call_ids(mixed) == {"s1", "a", "b"}
+
+
+def test_r5_tarjan_scc_detects_chorded_and_overlapping_cycles() -> None:
+    """R5 P2 #4: iterative Tarjan SCC marks every vertex in chorded/overlapping cycles."""
+    assert_worktree_import(pull_search_mod)
+    chorded = [
+        PullCallSpec("a", "get_prior_journal", {"x": "prev:b.items.0", "y": "prev:c.items.0"}, hop=1),
+        PullCallSpec("b", "get_prior_journal", {"x": "prev:a.items.0"}, hop=1),
+        PullCallSpec("c", "get_prior_journal", {"x": "prev:b.items.0"}, hop=2),
+    ]
+    assert pull_search_mod._find_cyclic_call_ids(chorded) == {"a", "b", "c"}
+    assert pull_search_mod._find_cyclic_call_ids(list(reversed(chorded))) == {"a", "b", "c"}
+
+    bundle = run_pull_search(
+        chorded,
+        as_of_session="2026-06-15",
+        now_utc="2026-06-16T00:00:00Z",
+        handlers={"get_prior_journal": lambda _a, _c: {"items": []}},
+    )
+    by_id = {r.call_id: r for r in bundle.receipts}
+    for cid in ("a", "b", "c"):
+        assert by_id[cid].status == "invalid_ref"
+        assert f"cyclic reference involving {cid!r}" in (by_id[cid].error or "")
+
+    # Direct resolve_prev_args rejects 'c' as cyclic even when 'b' is pre-populated.
+    with pytest.raises(pull_search_mod.InvalidRefError, match="cyclic reference involving 'c'"):
+        pull_search_mod.resolve_prev_args(
+            {"x": "prev:b.items.0"},
+            current_call_id="c",
+            current_hop=2,
+            known_hops={"a": 1, "b": 1, "c": 2},
+            completed_outputs={"b": {"items": [1]}},
+            cyclic_ids=pull_search_mod._find_cyclic_call_ids(chorded),
+        )
+
+    # One-way bridge between two 2-cycles excludes bridge; closing return edge joins all 5 into one SCC.
+    bridged = [
+        PullCallSpec("x1", "get_prior_journal", {"x": "prev:x2.items.0"}, hop=1),
+        PullCallSpec("x2", "get_prior_journal", {"x": "prev:x1.items.0", "y": "prev:mid.items.0"}, hop=1),
+        PullCallSpec("mid", "get_prior_journal", {"x": "prev:y1.items.0"}, hop=1),
+        PullCallSpec("y1", "get_prior_journal", {"x": "prev:y2.items.0"}, hop=1),
+        PullCallSpec("y2", "get_prior_journal", {"x": "prev:y1.items.0"}, hop=1),
+    ]
+    assert pull_search_mod._find_cyclic_call_ids(bridged) == {"x1", "x2", "y1", "y2"}
+    closed_bridge = [
+        *bridged[:-1],
+        PullCallSpec("y2", "get_prior_journal", {"x": "prev:y1.items.0", "y": "prev:x1.items.0"}, hop=1),
+    ]
+    assert pull_search_mod._find_cyclic_call_ids(closed_bridge) == {"x1", "x2", "mid", "y1", "y2"}
+
+    # Multi-chord SCC excludes entry and exit nodes.
+    multi = [
+        PullCallSpec("entry", "get_prior_journal", {"x": "prev:a.items.0"}, hop=1),
+        PullCallSpec("a", "get_prior_journal", {"x": "prev:b.items.0", "y": "prev:d.items.0"}, hop=1),
+        PullCallSpec("b", "get_prior_journal", {"x": "prev:c.items.0", "y": "prev:e.items.0"}, hop=1),
+        PullCallSpec("c", "get_prior_journal", {"x": "prev:a.items.0", "y": "prev:exit.items.0"}, hop=1),
+        PullCallSpec("d", "get_prior_journal", {"x": "prev:c.items.0"}, hop=1),
+        PullCallSpec("e", "get_prior_journal", {"x": "prev:a.items.0"}, hop=1),
+        PullCallSpec("exit", "get_prior_journal", {"ticker": "AAPL"}, hop=1),
+    ]
+    assert pull_search_mod._find_cyclic_call_ids(multi) == {"a", "b", "c", "d", "e"}
+
+    # 1,200-node acyclic chain leading into chorded tail cycle (no RecursionError).
+    deep_tail = [
+        PullCallSpec(f"n{i}", "get_prior_journal", {"x": f"prev:n{i + 1}.items.0" if i < 1199 else "prev:a.items.0"}, hop=1)
+        for i in range(1200)
+    ] + chorded
+    assert pull_search_mod._find_cyclic_call_ids(deep_tail) == {"a", "b", "c"}

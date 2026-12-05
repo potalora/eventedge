@@ -60,7 +60,7 @@ _APPEND_TABLES: tuple[str, ...] = ("forecasts", "clv_observations", "resolutions
 _ROWID_GUARD_TABLES: tuple[str, ...] = ("market_snapshots", *_APPEND_TABLES)
 _EXPECTED_TRIGGERS: frozenset[str] = frozenset({
     "trg_snapshots_referenced_immutable", "trg_snapshots_referenced_no_delete",
-    "trg_snapshots_no_replace",
+    "trg_snapshots_no_replace", "trg_snapshots_no_replace_update",
     "trg_forecasts_forward_only", "trg_clv_forward_only",
     *(f"trg_{t}_{s}" for t in _ROWID_GUARD_TABLES for s in ("no_rowid_replace", "positive_rowid")),
     *(f"trg_{t}_{s}" for t in _APPEND_TABLES for s in ("immutable", "no_delete", "no_replace")),
@@ -108,26 +108,32 @@ _SNAP_REF_TRIGGERS: tuple[str, ...] = tuple(
     "BEGIN SELECT RAISE(ABORT, 'forward_only: referenced snapshot is immutable'); END"
     for sfx, act in (("immutable", "UPDATE"), ("no_delete", "DELETE"))
 )
+_SNAP_CONFLICT_PRED: str = (
+    "("
+    "    (s.venue = NEW.venue AND s.market_id = NEW.market_id AND s.observed_at_us = NEW.observed_at_us) "
+    "    OR (NEW.snapshot_id IS NOT NULL AND s.snapshot_id = NEW.snapshot_id)"
+    ") AND ("
+    "    EXISTS (SELECT 1 FROM forecasts f WHERE f.snapshot_id = s.snapshot_id) "
+    "    OR EXISTS (SELECT 1 FROM clv_observations c WHERE c.ref_snapshot_id = s.snapshot_id) "
+    "    OR s.venue IS NOT NEW.venue OR s.market_id IS NOT NEW.market_id "
+    "    OR s.title IS NOT NEW.title OR s.topic IS NOT NEW.topic "
+    "    OR s.yes_bid IS NOT NEW.yes_bid OR s.yes_ask IS NOT NEW.yes_ask "
+    "    OR s.yes_mid IS NOT NEW.yes_mid OR s.spread IS NOT NEW.spread "
+    "    OR s.last_price IS NOT NEW.last_price OR s.volume IS NOT NEW.volume "
+    "    OR s.open_interest IS NOT NEW.open_interest OR s.status IS NOT NEW.status "
+    "    OR s.observed_at_us IS NOT NEW.observed_at_us OR s.close_time_us IS NOT NEW.close_time_us"
+    ")"
+)
 _SNAP_NO_REPLACE_TRIGGER: str = (
     "CREATE TRIGGER IF NOT EXISTS trg_snapshots_no_replace BEFORE INSERT ON market_snapshots "
-    "WHEN EXISTS ("
-    "    SELECT 1 FROM market_snapshots s "
-    "    WHERE ("
-    "        (s.venue = NEW.venue AND s.market_id = NEW.market_id AND s.observed_at_us = NEW.observed_at_us) "
-    "        OR (NEW.snapshot_id IS NOT NULL AND s.snapshot_id = NEW.snapshot_id)"
-    "    ) AND ("
-    "        EXISTS (SELECT 1 FROM forecasts f WHERE f.snapshot_id = s.snapshot_id) "
-    "        OR EXISTS (SELECT 1 FROM clv_observations c WHERE c.ref_snapshot_id = s.snapshot_id) "
-    "        OR s.venue IS NOT NEW.venue OR s.market_id IS NOT NEW.market_id "
-    "        OR s.title IS NOT NEW.title OR s.topic IS NOT NEW.topic "
-    "        OR s.yes_bid IS NOT NEW.yes_bid OR s.yes_ask IS NOT NEW.yes_ask "
-    "        OR s.yes_mid IS NOT NEW.yes_mid OR s.spread IS NOT NEW.spread "
-    "        OR s.last_price IS NOT NEW.last_price OR s.volume IS NOT NEW.volume "
-    "        OR s.open_interest IS NOT NEW.open_interest OR s.status IS NOT NEW.status "
-    "        OR s.observed_at_us IS NOT NEW.observed_at_us OR s.close_time_us IS NOT NEW.close_time_us"
-    "    )"
-    ") "
+    f"WHEN EXISTS (SELECT 1 FROM market_snapshots s WHERE {_SNAP_CONFLICT_PRED}) "
     "BEGIN SELECT RAISE(ABORT, 'forward_only: referenced or conflicting snapshot cannot be replaced'); END"
+)
+_SNAP_NO_REPLACE_UPDATE_TRIGGER: str = (
+    "CREATE TRIGGER IF NOT EXISTS trg_snapshots_no_replace_update BEFORE UPDATE ON market_snapshots "
+    "WHEN NEW.snapshot_id IS NULL OR NEW.snapshot_id < 1 OR NEW.rowid < 1 "
+    f"OR EXISTS (SELECT 1 FROM market_snapshots s WHERE s.snapshot_id != OLD.snapshot_id AND ({_SNAP_CONFLICT_PRED})) "
+    "BEGIN SELECT RAISE(ABORT, 'forward_only: invalid, referenced, or conflicting snapshot update'); END"
 )
 _APPEND_ONLY_TRIGGERS: tuple[str, ...] = tuple(
     f"CREATE TRIGGER IF NOT EXISTS trg_{tbl}_{sfx} BEFORE {act} ON {tbl} "
@@ -246,6 +252,7 @@ _DDL_STATEMENTS: tuple[str, ...] = (
 )""",
     *_SNAP_REF_TRIGGERS,
     _SNAP_NO_REPLACE_TRIGGER,
+    _SNAP_NO_REPLACE_UPDATE_TRIGGER,
     *_APPEND_ONLY_TRIGGERS,
     *_APPEND_NO_REPLACE_TRIGGERS,
     f"""CREATE TRIGGER IF NOT EXISTS trg_forecasts_forward_only BEFORE INSERT ON forecasts
@@ -288,7 +295,9 @@ END""",
 )
 
 
-def _inspect_lab_schema(conn: sqlite3.Connection, label: Path) -> tuple[bool, set[str]]:
+def _inspect_lab_schema(
+    conn: sqlite3.Connection, label: Path, *, quick_check: bool = True
+) -> tuple[bool, set[str]]:
     try:
         rows = conn.execute("SELECT type, name FROM sqlite_master WHERE type IN ('table', 'view', 'trigger')").fetchall()
         tables = {
@@ -300,7 +309,8 @@ def _inspect_lab_schema(conn: sqlite3.Connection, label: Path) -> tuple[bool, se
         views = sorted({str(r["name"]).lower() for r in rows if r["type"] == "view"})
         triggers = {str(r["name"]) for r in rows if r["type"] == "trigger"}
         if not tables and not views:
-            assert_sqlite_quick_check(conn, label, label="SQLite database")
+            if quick_check:
+                assert_sqlite_quick_check(conn, label, label="SQLite database")
             return False, triggers
         missing = sorted(LAB_TABLES - tables)
         extra = sorted(tables - LAB_TABLES)
@@ -311,7 +321,8 @@ def _inspect_lab_schema(conn: sqlite3.Connection, label: Path) -> tuple[bool, se
                 + ([f"unexpected views {views}"] if views else [])
             )
             raise ValueError(f"incompatible prediction_lab schema in {label}: {', '.join(parts)}")
-        assert_sqlite_quick_check(conn, label, label="SQLite database")
+        if quick_check:
+            assert_sqlite_quick_check(conn, label, label="SQLite database")
         row = conn.execute("SELECT value FROM schema_metadata WHERE key = 'schema_version'").fetchone()
     except sqlite3.DatabaseError as exc:
         raise classify_sqlite_error(exc, label, label="SQLite database") from exc
@@ -360,15 +371,17 @@ def _open_lab_db(db_path: str | Path, *, readonly: bool = False, init_schema: bo
         with _open_lab_ro(target) as (conn, _):
             yield conn
         return
+    preflight_checked = False
     if file_size is not None and file_size > 0:
         with _open_lab_ro(target):
             pass
+        preflight_checked = True
     try:
         with open_sqlite(target, readonly=False, isolation_level=None) as conn:
             conn.execute("PRAGMA recursive_triggers = ON")
             conn.execute("BEGIN IMMEDIATE")
             try:
-                ready, triggers = _inspect_lab_schema(conn, target)
+                ready, triggers = _inspect_lab_schema(conn, target, quick_check=not preflight_checked)
                 if init_schema and (not ready or not _EXPECTED_TRIGGERS.issubset(triggers)):
                     for stmt in _DDL_STATEMENTS:
                         conn.execute(stmt)

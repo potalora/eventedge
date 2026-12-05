@@ -1073,3 +1073,53 @@ def test_r4_custom_map_prefix_precedes_static_exact_series_ticker() -> None:
         custom_map=pm_custom,
     )
     assert (pm_quote.topic, pm_quote.tickers, pm_quote.is_macro) == ("custom_pm", ("IEF",), False)
+
+
+def test_r5_error_suffix_linear_whitespace_and_kalshi_none_cursor() -> None:
+    """R5 P2 #3 & #5: O(N) _format_error_text on 50k whitespace runs; params={'cursor': None} omits cursor."""
+    assert_worktree_import(pm)
+    ws_cases = (
+        ("x" + " " * 50_000 + "[abc?q=1]", False),
+        ("err [a;" + " " * 50_000 + "x]!", False),
+        ("err" + " " * 50_000 + "[timeout]", True),
+    )
+    for sample, should_match in ws_cases:
+        t0 = time.perf_counter()
+        formatted = pm._format_error_text(sample)
+        m = pm._ERROR_SUFFIX_RE.search(sample)
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 0.05, f"unexpected quadratic delay ({elapsed:.4f}s)"
+        assert (m is not None) is should_match
+        if should_match:
+            assert formatted == "err [timeout]"
+        else:
+            assert len(formatted) <= 200 and "q=1" not in formatted
+
+    assert pm._format_error_text("err   \t  [http_error; http_status=503]") == "err [http_error; http_status=503]"
+    assert pm._format_error_text("[timeout]") == "[timeout]"
+    assert pm._ERROR_SUFFIX_RE.search("[timeout]") is None
+    assert pm._ERROR_SUFFIX_RE.search("err[timeout]") is None
+    multi = "failed [first] " + ("z" * 220) + " [timeout]"
+    multi_fmt = pm._format_error_text(multi)
+    assert len(multi_fmt) <= 200 and multi_fmt.endswith("[timeout]")
+
+    # P2 #5: params={"cursor": None} / "" / "   " must omit ?cursor= completely.
+    seen_urls: list[str] = []
+
+    def _kalshi_handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        cur = request.url.params.get("cursor")
+        if cur == "c1":
+            return httpx.Response(200, json={"markets": [], "cursor": "c2"})
+        return httpx.Response(200, json={"markets": [], "cursor": ""})
+
+    with _mock_client(_kalshi_handler) as client:
+        for blank in (None, "", "   "):
+            seen_urls.clear()
+            fetch_kalshi_markets(params={"cursor": blank}, client=client)
+            assert len(seen_urls) == 1
+            assert "cursor" not in seen_urls[0], f"leaked cursor param for {blank!r}: {seen_urls[0]}"
+        seen_urls.clear()
+        fetch_kalshi_markets(params={"cursor": "c1"}, max_pages=3, client=client)
+        assert len(seen_urls) == 2
+        assert "cursor=c1" in seen_urls[0] and "cursor=c2" in seen_urls[1]
