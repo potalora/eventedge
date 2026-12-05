@@ -470,6 +470,48 @@ def _pm_error_details(payload: Any) -> tuple[str, dict[str, str]]:
     return (next(iter(tokens)) if len(tokens) == 1 else "provider_error"), errs
 
 
+def _is_verified_no_listed_award(
+    candidate: Any,
+    strategy_name: str,
+    *,
+    usaspending_coverage: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True only for reviewed, resolved non-public USASpending awards."""
+    meta = getattr(candidate, "metadata", None)
+    if (
+        strategy_name != "govt_contracts"
+        or not isinstance(meta, Mapping)
+        or not bool(getattr(candidate, "journal_only", False))
+        or str(getattr(candidate, "ticker", "")) != ""
+        or meta.get("source") != "usaspending"
+        or meta.get("non_actionable_reason") != "verified_no_listed_target"
+        or meta.get("analysis_failure_reason")
+    ):
+        return False
+    attr = meta.get("issuer_attribution")
+    if (
+        not isinstance(attr, Mapping)
+        or attr.get("status") != "verified_no_listed_target"
+        or attr.get("resolved") is not True
+        or attr.get("verified") is not False
+        or attr.get("reason") != "verified_no_listed_target"
+        or not str(attr.get("crosswalk_version") or "").strip()
+    ):
+        return False
+    if isinstance(usaspending_coverage, Mapping):
+        if usaspending_coverage.get("complete") is False:
+            return False
+        cov_attr = usaspending_coverage.get("issuer_attribution")
+        if isinstance(cov_attr, Mapping):
+            if cov_attr.get("complete") is False:
+                return False
+            if "lookup_failures" in cov_attr:
+                lf = cov_attr["lookup_failures"]
+                if isinstance(lf, bool) or not isinstance(lf, (int, float)) or lf != 0:
+                    return False
+    return True
+
+
 def _rebuild_deferred_govt_health(
     prev: StrategyHealthRecord, pop: Any, enrichment: Mapping[str, Any]
 ) -> StrategyHealthRecord:
@@ -486,12 +528,19 @@ def _rebuild_deferred_govt_health(
         else {}
     )
     deadline_exhausted = provider_errors.get("analysis") == "model_deadline_exhausted"
+    prev_sc = prev_ev.get("source_coverage")
+    usa_cov = prev_sc.get("usaspending") if isinstance(prev_sc, Mapping) else None
     pop_reasons = {
         str(c.metadata["non_actionable_reason"])
         for c in pop if c.metadata.get("non_actionable_reason")
     }
     non_actionable = sorted(pop_reasons)
-    if non_actionable and not deadline_exhausted:
+    has_blocking = any(
+        c.metadata.get("non_actionable_reason")
+        and not _is_verified_no_listed_award(c, prev.strategy, usaspending_coverage=usa_cov)
+        for c in pop
+    )
+    if has_blocking and not deadline_exhausted:
         provider_errors["analysis"] = "required_evidence_unavailable"
     enr_errors = enrichment.get("errors")
     if "missing_market_cap" in pop_reasons and isinstance(enr_errors, Mapping) and enr_errors.get("yfinance_profile"):
@@ -1682,6 +1731,12 @@ class DailyRunner:
                 )
 
             provider_errors = _provider_errors(data, strategy.data_sources)
+            usa_payload = data.get("usaspending")
+            usa_cov = (
+                usa_payload.get("coverage")
+                if strategy.name == "govt_contracts" and isinstance(usa_payload, Mapping)
+                else None
+            )
             non_actionable = sorted(
                 {
                     c.metadata["non_actionable_reason"]
@@ -1693,7 +1748,18 @@ class DailyRunner:
                     )
                 }
             )
-            if non_actionable:
+            has_blocking_non_actionable = any(
+                c.metadata.get("non_actionable_reason")
+                and not (
+                    deferred_cap_norm
+                    and c.metadata.get("non_actionable_reason") == "missing_market_cap"
+                )
+                and not _is_verified_no_listed_award(
+                    c, strategy.name, usaspending_coverage=usa_cov
+                )
+                for c in candidates
+            )
+            if has_blocking_non_actionable:
                 provider_errors = dict(provider_errors, analysis="required_evidence_unavailable")
             if error is None and any(
                 str(c.metadata.get("analysis_failure_reason", "")).startswith(
