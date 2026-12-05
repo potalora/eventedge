@@ -257,6 +257,17 @@ def _strip_sidecar_suffix(name: str) -> str:
             return base
 
 
+def _wrap_sqlite_op_error(msg: str, src: sqlite3.OperationalError) -> sqlite3.OperationalError:
+    out = sqlite3.OperationalError(msg)
+    code = getattr(src, "sqlite_errorcode", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        out.sqlite_errorcode = code
+    name = getattr(src, "sqlite_errorname", None)
+    if isinstance(name, str):
+        out.sqlite_errorname = name
+    return out
+
+
 def classify_sqlite_error(
     exc: sqlite3.DatabaseError, target: Path, *, label: str = "SQLite database"
 ) -> Exception:
@@ -269,16 +280,29 @@ def classify_sqlite_error(
     busy_prefix = f"{label} busy/locked ({target}):"
     access_prefix = f"cannot access {label} ({target}):"
     if isinstance(exc, sqlite3.OperationalError) and raw.startswith((busy_prefix, access_prefix)):
-        return sqlite3.OperationalError(raw)
-    low = raw.lower()
+        return _wrap_sqlite_op_error(raw, exc)
     code = getattr(exc, "sqlite_errorcode", None)
-    primary = (code & 0xFF) if isinstance(code, int) else None
-    is_corrupt = primary in _SQLITE_CORRUPT_CODES or any(tok in low for tok in _SQLITE_CORRUPT_TOKENS)
-    if isinstance(exc, sqlite3.OperationalError) and not is_corrupt:
-        if primary in _SQLITE_LOCK_CODES or any(tok in low for tok in _SQLITE_LOCK_TOKENS):
-            return sqlite3.OperationalError(f"{busy_prefix} {raw}")
-        if primary in _SQLITE_ACCESS_CODES or any(tok in low for tok in _SQLITE_ACCESS_TOKENS):
-            return sqlite3.OperationalError(f"{access_prefix} {raw}")
+    primary = (code & 0xFF) if isinstance(code, int) and not isinstance(code, bool) else None
+    if primary in _SQLITE_CORRUPT_CODES:
+        return ValueError(f"corrupt {label} {target}: {raw}")
+    if isinstance(exc, sqlite3.OperationalError):
+        if primary in _SQLITE_LOCK_CODES:
+            return _wrap_sqlite_op_error(f"{busy_prefix} {raw}", exc)
+        if primary in _SQLITE_ACCESS_CODES:
+            return _wrap_sqlite_op_error(f"{access_prefix} {raw}", exc)
+        scan = raw
+        busy_sep = f" busy/locked ({target}):"
+        acc_sep = f" ({target}):"
+        if busy_sep in raw and not raw.lower().startswith("corrupt "):
+            scan = raw.split(busy_sep, 1)[1]
+        elif raw.startswith("cannot access ") and acc_sep in raw:
+            scan = raw.split(acc_sep, 1)[1]
+        low = scan.lower()
+        if not any(tok in low for tok in _SQLITE_CORRUPT_TOKENS):
+            if any(tok in low for tok in _SQLITE_LOCK_TOKENS):
+                return _wrap_sqlite_op_error(f"{busy_prefix} {raw}", exc)
+            if any(tok in low for tok in _SQLITE_ACCESS_TOKENS):
+                return _wrap_sqlite_op_error(f"{access_prefix} {raw}", exc)
     return ValueError(f"corrupt {label} {target}: {raw}")
 
 
@@ -296,14 +320,25 @@ def assert_sqlite_quick_check(
 
 
 def _inspect_sqlite_tier1_tables(
-    target: Path, display: Path, *, header_path: Path | None = None, reject_symlink: bool, sidecar: bool = False
+    target: Path,
+    display: Path,
+    *,
+    header_path: Path | None = None,
+    reject_symlink: bool,
+    sidecar: bool = False,
+    busy_timeout_ms: int = 10000,
 ) -> None:
     if not os.path.lexists(str(target)):
         return
     size, header = read_file_header(header_path or target, len(SQLITE_MAGIC), reject_symlink=reject_symlink)
     if size > 0 and header == SQLITE_MAGIC:
         try:
-            with open_sqlite(target, readonly=True, immutable=effective_immutable(target.resolve(), True)) as conn:
+            with open_sqlite(
+                target,
+                readonly=True,
+                busy_timeout_ms=busy_timeout_ms,
+                immutable=effective_immutable(target.resolve(), True),
+            ) as conn:
                 names = {str(r["name"]).lower() for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")}
         except sqlite3.DatabaseError as exc:
             raise classify_sqlite_error(exc, display, label="SQLite database") from exc
@@ -351,11 +386,13 @@ def assert_not_tier1_db(path: str | Path, *, reject_symlink: bool = True) -> Pat
                 continue
             seen_cands.add(cand_res)
             try:
-                _inspect_sqlite_tier1_tables(cand_res, raw, reject_symlink=False, sidecar=True)
+                _inspect_sqlite_tier1_tables(
+                    cand_res, raw, reject_symlink=False, sidecar=True, busy_timeout_ms=100
+                )
             except ValueError as exc:
-                if "Tier-1" in str(exc):
+                if str(exc).startswith("refusing Tier-1"):
                     raise
-            except OSError:
+            except (OSError, sqlite3.DatabaseError):
                 pass
         raise ValueError(f"refusing SQLite sidecar path {raw.name!r}: {raw}")
     _inspect_sqlite_tier1_tables(

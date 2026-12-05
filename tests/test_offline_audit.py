@@ -1680,3 +1680,138 @@ def test_r4_isolated_canonical_abstain_fail_rule_replay_limiter_seed_slippage_np
     assert len(set(tids)) == 2
     assert all(t.startswith("audit_causal_car_h3_") for t in tids)
     assert read_trial_ledger(shared_ledger).total_records == 2
+
+
+# ---------------------------------------------------------------------------
+# Round 5 regression tests (#113 P2 #1 & #5)
+# ---------------------------------------------------------------------------
+
+
+def test_r5_canonical_isolated_corpus_pinning_and_non_comparable_limiter(tmp_path: Path) -> None:
+    assert_worktree_import()
+
+    # P2 #1a: missing session on pinned iso_full_ai_pm NEVER splices iso_rule_baseline.
+    partial_recs = [
+        CommitteeRecord(
+            "iso_full_ai_pm", "3m", "100k", "2025-03-03", "ep1", "pol1", "selected",
+            ({"ticker": "AAPL", "direction": "long", "confidence": 0.9},), frozenset(),
+        ),
+        CommitteeRecord(
+            "iso_rule_baseline", "3m", "100k", "2025-03-03", "ep1", "pol1", "selected",
+            ({"ticker": "LOSR", "direction": "long", "confidence": 0.8},), frozenset(),
+        ),
+        CommitteeRecord(
+            "iso_rule_baseline", "3m", "100k", "2025-03-04", "ep1", "pol1", "selected",
+            ({"ticker": "LOSR", "direction": "long", "confidence": 0.8},), frozenset(),
+        ),
+    ]
+    canon_partial, src_partial = _canonical_session_recs(partial_recs, {})
+    assert src_partial == "recorded_committee_decisions"
+    assert sorted(canon_partial.keys()) == ["2025-03-03"]
+    assert [(r.ticker, r.direction) for r in canon_partial["2025-03-03"]] == [("AAPL", "long")]
+
+    # P2 #1b: tied-rank iso_src_* arms pin ONE cohort_id corpus-wide (no splicing on abstain/fail/omit).
+    src_recs = [
+        CommitteeRecord(
+            "iso_src_weather_ag", "3m", "100k", "2025-03-03", "ep1", "pol1", "selected",
+            ({"ticker": "CORN", "direction": "long", "confidence": 0.8},), frozenset(),
+        ),
+        CommitteeRecord(
+            "iso_src_weather_ag", "3m", "100k", "2025-03-04", "ep1", "pol1", "abstained",
+            (), frozenset(),
+        ),
+        CommitteeRecord(
+            "iso_src_weather_ag", "3m", "100k", "2025-03-05", "ep1", "pol1", "failed",
+            (), frozenset(),
+        ),
+        *(
+            CommitteeRecord(
+                "iso_src_govt_contracts", "3m", "100k", d, "ep1", "pol1", "selected",
+                ({"ticker": "LMT", "direction": "long", "confidence": 0.9},), frozenset(),
+            )
+            for d in ("2025-03-03", "2025-03-04", "2025-03-05", "2025-03-06")
+        ),
+    ]
+    canon_src, src_mode = _canonical_session_recs(src_recs, {})
+    assert src_mode == "recorded_committee_decisions"
+    assert sorted(canon_src.keys()) == ["2025-03-03", "2025-03-04"]
+    assert [(r.ticker, r.direction) for r in canon_src["2025-03-03"]] == [("CORN", "long")]
+    assert canon_src["2025-03-04"] == []
+
+    # P2 #1c: same-arm multi-epoch tie still prefers non-degraded / richer record for the pinned cohort_id.
+    multi_epoch = [
+        CommitteeRecord("iso_full_ai_pm", "3m", "100k", "2025-03-03", "ep1", "pol1", "failed", (), frozenset()),
+        CommitteeRecord(
+            "iso_full_ai_pm", "3m", "100k", "2025-03-03", "ep2", "pol1", "selected",
+            ({"ticker": "AAPL", "direction": "long", "confidence": 0.9},), frozenset(),
+        ),
+        CommitteeRecord(
+            "iso_rule_baseline", "3m", "100k", "2025-03-03", "ep1", "pol1", "selected",
+            ({"ticker": "LOSR", "direction": "long", "confidence": 0.8}, {"ticker": "X", "direction": "long", "confidence": 0.8}),
+            frozenset(),
+        ),
+    ]
+    canon_me, _ = _canonical_session_recs(multi_epoch, {})
+    assert [(r.ticker, r.direction) for r in canon_me["2025-03-03"]] == [("AAPL", "long")]
+
+    # End-to-end budget_sweep with omitted day on iso_full_ai_pm never trades crashing iso_rule_baseline.
+    sessions = _xnys_sessions(date(2025, 1, 2), 62)
+    sweep_db = tmp_path / "iso_partial_sweep.sqlite3"
+    sdb = GenerationDB(sweep_db, readonly=False)
+    with sdb.transaction() as conn:
+        for i, sess in enumerate(sessions):
+            _insert_bench(conn, i, sess, 500.0 + 0.1 * i)
+            aapl_px = 110.0 if i >= 47 else 100.0
+            losr_px = 50.0 if i >= 55 else 100.0
+            _insert_mark(conn, f"a_{i}", "AAPL", sess, aapl_px, open_px=aapl_px)
+            _insert_mark(conn, f"l_{i}", "LOSR", sess, losr_px, open_px=losr_px)
+        _insert_signal(conn, "sa", sessions[44], "earnings_call", "AAPL", "long", score=0.9)
+        _insert_signal(conn, "sl", sessions[52], "govt_contracts", "LOSR", "long", score=0.6)
+        _insert_comm(conn, "iso_full_ai_pm", sessions[44], [{"ticker": "AAPL", "direction": "long", "confidence": 0.9}], sel_ids=["sa"])
+        _insert_comm(conn, "iso_rule_baseline", sessions[44], [{"ticker": "LOSR", "direction": "long", "confidence": 0.8}])
+        _insert_comm(conn, "iso_rule_baseline", sessions[52], [{"ticker": "LOSR", "direction": "long", "confidence": 0.8}], sel_ids=["sl"])
+    sdb.close()
+    rep_sw = run_offline_audit(
+        [sweep_db], horizons=(3,), est_window=20, est_gap=2, min_est_obs=10,
+        null_draws=10, seed=0, budgets=("100k",), cost_model=PaperCostModel({"slippage_bps": "0"}),
+    )
+    t100 = rep_sw["sections"]["budget_sweep"]["tiers"]["100k"]
+    assert t100["n_sessions"] == 1 and t100["executed_trades"] == 1
+    assert t100["mean_deployed_return"] == pytest.approx(0.10, abs=1e-6)
+
+    # P2 #5: failed / held / degraded non-comparable isolated rows report no_comparable_full_source_cohorts.
+    for tag, rows in (
+        ("fail", [("iso_rule_baseline", "selected"), ("iso_src_weather_ag", "failed")]),
+        ("hold_deg", [("iso_rule_baseline", "research_hold"), ("iso_src_weather_ag", "degraded")]),
+    ):
+        nc_db = tmp_path / f"iso_nc_{tag}.sqlite3"
+        ndb = GenerationDB(nc_db, readonly=False)
+        with ndb.transaction() as conn:
+            for cid, st in rows:
+                recs = [{"ticker": "AAPL", "direction": "long"}] if st == "selected" else []
+                _insert_comm(conn, cid, sessions[44], recs, status=st)
+        ndb.close()
+        rep_nc = run_offline_audit([nc_db], horizons=(3,), est_window=10, est_gap=2, min_est_obs=3, null_draws=10)
+        for sec_name in ("pm_selection_spread", "rule_only_replay"):
+            sec = rep_nc["sections"][sec_name]
+            assert sec["status"] == "unavailable"
+            assert sec["limiter"] == "no_comparable_full_source_cohorts", (tag, sec_name, sec)
+            assert sec["isolated_non_comparable_rows_excluded"] == 2
+            assert sec["failed_committee_rows_excluded"] == 0
+            assert sec["research_hold_rows_excluded"] == 0
+            assert sec["degraded_non_decision_rows_excluded"] == 0
+
+    # Non-comparable research_hold must NOT turn a comparable-cohort all-failed outage into failed_or_held.
+    mix_db = tmp_path / "iso_comp_fail_nc_hold.sqlite3"
+    mdb = GenerationDB(mix_db, readonly=False)
+    with mdb.transaction() as conn:
+        _insert_comm(conn, "iso_full_ai_pm", sessions[44], [], status="failed")
+        _insert_comm(conn, "iso_push_formula", sessions[44], [], status="failed")
+        _insert_comm(conn, "iso_src_weather_ag", sessions[44], [], status="research_hold")
+        _insert_comm(conn, "iso_rule_baseline", sessions[44], [{"ticker": "AAPL", "direction": "long"}])
+    mdb.close()
+    rep_mix = run_offline_audit([mix_db], horizons=(3,), est_window=10, est_gap=2, min_est_obs=3, null_draws=10)
+    for sec_name in ("pm_selection_spread", "rule_only_replay"):
+        sec = rep_mix["sections"][sec_name]
+        assert sec["limiter"] == "all_committee_decisions_failed", (sec_name, sec)
+        assert sec["research_hold_rows_excluded"] == 0

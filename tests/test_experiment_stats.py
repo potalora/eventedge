@@ -1280,10 +1280,17 @@ def test_r3_stats_erfc_tails_dsr_subnormal_null_tol_and_critical_precision() -> 
     )
     assert r_zero.p_value == pytest.approx(1.0)
 
-    # P2 #8: student_t_critical relative tolerance near alpha -> 1.
+    # P2 #8 + R5 Material #1: student_t_critical relative tolerance near alpha -> 1 (abs=0.0 so 0.0 cannot pass).
+    alpha_1e8 = 1.0 - 1e-8
+    exact_1e8 = math.tan(0.5 * math.pi * (1.0 - alpha_1e8))
+    got_1e8 = student_t_critical(alpha_1e8, 1)
+    assert got_1e8 > 0.0 and got_1e8 == pytest.approx(exact_1e8, rel=1e-7, abs=0.0)
+
     alpha_near_1 = 1.0 - 1e-14
     exact_cauchy = math.tan(0.5 * math.pi * (1.0 - alpha_near_1))
-    assert student_t_critical(alpha_near_1, 1) == pytest.approx(exact_cauchy, rel=1e-10)
+    got_1e14 = student_t_critical(alpha_near_1, 1)
+    assert got_1e14 > 0.0 and got_1e14 == pytest.approx(exact_cauchy, rel=1e-2, abs=0.0)
+    assert 0.0 != pytest.approx(exact_cauchy, rel=1e-2, abs=0.0)
 
 
 def test_r3_trial_ledger_rowid_replace_view_shadow_corrupt_page2_export_and_int64(tmp_path: Path) -> None:
@@ -1583,12 +1590,16 @@ def test_r4_wal_retry_sqlite_error_classification_quick_check_seed_and_np_bool(t
 
     raced_wal = _FakeConn(["delete", "wal"], fail_wal_times=1)
     io_mod._configure_writable_wal(raced_wal, 2000)  # type: ignore[arg-type]
-    assert raced_wal.calls == [
+    non_bt_calls = [c for c in raced_wal.calls if not c.startswith("PRAGMA busy_timeout=")]
+    bt_vals = [int(c.split("=", 1)[1]) for c in raced_wal.calls if c.startswith("PRAGMA busy_timeout=")]
+    assert non_bt_calls == [
         "PRAGMA journal_mode",
         "PRAGMA journal_mode=WAL",
         "PRAGMA journal_mode",
         "PRAGMA synchronous=FULL",
     ]
+    assert len(bt_vals) >= 2 and all(1 <= v < 2000 for v in bt_vals[:-1]) and bt_vals[-1] == 2000
+    assert raced_wal.calls[-1] == "PRAGMA busy_timeout=2000"
 
     no_retry = _FakeConn(["delete"], fail_wal_times=1)
     with pytest.raises(sqlite3.OperationalError, match="locked"):
@@ -1721,3 +1732,276 @@ def test_r4_wal_retry_sqlite_error_classification_quick_check_seed_and_np_bool(t
     assert _parse_text_float(Decimal("3.25")) == pytest.approx(3.25)
     assert _parse_text_float(b"1.5") == pytest.approx(1.5)
     assert _parse_text_float(bytearray(b"4.5")) == pytest.approx(4.5)
+
+
+def test_r5_mixed_bool_sidecar_wal_deadline_and_sqlite_code_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 5 regressions (#113 P2 #2, #3, #4, #6)."""
+    from collections import deque
+    import time
+
+    from tradingagents.strategies.experiments import _common as common_mod
+    from tradingagents.strategies.experiments import stats as stats_mod
+    from tradingagents.strategies.orchestration import _io as io_mod
+
+    assert_worktree_import(io_mod)
+    assert_worktree_import(common_mod)
+    assert_worktree_import(stats_mod)
+
+    # P2 #2: Mixed bool / np.bool_ sequences rejected before np.asarray promotion.
+    with pytest.raises(ValueError, match="not booleans"):
+        benjamini_hochberg([False, 0.04])
+    for bad_seq in (
+        [True, 2.0, 3.0],
+        (np.bool_(True), 2.0, 3.0),
+        deque([False, 1.0, 2.0]),
+        memoryview(np.array([True, False])),
+        True,
+        np.bool_(False),
+    ):
+        with pytest.raises(ValueError, match="not booleans"):
+            ttest_1samp(bad_seq)  # type: ignore[arg-type]
+
+    class _SeqLike:
+        def __len__(self) -> int:
+            return 3
+
+        def __getitem__(self, idx: int) -> Any:
+            return [np.bool_(False), 1.0, 2.0][idx]
+
+    with pytest.raises(ValueError, match="not booleans"):
+        ttest_1samp(_SeqLike())  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="not booleans"):
+        fit_ols_factor_model([1, 2, 3, 4], [[True, 1], [False, 2], [True, 4], [False, 3]])
+    with pytest.raises(ValueError, match="not booleans"):
+        fit_ols_factor_model(
+            [1, 2],
+            [np.array([True, False]), np.array([1.0, 2.0])],  # type: ignore[arg-type]
+        )
+    obj_nested = np.empty(2, dtype=object)
+    obj_nested[0] = [True, 1.0]
+    obj_nested[1] = [2.0, 3.0]
+    with pytest.raises(ValueError, match="not booleans"):
+        ttest_1samp(obj_nested)
+
+    deep: Any = True
+    for _ in range(1500):
+        deep = [deep]
+    with pytest.raises(ValueError, match="not booleans"):
+        ttest_1samp(deep)
+
+    cyclic: list[Any] = []
+    cyclic.append(cyclic)
+    cyclic.append(True)
+    with pytest.raises(ValueError, match="not booleans"):
+        ttest_1samp(cyclic)
+
+    assert benjamini_hochberg([0.01, 0.04]).rejected == (True, True)
+    assert ttest_1samp(range(1, 5)).mean == pytest.approx(2.5)
+    assert ttest_1samp(np.array([1.0, 2.0, 3.0])).mean == pytest.approx(2.0)
+
+    # P2 #3: assert_not_tier1_db sidecar branch catches DatabaseError and uses short 100ms timeout.
+    ro_dir = tmp_path / "ro_wal_dir"
+    ro_dir.mkdir()
+    ro_db = ro_dir / "other.sqlite3"
+    c_ro = sqlite3.connect(str(ro_db))
+    c_ro.execute("PRAGMA journal_mode=WAL")
+    c_ro.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
+    c_ro.execute("INSERT INTO notes VALUES (1)")
+    c_ro.commit()
+    # Leave an uncheckpointed -wal sibling while closing via companion file check.
+    wal_file = ro_dir / "other.sqlite3-wal"
+    if not wal_file.exists():
+        wal_file.write_bytes(b"wal-bytes")
+    c_ro.close()
+    wal_file.write_bytes(b"wal-bytes")
+    ro_dir.chmod(0o555)
+    try:
+        with pytest.raises(ValueError, match="refusing SQLite sidecar path"):
+            assert_not_tier1_db(wal_file)
+    finally:
+        ro_dir.chmod(0o755)
+
+    excl_db = tmp_path / "excl_wal.sqlite3"
+    excl_conn = sqlite3.connect(str(excl_db))
+    try:
+        excl_conn.execute("PRAGMA journal_mode=WAL")
+        excl_conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+        excl_conn.execute("BEGIN EXCLUSIVE")
+        excl_conn.execute("CREATE TABLE notes (id INTEGER PRIMARY KEY)")
+        excl_conn.execute("INSERT INTO notes VALUES (1)")
+        t0 = time.monotonic()
+        with pytest.raises(ValueError, match="refusing SQLite sidecar path"):
+            assert_not_tier1_db(tmp_path / "excl_wal.sqlite3-wal")
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.0, f"sidecar check stalled {elapsed:.2f}s instead of ~0.1s"
+    finally:
+        excl_conn.rollback()
+        excl_conn.close()
+
+    t1_db = tmp_path / "disguised_t1.sqlite3"
+    with sqlite3.connect(str(t1_db)) as tc:
+        tc.execute("CREATE TABLE fills (id INTEGER PRIMARY KEY)")
+    with pytest.raises(ValueError, match="refusing Tier-1 database sidecar"):
+        assert_not_tier1_db(tmp_path / "disguised_t1.sqlite3-wal")
+
+    t1_named_dir = tmp_path / "Tier-1"
+    t1_named_dir.mkdir()
+    corrupt_comp = t1_named_dir / "bad.sqlite3"
+    corrupt_comp.write_bytes(b"SQLite format 3\x00" + b"\xff" * 4080)
+    with pytest.raises(ValueError, match="refusing SQLite sidecar path"):
+        assert_not_tier1_db(t1_named_dir / "bad.sqlite3-wal")
+
+    # P2 #4: _configure_writable_wal bounds retries strictly by deadline and clamps busy_timeout.
+    class _Cur:
+        def __init__(self, row: tuple[str, ...] | None) -> None:
+            self._row = row
+
+        def fetchone(self) -> tuple[str, ...] | None:
+            return self._row
+
+    # (a) 995ms lock inside 1000ms timeout must NOT sleep 5ms and start a second 1000ms attempt.
+    now = [0.0]
+    sleeps: list[float] = []
+    monkeypatch.setattr(io_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(io_mod.time, "sleep", lambda dt: (sleeps.append(dt), now.__setitem__(0, now[0] + dt)))
+    monkeypatch.setattr(io_mod.random, "random", lambda: 0.5)
+
+    class _SlowLockConn:
+        def __init__(self, first_wait_s: float, initial_timeout_ms: int) -> None:
+            self.attempts = 0
+            self.first_wait_s = first_wait_s
+            self.timeout_ms = initial_timeout_ms
+            self.pragmas: list[str] = []
+
+        def execute(self, sql: str) -> _Cur:
+            self.pragmas.append(sql)
+            if sql.startswith("PRAGMA busy_timeout="):
+                self.timeout_ms = int(sql.split("=", 1)[1])
+                return _Cur(None)
+            if sql == "PRAGMA journal_mode":
+                return _Cur(("delete",))
+            if sql == "PRAGMA journal_mode=WAL":
+                self.attempts += 1
+                wait_s = self.first_wait_s if self.attempts == 1 else self.timeout_ms / 1000.0
+                now[0] += wait_s
+                raise sqlite3.OperationalError("database is locked")
+            return _Cur(None)
+
+    slow_995 = _SlowLockConn(0.995, 1000)
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        io_mod._configure_writable_wal(slow_995, 1000)  # type: ignore[arg-type]
+    assert slow_995.attempts == 1 and sleeps == [] and now[0] == pytest.approx(0.995)
+
+    # (b) 400ms first lock retries with clamped busy_timeout (total <= 1000ms) and restores 1000ms in finally.
+    now[0] = 0.0
+    sleeps.clear()
+    slow_400 = _SlowLockConn(0.400, 1000)
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        io_mod._configure_writable_wal(slow_400, 1000)  # type: ignore[arg-type]
+    assert slow_400.attempts == 2
+    assert now[0] <= 1.0 + 1e-9
+    bt_calls = [int(p.split("=", 1)[1]) for p in slow_400.pragmas if p.startswith("PRAGMA busy_timeout=")]
+    assert bt_calls[0] == 585 and bt_calls[-1] == 1000
+
+    # (c) Instant deadlocks retry across the full 10_000ms window (not capped at 20 attempts / ~1.86s).
+    now[0] = 0.0
+    sleeps.clear()
+    instant = _SlowLockConn(0.0, 10000)
+
+    def _instant_exec(sql: str) -> _Cur:
+        instant.pragmas.append(sql)
+        if sql == "PRAGMA journal_mode":
+            return _Cur(("delete",))
+        if sql == "PRAGMA journal_mode=WAL":
+            instant.attempts += 1
+            raise sqlite3.OperationalError("database is locked")
+        return _Cur(None)
+
+    instant.execute = _instant_exec  # type: ignore[method-assign]
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        io_mod._configure_writable_wal(instant, 10000)  # type: ignore[arg-type]
+    assert instant.attempts > 100
+    assert max(sleeps) <= 0.08 + 1e-12
+    assert 9.9 <= now[0] <= 10.0
+    assert instant.pragmas[-1] == "PRAGMA busy_timeout=10000"
+
+    # (d) OS oversleep past deadline aborts immediately without launching a post-deadline retry.
+    now[0] = 0.0
+    monkeypatch.setattr(io_mod.time, "sleep", lambda _dt: now.__setitem__(0, 1.05))
+    over_conn = _SlowLockConn(0.100, 1000)
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        io_mod._configure_writable_wal(over_conn, 1000)  # type: ignore[arg-type]
+    assert over_conn.attempts == 1
+
+    # (e) If PRAGMA journal_mode consumes 350ms of a 500ms budget (EXCLUSIVE->SHARED handoff),
+    # PRAGMA journal_mode=WAL is clamped to the remaining 150ms instead of stacking another 500ms.
+    now[0] = 0.0
+    monkeypatch.setattr(io_mod.time, "sleep", lambda dt: now.__setitem__(0, now[0] + dt))
+
+    class _HandoffConn:
+        def __init__(self) -> None:
+            self.bt = 500
+            self.pragmas: list[str] = []
+
+        def execute(self, sql: str) -> _Cur:
+            self.pragmas.append(sql)
+            if sql.startswith("PRAGMA busy_timeout="):
+                self.bt = int(sql.split("=", 1)[1])
+                return _Cur(None)
+            if sql == "PRAGMA journal_mode":
+                now[0] += 0.350
+                return _Cur(("delete",))
+            if sql == "PRAGMA journal_mode=WAL":
+                now[0] += self.bt / 1000.0
+                raise sqlite3.OperationalError("database is locked")
+            return _Cur(None)
+
+    handoff = _HandoffConn()
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        io_mod._configure_writable_wal(handoff, 500)  # type: ignore[arg-type]
+    assert now[0] == pytest.approx(0.500)
+    assert "PRAGMA busy_timeout=150" in handoff.pragmas
+    assert handoff.pragmas[-1] == "PRAGMA busy_timeout=500"
+
+    # P2 #6: classify_sqlite_error numeric code precedence + sqlite_errorcode/sqlite_errorname preservation.
+    locked_corrupt_name = sqlite3.OperationalError("database table is locked: corrupt_audit")
+    locked_corrupt_name.sqlite_errorcode = 6
+    locked_corrupt_name.sqlite_errorname = "SQLITE_LOCKED"
+    cls_lock = classify_sqlite_error(locked_corrupt_name, Path("/tmp/a.db"))
+    assert isinstance(cls_lock, sqlite3.OperationalError)
+    assert getattr(cls_lock, "sqlite_errorcode", None) == 6
+    assert getattr(cls_lock, "sqlite_errorname", None) == "SQLITE_LOCKED"
+
+    cantopen_corrupt_path = sqlite3.OperationalError("unable to open /tmp/corrupt/a.db")
+    cantopen_corrupt_path.sqlite_errorcode = 14
+    cantopen_corrupt_path.sqlite_errorname = "SQLITE_CANTOPEN"
+    cls_open = classify_sqlite_error(cantopen_corrupt_path, Path("/tmp/corrupt/a.db"))
+    assert isinstance(cls_open, sqlite3.OperationalError)
+    assert getattr(cls_open, "sqlite_errorcode", None) == 14
+    assert getattr(cls_open, "sqlite_errorname", None) == "SQLITE_CANTOPEN"
+
+    ext_busy = sqlite3.OperationalError("corrupt table snapshot busy")
+    ext_busy.sqlite_errorcode = 517  # SQLITE_BUSY_SNAPSHOT (primary 5)
+    cls_ext = classify_sqlite_error(ext_busy, Path("/tmp/corrupt_backup/ledger.sqlite3"), label="SQLite database")
+    assert isinstance(cls_ext, sqlite3.OperationalError)
+    assert getattr(cls_ext, "sqlite_errorcode", None) == 517
+
+    rewrapped = classify_sqlite_error(cls_ext, Path("/tmp/corrupt_backup/ledger.sqlite3"), label="trial ledger database")
+    assert isinstance(rewrapped, sqlite3.OperationalError)
+    assert getattr(rewrapped, "sqlite_errorcode", None) == 517
+
+    codeless_busy = sqlite3.OperationalError("database is locked")
+    cls_cl = classify_sqlite_error(codeless_busy, Path("/tmp/corrupt_backup/ledger.sqlite3"), label="SQLite database")
+    rewrapped_cl = classify_sqlite_error(cls_cl, Path("/tmp/corrupt_backup/ledger.sqlite3"), label="trial ledger database")
+    assert isinstance(rewrapped_cl, sqlite3.OperationalError)
+
+    explicit_corrupt = sqlite3.OperationalError("database is locked")
+    explicit_corrupt.sqlite_errorcode = 11  # SQLITE_CORRUPT beats lock token
+    cls_corrupt = classify_sqlite_error(explicit_corrupt, Path("/tmp/a.db"))
+    assert isinstance(cls_corrupt, ValueError) and str(cls_corrupt).startswith("corrupt SQLite database ")
+
+    schema_corrupt = sqlite3.OperationalError("malformed database schema (trials)")
+    schema_corrupt.sqlite_errorcode = 1  # SQLITE_ERROR falls back to token check
+    assert isinstance(classify_sqlite_error(schema_corrupt, Path("/tmp/a.db")), ValueError)
