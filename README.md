@@ -105,6 +105,9 @@ python -m tradingagents.cli ablate --db data/state/generation.sqlite3 --horizon 
 # Standalone forward-only prediction markets paper lab (snapshot|forecast|clv|resolve|score)
 python -m tradingagents.cli prediction-lab score --lab-db /path/to/prediction_lab.sqlite3 --json
 
+# Isolated 2-session pre-cutover dress rehearsal (zero writes to live state)
+python scripts/dress_rehearsal.py --repo-root /path/to/repo --json
+
 # HTML email snapshot
 python scripts/email_dashboard.py
 ```
