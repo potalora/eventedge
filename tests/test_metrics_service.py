@@ -20,7 +20,6 @@ from tradingagents.strategies.execution.models import (
 )
 from tradingagents.strategies.metrics.health import classify_strategy_run
 from tradingagents.strategies.metrics.models import (
-    CandidateBarRecoveryRecord,
     METRIC_SCHEMA_VERSION,
     MetricEpoch,
     OutcomeRecord,
@@ -29,15 +28,6 @@ from tradingagents.strategies.metrics.models import (
 )
 from tradingagents.strategies.metrics.service import MetricsService
 from tradingagents.strategies.metrics.store import MetricStore
-from tradingagents.strategies.metrics.promotion import (
-    PromotionEvaluator,
-    PromotionEvidence,
-)
-from tradingagents.strategies.orchestration.cohort_comparison import CohortComparison
-from tradingagents.strategies.orchestration.generation_comparison import (
-    ComparisonPair,
-    GenerationComparison,
-)
 from tradingagents.strategies.state.portfolio_ledger import (
     LedgerConflictError,
     PortfolioLedger,
@@ -112,191 +102,6 @@ def _signal(
     )
 
 
-def _record_policy_signal(
-    ledger: PortfolioLedger,
-    signal: SignalRecord,
-    *,
-    policy_version: str = "portfolio_policy_v1",
-    decision: str = "accepted",
-    journal_only: bool = False,
-    order_eligible: bool = True,
-    reason_codes: tuple[str, ...] = ("accepted",),
-) -> None:
-    ledger.record_signal(signal)
-    binding = ledger.bind_policy_session_context(
-        signal.reference_session,
-        binding_kind="staging",
-        epoch_id=signal.epoch_id,
-        policy_version=policy_version,
-        policy_config={"version": policy_version},
-        context={"cash": "100000", "positions": []},
-        bound_at=NOW,
-    )
-    ledger.record_signal_policy_provenance(
-        signal.signal_id,
-        policy_version=policy_version,
-        event_key=signal.event_key,
-        source_event_keys=(f"source:{signal.event_key}",),
-        strategy_tags=(signal.strategy,),
-        risk_tags=(f"event:{signal.event_key}",),
-        sector="Technology",
-        journal_only=journal_only,
-        order_eligible=order_eligible,
-        decision=decision,
-        reason_codes=reason_codes,
-        bound_context_digest=str(binding["context_digest"]),
-        captured_at=NOW,
-    )
-
-
-def _record_candidate_decision(
-    ledger: PortfolioLedger,
-    signal_ids: tuple[str, ...],
-    *,
-    decision: str,
-    reason_codes: tuple[str, ...],
-) -> None:
-    signals = ledger.signals_by_ids(signal_ids)
-    assert len(signals) == len(signal_ids)
-    signal = signals[0]
-    provenance = ledger.read_signal_policy_provenance(signal.signal_id)
-    assert provenance is not None
-    requested_weight = 0.02
-    approved_weight = {
-        "accepted": requested_weight,
-        "trimmed": 0.01,
-        "rejected": 0.0,
-    }[decision]
-    ledger.record_policy_candidate_decision(
-        signal.reference_session,
-        epoch_id=signal.epoch_id,
-        policy_version=str(provenance["policy_version"]),
-        ticker=signal.ticker,
-        direction=signal.direction,
-        event_key=signal.event_key,
-        signal_ids=signal_ids,
-        requested_weight=requested_weight,
-        approved_weight=approved_weight,
-        decision=decision,
-        reason_codes=reason_codes,
-        bound_context_digest=str(provenance["bound_context_digest"]),
-        captured_at=NOW,
-    )
-
-
-def _complete_policy_staging(ledger: PortfolioLedger) -> None:
-    keys = {
-        (signal.reference_session, signal.epoch_id, signal.policy_id)
-        for signal in ledger.read_signals()
-    }
-    for session, epoch_id, policy_id in sorted(keys):
-        if ledger.staging_completed(session, epoch_id, policy_id):
-            continue
-        def operation() -> None:
-            signals = ledger.read_signals(
-                session, session, epoch_id=epoch_id, policy_id=policy_id
-            )
-            ingress = tuple(
-                sorted(
-                    signal.signal_id
-                    for signal in signals
-                    if (
-                        (provenance := ledger.read_signal_policy_provenance(
-                            signal.signal_id
-                        ))
-                        is not None
-                        and provenance["order_eligible"]
-                    )
-                )
-            )
-            decisions = ledger.read_policy_candidate_decisions(
-                session, session, epoch_id=epoch_id
-            )
-            covered = {
-                str(signal_id)
-                for decision in decisions
-                for signal_id in decision["signal_ids"]
-            }
-            binding = ledger.read_policy_session_context(
-                session, binding_kind="staging"
-            )
-            assert binding is not None
-            ledger.record_policy_staging_audit_manifest(
-                session,
-                epoch_id=epoch_id,
-                policy_id=policy_id,
-                policy_version=str(binding["policy_version"]),
-                bound_context_digest=str(binding["context_digest"]),
-                ingress_signal_ids=ingress,
-                candidate_decision_ids=tuple(
-                    sorted(str(decision["decision_id"]) for decision in decisions)
-                ),
-                committee_not_selected_ids=tuple(
-                    sorted(set(ingress) - covered)
-                ),
-                recorded_at=NOW,
-            )
-
-        try:
-            ledger.complete_staging(
-                session,
-                epoch_id,
-                policy_id,
-                NOW,
-                operation,
-                ledger.execution_governed_state_digest(session),
-            )
-        except (LedgerConflictError, ValueError, TypeError):
-            ledger.complete_staging(
-                session,
-                epoch_id,
-                policy_id,
-                NOW,
-                lambda: None,
-                ledger.execution_governed_state_digest(session),
-            )
-
-
-def _complete_empty_policy_staging(
-    ledger: PortfolioLedger,
-    session: date,
-    *,
-    include_manifest: bool = True,
-) -> None:
-    binding = ledger.bind_policy_session_context(
-        session,
-        binding_kind="staging",
-        epoch_id="epoch-1",
-        policy_version="portfolio_policy_v1",
-        policy_config={"version": "portfolio_policy_v1"},
-        context={"cash": "100000", "positions": []},
-        bound_at=NOW,
-    )
-
-    def operation() -> None:
-        if include_manifest:
-            ledger.record_policy_staging_audit_manifest(
-                session,
-                epoch_id="epoch-1",
-                policy_id="policy-1",
-                policy_version="portfolio_policy_v1",
-                bound_context_digest=str(binding["context_digest"]),
-                ingress_signal_ids=(),
-                candidate_decision_ids=(),
-                committee_not_selected_ids=(),
-                recorded_at=NOW,
-            )
-
-    ledger.complete_staging(
-        session,
-        "epoch-1",
-        "policy-1",
-        NOW,
-        operation,
-        ledger.execution_governed_state_digest(session),
-    )
-
-
 def _record_window(
     ledger: PortfolioLedger,
     epoch_id: str,
@@ -361,15 +166,6 @@ def _portfolio(cohort_id: str, epoch_id: str, total_return: float) -> PortfolioM
         missing_mark_count=0,
         stale_mark_count=0,
     )
-
-
-def test_cohort_comparison_delegates_to_metrics_service() -> None:
-    service = Mock(spec=MetricsService)
-    service.generation_report.return_value = {"metric_schema_version": 2}
-    comparison = CohortComparison(metrics_service=service)
-
-    assert comparison.compare(epoch_id="epoch-1") == {"metric_schema_version": 2}
-    service.generation_report.assert_called_once_with(epoch_id="epoch-1")
 
 
 def test_constructor_requires_exact_immutable_unique_database_bindings(
@@ -547,12 +343,6 @@ def test_generation_report_empty_current_historical_and_panel_rules(
     assert empty.generation_report() == {
         "metric_schema_version": 2,
         "epoch": None,
-        "retained_obligation_diagnostics": {
-            "aggregation_prohibited": True,
-            "aggregate": None,
-            "scope": "original signal epochs; diagnostic obligations only; no portfolio performance",
-            "per_cohort": {empty_ledger.cohort_id: {"as_of_session": None, "epochs": {}}},
-        },
         "headline_books": {},
         "scenario_panel": None,
         "scenario_panel_available": False,
@@ -565,13 +355,6 @@ def test_generation_report_empty_current_historical_and_panel_rules(
         ],
         "stress_tests": {},
         "cohort_series": {},
-        "candidate_bar_recoveries": [],
-        "candidate_bar_recovery_scope": {
-            "total_records": 0,
-            "returned_records": 0,
-            "truncated": False,
-            "order": "newest_first",
-        },
         "dependent_scenarios": True,
         "policy_audit": {
             "aggregation_prohibited": True,
@@ -686,542 +469,116 @@ def test_generation_report_projects_persisted_series_without_network(
     ]
 
 
-def test_generation_report_projects_persisted_candidate_recovery_evidence(
+def test_generation_report_projects_compact_policy_audit_sql_summary(
     tmp_path, ledger_factory
 ) -> None:
     ledger = ledger_factory("horizon_30d_size_100k")
-    _record_window(ledger, "epoch-1", SESSIONS)
+    sig = _signal("sig-1")
+    ledger.record_signal(sig)
+    intent = OrderIntent(
+        intent_id="intent-1",
+        signal_ids=(sig.signal_id,),
+        cohort_id=ledger.cohort_id,
+        side="buy",
+        requested_qty=5,
+        created_at=NOW,
+        eligible_session=SESSIONS[1],
+        price_rule="next_session_open",
+        status="pending",
+        stop_price=None,
+        external_order_id=None,
+    )
+    ledger.stage_intent(intent, meta={"sector": "Technology"})
+    ledger.record_committee_decision(
+        SESSIONS[0],
+        "epoch-1",
+        sig.policy_id,
+        {"status": {"status": "selected"}, "recommendations": [], "policy_decisions": []},
+    )
+    ledger.complete_staging(SESSIONS[0], "epoch-1", sig.policy_id, NOW, lambda: None)
+
     service = MetricsService(tmp_path, {ledger.cohort_id: ledger})
     service.store.save_epoch(_epoch())
-    record = CandidateBarRecoveryRecord(
-        recovery_id="candidate-recovery-epoch-1-2026-08-03-ALX",
-        epoch_id="epoch-1",
-        session=SESSIONS[0],
-        ticker="ALX",
-        outcome="quarantined",
-        attempts=(
-            {
-                "ticker": "ALX",
-                "session": SESSIONS[0],
-                "attempt": 1,
-                "source": "yfinance",
-                "fetched_at": NOW,
-                "open": Decimal("101"),
-                "high": Decimal("102"),
-                "low": Decimal("100"),
-                "close": Decimal("103"),
-                "validation_error": "close exceeds high",
-            },
-        ),
-        signal_identities=(
-            {"event_key": "event-alx", "strategy": "litigation"},
-        ),
-    )
-    service.store.save_candidate_bar_recovery(record)
-
-    evidence = service.generation_report()["candidate_bar_recoveries"]
-
-    assert len(evidence) == 1
-    assert evidence[0]["recovery_id"] == record.recovery_id
-    assert evidence[0]["session"] == SESSIONS[0]
-    assert evidence[0]["ticker"] == "ALX"
-    assert evidence[0]["outcome"] == "quarantined"
-    assert evidence[0]["attempts"] == record.attempts
-    assert evidence[0]["signal_identities"] == record.signal_identities
-
-
-def test_generation_report_returns_newest_bounded_candidate_evidence_truthfully(
-    tmp_path, ledger_factory
-) -> None:
-    ledger = ledger_factory("horizon_30d_size_100k")
-    _record_window(ledger, "epoch-1", SESSIONS)
-    service = MetricsService(tmp_path, {ledger.cohort_id: ledger})
-    service.store.save_epoch(_epoch())
-    session = date(2026, 8, 3)
-    newest_id = ""
-    for index in range(1_001):
-        ticker = f"T{index:04d}"
-        newest_id = f"candidate-recovery-{index:04d}"
-        service.store.save_candidate_bar_recovery(
-            CandidateBarRecoveryRecord(
-                recovery_id=newest_id,
-                epoch_id="epoch-1",
-                session=session,
-                ticker=ticker,
-                outcome="quarantined" if index == 1_000 else "accepted",
-                attempts=(
-                    {
-                        "ticker": ticker,
-                        "session": session,
-                        "attempt": 1,
-                        "source": "fixture",
-                        "fetched_at": datetime.combine(
-                            session, datetime.min.time(), tzinfo=UTC
-                        ),
-                        "open": Decimal("100"),
-                        "high": Decimal("102"),
-                        "low": Decimal("99"),
-                        "close": Decimal("101"),
-                        "validation_error": None,
-                    },
-                ),
-                signal_identities=(
-                    {"event_key": f"event-{index:04d}", "strategy": "litigation"},
-                ),
-            )
-        )
-
-    report = service.generation_report()
-    evidence = report["candidate_bar_recoveries"]
-    scope = report["candidate_bar_recovery_scope"]
-
-    assert len(evidence) == 1_000
-    assert evidence[0]["recovery_id"] == newest_id
-    assert evidence[0]["outcome"] == "quarantined"
-    assert scope == {
-        "total_records": 1_001,
-        "returned_records": 1_000,
-        "truncated": True,
-        "order": "newest_first",
-    }
-
-
-def test_generation_report_projects_bounded_policy_audit_from_companions(
-    tmp_path, ledger_factory, monkeypatch
-) -> None:
-    ledger = ledger_factory("horizon_30d_size_100k")
-    for signal_id in (
-        "accepted",
-        "trimmed-a",
-        "trimmed-b",
-        "rejected",
-        "committee-not-selected",
-    ):
-        _record_policy_signal(ledger, _signal(signal_id))
-    _record_candidate_decision(
-        ledger,
-        ("accepted",),
-        decision="accepted",
-        reason_codes=("accepted",),
-    )
-    _record_candidate_decision(
-        ledger,
-        ("trimmed-a", "trimmed-b"),
-        decision="trimmed",
-        reason_codes=("position_cap",),
-    )
-    _record_candidate_decision(
-        ledger,
-        ("rejected",),
-        decision="rejected",
-        reason_codes=("sector_cap",),
-    )
-    _record_policy_signal(
-        ledger,
-        _signal("journal"),
-        decision="rejected",
-        journal_only=True,
-        order_eligible=False,
-        reason_codes=("journal_only",),
-    )
-    _record_policy_signal(
-        ledger,
-        _signal("consumed"),
-        decision="rejected",
-        order_eligible=False,
-        reason_codes=("consumed_event",),
-    )
-    _record_policy_signal(
-        ledger,
-        _signal("cutoff-late"),
-        decision="rejected",
-        order_eligible=False,
-        reason_codes=("cutoff_late",),
-    )
-    candidate_projection_calls: list[dict[str, object]] = []
-    original_candidate_projection = ledger.read_policy_candidate_decisions
-
-    def bounded_candidate_projection(*args, **kwargs):
-        candidate_projection_calls.append(dict(kwargs))
-        return original_candidate_projection(*args, **kwargs)
-
-    monkeypatch.setattr(
-        ledger, "read_policy_candidate_decisions", bounded_candidate_projection
-    )
-    _complete_policy_staging(ledger)
-    candidate_projection_calls.clear()
-    service = MetricsService(tmp_path, {ledger.cohort_id: ledger})
-    service.store.save_epoch(_epoch())
-
     audit = service.generation_report()["policy_audit"]
 
     assert audit["aggregation_prohibited"] is True
     assert audit["aggregate"] is None
-    assert candidate_projection_calls == [{"epoch_id": "epoch-1", "limit": 4096}]
-    cohort = audit["per_cohort"][ledger.cohort_id]
-    assert cohort == {
+    assert audit["per_cohort"][ledger.cohort_id] == {
         "available": True,
         "status": "available",
         "metric_epoch_id": "epoch-1",
-        "policy_version": "portfolio_policy_v1",
-        "signals_examined": 8,
-        "policy_candidate_decisions_examined": 3,
-        "max_records": 4096,
-        "counts": {
-            "accepted": 1,
-            "trimmed": 1,
-            "rejected": 1,
-            "journal_only": 1,
-            "consumed_event_blocks": 1,
-            "cutoff_late": 1,
-            "committee_not_selected": 1,
-        },
-        "reason_code_counts": {
-            "accepted": 1,
-            "consumed_event": 1,
-            "cutoff_late": 1,
-            "journal_only": 1,
-            "position_cap": 1,
-            "sector_cap": 1,
-        },
+        "signals_examined": 1,
+        "committee_decisions": 1,
+        "entry_intent_counts": {"pending": 1},
     }
 
 
-@pytest.mark.parametrize(
-    ("setup", "status"),
-    (
-        ("missing", "missing_policy_provenance"),
-        ("mixed_policy", "mixed_policy_versions"),
-        ("tampered", "provenance_read_failed"),
-    ),
-)
-def test_policy_audit_fails_closed_for_incomplete_or_untrusted_provenance(
-    tmp_path, ledger_factory, setup: str, status: str
+def test_policy_audit_reports_empty_and_scopes_to_requested_epoch(
+    tmp_path, ledger_factory
 ) -> None:
     ledger = ledger_factory("horizon_30d_size_100k")
-    first = _signal("first")
-    _record_policy_signal(ledger, first)
-    if setup == "missing":
-        ledger.record_signal(_signal("unbound"))
-    elif setup == "mixed_policy":
-        _record_policy_signal(
-            ledger,
-            _signal("other", reference_session=SESSIONS[1]),
-            policy_version="portfolio_policy_v2",
-        )
-    else:
-        ledger.connection.execute(
-            "UPDATE policy_audit_records SET payload_json = ? "
-            "WHERE record_type = 'signal_policy_provenance' AND record_id = ?",
-            ('{"tampered":true}', first.signal_id),
-        )
-    _complete_policy_staging(ledger)
     service = MetricsService(tmp_path, {ledger.cohort_id: ledger})
     service.store.save_epoch(_epoch())
 
-    cohort = service.generation_report()["policy_audit"]["per_cohort"][
-        ledger.cohort_id
-    ]
-
-    assert cohort == {
+    empty_cohort = service.generation_report()["policy_audit"]["per_cohort"][ledger.cohort_id]
+    assert empty_cohort == {
         "available": False,
-        "status": status,
+        "status": "no_policy_provenance",
         "metric_epoch_id": "epoch-1",
-        "policy_version": None,
-        "signals_examined": None,
-        "policy_candidate_decisions_examined": None,
-        "max_records": 4096,
-        "counts": None,
-        "reason_code_counts": None,
+        "signals_examined": 0,
+        "committee_decisions": 0,
+        "entry_intent_counts": {},
     }
 
-
-def test_policy_audit_refuses_an_unbounded_companion_projection(
-    tmp_path, ledger_factory
-) -> None:
-    ledger = ledger_factory("horizon_30d_size_100k")
-    for index in range(4097):
-        _record_policy_signal(ledger, _signal(f"signal-{index:03d}"))
-    _complete_policy_staging(ledger)
-    service = MetricsService(tmp_path, {ledger.cohort_id: ledger})
-    service.store.save_epoch(_epoch())
-
-    cohort = service.generation_report()["policy_audit"]["per_cohort"][
-        ledger.cohort_id
-    ]
-
-    assert cohort == {
-        "available": False,
-        "status": "projection_limit_exceeded",
-        "metric_epoch_id": "epoch-1",
-        "policy_version": None,
-        "signals_examined": None,
-        "policy_candidate_decisions_examined": None,
-        "max_records": 4096,
-        "counts": None,
-        "reason_code_counts": None,
-    }
-
-
-def test_policy_audit_fails_closed_when_signal_epoch_breaks_bound_provenance(
-    tmp_path, ledger_factory
-) -> None:
-    ledger = ledger_factory("horizon_30d_size_100k")
-    signal = _signal("epoch-mismatch")
-    _record_policy_signal(ledger, signal)
-    ledger.connection.execute(
-        "UPDATE signals SET epoch_id = ? WHERE signal_id = ?",
-        ("epoch-2", signal.signal_id),
+    old_sig = _signal("old", epoch_id="old-epoch", reference_session=SESSIONS[1])
+    ledger.record_signal(old_sig)
+    ledger.record_committee_decision(
+        SESSIONS[1],
+        "old-epoch",
+        old_sig.policy_id,
+        {"status": {"status": "abstained"}, "recommendations": [], "policy_decisions": []},
     )
-    _complete_policy_staging(ledger)
-    service = MetricsService(tmp_path, {ledger.cohort_id: ledger})
-    service.store.save_epoch(_epoch("epoch-2"))
-
-    cohort = service.generation_report()["policy_audit"]["per_cohort"][
-        ledger.cohort_id
-    ]
-
-    assert cohort["available"] is False
-    assert cohort["status"] == "provenance_read_failed"
-    assert cohort["metric_epoch_id"] == "epoch-2"
-
-
-def test_policy_audit_fails_closed_for_tampered_candidate_decision(
-    tmp_path, ledger_factory
-) -> None:
-    ledger = ledger_factory("horizon_30d_size_100k")
-    signal = _signal("candidate-tamper")
-    _record_policy_signal(ledger, signal)
-    _record_candidate_decision(
-        ledger,
-        (signal.signal_id,),
-        decision="accepted",
-        reason_codes=("accepted",),
+    current_sig = _signal("current", epoch_id="epoch-1")
+    ledger.record_signal(current_sig)
+    ledger.record_committee_decision(
+        SESSIONS[0],
+        "epoch-1",
+        current_sig.policy_id,
+        {"status": {"status": "selected"}, "recommendations": [], "policy_decisions": []},
     )
-    ledger.connection.execute(
-        "UPDATE policy_audit_records SET payload_json = ? "
-        "WHERE record_type = 'policy_candidate_decision'",
-        ('{"tampered":true}',),
-    )
-    _complete_policy_staging(ledger)
-    service = MetricsService(tmp_path, {ledger.cohort_id: ledger})
-    service.store.save_epoch(_epoch())
 
-    cohort = service.generation_report()["policy_audit"]["per_cohort"][
-        ledger.cohort_id
-    ]
-
-    assert cohort["available"] is False
-    assert cohort["status"] == "provenance_read_failed"
-    assert cohort["counts"] is None
+    scoped = service.generation_report()["policy_audit"]["per_cohort"][ledger.cohort_id]
+    assert scoped["available"] is True
+    assert scoped["signals_examined"] == 1
+    assert scoped["committee_decisions"] == 1
 
 
-def test_policy_audit_fails_closed_for_candidate_contributor_coverage_mismatch(
+def test_policy_audit_fails_closed_on_read_error(
     tmp_path, ledger_factory, monkeypatch
 ) -> None:
     ledger = ledger_factory("horizon_30d_size_100k")
-    signal = _signal("eligible")
-    _record_policy_signal(ledger, signal)
-    _record_candidate_decision(
-        ledger,
-        (signal.signal_id,),
-        decision="accepted",
-        reason_codes=("accepted",),
-    )
-    _complete_policy_staging(ledger)
-    stored = ledger.read_policy_candidate_decisions()[0]
-    monkeypatch.setattr(
-        ledger,
-        "read_policy_candidate_decisions",
-        lambda *, epoch_id, limit: ({**stored, "signal_ids": ("foreign-signal",)},),
-    )
     service = MetricsService(tmp_path, {ledger.cohort_id: ledger})
     service.store.save_epoch(_epoch())
+    calls = 0
+    original_cohort_signal_ids = ledger.cohort_signal_ids
 
-    cohort = service.generation_report()["policy_audit"]["per_cohort"][
-        ledger.cohort_id
-    ]
+    def fail_on_audit(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise LedgerConflictError("corrupt")
+        return original_cohort_signal_ids(**kwargs)
 
-    assert cohort["available"] is False
-    assert cohort["status"] == "candidate_signal_mismatch"
-    assert cohort["counts"] is None
-
-
-def test_policy_audit_marks_partial_staging_unavailable(
-    tmp_path, ledger_factory
-) -> None:
-    ledger = ledger_factory("horizon_30d_size_100k")
-    _record_policy_signal(ledger, _signal("interrupted"))
-    service = MetricsService(tmp_path, {ledger.cohort_id: ledger})
-    service.store.save_epoch(_epoch())
-
-    cohort = service.generation_report()["policy_audit"]["per_cohort"][
-        ledger.cohort_id
-    ]
-
-    assert cohort["available"] is False
-    assert cohort["status"] == "incomplete_staging"
-    assert cohort["counts"] is None
-
-
-def test_policy_audit_marks_completed_staging_without_manifest_unavailable(
-    tmp_path, ledger_factory
-) -> None:
-    ledger = ledger_factory("horizon_30d_size_100k")
-    _record_policy_signal(ledger, _signal("manifest-missing"))
-    ledger.complete_staging(
-        SESSIONS[0],
-        "epoch-1",
-        "policy-1",
-        NOW,
-        lambda: None,
-        ledger.execution_governed_state_digest(SESSIONS[0]),
-    )
-    service = MetricsService(tmp_path, {ledger.cohort_id: ledger})
-    service.store.save_epoch(_epoch())
-
-    cohort = service.generation_report()["policy_audit"]["per_cohort"][
-        ledger.cohort_id
-    ]
-
-    assert cohort["available"] is False
-    assert cohort["status"] == "missing_policy_audit_manifest"
-    assert cohort["counts"] is None
-
-
-def test_policy_audit_requires_manifest_for_completed_empty_policy_staging(
-    tmp_path, ledger_factory
-) -> None:
-    ledger = ledger_factory("horizon_30d_size_100k")
-    signal = _signal("selected")
-    _record_policy_signal(ledger, signal)
-    _record_candidate_decision(
-        ledger,
-        (signal.signal_id,),
-        decision="accepted",
-        reason_codes=("accepted",),
-    )
-    _complete_policy_staging(ledger)
-    _complete_empty_policy_staging(
-        ledger,
-        SESSIONS[1],
-        include_manifest=False,
-    )
-    service = MetricsService(tmp_path, {ledger.cohort_id: ledger})
-    service.store.save_epoch(_epoch())
-
-    cohort = service.generation_report()["policy_audit"]["per_cohort"][ledger.cohort_id]
-
-    assert cohort["available"] is False
-    assert cohort["status"] == "missing_policy_audit_manifest"
-    assert cohort["counts"] is None
-
-
-def test_policy_audit_accepts_mixed_signal_and_empty_policy_staging(
-    tmp_path, ledger_factory
-) -> None:
-    ledger = ledger_factory("horizon_30d_size_100k")
-    signal = _signal("selected")
-    _record_policy_signal(ledger, signal)
-    _record_candidate_decision(
-        ledger,
-        (signal.signal_id,),
-        decision="accepted",
-        reason_codes=("accepted",),
-    )
-    _complete_policy_staging(ledger)
-    _complete_empty_policy_staging(ledger, SESSIONS[1])
-    service = MetricsService(tmp_path, {ledger.cohort_id: ledger})
-    service.store.save_epoch(_epoch())
-
-    cohort = service.generation_report()["policy_audit"]["per_cohort"][ledger.cohort_id]
-
-    assert cohort["available"] is True
-    assert cohort["policy_version"] == "portfolio_policy_v1"
-    assert cohort["signals_examined"] == 1
-    assert cohort["policy_candidate_decisions_examined"] == 1
-    assert cohort["counts"] == {
-        "accepted": 1,
-        "trimmed": 0,
-        "rejected": 0,
-        "journal_only": 0,
-        "consumed_event_blocks": 0,
-        "cutoff_late": 0,
-        "committee_not_selected": 0,
-    }
-
-
-def test_policy_audit_reports_completed_empty_policy_epoch_as_available(
-    tmp_path, ledger_factory
-) -> None:
-    ledger = ledger_factory("horizon_30d_size_100k")
-    _complete_empty_policy_staging(ledger, SESSIONS[0])
-    service = MetricsService(tmp_path, {ledger.cohort_id: ledger})
-    service.store.save_epoch(_epoch())
-
-    cohort = service.generation_report()["policy_audit"]["per_cohort"][ledger.cohort_id]
-
-    assert cohort == {
-        "available": True,
-        "status": "available",
+    monkeypatch.setattr(ledger, "cohort_signal_ids", fail_on_audit)
+    failed = service.generation_report()["policy_audit"]["per_cohort"][ledger.cohort_id]
+    assert failed == {
+        "available": False,
+        "status": "provenance_read_failed",
         "metric_epoch_id": "epoch-1",
-        "policy_version": "portfolio_policy_v1",
-        "signals_examined": 0,
-        "policy_candidate_decisions_examined": 0,
-        "max_records": 4096,
-        "counts": {
-            "accepted": 0,
-            "trimmed": 0,
-            "rejected": 0,
-            "journal_only": 0,
-            "consumed_event_blocks": 0,
-            "cutoff_late": 0,
-            "committee_not_selected": 0,
-        },
-        "reason_code_counts": {},
+        "signals_examined": None,
+        "committee_decisions": None,
+        "entry_intent_counts": None,
     }
-
-
-def test_policy_audit_scopes_candidate_validation_to_the_requested_epoch(
-    tmp_path, ledger_factory
-) -> None:
-    ledger = ledger_factory("horizon_30d_size_100k")
-    current = _signal("current")
-    _record_policy_signal(ledger, current)
-    _record_candidate_decision(
-        ledger,
-        (current.signal_id,),
-        decision="accepted",
-        reason_codes=("accepted",),
-    )
-    old = _signal(
-        "old",
-        epoch_id="old-epoch",
-        reference_session=SESSIONS[1],
-    )
-    _record_policy_signal(ledger, old)
-    _record_candidate_decision(
-        ledger,
-        (old.signal_id,),
-        decision="accepted",
-        reason_codes=("accepted",),
-    )
-    _complete_policy_staging(ledger)
-    ledger.connection.execute(
-        """UPDATE policy_audit_records SET payload_json = ?
-           WHERE record_type = 'policy_candidate_decision' AND epoch_id = ?""",
-        ('{"tampered":true}', "old-epoch"),
-    )
-    service = MetricsService(tmp_path, {ledger.cohort_id: ledger})
-    service.store.save_epoch(_epoch())
-
-    cohort = service.generation_report()["policy_audit"]["per_cohort"][
-        ledger.cohort_id
-    ]
-
-    assert cohort["available"] is True
-    assert cohort["policy_candidate_decisions_examined"] == 1
-    assert cohort["counts"]["accepted"] == 1
 
 
 def test_generation_report_keeps_first_valid_session_as_insufficient_history(
@@ -1574,19 +931,6 @@ def test_clean_gen004_gen005_mocked_smoke(tmp_path, ledger_factory) -> None:
             *reports["gen_005"]["stress_tests"].values(),
         )
     )
-    comparison = GenerationComparison(services).compare(
-        (
-            ComparisonPair(
-                "gen_005",
-                "horizon_30d_size_100k",
-                "gen_005-epoch",
-                "gen_004",
-                "horizon_30d_size_100k",
-                "gen_004-epoch",
-            ),
-        )
-    )["comparisons"][0]
-    assert comparison["common_sessions"] == sessions[1:]
 
 
 def test_metrics_add_no_api_or_llm_calls(tmp_path, ledger_factory, monkeypatch) -> None:
@@ -1619,39 +963,7 @@ def test_metrics_add_no_api_or_llm_calls(tmp_path, ledger_factory, monkeypatch) 
         ledgers[generation_id] = ledger
 
     services["gen_004"].generation_report()
-    GenerationComparison(services).compare(
-        (
-            ComparisonPair(
-                "gen_004",
-                ledgers["gen_004"].cohort_id,
-                "gen_004-epoch",
-                "gen_005",
-                ledgers["gen_005"].cohort_id,
-                "gen_005-epoch",
-            ),
-        )
-    )
-    PromotionEvaluator().evaluate(
-        PromotionEvidence(
-            clean_common_sessions=30,
-            independent_completed_ideas=30,
-            strategy_claim_event_counts={"earnings_call": 0},
-            missing_marks=0,
-            stale_marks=0,
-            sessions_aligned=True,
-            stable_epoch_hashes=True,
-            crosses_invalid_boundary=False,
-            classified_strategy_count=12,
-            cost_categories_present=True,
-            risk_limit_breach=False,
-            matched_excess_return=0.0,
-            winning_strategies=0,
-            candidate_max_drawdown=0.0,
-            baseline_max_drawdown=0.0,
-            delayed_fill_excess_return=0.0,
-            slippage_20bps_excess_return=0.0,
-        )
-    )
+    services["gen_005"].generation_report()
     external_call.assert_not_called()
 
 
@@ -1731,34 +1043,9 @@ def test_metrics_modules_and_consumers_have_no_learning_or_local_formulas() -> N
             elif isinstance(node, ast.Import):
                 imported.extend(alias.name for alias in node.names)
     assert not any("learning" in name.split(".") for name in imported)
-
-    paths = (
-        Path("tradingagents/strategies/orchestration/cohort_comparison.py"),
-        Path("tradingagents/strategies/orchestration/generation_comparison.py"),
-    )
-    forbidden_names = {
-        "_hit_rate",
-        "_hit_rate_5d",
-        "_sharpe",
-        "_total_return",
-        "_max_drawdown",
-        "_win_rate",
-        "_avg_pnl",
-        "_avg_return_5d",
-    }
-    for path in paths:
-        tree = ast.parse(path.read_text())
-        assert (
-            not {
-                node.name
-                for node in ast.walk(tree)
-                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            }
-            & forbidden_names
-        )
     assert "sum(" not in Path("tradingagents/strategies/metrics/service.py").read_text()
     engine_source = Path(
-        "tradingagents/strategies/orchestration/multi_strategy_engine.py"
+        "tradingagents/strategies/orchestration/daily_pipeline.py"
     ).read_text()
     assert "statistics.stdev" not in engine_source
     assert "load_paper_trades" not in engine_source
@@ -1783,65 +1070,3 @@ def test_dashboard_adapter_exposes_only_v2_metric_books() -> None:
                 "stress_tests": {"same": {}},
             }
         )
-
-
-def test_generation_cli_pair_parser_and_read_only_ledgers_close(
-    tmp_path, monkeypatch
-) -> None:
-    from scripts.run_generations import (
-        _parse_comparison_pair,
-        _run_explicit_comparison,
-    )
-    from tradingagents.strategies.metrics.store import MetricStore
-    from tradingagents.strategies.orchestration.generation_comparison import (
-        GenerationComparison,
-    )
-
-    pair = _parse_comparison_pair("gen-a:cohort-a:epoch-a,gen-b:cohort-b:epoch-b")
-    with pytest.raises(Exception, match="GEN:COHORT:EPOCH"):
-        _parse_comparison_pair("gen-a:cohort-a,gen-b:cohort-b:epoch-b")
-
-    generations = []
-    for generation_id, cohort_id, epoch_id in (
-        ("gen-a", "cohort-a", "epoch-a"),
-        ("gen-b", "cohort-b", "epoch-b"),
-    ):
-        root = tmp_path / generation_id
-        ledger = PortfolioLedger(
-            root / cohort_id / "portfolio.db", cohort_id, Decimal("100")
-        )
-        ledger.close()
-        store = MetricStore(root / "metrics_v2.sqlite3")
-        store.save_epoch(replace(_epoch(epoch_id), generation_id=generation_id))
-        generations.append(SimpleNamespace(gen_id=generation_id, state_dir=str(root)))
-
-    opened = []
-    original_open = PortfolioLedger.open_existing
-
-    def capture(path):
-        ledger = original_open(path)
-        opened.append(ledger)
-        return ledger
-
-    monkeypatch.setattr(PortfolioLedger, "open_existing", staticmethod(capture))
-    observed_read_only: list[bool] = []
-
-    def compare_services(self, pairs):
-        observed_read_only.extend(
-            service.store.read_only for service in self._services.values()
-        )
-        return {"metric_schema_version": 2, "comparisons": []}
-
-    monkeypatch.setattr(
-        GenerationComparison,
-        "compare",
-        compare_services,
-    )
-    manager = SimpleNamespace(list_generations=lambda: generations)
-
-    assert _run_explicit_comparison(manager, (pair,))["metric_schema_version"] == 2
-    assert observed_read_only == [True, True]
-    assert len(opened) == 2
-    for ledger in opened:
-        with pytest.raises(sqlite3.ProgrammingError):
-            ledger.connection.execute("SELECT 1")

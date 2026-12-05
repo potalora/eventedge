@@ -28,9 +28,8 @@ Its operating limits and deployment prerequisites are documented separately.
 
 ## Report and alert contract
 
-The existing `scripts/daily_trading.sh` report step publishes `source_incidents`
-in the operational JSON and Markdown. The report CLI also includes it in stdout
-for the existing monitor. Its bounded `open_incidents` snapshot is separate from
+The daily `python -m tradingagents.cli run` / `report` step publishes `source_incidents`
+in the operational JSON and Markdown. Its bounded `open_incidents` snapshot is separate from
 execution/accounting validity; a source failure need not mean accounting failed.
 
 Only the exact preceding XNYS session's report is read, with matching generation,

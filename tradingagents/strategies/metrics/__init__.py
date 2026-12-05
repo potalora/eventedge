@@ -1,9 +1,8 @@
-from .calendar import XNYSCalendar
+from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
 from .epochs import EpochContext, EpochManager
-from .identity import deduplicate_signals, event_key, execution_id, signal_id
+from .identity import deduplicate_signals, event_key, signal_id
 from .health import classify_strategy_run
 from .models import (
-    LEGACY_SCHEMA_LABEL,
     METRIC_SCHEMA_VERSION,
     OUTCOME_WINDOWS,
     DeduplicationResult,
@@ -38,7 +37,6 @@ from .portfolio import (
 )
 
 __all__ = [
-    "LEGACY_SCHEMA_LABEL",
     "METRIC_SCHEMA_VERSION",
     "OUTCOME_WINDOWS",
     "DeduplicationResult",
@@ -66,7 +64,6 @@ __all__ = [
     "drawdowns",
     "equal_weighted_scenario_return",
     "event_key",
-    "execution_id",
     "matched_benchmark_returns",
     "matched_return",
     "paired_comparison",

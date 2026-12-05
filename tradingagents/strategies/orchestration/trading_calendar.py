@@ -66,9 +66,43 @@ def session_close(session: date) -> datetime:
     return _XNYS.session_close(_label(session)).to_pydatetime()
 
 
-def resolve_trading_date(date_str: str | None = None) -> str:
-    """Resolve a date to the current or prior XNYS session in New York time."""
-    local = exchange_date() if date_str is None else date.fromisoformat(date_str)
-    if is_session(local):
-        return local.isoformat()
-    return _XNYS.date_to_session(_label(local), direction="previous").date().isoformat()
+def latest_completed_session(now: datetime | None = None) -> date:
+    """Return the most recent completed XNYS session at or before *now*."""
+    instant = datetime.now(_UTC) if now is None else now
+    if instant.tzinfo is None or instant.utcoffset() is None:
+        raise ValueError("exchange clock requires an aware timestamp")
+    utc_now = instant.astimezone(_UTC)
+    local = exchange_date(utc_now)
+    return local if is_session(local) and session_close(local) <= utc_now else previous_session(local)
+
+
+def held_session(entry_session: date, holding_sessions: int) -> date:
+    """Return the XNYS session *holding_sessions* trading days inclusive from *entry_session*."""
+    if holding_sessions <= 0:
+        raise ValueError("holding_sessions must be positive")
+    if not is_session(entry_session):
+        raise ValueError(f"{entry_session} is not an XNYS session")
+    window = _XNYS.sessions_window(_label(entry_session), holding_sessions)
+    return window[-1].date()
+
+
+class XNYSCalendar:
+    """Object adapter over the module-level XNYS trading calendar functions."""
+
+    def is_session(self, session: date) -> bool:
+        return is_session(session)
+
+    def next_session(self, session: date) -> date:
+        return next_session(session)
+
+    def previous_session(self, session: date) -> date:
+        return previous_session(session)
+
+    def held_session(self, entry_session: date, holding_sessions: int) -> date:
+        return held_session(entry_session, holding_sessions)
+
+    def session_close(self, session: date) -> datetime:
+        return session_close(session)
+
+    def session_open(self, session: date) -> datetime:
+        return session_open(session)

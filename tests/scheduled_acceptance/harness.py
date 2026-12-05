@@ -30,11 +30,8 @@ _BOOK_TABLES = frozenset({
     'staging_runs',
     'order_intents',
     'committee_decisions',
-    'session_execution_contexts',
     'signals',
     'intent_signals',
-    'policy_session_contexts',
-    'policy_audit_records',
 })
 
 
@@ -99,12 +96,12 @@ def _session_template():
     tpl_repo.mkdir(parents=True)
     for name in ('tradingagents', 'scripts', 'deploy', 'config'):
         shutil.copytree(ROOT / name, tpl_repo / name, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+    shutil.copyfile(ROOT / 'main.py', tpl_repo / 'main.py')
     shutil.copyfile(ROOT / '.gitignore', tpl_repo / '.gitignore')
     shutil.copyfile(ROOT / 'uv.lock', tpl_repo / 'uv.lock')
     # Fixture state must remain outside the committed code identity.
     with (tpl_repo / '.gitignore').open('a') as stream:
         stream.write('\n/data/\n/docs/reports/\n/.venv/\n/.worktrees/\n/.env\n')
-    # The manager deliberately loads dotenv before launching frozen workers.
     # An explicit empty file prevents upward discovery of a host/project .env
     # when retained fixture artifacts live beneath a real repository.
     (tpl_repo / '.env').write_text('# Offline acceptance: no ambient dotenv configuration.\n')
@@ -146,6 +143,9 @@ def _session_template():
             text=True,
         ).stdout
     )
+    for path in sys.path:
+        if "site-packages" in path and path not in dependency_paths:
+            dependency_paths.append(path)
     tpl_python = tpl_venv / 'bin/python'
     sites = json.loads(
         subprocess.run(
@@ -174,31 +174,30 @@ class Harness:
     def python(self):
         return self.repo / '.venv/bin/python'
 
-    def run(self, now, *, entrypoint='controller', fault=None, timeout=240, **options):
+    def run(self, now, *, entrypoint='run', date=None, fault=None, timeout=240, **options):
         instant = datetime.fromisoformat(now)
         assert instant.tzinfo is not None
         scenario = {
             'now': now,
-            'session': instant.astimezone(__import__('zoneinfo').ZoneInfo('America/New_York')).date().isoformat(),
+            'session': date or instant.astimezone(__import__('zoneinfo').ZoneInfo('America/New_York')).date().isoformat(),
             'fault': fault,
             **options,
         }
         _json(self.scenario_path, scenario)
-        if entrypoint in ('daily', 'preflight'):
-            name = 'daily_trading.sh' if entrypoint == 'daily' else 'preflight.sh'
-            command = ['/bin/bash', str(self.repo / 'scripts' / name)]
-        elif entrypoint == 'controller':
-            command = [str(self.python), str(self.repo / 'scripts/recover_runtime.py'), '--repo-root', str(self.repo)]
-        elif entrypoint == 'governed':
-            command = [
-                str(self.python),
-                str(self.repo / 'scripts/run_generations.py'),
-                'preflight',
-                '--date',
-                scenario['session'],
-                '--preflight-mode',
-                'governed',
-            ]
+        if entrypoint in ('run', 'daily', 'controller'):
+            command = [str(self.python), '-m', 'tradingagents.cli', 'run', '--repo-root', str(self.repo)]
+            if date is not None:
+                command.extend(['--date', date])
+        elif entrypoint in ('check-sources', 'preflight'):
+            command = [str(self.python), '-m', 'tradingagents.cli', 'check-sources', '--repo-root', str(self.repo)]
+            if date is not None:
+                command.extend(['--date', date])
+        elif entrypoint == 'status':
+            command = [str(self.python), '-m', 'tradingagents.cli', 'status', '--repo-root', str(self.repo), '--json']
+        elif entrypoint == 'report':
+            command = [str(self.python), '-m', 'tradingagents.cli', 'report', '--repo-root', str(self.repo)]
+            if date is not None:
+                command.extend(['--date', date])
         else:
             raise ValueError(entrypoint)
         process = subprocess.Popen(
@@ -213,9 +212,8 @@ class Harness:
         try:
             stdout, stderr = process.communicate(timeout=timeout)
         except BaseException:
-            # The controller creates its own child process groups. Reap only
-            # recorded test-owned PIDs, verifying their current command before
-            # killing, so even a failed acceptance cannot leak a stalled worker.
+            # Reap only recorded test-owned PIDs, verifying their current command
+            # before killing, so even a failed acceptance cannot leak a worker.
             pids = {row[key] for row in self.trace() for key in ('pid', 'ppid') if row.get(key)} | {process.pid}
             for pid in pids:
                 probe = subprocess.run(['ps', '-p', str(pid), '-o', 'command='], capture_output=True, text=True)
@@ -231,68 +229,37 @@ class Harness:
     def report(self, session):
         return json.loads((self.repo / 'docs/reports' / f'{session}-{GENERATION}-operational-report.json').read_text())
 
-    def readiness(self, session, *, sessions):
-        """Run the public checker against the same disposable native evidence."""
-        code = '''import json,sys
-from datetime import date
-from pathlib import Path
-from tradingagents.strategies.orchestration.release_readiness import assess_generation
-print(json.dumps(assess_generation(Path(sys.argv[1]),sys.argv[2],sys.argv[3],
-    date.fromisoformat(sys.argv[4]),sessions=int(sys.argv[5]))))
-'''
-        result = subprocess.run(
-            [str(self.python), '-c', code, str(self.repo), GENERATION, self.commit, session, str(sessions)],
-            cwd=self.repo,
-            env=self.env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
-        return json.loads(result.stdout)
+    def manifest(self):
+        return json.loads((self.repo / 'data/generations/manifest.json').read_text())
 
-    def attempts(self):
-        return [json.loads(path.read_text()) for path in sorted((self.repo / 'data/logs/run_attempts').rglob('*.json'))]
+    def run_history(self):
+        gens = self.manifest().get('generations', [])
+        match = next((g for g in gens if g.get('gen_id') == GENERATION), None)
+        return [] if match is None else list(match.get('run_history', []))
 
     def trace(self):
         return [json.loads(line) for line in self.trace_path.read_text().splitlines()] if self.trace_path.exists() else []
 
-    def accepted_screening(self, session):
-        from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
-
-        records = [
-            SourceInputStore.decode(path.read_text())
-            for path in (self.state / 'source_inputs/screening').glob('*.json')
-        ]
-        matches = [row['payload'] for row in records if row['identity']['session'] == session]
-        assert len(matches) == 1
-        return matches[0]
-
     def effective_config_proof(self):
-        """Bind the real worker config from the frozen gemini4-clean profile."""
+        """Bind the real runtime config from the frozen gemini4-clean profile."""
         if not self.scenario_path.exists():
             _json(self.scenario_path, {'now': '2026-10-14T22:00:00+00:00', 'session': '2026-10-14', 'fault': None})
-        env = {
-            **self.env,
-            'EVENTEDGE_GENERATION_CONFIG_FILE': str(self.profile),
-            'EVENTEDGE_GENERATION_CONFIG_SHA256': self.audit['fixture_sha256'],
-            'AUTORESEARCH_STATE_DIR': str(self.state),
-        }
-        code = '''import json
-from types import SimpleNamespace
-from scripts.run_cohorts import _build_config
-from tradingagents.strategies.orchestration.source_inputs import source_configuration_fingerprint
-config = _build_config(SimpleNamespace(block_tickers=''))
-ar = config['autoresearch']
+        code = '''import hashlib, json
+from tradingagents.cli import _load_runtime_config, _load_secret_dotenv
+from tradingagents.strategies.orchestration.generation_manager import GenerationManager
+repo_root = GenerationManager('.').repo_root
+_load_secret_dotenv(repo_root)
+gen = GenerationManager('.').get_generation(%r)
+config = _load_runtime_config(repo_root, gen)
 print(json.dumps({
-    'blocked_tickers': ar['blocked_tickers'],
-    'enabled_strategies': ar['enabled_strategies'],
-    'thesis_model': ar['thesis_model'],
-    'portfolio_committee_model': ar['paper_trade']['portfolio_committee_model'],
-    'source_configuration': source_configuration_fingerprint(config),
+    'blocked_tickers': list(config.blocked_tickers),
+    'enabled_strategies': list(config.enabled_strategies),
+    'thesis_model': config.thesis_model,
+    'portfolio_committee_model': config.portfolio_committee_model,
+    'source_configuration': hashlib.sha256(config.canonical_json().encode()).hexdigest(),
 }))
-'''
-        result = subprocess.run([str(self.python), '-c', code], cwd=self.repo, env=env, capture_output=True, text=True, timeout=20)
+''' % GENERATION
+        result = subprocess.run([str(self.python), '-c', code], cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=20)
         assert result.returncode == 0, result.stdout + result.stderr
         return json.loads(result.stdout)
 
@@ -307,13 +274,7 @@ print(json.dumps({
         with sqlite3.connect(f'file:{unified}?mode=ro', uri=True) as connection:
             connection.row_factory = sqlite3.Row
             for cohort_id in CANONICAL_COHORTS:
-                if table == 'policy_session_contexts':
-                    rows = connection.execute(
-                        "SELECT *, payload_json AS context_json FROM policy_audit_records "
-                        "WHERE cohort_id=? AND record_type='policy_session_context'",
-                        (cohort_id,),
-                    ).fetchall()
-                elif table == 'intent_signals':
+                if table == 'intent_signals':
                     rows = connection.execute(
                         "SELECT i.* FROM intent_signals i "
                         "JOIN order_intents o ON o.intent_id = i.intent_id "
@@ -338,20 +299,11 @@ print(json.dumps({
 
 
 def create_harness(tmp_path, *, created_at='2026-10-14T00:00:00+00:00'):
-    """Instantiate an isolated disposable repo/worktree/venv from session template."""
+    """Instantiate an isolated disposable repo/venv from session template."""
     tpl_repo, tpl_venv, commit, source_files_sha256 = _session_template()
     base = Path(tmp_path).resolve() / 'scheduled'
     repo = base / 'repo'
     shutil.copytree(tpl_repo, repo, symlinks=True)
-    worktree = repo / '.worktrees' / GENERATION
-    subprocess.run(
-        ['git', '-c', 'core.hooksPath=' + os.devnull, 'worktree', 'add', '--detach', str(worktree), commit],
-        cwd=repo,
-        env=_git_env(),
-        check=True,
-        capture_output=True,
-        text=True,
-    )
     shutil.copytree(tpl_venv, repo / '.venv', symlinks=True)
 
     state = repo / 'data/generations' / GENERATION
@@ -385,7 +337,7 @@ def create_harness(tmp_path, *, created_at='2026-10-14T00:00:00+00:00'):
         'dotenv_isolation': 'explicit empty disposable repository .env prevents ancestor discovery',
         'source_files_sha256': source_files_sha256,
         'external_fixtures': [
-            'requests HTTP responses',
+            'requests & HTTPX HTTP provider responses',
             'Yahoo SDK download and earnings dates',
             'inert cot_reports availability module; real native archive parser',
             'HTTPX physical Gemini generateContent response',
@@ -401,7 +353,7 @@ def create_harness(tmp_path, *, created_at='2026-10-14T00:00:00+00:00'):
                     'gen_id': GENERATION,
                     'git_commit': commit,
                     'git_branch': 'fixture-base',
-                    'worktree_path': str(worktree),
+                    'worktree_path': '',
                     'state_dir': str(state),
                     'created_at': created_at,
                     'status': 'active',
@@ -438,7 +390,7 @@ def create_harness(tmp_path, *, created_at='2026-10-14T00:00:00+00:00'):
         'LANG': 'C.UTF-8',
         'EVENTEDGE_ACCEPTANCE_SCENARIO': str(scenario),
         'EVENTEDGE_ACCEPTANCE_TRACE': str(trace),
-        'EVENTEDGE_ACCEPTANCE_WORKTREE': str(worktree),
+        'EVENTEDGE_ACCEPTANCE_WORKTREE': str(repo),
         'EVENTEDGE_ACCEPTANCE_BASE': str(base),
         'EVENTEDGE_PYTHON': str(python),
         'PYTHONDONTWRITEBYTECODE': '1',

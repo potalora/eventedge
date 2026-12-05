@@ -73,10 +73,13 @@ def test_yahoo_actions_benchmarks_source_has_no_daily_or_intraday_bar_methods():
         assert callable(getattr(source, retained))
 
 
-def test_build_price_source_accepts_generation_config_and_runtime_dict():
+def test_build_price_source_accepts_generation_config_and_mapping():
     cfg = GenerationConfig()
     assert isinstance(build_price_source(cfg), AlpacaSIPPriceSource)
-    assert isinstance(build_price_source(cfg.to_runtime_dict()), AlpacaSIPPriceSource)
+    assert isinstance(
+        build_price_source({"autoresearch": {"paper_ledger": {"price_source": "alpaca_sip"}}}),
+        AlpacaSIPPriceSource,
+    )
 
 
 @patch("tradingagents.strategies.execution.price_source.yf.download")

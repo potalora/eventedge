@@ -2,120 +2,37 @@
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 import pytest
 
-from tradingagents.strategies.orchestration.learning_policy import LearningPolicy
 
-
-def test_learning_policy_rejects_enabled_mode() -> None:
-    with pytest.raises(ValueError, match="production learning is disabled"):
-        LearningPolicy(mode="enabled")  # type: ignore[arg-type]
-
-
-def test_cohort_config_defaults_to_disabled_learning_policy() -> None:
-    from tradingagents.strategies.orchestration.cohort_orchestrator import CohortConfig
-
-    config = CohortConfig("cohort", "state", "30d", "5k")
-
-    assert config.learning_policy == LearningPolicy()
-
-
-def test_run_cohorts_learning_refuses_before_state_write(tmp_path, monkeypatch) -> None:
-    from scripts import run_cohorts
-
-    monkeypatch.setenv("AUTORESEARCH_STATE_DIR", str(tmp_path))
-    monkeypatch.setattr("sys.argv", ["run_cohorts.py", "--learning"])
+def test_cli_rejects_learning_flag(tmp_path) -> None:
+    from tradingagents import cli
 
     with pytest.raises(SystemExit) as exc:
-        run_cohorts.main()
+        cli.main(["run", "--repo-root", str(tmp_path), "--learning"])
 
     assert exc.value.code == 2
     assert list(tmp_path.iterdir()) == []
-
-
-def test_run_generations_learning_refuses_before_manager_creation(monkeypatch) -> None:
-    from scripts import run_generations
-
-    monkeypatch.setattr("sys.argv", ["run_generations.py", "run-learning"])
-
-    with pytest.raises(SystemExit) as exc:
-        run_generations.main()
-
-    assert exc.value.code == 2
-
-
-def test_generation_manager_learning_refuses_without_subprocess(
-    tmp_path, monkeypatch
-) -> None:
-    from tradingagents.strategies.orchestration.generation_manager import (
-        GenerationManager,
-    )
-
-    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
-    manager = GenerationManager(tmp_path)
-    before = sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*"))
-    monkeypatch.setattr(
-        manager,
-        "_run_cohorts_subprocess",
-        lambda *_args: pytest.fail("learning must not start a subprocess"),
-    )
-
-    with pytest.raises(RuntimeError, match="production learning is disabled"):
-        manager.run_learning()
-
-    assert sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*")) == before
 
 
 def test_engine_does_not_expose_legacy_learning_controls() -> None:
-    from tradingagents.strategies.orchestration.multi_strategy_engine import (
-        MultiStrategyEngine,
-    )
+    from tradingagents.strategies.orchestration import daily_pipeline
+    from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
     import inspect
 
-    assert "adaptive_confidence" not in inspect.signature(MultiStrategyEngine.__init__).parameters
-    assert not hasattr(MultiStrategyEngine, "run_learning_loop")
-
-
-def test_subclassed_learning_policy_is_rejected_before_state_creation(tmp_path) -> None:
-    from tradingagents.strategies.orchestration.cohort_orchestrator import (
-        CohortConfig,
-        CohortOrchestrator,
-    )
-
-    class BypassPolicy(LearningPolicy):
-        pass
-
-    config = CohortConfig(
-        "cohort",
-        str(tmp_path / "cohort"),
-        "30d",
-        "5k",
-        use_llm=False,
-        learning_policy=BypassPolicy(),
-    )
-    with pytest.raises(ValueError, match="exactly LearningPolicy"):
-        CohortOrchestrator(
-            [config],
-            {
-                "execution": {"mode": "paper"},
-                "autoresearch": {"state_dir": str(tmp_path)},
-            },
-            generation_id="gen_test",
-            generation_commit="commit",
-        )
-
-    assert list(tmp_path.iterdir()) == []
+    assert not hasattr(daily_pipeline, "MultiStrategyEngine")
+    assert "adaptive_confidence" not in inspect.signature(DailyRunner.__init__).parameters
+    assert not hasattr(DailyRunner, "run_learning_loop")
 
 
 def test_cohort_orchestrator_has_no_production_learning_path() -> None:
-    from tradingagents.strategies.orchestration.cohort_orchestrator import (
-        CohortOrchestrator,
-    )
+    from tradingagents.strategies.orchestration import daily_pipeline
+    from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 
-    assert not hasattr(CohortOrchestrator, "run_learning")
+    assert not hasattr(daily_pipeline, "CohortOrchestrator")
+    assert not hasattr(DailyRunner, "run_learning")
 
 
 def test_metrics_package_has_no_learning_import() -> None:

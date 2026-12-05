@@ -2,18 +2,15 @@
 
 from __future__ import annotations
 
-import json
-import os
-import stat
-from contextlib import nullcontext
-from importlib.metadata import version as package_version
-from dataclasses import asdict, dataclass, field, fields, replace
+import sqlite3
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
-from types import MappingProxyType, SimpleNamespace
-from typing import Callable, Mapping
+from types import MappingProxyType
+from typing import Any, Callable, Iterable, Mapping
 
+from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.execution import (
     AccountSnapshot,
     BenchmarkObservation,
@@ -23,19 +20,17 @@ from tradingagents.strategies.execution import (
     stable_id,
 )
 from tradingagents.strategies.execution.cost_model import PaperCostModel
-from tradingagents.strategies.execution.contracts import (
-    COST_MODEL_VERSION,
-    EXECUTION_CLOCK_VERSION,
-    POLICY_DOCUMENT_VERSION,
-    PRICING_VERSION,
-)
 from tradingagents.strategies.execution.price_source import (
     AdjustedClose,
     BarValidationError,
+    CorporateActionValidationError,
+    GovernedMarketDataError,
     PriceSource,
+    SIPPriceError,
     SIP_PRICING_VERSION,
-    validate_adjusted_closes,
     paired_adjusted_closes,
+    resolve_governed_bars,
+    validate_adjusted_closes,
     validate_benchmark_pairs,
     validate_required_bars,
 )
@@ -45,31 +40,21 @@ from tradingagents.strategies.orchestration.trading_calendar import (
     session_close,
     session_open,
 )
-from tradingagents.strategies.orchestration.governed_market_data import (
-    GOVERNED_BAR_RECOVERY_CONTRACT,
-    GovernedMarketDataError,
-    GovernedRecoveryBinding,
-    _bar_from_record,
-    resolve_governed_bars,
-)
-from tradingagents.strategies.metrics.models import OUTCOME_WINDOWS, SignalMetricRecord, GOVERNED_SIP_RECOVERY_CONTRACT
+from tradingagents.strategies.metrics.models import OUTCOME_WINDOWS, SignalMetricRecord
 from tradingagents.strategies.metrics.epochs import EpochContext, EpochManager
 from tradingagents.strategies.metrics.models import MetricEpoch
 from tradingagents.strategies.metrics.outcomes import OutcomeCalculator
 from tradingagents.strategies.metrics.store import MetricStore
+from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME
 from tradingagents.strategies.state.portfolio_ledger import (
     LedgerConflictError,
     PortfolioLedger,
-    SCHEMA_VERSION,
 )
 from tradingagents.strategies.trading.execution_bridge import ExecutionBridge
-from tradingagents.strategies.trading.risk_gate import RiskGateConfig
 from tradingagents.strategies.trading.portfolio_policy import (
     PortfolioPolicyConfig,
     PortfolioRiskContext,
     build_portfolio_risk_context,
-    portfolio_policy_config_document,
-    portfolio_risk_context_document,
 )
 from tradingagents.strategies.trading.portfolio_committee import TradeRecommendation
 
@@ -88,36 +73,10 @@ PHASES = (
 )
 
 _SIDE_PRIORITY = {"sell": 0, "cover": 0, "buy": 1, "short": 1}
-_POLICY_VOLATILITY_EVIDENCE_KEY = "portfolio_policy_volatility_evidence"
 
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def _canonical_json_value(value: object) -> object:
-    """Convert bounded execution configuration/state to deterministic JSON."""
-    if isinstance(value, dict):
-        return {
-            str(key): _canonical_json_value(item)
-            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
-        }
-    if isinstance(value, (list, tuple)):
-        return [_canonical_json_value(item) for item in value]
-    if isinstance(value, set):
-        return sorted(_canonical_json_value(item) for item in value)
-    if isinstance(value, Decimal):
-        return format(value, "f")
-    if isinstance(value, (datetime, date)):
-        return value.isoformat()
-    if value is None or isinstance(value, (str, int, bool)):
-        return value
-    if isinstance(value, float):
-        decimal_value = Decimal(str(value))
-        if not decimal_value.is_finite():
-            raise ValueError("execution context contains non-finite configuration")
-        return format(decimal_value, "f")
-    raise TypeError(f"unsupported execution-context value {type(value).__name__}")
 
 
 @dataclass(frozen=True)
@@ -129,11 +88,7 @@ class SessionInputBundle:
     bars: dict[tuple[str, date], MarketBar]
     actions: tuple[CorporateAction, ...]
     benchmarks: dict[tuple[str, date], AdjustedClose]
-    governed_recoveries: Mapping[str, GovernedRecoveryBinding] = field(
-        default_factory=dict
-    )
     governed_failure_map: Mapping[str, str] = field(default_factory=dict)
-    governed_recovery_summaries: tuple[Mapping[str, object], ...] = ()
     continuity_actions: tuple[CorporateAction, ...] = ()
     action_coverage: Mapping[date, tuple[str, ...]] = field(default_factory=dict)
     payment_actions: tuple[CorporateAction, ...] = ()
@@ -142,27 +97,9 @@ class SessionInputBundle:
         object.__setattr__(self, "action_coverage", MappingProxyType({day: tuple(sorted(set(tickers))) for day, tickers in self.action_coverage.items()}))
         object.__setattr__(
             self,
-            "governed_recoveries",
-            MappingProxyType(dict(sorted(self.governed_recoveries.items()))),
-        )
-        object.__setattr__(
-            self,
             "governed_failure_map",
             MappingProxyType(dict(sorted(self.governed_failure_map.items()))),
         )
-        summaries = tuple(
-            MappingProxyType(
-                {
-                    **dict(summary),
-                    "affected_cohort_ids": tuple(summary["affected_cohort_ids"]),
-                }
-            )
-            for summary in sorted(
-                self.governed_recovery_summaries,
-                key=lambda item: str(item.get("ticker", "")),
-            )
-        )
-        object.__setattr__(self, "governed_recovery_summaries", summaries)
 
     def for_tickers(self, tickers: tuple[str, ...]) -> SessionInputBundle:
         """Return a cohort-scoped view of one validated shared response."""
@@ -180,29 +117,12 @@ class SessionInputBundle:
             payment_actions=self.payment_actions,
             continuity_actions=tuple(a for a in self.continuity_actions if a.ticker in selected),
             action_coverage={day: tuple(t for t in tickers if t in selected) for day, tickers in self.action_coverage.items()},
-            governed_recoveries={
-                ticker: binding
-                for ticker, binding in self.governed_recoveries.items()
-                if ticker in selected
-            },
             governed_failure_map={
                 ticker: reason
                 for ticker, reason in self.governed_failure_map.items()
                 if ticker in selected
             },
-            governed_recovery_summaries=tuple(
-                summary
-                for summary in self.governed_recovery_summaries
-                if summary.get("ticker") in selected
-            ),
         )
-
-
-@dataclass(frozen=True)
-class _PersistedSessionInputBundle(SessionInputBundle):
-    """Internal bundle whose freshness was validated when its context was bound."""
-
-    validated_at: datetime = field(kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -214,6 +134,7 @@ class SessionExecutionResult:
     snapshot: AccountSnapshot | None
     invalid_reason: str
     completed_phases: tuple[str, ...]
+    error: Exception | None = None
 
 
 class CorporateActionBatchError(ValueError):
@@ -236,12 +157,14 @@ class SessionInputAcquisitionError(RuntimeError):
         super().__init__(str(error))
 
 
-class _GovernedRecoveryConflictError(LedgerConflictError):
-    """Recovery evidence is unusable without authorizing ledger mutation."""
-
-
-class _SealedPreconditionConflictError(LedgerConflictError):
-    """A changed accepted starting state cannot authorize cancellation/invalidation."""
+MARKET_DATA_GAP_ERRORS: tuple[type[Exception], ...] = (
+    GovernedMarketDataError,
+    SessionInputAcquisitionError,
+    CorporateActionBatchError,
+    BarValidationError,
+    CorporateActionValidationError,
+    SIPPriceError,
+)
 
 
 class SessionExecutor:
@@ -250,7 +173,7 @@ class SessionExecutor:
     def __init__(
         self,
         ledger: PortfolioLedger,
-        config: dict,
+        config: Any,
         *,
         size_profile: object | None = None,
         metric_store: MetricStore | None = None,
@@ -260,23 +183,23 @@ class SessionExecutor:
         self.ledger = ledger
         self.config = config
         self.size_profile = size_profile
-        if config.get("execution", {}).get("mode", "paper") != "paper":
+        if isinstance(config, Mapping):
+            mode = config.get("execution", {}).get("mode", "paper")
+            ar_cfg = config.get("autoresearch", config)
+            policy_settings = ar_cfg.get("portfolio_policy") if isinstance(ar_cfg, Mapping) else None
+            ledger_cfg = ar_cfg.get("paper_ledger", {}) if isinstance(ar_cfg, Mapping) else {}
+            short_cfg = ar_cfg.get("short_selling", {}) if isinstance(ar_cfg, Mapping) else {}
+            state_dir_raw = ar_cfg.get("state_dir") if isinstance(ar_cfg, Mapping) else None
+        else:
+            mode = getattr(config, "execution_mode", "paper")
+            policy_settings = config.portfolio_policy
+            ledger_cfg = config.paper_ledger.to_dict()
+            short_cfg = config.short_selling.to_dict()
+            state_dir_raw = None
+
+        if mode != "paper":
             raise ValueError("EventEdge cohort execution must remain paper-only")
-        self.ar_config = config.get("autoresearch", {})
-        policy_settings = self.ar_config.get("portfolio_policy")
-        self.policy_enabled = size_profile is not None and isinstance(
-            policy_settings, dict
-        )
-        self.portfolio_policy_config = (
-            PortfolioPolicyConfig.from_size_profile(
-                size_profile, policy_settings
-            )
-            if self.policy_enabled
-            else None
-        )
-        self.ledger_config = self.ar_config.get("paper_ledger", {})
-        # Hand-built injected fixtures may omit the runtime source policy.
-        # Production configuration and the runtime factory select SIP only.
+        self.ledger_config = ledger_cfg
         self.pricing_version = self.ledger_config.get("pricing_version")
         if self.pricing_version not in {None, SIP_PRICING_VERSION}:
             raise ValueError("unsupported pricing_version")
@@ -288,267 +211,58 @@ class SessionExecutor:
         ):
             raise ValueError("benchmark_symbols must be unique and non-empty")
         self.cost_model = PaperCostModel(self.ledger_config)
+        self.policy_enabled = size_profile is not None and policy_settings is not None
+        self.portfolio_policy_config = (
+            PortfolioPolicyConfig.from_size_profile(
+                size_profile,
+                policy_settings,
+                margin_requirement=float(self.cost_model.margin_requirement),
+            )
+            if self.policy_enabled
+            else None
+        )
         self.borrow_reject_above = PaperCostModel._configured_decimal(
-            self.ar_config.get("short_selling", {}),
+            short_cfg,
             "borrow_cost_reject_above",
             "0.05",
         )
         self.outcome_calculator = OutcomeCalculator()
-        state_dir = Path(self.ar_config.get("state_dir", self.ledger.path.parent))
+        state_dir = Path(state_dir_raw) if state_dir_raw else self.ledger.path.parent
         self.metric_store = metric_store or MetricStore(
-            state_dir / "metrics_v2.sqlite3"
+            self.ledger.db
+            if getattr(self.ledger, "db", None) is not None
+            else (state_dir / GENERATION_DB_FILENAME)
         )
         self._after_phase_mutation = after_phase_mutation or (lambda phase: None)
         self._after_phase_commit = after_phase_commit or (lambda phase: None)
-
-    def semantic_policy_document(self) -> dict[str, object]:
-        """Return canonical, secret-free, session-invariant execution semantics."""
-        config_inputs, _ = self._static_context_documents((), {})
-        return config_inputs
-
-    def portfolio_policy_document(self) -> dict[str, object] | None:
-        """Return the normalized profile-bound policy or ``None`` for legacy callers."""
-        if self.portfolio_policy_config is None:
-            return None
-        return {
-            field.name: getattr(self.portfolio_policy_config, field.name)
-            for field in fields(self.portfolio_policy_config)
-        }
-
-    @staticmethod
-    def _positive_volatility(value: object, label: str) -> Decimal:
-        if isinstance(value, bool):
-            raise LedgerConflictError(f"invalid volatility evidence for {label}")
-        try:
-            normalized = Decimal(str(value))
-        except (InvalidOperation, TypeError, ValueError) as error:
-            raise LedgerConflictError(
-                f"invalid volatility evidence for {label}"
-            ) from error
-        if not normalized.is_finite() or normalized <= 0:
-            raise LedgerConflictError(f"invalid volatility evidence for {label}")
-        return normalized
-
-    def _validated_staging_volatility(
-        self,
-        context: Mapping[str, object],
-        *,
-        required_tickers: set[str],
-    ) -> dict[str, Decimal]:
-        raw = context.get("annualized_volatility")
-        if not isinstance(raw, Mapping):
-            raise LedgerConflictError("missing annualized volatility evidence")
-        values: dict[str, Decimal] = {}
-        for raw_ticker, raw_value in raw.items():
-            ticker = str(raw_ticker).strip().upper()
-            if not ticker or ticker in values:
-                raise LedgerConflictError("conflicting annualized volatility evidence")
-            values[ticker] = self._positive_volatility(raw_value, ticker)
-        missing = sorted(required_tickers - set(values))
-        if missing:
-            raise LedgerConflictError(
-                f"missing annualized volatility evidence for {missing}"
-            )
-        for collection_name in ("positions", "pending_positions"):
-            collection = context.get(collection_name)
-            if not isinstance(collection, list):
-                raise LedgerConflictError(
-                    f"missing serialized position volatility evidence: {collection_name}"
-                )
-            for item in collection:
-                if not isinstance(item, Mapping):
-                    raise LedgerConflictError(
-                        f"invalid serialized position volatility evidence: {collection_name}"
-                    )
-                ticker = str(item.get("ticker", "")).strip().upper()
-                serialized = self._positive_volatility(
-                    item.get("annualized_volatility"), ticker or collection_name
-                )
-                if ticker not in values or values[ticker] != serialized:
-                    raise LedgerConflictError(
-                        f"conflicting serialized volatility evidence for {ticker}"
-                    )
-        return values
-
-    @staticmethod
-    def _volatility_evidence_document(
-        values: Mapping[str, Decimal],
-        sources: Mapping[tuple[date, str], set[str]],
-    ) -> dict[str, object]:
-        return {
-            "annualized_volatility": {
-                ticker: format(value, "f") for ticker, value in sorted(values.items())
-            },
-            "source_bindings": [
-                {
-                    "reference_session": reference_session.isoformat(),
-                    "context_digest": context_digest,
-                    "candidate_tickers": sorted(
-                        sources[(reference_session, context_digest)]
-                    ),
-                }
-                for reference_session, context_digest in sorted(sources)
+        self._validated_bundle_cache: tuple[
+            tuple[object, ...],
+            tuple[
+                dict[str, MarketBar],
+                tuple[CorporateAction, ...],
+                dict[str, AdjustedClose],
             ],
-        }
-
-    def _staging_volatility_epoch_matches(self, binding, reference_session, epoch_id):
-        """Return True when the persisted staging binding matches the active epoch."""
-        _ = reference_session
-        return binding["epoch_id"] == epoch_id
+        ] | None = None
 
     def _resolve_staged_volatility_evidence(
         self, session: date, epoch_id: str
-    ) -> tuple[dict[str, object], dict[str, float]]:
+    ) -> dict[str, float]:
+        """Read staged annualized volatility directly from due ``order_intents.meta_json``."""
+        _ = epoch_id
         if self.portfolio_policy_config is None:
-            return {}, {}
-        due = tuple(
-            intent
-            for intent in self.ledger.pending_intents(session)
-            if intent.side in {"buy", "short"}
-        )
-        combined: dict[str, Decimal] = {}
-        sources: dict[tuple[date, str], set[str]] = {}
-        for intent in due:
-            provenance = self.ledger.read_intent_policy_provenance(intent.intent_id)
-            if provenance is None:
-                raise LedgerConflictError(
-                    f"missing intent policy provenance {intent.intent_id}"
-                )
-            signals = self.ledger.signals_for_intent(intent.intent_id)
-            tickers = {signal.ticker.strip().upper() for signal in signals}
-            sessions = {signal.reference_session for signal in signals}
-            signal_epochs = {signal.epoch_id for signal in signals}
-            if not signals or len(tickers) != 1 or len(sessions) != 1:
-                raise LedgerConflictError(
-                    f"ambiguous volatility provenance for {intent.intent_id}"
-                )
-            ticker = next(iter(tickers))
-            reference_session = next(iter(sessions))
-            binding = self.ledger.read_policy_session_context(
-                reference_session, binding_kind="staging"
-            )
-            if (
-                binding is None
-                or signal_epochs != {binding['epoch_id']}
-                or (binding['epoch_id'] != epoch_id and
-                    {signal.policy_id for signal in signals} != {self.ledger_config.get('policy_id')})
-                or not self._staging_volatility_epoch_matches(binding, reference_session, epoch_id)
-                or binding["policy_version"] != self.portfolio_policy_config.version
-                or binding["context_digest"] != provenance["bound_context_digest"]
-            ):
-                raise LedgerConflictError(
-                    f"staging volatility binding mismatch for {intent.intent_id}"
-                )
-            values = self._validated_staging_volatility(
-                binding["context"], required_tickers={ticker}
-            )
-            for name, value in values.items():
-                if name in combined and combined[name] != value:
-                    raise LedgerConflictError(
-                        f"conflicting annualized volatility evidence for {name}"
-                    )
-                combined[name] = value
-            source_key = (reference_session, str(binding["context_digest"]))
-            sources.setdefault(source_key, set()).add(ticker)
-        document = self._volatility_evidence_document(combined, sources)
-        return document, {ticker: float(value) for ticker, value in combined.items()}
-
-    def _rehydrate_bound_volatility_evidence(
-        self, bound_context: Mapping[str, object], epoch_id: str
-    ) -> tuple[dict[str, object], dict[str, float]]:
-        if self.portfolio_policy_config is None:
-            return {}, {}
-        try:
-            economic = json.loads(str(bound_context["economic_inputs_json"]))
-            document = economic[_POLICY_VOLATILITY_EVIDENCE_KEY]
-            raw_sources = document["source_bindings"]
-            raw_values = document["annualized_volatility"]
-        except (KeyError, TypeError, json.JSONDecodeError) as error:
-            raise LedgerConflictError(
-                "missing bound portfolio policy volatility evidence"
-            ) from error
-        if not isinstance(document, Mapping) or not isinstance(raw_sources, list):
-            raise LedgerConflictError(
-                "invalid bound portfolio policy volatility evidence"
-            )
-        stored = self._validated_staging_volatility(
-            {
-                "annualized_volatility": raw_values,
-                "positions": [],
-                "pending_positions": [],
-            },
-            required_tickers=set(),
-        )
-        resolved: dict[str, Decimal] = {}
-        sources: dict[tuple[date, str], set[str]] = {}
-        for item in raw_sources:
-            if not isinstance(item, Mapping):
-                raise LedgerConflictError("invalid volatility source binding")
-            try:
-                reference_session = date.fromisoformat(str(item["reference_session"]))
-                context_digest = str(item["context_digest"])
-                candidates = {
-                    str(ticker).strip().upper() for ticker in item["candidate_tickers"]
-                }
-            except (KeyError, TypeError, ValueError) as error:
-                raise LedgerConflictError(
-                    "invalid volatility source binding"
-                ) from error
-            binding = self.ledger.read_policy_session_context(
-                reference_session, binding_kind="staging"
-            )
-            if (
-                binding is None
-                or not self._staging_volatility_epoch_matches(binding, reference_session, epoch_id)
-                or binding["policy_version"] != self.portfolio_policy_config.version
-                or binding["context_digest"] != context_digest
-            ):
-                raise LedgerConflictError("staging volatility source binding mismatch")
-            values = self._validated_staging_volatility(
-                binding["context"], required_tickers=candidates
-            )
-            for ticker, value in values.items():
-                if ticker in resolved and resolved[ticker] != value:
-                    raise LedgerConflictError(
-                        f"conflicting annualized volatility evidence for {ticker}"
-                    )
-                resolved[ticker] = value
-            sources[(reference_session, context_digest)] = candidates
-        if stored != resolved:
-            raise LedgerConflictError("bound annualized volatility evidence conflict")
-        canonical = self._volatility_evidence_document(resolved, sources)
-        if canonical != document:
-            raise LedgerConflictError("noncanonical bound volatility evidence")
-        return canonical, {ticker: float(value) for ticker, value in resolved.items()}
-
-    def _verify_committed_execution_policy_binding(
-        self, session: date, epoch_id: str
-    ) -> None:
-        """Require the exact policy artifact committed by the entry phase."""
-        if not self.ledger.phase_completed(session, "execute_entries"):
-            return
-        binding = self.ledger.read_policy_session_context(
-            session, binding_kind="execution"
-        )
-        if self.portfolio_policy_config is None:
-            if binding is not None:
-                raise LedgerConflictError(
-                    "execution policy binding exists while portfolio policy is disabled"
-                )
-            return
-        if binding is None:
-            raise LedgerConflictError(
-                f"missing committed execution policy binding for {session}"
-            )
-        if (
-            binding["epoch_id"] != epoch_id
-            or binding["policy_version"] != self.portfolio_policy_config.version
-            or binding["policy_config"]
-            != portfolio_policy_config_document(self.portfolio_policy_config)
-        ):
-            raise LedgerConflictError(
-                f"committed execution policy binding mismatch for {session}"
-            )
+            return {}
+        combined: dict[str, float] = {}
+        for intent in self.ledger.pending_intents(session):
+            if intent.side not in {"buy", "short"}:
+                continue
+            meta = self.ledger.intent_meta(intent.intent_id)
+            raw_vol = meta.get("annualized_volatility")
+            if isinstance(raw_vol, Mapping):
+                for raw_ticker, val in raw_vol.items():
+                    ticker = str(raw_ticker).strip().upper()
+                    if ticker:
+                        combined[ticker] = float(val)
+        return combined
 
     def ensure_metric_epoch(self, context: EpochContext, session: date) -> MetricEpoch:
         epoch = EpochManager(self.metric_store).ensure_epoch(context, session)
@@ -564,12 +278,17 @@ class SessionExecutor:
         reason: str = "critical_market_data_gap",
         *,
         epoch_id: str | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> MetricEpoch:
         if reason != "critical_market_data_gap":
             raise ValueError("metric epoch invalidation reason must be stable")
         if epoch_id is not None:
-            return self.metric_store.invalidate_epoch(epoch_id, session, reason)
-        return EpochManager(self.metric_store).invalidate_current(session, reason)
+            return self.metric_store.invalidate_epoch(
+                epoch_id, session, reason, conn=conn
+            )
+        return EpochManager(self.metric_store).invalidate_current(
+            session, reason, conn=conn
+        )
 
     def required_tickers(self, session: date, epoch_id: str) -> tuple[str, ...]:
         """Portfolio-critical dependencies; diagnostic evidence has its own scope."""
@@ -581,7 +300,10 @@ class SessionExecutor:
         earliest = session
         for _ in range(max(OUTCOME_WINDOWS)):
             earliest = self.outcome_calculator.calendar.previous_session(earliest)
+        owned = self.ledger.cohort_signal_ids(end_session=session)
         for signal in self.ledger.read_signals(earliest, session):
+            if signal.signal_id not in owned:
+                continue
             entry = self.outcome_calculator.calendar.next_session(signal.reference_session)
             exits = {self.outcome_calculator.calendar.held_session(entry, n) for n in OUTCOME_WINDOWS}
             if entry <= session <= max(exits):
@@ -589,9 +311,6 @@ class SessionExecutor:
                 row["price"] |= session == entry or session in exits
                 row["actions"] |= session > entry
         return plan
-
-    def outcome_tickers(self, session: date, epoch_id: str) -> tuple[str, ...]:
-        return tuple(sorted(self.outcome_dependency_plan(session)))
 
     def _metric_signal(self, signal: SignalRecord) -> SignalMetricRecord:
         from tradingagents.strategies.metrics.populations import signal_eligibility
@@ -613,10 +332,13 @@ class SessionExecutor:
     def due_outcome_signals(
         self, session: date, epoch_id: str
     ) -> tuple[tuple[SignalMetricRecord, int], ...]:
-        """Convert authoritative ledger signals whose exact outcome closes today."""
+        """Convert authoritative cohort-owned ledger signals whose exact outcome closes today."""
         due: list[tuple[SignalMetricRecord, int]] = []
         completed = self.metric_store.outcome_ids()
+        owned = self.ledger.cohort_signal_ids(end_session=session)
         for signal in self.ledger.read_signals(end_session=session):
+            if signal.signal_id not in owned:
+                continue
             metric_signal = self._metric_signal(signal)
             entry_session = self.outcome_calculator.calendar.next_session(metric_signal.reference_session)
             for window in OUTCOME_WINDOWS:
@@ -626,6 +348,44 @@ class SessionExecutor:
                     due.append((metric_signal, window))
         return tuple(due)
 
+    def _persisted_corporate_actions(
+        self,
+        ticker: str,
+        after_session: date,
+        end_session: date,
+    ) -> tuple[CorporateAction, ...]:
+        rows = self.ledger.connection.execute(
+            """SELECT action_id, ticker, session, action_type, ratio,
+                      cash_per_share, payment_date, source, fetched_at, verified
+               FROM corporate_actions
+               WHERE ticker = ? AND session > ? AND session <= ?
+               ORDER BY session, action_id""",
+            (ticker, after_session.isoformat(), end_session.isoformat()),
+        ).fetchall()
+        return tuple(
+            CorporateAction(
+                action_id=str(row["action_id"]),
+                ticker=str(row["ticker"]),
+                session=date.fromisoformat(str(row["session"])),
+                action_type=str(row["action_type"]),
+                ratio=Decimal(str(row["ratio"])) if row["ratio"] is not None else None,
+                cash_per_share=(
+                    Decimal(str(row["cash_per_share"]))
+                    if row["cash_per_share"] is not None
+                    else None
+                ),
+                source=str(row["source"]),
+                fetched_at=datetime.fromisoformat(str(row["fetched_at"])),
+                verified=bool(row["verified"]),
+                payment_date=(
+                    date.fromisoformat(str(row["payment_date"]))
+                    if row["payment_date"] is not None
+                    else None
+                ),
+            )
+            for row in rows
+        )
+
     def record_due_outcomes(
         self,
         session: date,
@@ -634,55 +394,102 @@ class SessionExecutor:
         invalid_reasons: Mapping[str, str] | None = None,
         *,
         preserve_existing_valid: bool = False,
+        seen_outcome_ids: set[str] | None = None,
+        price_source: PriceSource | None = None,
+        current_actions: Iterable[CorporateAction] = (),
+        fetched_bars_cache: dict[tuple[str, date], MarketBar | None] | None = None,
+        fetched_errors_cache: dict[tuple[str, date], str] | None = None,
     ) -> int:
-        """Persist due outcomes from shared current bars and durable entry bars only."""
-        from .outcome_evidence import decode_actions, decode_bar
+        """Persist due diagnostic outcomes from marks, corporate_actions, raw_bars, and best-effort fetch."""
         written = 0
         forced_reasons = invalid_reasons or {}
+        marks_cache: dict[date, dict[str, MarketBar]] = {}
+        bars_cache = fetched_bars_cache if fetched_bars_cache is not None else {}
+        errors_cache = fetched_errors_cache if fetched_errors_cache is not None else {}
+        extra_actions = tuple(current_actions)
         for signal, window in self.due_outcome_signals(session, epoch_id):
+            outcome_id = self.outcome_calculator.outcome_id(signal, window)
+            if seen_outcome_ids is not None:
+                if outcome_id in seen_outcome_ids:
+                    continue
+                seen_outcome_ids.add(outcome_id)
             if preserve_existing_valid:
                 try:
-                    self.metric_store.load_outcome(self.outcome_calculator.outcome_id(signal, window))
+                    self.metric_store.load_outcome(outcome_id)
                 except KeyError:
                     pass
                 else:
                     continue
             entry_session = self.outcome_calculator.calendar.next_session(signal.reference_session)
             exit_session = self.outcome_calculator.calendar.held_session(entry_session, window)
+            allow_fetch = (
+                price_source is not None
+                and signal.epoch_id == epoch_id
+                and exit_session == session
+            )
             bars = dict(raw_bars)
+            fetch_reason = ""
             for price_session in (entry_session, exit_session):
-                evidence = self.metric_store.load_outcome_input(signal.ticker, price_session)
-                if evidence is not None:
-                    bars.pop((signal.ticker, price_session), None)
-                    bar = decode_bar(evidence.get("bar"))
-                    if bar is not None:
-                        bars[(signal.ticker, price_session)] = bar
-                elif self.ledger.session_execution_context(price_session) is not None:
-                    bars.update(self.persisted_input_bundle(price_session).bars)
-            actions: list[CorporateAction] = []
-            coverage_reason = ""
-            action_session = self.outcome_calculator.calendar.next_session(entry_session)
-            while action_session <= exit_session:
-                evidence = self.metric_store.load_outcome_input(signal.ticker, action_session)
-                if evidence is not None:
-                    if not evidence.get("actions") or evidence.get("action_error"):
-                        coverage_reason = f"missing_action_coverage:{signal.ticker}/{action_session}"
-                        break
-                    actions.extend(decode_actions(evidence["actions_data"]))
-                elif self.ledger.session_execution_context(action_session) is not None:
-                    bound = self.persisted_input_bundle(action_session)
-                    if signal.ticker not in bound.tickers:
-                        coverage_reason = f"missing_action_coverage:{signal.ticker}/{action_session}"
-                        break
-                    actions.extend(a for a in bound.actions if a.ticker == signal.ticker)
-                else:
-                    coverage_reason = f"missing_action_coverage:{signal.ticker}/{action_session}"
-                    break
-                action_session = self.outcome_calculator.calendar.next_session(action_session)
-            outcome = self.outcome_calculator.build(signal, window, bars, corporate_actions=tuple(actions))
-            forced_reason = forced_reasons.get(signal.ticker) or coverage_reason
+                key = (signal.ticker, price_session)
+                if key in bars:
+                    continue
+                session_marks = marks_cache.get(price_session)
+                if session_marks is None:
+                    session_marks = self.ledger.read_marks(price_session)
+                    marks_cache[price_session] = session_marks
+                mark_bar = session_marks.get(signal.ticker)
+                if mark_bar is not None:
+                    bars[key] = mark_bar
+                    continue
+                if allow_fetch:
+                    if key not in bars_cache:
+                        try:
+                            fetched = price_source.get_daily_bars(
+                                [signal.ticker],
+                                price_session,
+                                price_session,
+                                adjusted=False,
+                            )
+                            candidate = fetched.get(key)
+                            if (
+                                candidate is not None
+                                and candidate.fetched_at >= session_close(price_session)
+                            ):
+                                bars_cache[key] = candidate
+                            else:
+                                bars_cache[key] = None
+                        except Exception as exc:
+                            bars_cache[key] = None
+                            errors_cache[key] = f"unavailable_price:{type(exc).__name__}"
+                    cached_bar = bars_cache[key]
+                    if cached_bar is not None:
+                        bars[key] = cached_bar
+                    elif not fetch_reason and key in errors_cache:
+                        fetch_reason = errors_cache[key]
+            actions_by_id: dict[str, CorporateAction] = {
+                action.action_id: action
+                for action in self._persisted_corporate_actions(
+                    signal.ticker, entry_session, exit_session
+                )
+            }
+            for action in extra_actions:
+                if (
+                    action.ticker == signal.ticker
+                    and entry_session < action.session <= exit_session
+                ):
+                    actions_by_id.setdefault(action.action_id, action)
+            outcome = self.outcome_calculator.build(
+                signal, window, bars, corporate_actions=tuple(actions_by_id.values())
+            )
+            forced_reason = forced_reasons.get(signal.ticker) or fetch_reason
             if forced_reason and not outcome.invalid_reason.endswith(("entry_bar", "entry_price")):
-                outcome = replace(outcome, raw_return=None, signed_return=None, status="invalid", invalid_reason=forced_reason)
+                outcome = replace(
+                    outcome,
+                    raw_return=None,
+                    signed_return=None,
+                    status="invalid",
+                    invalid_reason=forced_reason,
+                )
             self.metric_store.upsert_outcome(outcome)
             written += 1
         return written
@@ -694,13 +501,17 @@ class SessionExecutor:
         invalid_reasons: Mapping[str, str],
         *,
         preserve_existing: bool = True,
+        seen_outcome_ids: set[str] | None = None,
     ) -> int:
         """Recover due invalid outcomes without current-session market input."""
-        # An accounting gap does not erase healthy independently frozen outcome
-        # inputs. Legacy markers without that evidence retain explicit failure.
-        forced = {ticker: reason for ticker, reason in invalid_reasons.items()
-                  if self.metric_store.load_outcome_input(ticker, session) is None}
-        return self.record_due_outcomes(session, epoch_id, {}, forced, preserve_existing_valid=preserve_existing)
+        return self.record_due_outcomes(
+            session,
+            epoch_id,
+            {},
+            invalid_reasons,
+            preserve_existing_valid=preserve_existing,
+            seen_outcome_ids=seen_outcome_ids,
+        )
 
     def validated_outcome_bars(
         self,
@@ -773,20 +584,15 @@ class SessionExecutor:
         ):
             raise ValueError("incomplete governed market-data governance context")
         if governed_context and tickers:
-            resolved = resolve_governed_bars(
-                price_source=price_source,
-                metric_store=metric_store,
-                epoch_id=epoch_id,
-                session=session,
-                tickers=tickers,
-                cohort_ids_by_ticker=cohort_ids_by_ticker,
-                processed_at=processed_at,
-                persist=persist,
-            )
-            bars = {(ticker, session): bar for ticker, bar in resolved.bars.items()}
-            recoveries = resolved.recovery_bindings
-            recovery_summaries = resolved.recovery_summaries
-            failure_map = dict(resolved.failure_map)
+            try:
+                resolved_bars = resolve_governed_bars(
+                    price_source, tickers, session, now=processed_at
+                )
+                bars = {(ticker, session): bar for ticker, bar in resolved_bars.items()}
+                failure_map = {}
+            except GovernedMarketDataError as exc:
+                bars = {}
+                failure_map = dict(exc.failure_map)
         else:
             bars = (
                 price_source.get_daily_bars(
@@ -795,40 +601,53 @@ class SessionExecutor:
                 if tickers
                 else {}
             )
-            recoveries = {}
-            recovery_summaries = ()
             failure_map = {}
         actions = ()
         continuity_actions = []
         action_coverage = {}
         current_actions_accepted = False
+        sorted_continuity = sorted((continuity_requirements or {}).items())
+        for day, held_tickers in sorted_continuity:
+            if day >= session or not set(held_tickers).issubset(tickers):
+                raise ValueError("invalid inventory continuity request")
         try:
             actions = (
                 tuple(price_source.get_corporate_actions(list(tickers), session))
                 if tickers else ()
             )
             current_actions_accepted = True
-            for day, held_tickers in sorted((continuity_requirements or {}).items()):
-                if day >= session or not set(held_tickers).issubset(tickers):
-                    raise ValueError("invalid inventory continuity request")
+            for day, held_tickers in sorted_continuity:
                 continuity_actions.extend(price_source.get_corporate_actions(list(held_tickers), day))
                 action_coverage[day] = tuple(held_tickers)
-        except Exception as error:
+        except (
+            SourceFetchError,
+            BarValidationError,
+            CorporateActionValidationError,
+            SIPPriceError,
+            OSError,
+            TimeoutError,
+            ConnectionError,
+        ) as error:
             partial = SessionInputBundle(
-                session, tuple(sorted(tickers)), bars, actions, {}, recoveries,
-                failure_map, recovery_summaries,
+                session, tuple(sorted(tickers)), bars, actions, {}, failure_map,
             )
             action_failures = {} if current_actions_accepted else {
                 ticker: type(error).__name__ for ticker in tickers
             }
             raise SessionInputAcquisitionError(partial, action_failures, error) from error
         try:
-            benchmarks = paired_adjusted_closes(
-                price_source.get_total_return_closes(
-                    list(benchmark_symbols), previous_session(session), session
-                ), benchmark_symbols, session,
+            raw_benchmarks = price_source.get_total_return_closes(
+                list(benchmark_symbols), previous_session(session), session
             )
-        except Exception:
+        except (
+            SourceFetchError,
+            BarValidationError,
+            SIPPriceError,
+            OSError,
+            TimeoutError,
+            ConnectionError,
+        ) as error:
+            raw_benchmarks = None
             benchmarks = {}
             failure_map.update(
                 {
@@ -836,6 +655,21 @@ class SessionExecutor:
                     for symbol in benchmark_symbols
                 }
             )
+        if raw_benchmarks is not None:
+            try:
+                benchmarks = paired_adjusted_closes(
+                    raw_benchmarks, benchmark_symbols, session,
+                )
+            except (BarValidationError, ValueError, KeyError) as error:
+                if isinstance(error, LedgerConflictError):
+                    raise
+                benchmarks = {}
+                failure_map.update(
+                    {
+                        symbol: f"invalid_benchmark {symbol}/{session.isoformat()}"
+                        for symbol in benchmark_symbols
+                    }
+                )
         benchmark_validation_at = (
             max(processed_at, _utc_now()) if processed_at is not None else None
         )
@@ -869,9 +703,7 @@ class SessionExecutor:
             bars,
             actions,
             benchmarks,
-            recoveries,
             failure_map,
-            recovery_summaries,
             tuple(continuity_actions),
             action_coverage,
             payment_actions,
@@ -892,284 +724,25 @@ class SessionExecutor:
         if state_errors:
             raise CorporateActionBatchError(actions, state_errors)
 
-    def prepare_execution_context(self, session, epoch_id, bundle, borrow_rates, processed_at):
-        """Read-only acceptance shared by first binding and the durable seal."""
-        self._validate_clock(session, epoch_id, processed_at)
-        context = self.ledger.session_execution_context(session)
-        required = tuple(context["required_tickers"]) if context is not None else self.required_tickers(session, epoch_id)
-        for ticker in required:
-            reason = self.ledger.session_invalid_reason(session, ticker)
-            if reason:
-                raise LedgerConflictError(f"quarantined {ticker}: {reason}")
-        bars, actions, benchmarks = self._validate_bundle(bundle, required, session, processed_at)
-        self._verify_governed_recoveries(session=session, epoch_id=epoch_id, bars=bars,
-                                        governed_recoveries=bundle.governed_recoveries)
-        errors = self.ledger.corporate_action_batch_errors(session, actions, processed_at, allow_prior=True)
-        if errors:
-            raise CorporateActionBatchError(actions, errors)
-        market, config, borrow, provenance = self._execution_context_documents(
-            session, required, bars, actions, benchmarks, borrow_rates, bundle.governed_recoveries)
-        coverage = (json.loads(str(context["economic_inputs_json"]))["market"].get("action_coverage", {})
-                    if context is not None else {day.isoformat(): list(tickers) for day, tickers in
-                                    sorted(self.ledger.inventory_action_requirements(session).items())})
-        market["action_coverage"] = coverage
-        payment_ids = sorted(a.action_id for a in bundle.payment_actions if any(a.action_id == b.action_id for b in actions))
-        if payment_ids:
-            market["payment_action_ids"] = payment_ids
-        volatility, values = (self._rehydrate_bound_volatility_evidence(context, epoch_id)
-                              if context is not None and self.portfolio_policy_config is not None
-                              else self._resolve_staged_volatility_evidence(session, epoch_id))
-        return {"required_tickers": required, "market": market, "config": config,
-                "borrow": borrow, "provenance": provenance, "volatility": volatility}, values
-
-    def persisted_input_bundle(self, session: date) -> SessionInputBundle:
-        """Rehydrate bound canonical economics for a partial-session resume."""
-        context = self.ledger.session_execution_context(session)
-        if context is None:
-            raise ValueError(f"session {session} has no bound execution context")
-        economic = json.loads(str(context["economic_inputs_json"]))
-        market = economic.get("market", {})
-        provenance = json.loads(str(context["provenance_json"]))
-        market_recoveries = market.get("governed_recoveries", {})
-        provenance_recoveries = provenance.get("governed_recoveries", {})
-        if (
-            not isinstance(market_recoveries, dict)
-            or market_recoveries != provenance_recoveries
-        ):
-            raise _GovernedRecoveryConflictError(
-                "governed recovery market/provenance binding conflict"
-            )
-        try:
-            governed_recoveries = {
-                str(ticker): GovernedRecoveryBinding(
-                    ticker=str(ticker),
-                    recovery_id=str(binding["recovery_id"]),
-                    contract_version=str(binding["contract_version"]),
-                    evidence_digest=str(binding["evidence_digest"]),
-                )
-                for ticker, binding in sorted(market_recoveries.items())
-                if isinstance(binding, dict)
-                and set(binding)
-                == {"recovery_id", "contract_version", "evidence_digest"}
-            }
-        except (KeyError, TypeError, ValueError) as error:
-            raise _GovernedRecoveryConflictError(
-                "governed recovery binding payload conflict"
-            ) from error
-        if len(governed_recoveries) != len(market_recoveries):
-            raise _GovernedRecoveryConflictError(
-                "governed recovery binding payload conflict"
-            )
-        bars = {
-            (str(item["ticker"]), session): MarketBar(
-                str(item["ticker"]),
-                session,
-                Decimal(str(item["open"])),
-                Decimal(str(item["high"])),
-                Decimal(str(item["low"])),
-                Decimal(str(item["close"])),
-                str(item["source"]),
-                datetime.fromisoformat(
-                    str(provenance["raw_bars"][str(item["ticker"])])
-                ),
-                bool(item["adjusted"]),
-            )
-            for item in market.get("raw_bars", [])
-        }
-        actions = tuple(
-            CorporateAction(
-                str(item["action_id"]),
-                str(item["ticker"]),
-                date.fromisoformat(str(item.get("session", session.isoformat()))),
-                str(item["action_type"]),
-                Decimal(str(item["ratio"])) if item.get("ratio") is not None else None,
-                (
-                    Decimal(str(item["cash_per_share"]))
-                    if item.get("cash_per_share") is not None
-                    else None
-                ),
-                str(item["source"]),
-                datetime.fromisoformat(
-                    str(provenance["corporate_actions"][str(item["action_id"])])
-                ),
-                bool(item["verified"]),
-                date.fromisoformat(str(item["payment_date"])) if item.get("payment_date") else None,
-                str(item.get("payment_source", "")), str(item.get("payment_reference", "")),
-                datetime.fromisoformat(str(item["payment_observed_at"])) if item.get("payment_observed_at") else None,
-            )
-            for item in market.get("corporate_actions", [])
-        )
-        benchmarks = {
-            (str(item["symbol"]), session): AdjustedClose(
-                str(item["symbol"]),
-                session,
-                Decimal(str(item["close"])),
-                str(item["source"]),
-                datetime.fromisoformat(
-                    str(provenance["benchmarks"][str(item["symbol"])])
-                ),
-                date.fromisoformat(str(item["previous_session"])) if item.get("previous_session") else None,
-                Decimal(str(item["previous_close"])) if item.get("previous_close") is not None else None,
-            )
-            for item in market.get("benchmarks", [])
-        }
-        recovery_summaries = self._verify_governed_recoveries(
-            session=session,
-            epoch_id=str(context["epoch_id"]),
-            bars={ticker: bar for (ticker, _), bar in bars.items()},
-            governed_recoveries=governed_recoveries,
-        )
-        return _PersistedSessionInputBundle(
-            session,
-            tuple(
-                sorted(
-                    ticker
-                    for ticker, stored_session in bars
-                    if stored_session == session
-                )
-            ),
-            bars,
-            tuple(a for a in actions if a.session == session),
-            benchmarks,
-            governed_recoveries,
-            {},
-            recovery_summaries,
-            tuple(a for a in actions if a.session < session and a.action_id not in market.get("payment_action_ids", [])),
-            {date.fromisoformat(day): tuple(tickers) for day, tickers in market.get("action_coverage", {}).items()},
-            payment_actions=tuple(a for a in actions if a.action_id in market.get("payment_action_ids", [])),
-            validated_at=context["bound_at"],
-        )
-
-    def _verify_governed_recoveries(
+    def validated_execution_reference_bars(
         self,
-        *,
         session: date,
         epoch_id: str,
-        bars: Mapping[str, MarketBar],
-        governed_recoveries: Mapping[str, GovernedRecoveryBinding],
-    ) -> tuple[Mapping[str, object], ...]:
-        """Require every bound reconstruction to match its immutable record."""
-        summaries: list[Mapping[str, object]] = []
-        if self.pricing_version == SIP_PRICING_VERSION:
-            from tradingagents.strategies.execution.alpaca_daily_bar import (
-                HISTORICAL_DELAY,
-                SOURCE,
-            )
-
-            if governed_recoveries or any(
-                bar.source != SOURCE
-                or bar.adjusted
-                or bar.fetched_at < session_close(session) + HISTORICAL_DELAY
-                for bar in bars.values()
-            ):
-                raise _GovernedRecoveryConflictError(
-                    "primary SIP price policy provenance conflict"
-                )
-            return ()
-        unbound_reconstructions = sorted(
-            ticker
-            for ticker, bar in bars.items()
-            if bar.source in {"yfinance-60m-reconstruction", "alpaca-sip-1d-raw"}
-            and ticker not in governed_recoveries
-        )
-        if unbound_reconstructions:
-            raise _GovernedRecoveryConflictError(
-                "governed recovery evidence conflict for "
-                + ",".join(unbound_reconstructions)
-                + f"/{session}"
-            )
-        for ticker, binding in sorted(governed_recoveries.items()):
-            try:
-                record = self.metric_store.load_governed_bar_recovery_by_id(
-                    binding.recovery_id
-                )
-                if record is None:
-                    raise ValueError("record is missing")
-                record.validate_integrity()
-                if (
-                    binding.ticker != ticker
-                    or binding.contract_version not in {GOVERNED_BAR_RECOVERY_CONTRACT, GOVERNED_SIP_RECOVERY_CONTRACT}
-                    or record.contract_version not in {GOVERNED_BAR_RECOVERY_CONTRACT, GOVERNED_SIP_RECOVERY_CONTRACT}
-                    or record.recovery_id != binding.recovery_id
-                    or record.evidence_digest != binding.evidence_digest
-                    or record.contract_version != binding.contract_version
-                    or record.epoch_id != epoch_id
-                    or record.session != session
-                    or record.ticker != ticker
-                    or self.ledger.cohort_id not in record.affected_cohort_ids
-                    or ticker not in bars
-                    or _bar_from_record(record) != bars[ticker]
-                ):
-                    raise ValueError("record does not match binding")
-                summaries.append(
-                    {
-                        "ticker": record.ticker,
-                        "session": record.session.isoformat(),
-                        "recovery_id": record.recovery_id,
-                        "contract_version": record.contract_version,
-                        "evidence_digest": record.evidence_digest,
-                        "affected_cohort_ids": record.affected_cohort_ids,
-                    }
-                )
-            except Exception as error:
-                raise _GovernedRecoveryConflictError(
-                    f"governed recovery evidence conflict for {ticker}/{session}"
-                ) from error
-        return tuple(summaries)
-
-    def validated_execution_reference_bars(
-        self, session: date, epoch_id: str
+        bundle: SessionInputBundle | None = None,
     ) -> dict[str, MarketBar]:
         """Expose only exact-session bars already committed by completed P0."""
         snapshots = self.ledger.read_snapshots(
             session, session, epoch_id=epoch_id, valid_only=True
         )
-        if len(snapshots) != 1 or not all(
-            self.ledger.phase_completed(session, phase) for phase in PHASES
-        ):
+        if len(snapshots) != 1 or not self.ledger.session_completed(session):
             raise ValueError("execution reference bars require completed valid P0")
-        self.validate_bound_context(session, epoch_id)
-        bundle = self.persisted_input_bundle(session)
-        return {ticker: bundle.bars[(ticker, session)] for ticker in bundle.tickers}
-
-    def persisted_borrow_rates(self, session: date) -> dict[str, Decimal | None]:
-        """Rehydrate the exact canonical borrow document bound to a session."""
-        context = self.ledger.session_execution_context(session)
-        if context is None:
-            raise ValueError(f"session {session} has no bound execution context")
-        values = json.loads(str(context["borrow_inputs_json"]))
-        return {
-            str(ticker): Decimal(str(value)) if value is not None else None
-            for ticker, value in values.items()
-        }
-
-    def validate_bound_context(
-        self, session: date, epoch_id: str
-    ) -> dict[str, Decimal | None]:
-        """Validate a bound complete/stage/partial replay using ledger state only."""
-        context = self.ledger.session_execution_context(session)
-        if context is None:
-            raise LedgerConflictError(f"missing execution context for {session}")
-        if context["epoch_id"] != epoch_id:
-            raise LedgerConflictError(f"execution context epoch conflict for {session}")
-        self.persisted_input_bundle(session)
-        borrow_rates = self.persisted_borrow_rates(session)
-        config_inputs, borrow_inputs = self._static_context_documents(
-            tuple(context["required_tickers"]), borrow_rates
-        )
-        if context["config_digest"] != stable_id(
-            "session_execution_config", config_inputs
-        ) or context["borrow_digest"] != stable_id(
-            "session_borrow_inputs", borrow_inputs
-        ):
-            raise LedgerConflictError(
-                "execution context conflict: effective config or borrow inputs changed"
-            )
-        self.ledger.verify_session_phase_chain(session, PHASES)
-        self._verify_committed_execution_policy_binding(session, epoch_id)
-        if self.portfolio_policy_config is not None:
-            self._rehydrate_bound_volatility_evidence(context, epoch_id)
-        return borrow_rates
+        if bundle is not None:
+            return {
+                ticker: bundle.bars[(ticker, session)]
+                for ticker in bundle.tickers
+                if (ticker, session) in bundle.bars
+            }
+        return self.ledger.read_marks(session)
 
     def execute_open_and_mark(
         self,
@@ -1178,119 +751,43 @@ class SessionExecutor:
         price_source: PriceSource | SessionInputBundle,
         borrow_rates: dict[str, Decimal | None],
         processed_at: datetime,
-        *, sealed_precondition: Mapping[str, object] | None = None,
     ) -> SessionExecutionResult:
-        """Execute the causal phases, resuming only at committed boundaries."""
+        """Execute all causal P0 steps atomically in one SQLite transaction."""
         self._validate_clock(session, epoch_id, processed_at)
         existing = self.ledger.read_snapshots(session, session)
         if existing and existing[0].epoch_id != epoch_id:
             raise ValueError(
                 f"session {session} already belongs to epoch {existing[0].epoch_id}"
             )
-        invalid_reason = self.ledger.session_invalid_reason(session)
-        if invalid_reason:
-            return SessionExecutionResult(session, False, None, invalid_reason, ())
+        if self.ledger.session_completed(session) and len(existing) == 1 and existing[0].valid:
+            return SessionExecutionResult(session, True, existing[0], "", PHASES)
+        failed_reason = (
+            self.ledger.session_failed(session)
+            or self.ledger.session_invalid_reason(session)
+        )
+        if failed_reason:
+            return SessionExecutionResult(session, False, None, failed_reason, ())
 
-        bound_context = self.ledger.session_execution_context(session)
-        if bound_context is not None and bound_context["epoch_id"] != epoch_id:
-            reason = (
-                f"execution context epoch conflict: {bound_context['epoch_id']} "
-                f"!= {epoch_id}"
-            )
-            if not existing:
-                self.ledger.invalidate_session_and_cancel_due(
-                    session, reason, processed_at
-                )
-            return SessionExecutionResult(session, False, None, reason, ())
-        required = (
-            tuple(bound_context["required_tickers"])
-            if bound_context is not None
-            else self.required_tickers(session, epoch_id)
-        )
-        config_inputs, borrow_inputs = self._static_context_documents(
-            required, borrow_rates
-        )
-        config_digest = stable_id("session_execution_config", config_inputs)
-        borrow_digest = stable_id("session_borrow_inputs", borrow_inputs)
-        fully_complete = (
-            len(existing) == 1
-            and existing[0].valid
-            and all(self.ledger.phase_completed(session, phase) for phase in PHASES)
-        )
-        if bound_context is not None and (
-            bound_context["config_digest"] != config_digest
-            or bound_context["borrow_digest"] != borrow_digest
-        ):
-            reason = (
-                "execution context conflict: effective config or borrow inputs changed"
-            )
-            if not existing:
-                self.ledger.invalidate_session_and_cancel_due(
-                    session, reason, processed_at
-                )
-            return SessionExecutionResult(session, False, None, reason, ())
-        volatility_document: dict[str, object] = {}
-        annualized_volatility_evidence: dict[str, float] = {}
-        if bound_context is not None:
-            try:
-                self._expected_state_digest = self.ledger.verify_session_phase_chain(
-                    session, PHASES
-                )
-                self._verify_committed_execution_policy_binding(session, epoch_id)
-                if self.portfolio_policy_config is not None:
-                    (
-                        volatility_document,
-                        annualized_volatility_evidence,
-                    ) = self._rehydrate_bound_volatility_evidence(
-                        bound_context,
-                        epoch_id,
-                    )
-                if fully_complete:
-                    completed_market = json.loads(
-                        str(bound_context["economic_inputs_json"])
-                    ).get("market", {})
-                    if (
-                        completed_market.get("governed_recoveries", {})
-                        or self.pricing_version == SIP_PRICING_VERSION
-                    ):
-                        self.persisted_input_bundle(session)
-                    return SessionExecutionResult(
-                        session, True, existing[0], "", PHASES
-                    )
-            except _GovernedRecoveryConflictError as error:
-                reason = f"execution context conflict: {error}"
-                return SessionExecutionResult(session, False, None, reason, ())
-            except LedgerConflictError as error:
-                reason = f"execution context conflict: {error}"
-                if not existing:
-                    self.ledger.invalidate_session_and_cancel_due(
-                        session, reason, processed_at
-                    )
-                return SessionExecutionResult(session, False, None, reason, ())
+        required = self.required_tickers(session, epoch_id)
         for ticker in required:
             quarantine_reason = self.ledger.session_invalid_reason(session, ticker)
             if quarantine_reason:
                 reason = f"quarantined {ticker}: {quarantine_reason}"
-                self.ledger.invalidate_session_and_cancel_due(
-                    session, reason, processed_at
-                )
+                if not self.ledger.connection.in_transaction:
+                    self.ledger.invalidate_session_and_cancel_due(
+                        session, reason, processed_at
+                    )
                 return SessionExecutionResult(session, False, None, reason, ())
-        if self.portfolio_policy_config is not None and bound_context is None:
-            volatility_document, annualized_volatility_evidence = (
-                self._resolve_staged_volatility_evidence(session, epoch_id)
+
+        annualized_volatility_evidence: dict[str, float] = {}
+        if self.portfolio_policy_config is not None:
+            annualized_volatility_evidence = self._resolve_staged_volatility_evidence(
+                session, epoch_id
             )
+
+        in_outer_tx = self.ledger.connection.in_transaction
         try:
-            bound_market = (
-                json.loads(str(bound_context["economic_inputs_json"])).get("market", {})
-                if bound_context is not None
-                else {}
-            )
-            bound_recoveries = bound_market.get("governed_recoveries", {})
-            if bound_context is not None and (
-                bound_recoveries or self.pricing_version == SIP_PRICING_VERSION or bound_market.get("payment_action_ids")
-            ):
-                bundle = self.persisted_input_bundle(session)
-            elif isinstance(price_source, SessionInputBundle):
+            if isinstance(price_source, SessionInputBundle):
                 bundle = price_source
             else:
                 bundle = self.fetch_input_bundle(
@@ -1299,431 +796,177 @@ class SessionExecutor:
                     price_source,
                     self.benchmark_symbols,
                     dividend_actions=self.ledger.pending_dividend_actions(),
-                    continuity_requirements=(
-                        {date.fromisoformat(day): tuple(tickers) for day, tickers in bound_market.get("action_coverage", {}).items()}
-                        if bound_context is not None else self.ledger.inventory_action_requirements(session)
+                    continuity_requirements=self.ledger.inventory_action_requirements(
+                        session
                     ),
                 )
             bars, actions, benchmarks = self._validate_bundle(
                 bundle, required, session, processed_at
             )
-            self._verify_governed_recoveries(
-                session=session,
-                epoch_id=epoch_id,
-                bars=bars,
-                governed_recoveries=bundle.governed_recoveries,
+            state_errors = self.ledger.corporate_action_batch_errors(
+                session, actions, processed_at, allow_prior=True
             )
-            # Cancellation and the first authoritative context commit together.
-            with self.ledger.transaction() if bound_context is None else nullcontext():
-                prepared = None
-                if bound_context is None:
-                    prepared, annualized_volatility_evidence = self.prepare_execution_context(
-                        session, epoch_id, bundle, borrow_rates, processed_at)
-                    volatility_document = prepared["volatility"]
-                    if sealed_precondition is not None:
-                        from .shared_execution import validate_unbound_precondition
-                        validate_unbound_precondition(self.ledger, session, sealed_precondition)
-                        if prepared != sealed_precondition["prepared"]:
-                            raise _SealedPreconditionConflictError("shared execution prepared inputs changed at binding")
-                    self.ledger.cancel_overdue_next_open_intents(
-                        session, session_open(session)
-                    )
-                    state_errors = self.ledger.corporate_action_batch_errors(
-                        session, actions, processed_at, allow_prior=True
-                    )
-                    if state_errors:
-                        raise CorporateActionBatchError(actions, state_errors)
-                market_inputs, config_inputs, borrow_inputs, provenance = (
-                    self._execution_context_documents(
-                        session,
-                        required,
-                        bars,
-                        actions,
-                        benchmarks,
-                        borrow_rates,
-                        bundle.governed_recoveries,
-                    )
-                )
-                coverage = self.ledger.inventory_action_requirements(session) if bound_context is None else bundle.action_coverage
-                selected_payment_ids = sorted(a.action_id for a in bundle.payment_actions if any(a.action_id == b.action_id for b in actions))
-                if selected_payment_ids:
-                    market_inputs["payment_action_ids"] = selected_payment_ids
-                market_inputs["action_coverage"] = {day.isoformat(): list(tickers) for day, tickers in sorted(coverage.items())}
-                if prepared is not None:
-                    if (market_inputs != prepared["market"] or config_inputs != prepared["config"]
-                            or borrow_inputs != prepared["borrow"] or provenance != prepared["provenance"]):
-                        raise LedgerConflictError("prepared execution documents changed at initial binding")
-                if bound_context is None:
-                    starting_state = self.ledger.execution_starting_state(session)
-                    economic_inputs = {
-                        "market": market_inputs,
-                        "starting_state": _canonical_json_value(starting_state),
-                    }
-                    if self.portfolio_policy_config is not None:
-                        economic_inputs[_POLICY_VOLATILITY_EVIDENCE_KEY] = (
-                            volatility_document
-                        )
-                    economic_json = json.dumps(
-                        economic_inputs, sort_keys=True, separators=(",", ":")
-                    )
-                else:
-                    economic_json = str(bound_context["economic_inputs_json"])
-                market_digest = stable_id("session_market_inputs", market_inputs)
-                input_digest = (
-                    stable_id("session_economic_inputs", economic_inputs)
-                    if bound_context is None
-                    else str(bound_context["input_digest"])
-                )
-                self.ledger.bind_session_execution_context(
-                    session,
-                    epoch_id,
-                    input_digest,
-                    market_digest,
-                    config_digest,
-                    borrow_digest,
-                    required,
-                    economic_json,
-                    json.dumps(provenance, sort_keys=True, separators=(",", ":")),
-                    # A sealed context inherits the original input acceptance
-                    # clock; a later recovery is never a fresh observation.
-                    (bundle.validated_at if sealed_precondition is not None
-                     and isinstance(bundle, _PersistedSessionInputBundle) else processed_at),
-                    (
-                        stable_id("session_governed_state", starting_state)
-                        if bound_context is None
-                        else str(bound_context["starting_state_digest"])
-                    ),
-                    json.dumps(borrow_inputs, sort_keys=True, separators=(",", ":")),
-                )
-            if bound_context is not None:
-                state_errors = self.ledger.corporate_action_batch_errors(
-                    session, actions, processed_at, allow_prior=True
-                )
-                if state_errors:
-                    raise CorporateActionBatchError(actions, state_errors)
-            self._expected_state_digest = self.ledger.verify_session_phase_chain(
-                session, PHASES
-            )
-        except _SealedPreconditionConflictError as error:
-            return SessionExecutionResult(session, False, None, str(error), ())
+            if state_errors:
+                raise CorporateActionBatchError(actions, state_errors)
         except CorporateActionBatchError as error:
-            reason = self.ledger.reject_corporate_action_batch(
-                session,
-                error.actions,
-                required,
-                error.errors,
-                processed_at,
-            )
-            return SessionExecutionResult(session, False, None, reason, ())
-        except _GovernedRecoveryConflictError as error:
-            reason = f"execution context conflict: {error}"
-            if bound_context is None:
-                self.ledger.invalidate_session_and_cancel_due(
-                    session, reason, processed_at
+            if not in_outer_tx:
+                reason = self.ledger.reject_corporate_action_batch(
+                    session,
+                    error.actions,
+                    required,
+                    error.errors,
+                    processed_at,
                 )
-            return SessionExecutionResult(session, False, None, reason, ())
-        except LedgerConflictError as error:
-            reason = f"execution context conflict: {error}"
-            if not existing:
-                self.ledger.invalidate_session_and_cancel_due(
-                    session, reason, processed_at
+            else:
+                reason = "invalid corporate action batch: " + "; ".join(
+                    sorted(set(error.errors))
                 )
-            return SessionExecutionResult(session, False, None, reason, ())
+            return SessionExecutionResult(session, False, None, reason, (), error=error)
         except GovernedMarketDataError as error:
             reason = "market data validation failed: " + "; ".join(
                 error.failure_map.values()
             )
-            self.ledger.invalidate_session_and_cancel_due(session, reason, processed_at)
-            return SessionExecutionResult(session, False, None, reason, ())
-        except Exception as error:
+            if not in_outer_tx:
+                self.ledger.invalidate_session_and_cancel_due(
+                    session, reason, processed_at
+                )
+            return SessionExecutionResult(session, False, None, reason, (), error=error)
+        except (
+            SessionInputAcquisitionError,
+            BarValidationError,
+            CorporateActionValidationError,
+            SIPPriceError,
+        ) as error:
             reason = f"market data validation failed: {error}"
-            self.ledger.invalidate_session_and_cancel_due(session, reason, processed_at)
-            return SessionExecutionResult(session, False, None, reason, ())
+            if not in_outer_tx:
+                self.ledger.invalidate_session_and_cancel_due(
+                    session, reason, processed_at
+                )
+            return SessionExecutionResult(session, False, None, reason, (), error=error)
 
-        if fully_complete:
-            return SessionExecutionResult(session, True, existing[0], "", PHASES)
-
-        completed: list[str] = []
         bridge = ExecutionBridge(self.config, ledger=self.ledger)
         opening_prices = {ticker: bar.open for ticker, bar in bars.items()}
-        market_validated_at = (
-            bundle.validated_at
-            if isinstance(bundle, _PersistedSessionInputBundle)
-            else processed_at
-        )
+        market_validated_at = processed_at
+        completed: list[str] = []
 
-        self._phase(
-            session,
-            "validate_market_data",
-            processed_at,
-            lambda: None,
-            completed,
-        )
-        self._phase(
-            session,
-            "accrue_borrow",
-            processed_at,
-            lambda: self.ledger.accrue_borrow(
-                session, bars, borrow_rates, processed_at, carried_calendar=True, validated_at=market_validated_at
-            ),
-            completed,
-        )
-        self._phase(
-            session,
-            "accrue_financing",
-            processed_at,
-            lambda: self.ledger.accrue_financing(
-                session, self.cost_model.margin_financing_rate, processed_at, carried_calendar=True
-            ),
-            completed,
-        )
-        self._phase(
-            session,
-            "apply_corporate_actions",
-            processed_at,
-            lambda: self._apply_inventory_actions(session, actions, processed_at),
-            completed,
-        )
-        self._phase(
-            session,
-            "execute_exits",
-            processed_at,
-            lambda: self._execute_intents(
-                session,
-                {"sell", "cover"},
-                bridge,
-                bars,
-                opening_prices,
-                borrow_rates,
-                processed_at,
-                market_validated_at,
-            ),
-            completed,
-        )
-        self._phase(
-            session,
-            "execute_entries",
-            processed_at,
-            lambda: self._execute_entry_intents(
-                session,
-                epoch_id,
-                bridge,
-                bars,
-                opening_prices,
-                borrow_rates,
-                processed_at,
-                market_validated_at,
-                annualized_volatility_evidence,
-            ),
-            completed,
-        )
-        self._phase(
-            session, "execute_intraday_stops", processed_at,
-            lambda: self._execute_intents(
-                session, {"sell", "cover"}, bridge, bars, opening_prices,
-                borrow_rates, processed_at, market_validated_at, intraday=True,
-            ), completed,
-        )
-        self._phase(
-            session,
-            "mark_positions",
-            processed_at,
-            lambda: self.ledger.record_marks(
-                session,
-                bars,
-                processed_at,
-                validated_at=market_validated_at,
-            ),
-            completed,
-        )
-        self._phase(
-            session,
-            "record_benchmarks",
-            processed_at,
-            lambda: self._record_benchmarks(session, epoch_id, benchmarks),
-            completed,
-        )
+        def _run_step(phase: str, operation: Callable[[], object]) -> object:
+            value = operation()
+            self._after_phase_mutation(phase)
+            completed.append(phase)
+            self._after_phase_commit(phase)
+            return value
 
-        def snapshot_operation() -> AccountSnapshot:
-            snapshot = self.ledger.snapshot_account(session, epoch_id, processed_at)
-            if not snapshot.valid:
-                raise ValueError(snapshot.invalid_reason or "invalid account snapshot")
-            self.ledger.record_session_complete(session, processed_at)
-            return snapshot
+        with self.ledger.transaction():
+            self.ledger._active_p0_session = session
+            try:
+                self.ledger.cancel_overdue_next_open_intents(
+                    session, session_open(session)
+                )
+                self.ledger.bind_session_opening_equity(
+                    session, opening_prices, actions
+                )
+                _run_step("validate_market_data", lambda: None)
+                _run_step(
+                    "accrue_borrow",
+                    lambda: self.ledger.accrue_borrow(
+                        session,
+                        bars,
+                        borrow_rates,
+                        processed_at,
+                        carried_calendar=True,
+                        validated_at=market_validated_at,
+                    ),
+                )
+                _run_step(
+                    "accrue_financing",
+                    lambda: self.ledger.accrue_financing(
+                        session,
+                        self.cost_model.margin_financing_rate,
+                        processed_at,
+                        carried_calendar=True,
+                    ),
+                )
+                _run_step(
+                    "apply_corporate_actions",
+                    lambda: self._apply_inventory_actions(session, actions, processed_at),
+                )
+                _run_step(
+                    "execute_exits",
+                    lambda: self._execute_intents(
+                        session,
+                        {"sell", "cover"},
+                        bridge,
+                        bars,
+                        opening_prices,
+                        borrow_rates,
+                        processed_at,
+                        market_validated_at,
+                    ),
+                )
+                _run_step(
+                    "execute_entries",
+                    lambda: self._execute_entry_intents(
+                        session,
+                        epoch_id,
+                        bridge,
+                        bars,
+                        opening_prices,
+                        borrow_rates,
+                        processed_at,
+                        market_validated_at,
+                        annualized_volatility_evidence,
+                    ),
+                )
+                _run_step(
+                    "execute_intraday_stops",
+                    lambda: self._execute_intents(
+                        session,
+                        {"sell", "cover"},
+                        bridge,
+                        bars,
+                        opening_prices,
+                        borrow_rates,
+                        processed_at,
+                        market_validated_at,
+                        intraday=True,
+                    ),
+                )
+                _run_step(
+                    "mark_positions",
+                    lambda: self.ledger.record_marks(
+                        session,
+                        bars,
+                        processed_at,
+                        validated_at=market_validated_at,
+                        persist_all=True,
+                        max_fetch_age=timedelta(
+                            hours=float(
+                                self.ledger_config.get("bar_max_age_hours", 24)
+                            )
+                        ),
+                    ),
+                )
+                _run_step(
+                    "record_benchmarks",
+                    lambda: self._record_benchmarks(session, epoch_id, benchmarks),
+                )
 
-        _, snapshot = self._phase(
-            session,
-            "snapshot_account",
-            processed_at,
-            snapshot_operation,
-            completed,
-        )
-        if snapshot is None:
-            snapshots = self.ledger.read_snapshots(session, session, epoch_id)
-            if len(snapshots) != 1:
-                raise RuntimeError(f"missing completed snapshot for {session}")
-            snapshot = snapshots[0]
+                def snapshot_operation() -> AccountSnapshot:
+                    snap = self.ledger.snapshot_account(session, epoch_id, processed_at)
+                    if not snap.valid:
+                        raise ValueError(snap.invalid_reason or "invalid account snapshot")
+                    self.ledger.record_session_complete(session, processed_at)
+                    return snap
+
+                snapshot = _run_step("snapshot_account", snapshot_operation)
+                assert isinstance(snapshot, AccountSnapshot)
+            except BaseException:
+                self.ledger.clear_session_opening_equity(session)
+                raise
+            finally:
+                self.ledger._active_p0_session = None
+
         return SessionExecutionResult(session, True, snapshot, "", tuple(completed))
-
-    def _execution_context_documents(
-        self,
-        session: date,
-        required: tuple[str, ...],
-        bars: dict[str, MarketBar],
-        actions: tuple[CorporateAction, ...],
-        benchmarks: dict[str, AdjustedClose],
-        borrow_rates: dict[str, Decimal | None],
-        governed_recoveries: Mapping[str, GovernedRecoveryBinding],
-    ) -> tuple[
-        dict[str, object],
-        dict[str, object],
-        dict[str, object],
-        dict[str, object],
-    ]:
-        """Canonical economics exclude refetch timestamps; provenance retains them."""
-        recovery_inputs = {
-            ticker: {
-                "recovery_id": binding.recovery_id,
-                "contract_version": binding.contract_version,
-                "evidence_digest": binding.evidence_digest,
-            }
-            for ticker, binding in sorted(governed_recoveries.items())
-            if ticker in bars
-        }
-        market_inputs: dict[str, object] = {
-            "session": session.isoformat(),
-            "required_tickers": list(required),
-            "governed_recoveries": recovery_inputs,
-            "raw_bars": [
-                {
-                    "ticker": ticker,
-                    "open": format(bars[ticker].open, "f"),
-                    "high": format(bars[ticker].high, "f"),
-                    "low": format(bars[ticker].low, "f"),
-                    "close": format(bars[ticker].close, "f"),
-                    "source": bars[ticker].source,
-                    "adjusted": bars[ticker].adjusted,
-                }
-                for ticker in sorted(bars)
-            ],
-            "corporate_actions": [
-                {
-                    "action_id": action.action_id,
-                    "session": action.session.isoformat(),
-                    "payment_date": action.payment_date.isoformat() if action.payment_date else None,
-                    **({"payment_source": action.payment_source, "payment_reference": action.payment_reference,
-                        "payment_observed_at": action.payment_observed_at.isoformat()}
-                       if action.payment_observed_at is not None else {}),
-                    "ticker": action.ticker,
-                    "action_type": action.action_type,
-                    "ratio": (
-                        format(action.ratio, "f") if action.ratio is not None else None
-                    ),
-                    "cash_per_share": (
-                        format(action.cash_per_share, "f")
-                        if action.cash_per_share is not None
-                        else None
-                    ),
-                    "source": action.source,
-                    "verified": action.verified,
-                }
-                for action in sorted(actions, key=lambda item: item.action_id)
-            ],
-            "benchmarks": [
-                {
-                    "symbol": symbol,
-                    "close": format(benchmarks[symbol].close, "f"),
-                    "source": benchmarks[symbol].source,
-                    "previous_session": benchmarks[symbol].previous_session.isoformat() if benchmarks[symbol].previous_session else None,
-                    "previous_close": format(benchmarks[symbol].previous_close, "f") if benchmarks[symbol].previous_close is not None else None,
-                }
-                for symbol in sorted(benchmarks)
-            ],
-        }
-        config_inputs, borrow_inputs = self._static_context_documents(
-            required, borrow_rates
-        )
-        provenance: dict[str, object] = {
-            "governed_recoveries": recovery_inputs,
-            "raw_bars": {
-                ticker: bars[ticker].fetched_at.isoformat() for ticker in sorted(bars)
-            },
-            "corporate_actions": {
-                action.action_id: action.fetched_at.isoformat() for action in actions
-            },
-            "benchmarks": {
-                symbol: benchmarks[symbol].fetched_at.isoformat()
-                for symbol in sorted(benchmarks)
-            },
-        }
-        return market_inputs, config_inputs, borrow_inputs, provenance
-
-    def _static_context_documents(
-        self,
-        required: tuple[str, ...],
-        borrow_rates: dict[str, Decimal | None],
-    ) -> tuple[dict[str, object], dict[str, object]]:
-        """Canonical config and borrow inputs available without market I/O."""
-        borrow_inputs: dict[str, object] = {
-            ticker: (
-                format(borrow_rates[ticker], "f")
-                if borrow_rates.get(ticker) is not None
-                else None
-            )
-            for ticker in required
-        }
-        cost_model = {
-            name: format(getattr(self.cost_model, name), "f")
-            for name in PaperCostModel.DEFAULTS
-        }
-        semantic_inputs: dict[str, object] = {
-            "policy_document_version": POLICY_DOCUMENT_VERSION,
-            "execution": {
-                "mode": self.config.get("execution", {}).get("mode", "paper"),
-                "price_rules": ["next_session_open", "resting_stop"],
-            },
-            "schema_version": SCHEMA_VERSION,
-            "pricing_contract": PRICING_VERSION,
-            "execution_clock_contract": EXECUTION_CLOCK_VERSION,
-            "cost_model_contract": COST_MODEL_VERSION,
-            "calendar": {
-                "name": "XNYS",
-                "provider": "exchange-calendars",
-                "provider_version": package_version("exchange-calendars"),
-            },
-            "bar_max_age_hours": self.ledger_config.get("bar_max_age_hours", 24),
-            "benchmark_symbols": list(self.benchmark_symbols),
-            "cost_model": cost_model,
-            "risk_gate": asdict(RiskGateConfig.from_dict(self.config)),
-            "risk_discipline": {"reentry_cooldown_days": int(self.ar_config.get("risk_discipline", {}).get("reentry_cooldown_days", 0))},
-            "carrying_cost_clock": "prior-accepted-close-calendar-days;new-positions-accrue-next-session",
-            "corporate_action_terms": "split-before-post-split-per-share-dividend",
-            "daily_loss_basis": "net-realized-plus-known-charges/pre-entry-opening-equity",
-            "signal_return_basis": "next_open_total_shareholder_return_gross_v2",
-            "benchmark_return_basis": "paired_total_return_index_v2",
-            "short_selling": {
-                "borrow_cost_reject_above": format(self.borrow_reject_above, "f"),
-            },
-        }
-        policy_document = self.portfolio_policy_document()
-        from .research_resilience import configured as research_resilience_configured, POLICY as RESEARCH_POLICY
-        if research_resilience_configured(self.ar_config):
-            semantic_inputs['research_resilience_policy'] = RESEARCH_POLICY
-        for policy_key in ("stabilization_profile_policy", "source_capability_policy"):
-            if policy_key in self.ar_config:
-                semantic_inputs[policy_key] = self.ar_config[policy_key]
-        if self.pricing_version == SIP_PRICING_VERSION:
-            # Bind current provider and benchmark semantics against same-session
-            # source-policy substitution.
-            semantic_inputs["price_source_policy"] = self.pricing_version
-            semantic_inputs["benchmark_price_source_policy"] = (
-                "yfinance-adjacent-same-vintage-index-v2"
-            )
-        if policy_document is not None:
-            semantic_inputs["portfolio_policy"] = policy_document
-        config_inputs = _canonical_json_value(semantic_inputs)
-        assert isinstance(config_inputs, dict)
-        return config_inputs, borrow_inputs
 
     def _execute_entry_intents(
         self,
@@ -1737,57 +980,8 @@ class SessionExecutor:
         market_validated_at: datetime,
         annualized_volatility_evidence: Mapping[str, float],
     ) -> None:
-        """Bind one post-exit baseline, then validate every entry against it."""
-        portfolio_context = None
-        if self.portfolio_policy_config is not None:
-            account = self.ledger.account_state(opening_prices)
-            current = self.ledger.policy_open_lot_projection(session, prices=opening_prices)
-            pending = self._policy_pending_with_execution_prices(
-                session, self.ledger.policy_pending_entry_projection(), opening_prices
-            )
-            sectors = {
-                str(row["ticker"]): str(row.get("sector", "Unknown"))
-                for row in current + pending
-            }
-            borrow_available = {
-                str(row["ticker"]): borrow_rates.get(str(row["ticker"])) is not None
-                for row in pending
-                if str(row.get("direction")) == "short"
-            }
-            active_tickers = {
-                str(row["ticker"]).strip().upper() for row in current + pending
-            }
-            active_volatility_evidence = {
-                ticker: value
-                for ticker, value in annualized_volatility_evidence.items()
-                if ticker in active_tickers
-            }
-            portfolio_context = build_portfolio_risk_context(
-                portfolio_value=float(account.net_equity),
-                cash=float(account.cash),
-                current_positions=current,
-                pending_positions=pending,
-                price_cache=None,
-                annualized_volatility_evidence=(active_volatility_evidence or None),
-                earnings_dates={},
-                short_interest={},
-                borrow_available=borrow_available,
-                margin_used=float(account.margin_used),
-                consumed_event_keys=self.ledger.consumed_event_keys(),
-                config=self.portfolio_policy_config,
-                sectors=sectors,
-            )
-            self.ledger.bind_policy_session_context(
-                session,
-                binding_kind="execution",
-                epoch_id=epoch_id,
-                policy_version=self.portfolio_policy_config.version,
-                policy_config=portfolio_policy_config_document(
-                    self.portfolio_policy_config
-                ),
-                context=portfolio_risk_context_document(portfolio_context),
-                bound_at=processed_at,
-            )
+        """Execute due entry intents, rebuilding exact prospective policy state per intent."""
+        _ = epoch_id
         self._execute_intents(
             session,
             {"buy", "short"},
@@ -1797,7 +991,7 @@ class SessionExecutor:
             borrow_rates,
             processed_at,
             market_validated_at,
-            portfolio_context=portfolio_context,
+            annualized_volatility_evidence=annualized_volatility_evidence,
         )
 
     @staticmethod
@@ -1831,7 +1025,10 @@ class SessionExecutor:
         intent_id: str,
         opening_prices: Mapping[str, Decimal],
         borrow_rates: Mapping[str, Decimal | None],
-        baseline: PortfolioRiskContext,
+        baseline: PortfolioRiskContext | None = None,
+        *,
+        annualized_volatility_evidence: Mapping[str, float] | None = None,
+        candidate_ticker: str | None = None,
     ) -> PortfolioRiskContext:
         """Rebuild the prospective view after each prior fill/rejection."""
         if self.portfolio_policy_config is None:
@@ -1843,7 +1040,7 @@ class SessionExecutor:
             opening_prices,
         )
         account = self.ledger.account_state(opening_prices)
-        sectors = dict(baseline.sectors)
+        sectors = dict(baseline.sectors) if baseline is not None else {}
         sectors.update(
             {
                 str(row["ticker"]): str(row.get("sector", "Unknown"))
@@ -1855,47 +1052,39 @@ class SessionExecutor:
             for row in pending
             if str(row.get("direction")) == "short"
         }
+        if baseline is not None:
+            vol_evidence = baseline.annualized_volatility or None
+            earnings_dates = baseline.earnings_dates
+            short_interest = baseline.short_interest
+        else:
+            active_tickers = {
+                str(row["ticker"]).strip().upper() for row in current + pending
+            }
+            if candidate_ticker:
+                active_tickers.add(str(candidate_ticker).strip().upper())
+            vol_map = {
+                ticker: value
+                for ticker, value in (annualized_volatility_evidence or {}).items()
+                if ticker in active_tickers
+            }
+            vol_evidence = vol_map or None
+            earnings_dates = {}
+            short_interest = {}
         return build_portfolio_risk_context(
             portfolio_value=float(account.net_equity),
             cash=float(account.cash),
             current_positions=current,
             pending_positions=pending,
             price_cache=None,
-            annualized_volatility_evidence=(baseline.annualized_volatility or None),
-            earnings_dates=baseline.earnings_dates,
-            short_interest=baseline.short_interest,
+            annualized_volatility_evidence=vol_evidence,
+            earnings_dates=earnings_dates,
+            short_interest=short_interest,
             borrow_available=borrow_available,
             margin_used=float(account.margin_used),
             consumed_event_keys=self.ledger.consumed_event_keys(),
             config=self.portfolio_policy_config,
             sectors=sectors,
         )
-
-    def _phase(
-        self,
-        session: date,
-        phase: str,
-        processed_at: datetime,
-        operation: Callable[[], object],
-        completed: list[str],
-    ) -> tuple[bool, object | None]:
-        def atomic_operation() -> object:
-            value = operation()
-            self._after_phase_mutation(phase)
-            return value
-
-        executed, value, post_state_digest = self.ledger.run_session_phase(
-            session,
-            phase,
-            processed_at,
-            atomic_operation,
-            self._expected_state_digest,
-        )
-        self._expected_state_digest = post_state_digest
-        if executed:
-            completed.append(phase)
-            self._after_phase_commit(phase)
-        return executed, value
 
     def _execute_intents(
         self,
@@ -1909,6 +1098,7 @@ class SessionExecutor:
         market_validated_at: datetime,
         *,
         portfolio_context: PortfolioRiskContext | None = None,
+        annualized_volatility_evidence: Mapping[str, float] | None = None,
         intraday: bool = False,
     ) -> None:
         intents = sorted(
@@ -1941,23 +1131,15 @@ class SessionExecutor:
             recommendation = None
             intent_context = portfolio_context
             if self.policy_enabled and intent.side in {"buy", "short"}:
-                if portfolio_context is None:
+                if portfolio_context is None and annualized_volatility_evidence is None:
                     raise LedgerConflictError(
                         f"missing execution policy context for {intent.intent_id}"
                     )
-                provenance = self.ledger.read_intent_policy_provenance(intent.intent_id)
-                if provenance is None:
-                    raise LedgerConflictError(
-                        f"missing intent policy provenance {intent.intent_id}"
-                    )
-                if (
-                    self.portfolio_policy_config is None
-                    or provenance["policy_version"]
-                    != self.portfolio_policy_config.version
-                ):
-                    raise LedgerConflictError(
-                        f"intent policy version mismatch for {intent.intent_id}"
-                    )
+                meta = self.ledger.intent_meta(intent.intent_id)
+                default_strategies = tuple(sorted({s.strategy for s in signals}))
+                strategy_tags = tuple(
+                    str(v) for v in (meta.get("strategy_tags") or default_strategies)
+                )
                 direction = "short" if intent.side == "short" else "long"
                 intent_context = self._current_intent_policy_context(
                     session,
@@ -1965,6 +1147,8 @@ class SessionExecutor:
                     opening_prices,
                     borrow_rates,
                     portfolio_context,
+                    annualized_volatility_evidence=annualized_volatility_evidence,
+                    candidate_ticker=ticker,
                 )
                 intent_context = replace(
                     intent_context,
@@ -1981,13 +1165,15 @@ class SessionExecutor:
                     direction=direction,
                     position_size_pct=(proposed_value / intent_context.portfolio_value),
                     confidence=0.0,
-                    rationale="rehydrated immutable intent provenance",
-                    contributing_strategies=list(provenance["strategy_tags"]),
-                    event_key=str(provenance["event_key"]),
-                    source_event_keys=tuple(provenance["source_event_keys"]),
-                    strategy_tags=tuple(provenance["strategy_tags"]),
-                    risk_tags=tuple(provenance["risk_tags"]),
-                    journal_only=bool(provenance["journal_only"]),
+                    rationale="rehydrated intent metadata",
+                    contributing_strategies=list(strategy_tags),
+                    event_key=str(meta.get("event_key") or signals[0].event_key),
+                    source_event_keys=tuple(
+                        str(v) for v in (meta.get("source_event_keys") or ())
+                    ),
+                    strategy_tags=strategy_tags,
+                    risk_tags=tuple(str(v) for v in (meta.get("risk_tags") or ())),
+                    journal_only=False,
                 )
             bridge.execute_due_intent(
                 intent,
@@ -2011,9 +1197,6 @@ class SessionExecutor:
                         }
                         for position in self.ledger.open_exit_positions()
                     ],
-                    "earnings_dates": {},
-                    "short_interest": {},
-                    "policy_enabled": self.policy_enabled,
                     "recommendation": recommendation,
                     "portfolio_context": intent_context,
                 },
@@ -2040,7 +1223,6 @@ class SessionExecutor:
                 BenchmarkObservation(
                     stable_id(
                         "benchmark",
-                        self.ledger.cohort_id,
                         epoch_id,
                         session,
                         symbol,
@@ -2075,20 +1257,38 @@ class SessionExecutor:
         tuple[CorporateAction, ...],
         dict[str, AdjustedClose],
     ]:
+        requirements = self.ledger.inventory_action_requirements(session)
+        payment_ids = frozenset(
+            str(row[0])
+            for row in self.ledger.connection.execute(
+                """SELECT DISTINCT action_id
+                   FROM dividend_receivables
+                   WHERE cohort_id = ? AND settled_session IS NULL""",
+                (self.ledger.cohort_id,),
+            )
+        )
+        cache_key = (
+            bundle,
+            required,
+            session,
+            processed_at,
+            tuple(sorted((day, tuple(ts)) for day, ts in requirements.items())),
+            payment_ids,
+        )
+        cached = self._validated_bundle_cache
+        if cached is not None and cached[0] == cache_key:
+            cached_bars, cached_actions, cached_benchmarks = cached[1]
+            return dict(cached_bars), cached_actions, dict(cached_benchmarks)
         if bundle.session != session:
-            raise ValueError("input bundle session mismatch")
+            raise BarValidationError("input bundle session mismatch")
         if bundle.governed_failure_map:
             raise GovernedMarketDataError(bundle.governed_failure_map)
         if not set(required).issubset(bundle.tickers):
-            raise ValueError("input bundle does not cover every required ticker")
+            raise BarValidationError("input bundle does not cover every required ticker")
         max_age = timedelta(
             hours=float(self.ledger_config.get("bar_max_age_hours", 24))
         )
-        validation_at = (
-            bundle.validated_at
-            if isinstance(bundle, _PersistedSessionInputBundle)
-            else processed_at
-        )
+        validation_at = processed_at
         self.validate_shared_action_response(bundle.actions, bundle.tickers, session)
         actions = tuple(
             action for action in bundle.actions if action.ticker in set(required)
@@ -2100,29 +1300,29 @@ class SessionExecutor:
             validation_at,
             max_age,
         )
-        context = self.ledger.session_execution_context(session)
-        requirements = (
-            {date.fromisoformat(day): tuple(tickers) for day, tickers in json.loads(str(context["economic_inputs_json"]))["market"].get("action_coverage", {}).items()}
-            if context is not None else self.ledger.inventory_action_requirements(session)
-        )
         for day, tickers in requirements.items():
             if not set(tickers).issubset(bundle.action_coverage.get(day, ())):
-                raise ValueError(f"missing inventory action continuity {day}/{','.join(tickers)}")
+                raise CorporateActionValidationError(
+                    f"missing inventory action continuity {day}/{','.join(tickers)}"
+                )
         for day, tickers in bundle.action_coverage.items():
             if day >= session or not set(tickers).issubset(bundle.tickers):
-                raise ValueError("inventory action coverage scope mismatch")
+                raise CorporateActionValidationError(
+                    "inventory action coverage scope mismatch"
+                )
             historical = tuple(a for a in bundle.continuity_actions if a.session == day)
             self._validate_actions(historical, tickers, day, validation_at, max_age)
         if any(a.session not in bundle.action_coverage for a in bundle.continuity_actions):
-            raise ValueError("uncovered inventory corporate action")
+            raise CorporateActionValidationError("uncovered inventory corporate action")
         actions += tuple(a for a in bundle.continuity_actions if a.ticker in requirements.get(a.session, ()))
-        # Payment-only refreshes may belong to closed positions and must never
-        # require raw bars or recreate entitlements in another cohort.
-        payment_ids = {row[0] for row in self.ledger.connection.execute("SELECT action_id FROM corporate_actions")}
+        # Payment-only refreshes belong strictly to this cohort's unsettled
+        # dividend receivables and never recreate entitlements in another cohort.
         payment_actions = tuple(a for a in bundle.payment_actions if a.action_id in payment_ids)
         for action in payment_actions:
             if action.session >= session or action.payment_observed_at is None:
-                raise ValueError("invalid late dividend payment observation")
+                raise CorporateActionValidationError(
+                    "invalid late dividend payment observation"
+                )
         # Ledger validation verifies economic identity and the independent terms clock.
         errors = self.ledger.corporate_action_batch_errors(session, payment_actions, validation_at, allow_prior=True)
         if errors:
@@ -2150,10 +1350,24 @@ class SessionExecutor:
             if bundle.benchmarks[(symbol, session)].fetched_at < cutoff:
                 raise BarValidationError(f"pre-close {symbol}/{session}")
         bars = {ticker: bundle.bars[(ticker, session)] for ticker in bundle.tickers}
+        if self.pricing_version == SIP_PRICING_VERSION:
+            from tradingagents.strategies.execution.alpaca_daily_bar import (
+                HISTORICAL_DELAY,
+                SOURCE,
+            )
+
+            if any(
+                bar.source != SOURCE
+                or bar.adjusted
+                or bar.fetched_at < cutoff + HISTORICAL_DELAY
+                for bar in bars.values()
+            ):
+                raise BarValidationError("primary SIP price policy provenance conflict")
         benchmarks = {
             symbol: bundle.benchmarks[(symbol, session)]
             for symbol in self.benchmark_symbols
         }
+        self._validated_bundle_cache = (cache_key, (dict(bars), actions, dict(benchmarks)))
         return bars, actions, benchmarks
 
     @staticmethod

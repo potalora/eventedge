@@ -1,33 +1,25 @@
 from __future__ import annotations
 
 from datetime import date as calendar_date, datetime, timedelta
-from functools import lru_cache
-import hashlib
-import json
 import logging
 import math
 from pathlib import Path
 import re
 from typing import Any, Mapping
 
-from tradingagents.strategies.orchestration._io import load_json_strict
+from tradingagents.strategies.data_sources.award_identity import (
+    CROSSWALK_SHA256,
+    DEFAULT_CROSSWALK_PATH,
+    canonical_crosswalk_sha256 as _canonical_crosswalk_sha256,
+    load_verified_crosswalk,
+    native_uei,
+    resolve_award_issuer,
+)
 
 from .base import Candidate
 from .admission import admit_candidates
 
 logger = logging.getLogger(__name__)
-
-_UEI_RE = re.compile(r"^[A-Z0-9]{12}$")
-
-DEFAULT_CROSSWALK_PATH = (
-    Path(__file__).resolve().parents[3] / "config" / "govt_contracts_uei_crosswalk.json"
-)
-CROSSWALK_SHA256 = "05cfc4ea0171d0cfce439c45724105130e016bfd2bc3c1b356d2021edb26cbc8"
-
-
-def _native_uei(value: object) -> str:
-    """UEIs are twelve uppercase alphanumeric characters, with no coercion."""
-    return value if isinstance(value, str) and _UEI_RE.fullmatch(value) else ""
 
 
 def _canonical_legal_name(value: object) -> str:
@@ -43,42 +35,6 @@ def _canonical_legal_name(value: object) -> str:
     return " ".join(tokens)
 
 
-def _canonical_crosswalk_sha256(doc: Mapping[str, Any]) -> str:
-    payload = json.dumps(
-        doc, sort_keys=True, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
-
-
-@lru_cache(maxsize=4)
-def _load_crosswalk_cached(path_str: str, expected_sha256: str | None) -> dict[str, Any]:
-    raw = load_json_strict(Path(path_str))
-    if not isinstance(raw, dict):
-        raise ValueError("govt_contracts crosswalk must be a JSON object")
-    required = {
-        "version",
-        "verified_uei_issuers",
-        "verified_uei_no_listed_target",
-        "verified_legal_name_issuers",
-    }
-    missing = required - set(raw)
-    if missing:
-        raise ValueError(f"govt_contracts crosswalk missing required sections: {sorted(missing)}")
-    for section in (
-        "verified_uei_issuers",
-        "verified_uei_no_listed_target",
-        "verified_legal_name_issuers",
-    ):
-        if not isinstance(raw[section], dict):
-            raise ValueError(f"govt_contracts crosswalk section {section!r} must be an object")
-    actual_sha = _canonical_crosswalk_sha256(raw)
-    if expected_sha256 is not None and actual_sha != expected_sha256:
-        raise ValueError(
-            f"govt_contracts crosswalk SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}"
-        )
-    return {**raw, "_crosswalk_sha256": actual_sha}
-
-
 def load_govt_contracts_crosswalk(
     path: Path | str | None = None,
     *,
@@ -86,7 +42,7 @@ def load_govt_contracts_crosswalk(
 ) -> dict[str, Any]:
     """Load and hash-verify the externalized government contractor crosswalk."""
     target = Path(path) if path is not None else DEFAULT_CROSSWALK_PATH
-    return _load_crosswalk_cached(str(target.resolve()), expected_sha256)
+    return load_verified_crosswalk(target, expected_sha256=expected_sha256)
 
 
 def resolve_govt_contract_issuer(
@@ -104,71 +60,27 @@ def resolve_govt_contract_issuer(
        already resolved the recipient/parent. Substring matching is never used.
     """
     cw = crosswalk if crosswalk is not None else load_govt_contracts_crosswalk()
-    uei_issuers = cw["verified_uei_issuers"]
-    uei_no_listed = cw["verified_uei_no_listed_target"]
     legal_issuers = cw["verified_legal_name_issuers"]
     cw_version = str(cw.get("base_crosswalk_version") or cw["version"])
     cw_sha = str(cw.get("_crosswalk_sha256") or "")
 
-    recipient = _native_uei(contract.get("recipient_uei"))
-    identity_status = str(contract.get("recipient_identity_status") or "")
-    parent = (
-        _native_uei(contract.get("parent_recipient_uei"))
-        if identity_status == "native_award_verified"
-        else ""
+    uei_resolution = resolve_award_issuer(
+        contract,
+        verified_uei_issuers=cw["verified_uei_issuers"],
+        verified_uei_no_listed_target=cw["verified_uei_no_listed_target"],
+        crosswalk_version=cw_version,
     )
-
-    def _reviewed_uei(uei: str) -> dict[str, Any] | None:
-        if not uei:
-            return None
-        if uei in uei_issuers:
-            return {**uei_issuers[uei], "status": "verified_listed_target"}
-        if uei in uei_no_listed:
-            return {
-                **uei_no_listed[uei],
-                "status": "verified_no_listed_target",
-                "ticker": "",
-                "cik": "",
-            }
-        return None
-
-    direct, ultimate = _reviewed_uei(recipient), _reviewed_uei(parent)
-    if direct and ultimate and (
-        direct["status"] != ultimate["status"]
-        or (direct["status"] == "verified_listed_target" and direct["cik"] != ultimate["cik"])
-        or (
-            direct["status"] == "verified_no_listed_target"
-            and direct["ultimate_owner"] != ultimate["ultimate_owner"]
-        )
-    ):
+    if uei_resolution.get("resolved"):
         return {
-            "verified": False,
-            "resolved": False,
-            "status": "unresolved",
-            "reason": "conflicting_recipient_issuer",
-        }
-
-    identity = direct or ultimate
-    if identity is not None:
-        return {
-            **identity,
-            "provenance": list(identity["provenance"]),
-            "verified": identity["status"] == "verified_listed_target",
-            "resolved": True,
-            **(
-                {"reason": "verified_no_listed_target"}
-                if identity["status"] == "verified_no_listed_target"
-                else {}
-            ),
-            "matched_uei": recipient if direct else parent,
+            **uei_resolution,
             "match_method": "native_uei",
-            "relationship": "recipient" if direct else "parent",
-            "crosswalk_version": cw_version,
             "crosswalk_sha256": cw_sha,
-            "reviewed_on": identity["reviewed_on"],
-            "temporal_scope": "prospective_current_ownership",
-            "relationship_source": contract.get("recipient_identity_source", ""),
         }
+    if uei_resolution.get("reason") == "conflicting_recipient_issuer":
+        return uei_resolution
+
+    recipient = native_uei(contract.get("recipient_uei"))
+    identity_status = str(contract.get("recipient_identity_status") or "")
 
     # Exact legal-name matching requires a valid native recipient UEI and a
     # non-failed native lookup so name-only / tampered rows remain unverified.
@@ -239,23 +151,8 @@ class GovtContractsStrategy:
     track = "paper_trade"
     data_sources = ["yfinance", "usaspending"]
 
-    def get_param_space(self, horizon: str = "30d") -> dict[str, tuple]:
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            HORIZON_PARAMS,
-        )
-
-        hp = HORIZON_PARAMS.get(horizon, HORIZON_PARAMS["30d"])
-        return {
-            "hold_days": hp["hold_days_range"],
-            "stop_loss_pct": (0.05, 0.15),
-            "profit_target_pct": (0.05, 0.25),
-            "max_positions": (2, 5),
-        }
-
     def get_default_params(self, horizon: str = "30d") -> dict[str, Any]:
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            HORIZON_PARAMS,
-        )
+        from tradingagents.strategies.config import HORIZON_PARAMS
 
         hp = HORIZON_PARAMS.get(horizon, HORIZON_PARAMS["30d"])
         return {
@@ -275,10 +172,6 @@ class GovtContractsStrategy:
         # Try USASpending contract data first
         usaspending = data.get("usaspending", {})
         contracts = usaspending.get("data", {}).get("contracts", [])
-        scope = None
-        if usaspending.get("award_attribution_policy") is not None:
-            from ..data_sources.award_attribution_policy import validate_attribution_scope
-            scope = validate_attribution_scope(usaspending, session=date)
 
         crosswalk = load_govt_contracts_crosswalk()
 
@@ -340,6 +233,7 @@ class GovtContractsStrategy:
                             "recipient_uei": contract.get("recipient_uei", ""),
                             "recipient_id": contract.get("recipient_id", ""),
                             "parent_recipient_uei": contract.get("parent_recipient_uei", ""),
+                            "parent_recipient_name": contract.get("parent_recipient_name", ""),
                             "recipient_identity_status": contract.get(
                                 "recipient_identity_status", "missing_native_recipient"
                             ),
@@ -347,19 +241,6 @@ class GovtContractsStrategy:
                                 "recipient_identity_source", ""
                             ),
                             "issuer_attribution": attribution,
-                            **(
-                                {
-                                    "award_attribution_policy": scope["policy"],
-                                    "award_attribution_scope_sha256": scope["scope_sha256"],
-                                    **(
-                                        {"attribution_coverage_gap": "unresolved_recipient_issuer"}
-                                        if attribution["status"] == "unresolved"
-                                        else {}
-                                    ),
-                                }
-                                if scope is not None
-                                else {}
-                            ),
                             **(
                                 {"non_actionable_reason": attribution["reason"]}
                                 if not attribution["verified"]
@@ -379,9 +260,6 @@ class GovtContractsStrategy:
             rank_key=lambda candidate: (candidate.journal_only, -float(candidate.score), candidate.ticker),
             policy="verified_issuer_first_score_desc_ticker_source_identity_v1",
         )
-        if scope is not None:
-            from copy import deepcopy
-            population.admission_manifest["award_attribution_scope"] = deepcopy(scope)
         return population
 
     def check_exit(
@@ -410,36 +288,3 @@ class GovtContractsStrategy:
             return True, "hold_period"
 
         return False, ""
-
-    def build_propose_prompt(self, context: dict) -> str:
-        current = context.get("current_params", self.get_default_params())
-        results = context.get("recent_results", [])
-
-        results_text = ""
-        if results:
-            for r in results[-5:]:
-                results_text += (
-                    f"  params={r.get('params', {})}, "
-                    f"sharpe={r.get('sharpe', 0):.2f}, "
-                    f"return={r.get('total_return', 0):.2%}, "
-                    f"trades={r.get('num_trades', 0)}\n"
-                )
-
-        return f"""You are optimizing a Government Contract Awards strategy that buys
-defense/government contractor stocks after large contract announcements.
-
-Investment horizon: 30 days. Government contract repricing takes 30-60 days
-for mid/small-caps. The market underreacts to award announcements.
-
-Current parameters: {current}
-
-Parameter ranges:
-- hold_days: 20-45 (holding period, target ~30 days)
-- stop_loss_pct: 0.05-0.15 (stop loss percentage)
-- profit_target_pct: 0.05-0.25 (take profit percentage)
-- max_positions: 2-5 (max concurrent positions)
-
-Recent backtest results:
-{results_text or "  No results yet."}
-
-Suggest 3 new parameter combinations. Return JSON array of 3 param dicts."""

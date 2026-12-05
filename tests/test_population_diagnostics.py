@@ -47,61 +47,6 @@ def test_immutable_journal_eligibility_and_optional_analysis_are_distinct():
     assert signal_eligibility(None)['analysis_valid'] is False
 
 
-def test_population_denominators_keep_provisional_selected_executed_and_missing_separate():
-    from tradingagents.strategies.metrics.populations import population_diagnostics
-    valid = signal()
-    failed = replace(valid, signal_id='failed', event_key='failed-event', journal_only=True,
-        analysis_status='failed', analysis_valid=False, non_actionable_reason='required_analysis_failed')
-    missing = replace(valid, signal_id='missing', event_key='missing-event')
-    report = population_diagnostics((valid, failed, missing), (outcome(valid), outcome(failed)),
-        selected_ids={'signal'}, executed_ids=set(), as_of=date(2026, 8, 10))
-    assert report['all_observation']['count'] == 3
-    assert report['validated_actionable']['count'] == 2
-    assert report['provisional']['count'] == 1
-    assert report['committee_selected']['count'] == 1 and report['executed']['count'] == 0
-    assert report['validated_actionable']['missing_mature_outcome_count'] == 1
-    assert report['validated_actionable']['directional_accuracy'] == 1.0
-    assert report['validated_actionable']['valid_directional_outcome_count'] == 1
-    assert report['provisional']['directional_accuracy'] == 1.0
-    assert report['provisional']['label'] == 'screen hypotheses only; not validated actionable predictions'
-
-
-def test_reader_joins_immutable_journal_and_cohort_selection_without_global_membership(tmp_path):
-    from test_metrics_service import _record_window, _epoch, _signal, SESSIONS, NOW
-    from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
-    good_ledger = PortfolioLedger(tmp_path/'good.db', 'horizon_30d_size_100k', Decimal('100000'))
-    other_ledger = PortfolioLedger(tmp_path/'other.db', 'horizon_3m_size_100k', Decimal('100000'))
-    try:
-        for ledger in (good_ledger, other_ledger):
-            _record_window(ledger, 'epoch-1', SESSIONS)
-            good = _signal('good')
-            failed = _signal('failed')
-            for record, is_failed in ((good, False), (failed, True)):
-                retained = {'signal': {'journal_only': is_failed, 'metadata': {
-                    'needs_llm_analysis': True, 'analysis_status': 'failed' if is_failed else 'validated',
-                    'analysis_admitted': True,
-                    'non_actionable_reason': 'required_analysis_failed' if is_failed else ''}}}
-                ledger.record_signal_with_journal(record, retained, NOW, retained)
-        good_ledger.record_committee_decision(SESSIONS[0], 'epoch-1', 'policy-1',
-            {'status': {'selected_signal_ids': ['good']}})
-        other_ledger.record_committee_decision(SESSIONS[0], 'epoch-1', 'policy-1',
-            {'status': {'selected_signal_ids': []}})
-        service = MetricsService(tmp_path, {row.cohort_id:row for row in (good_ledger, other_ledger)})
-        service.store.save_epoch(_epoch())
-        books = service.generation_report()['headline_books']
-        good = books[good_ledger.cohort_id]
-        other = books[other_ledger.cohort_id]
-        assert good['population_diagnostics']['validated_actionable']['signal_ids'] == ['good']
-        assert good['population_diagnostics']['provisional']['signal_ids'] == ['failed']
-        assert good['population_diagnostics']['committee_selected']['count'] == 1
-        assert other['population_diagnostics']['committee_selected']['count'] == 0
-        assert good['research_diagnostics']['cost_sensitivity']['status'] == 'available'
-        assert good['research_diagnostics']['model_calibration']['status'] == 'insufficient_evidence'
-    finally:
-        good_ledger.close()
-        other_ledger.close()
-
-
 def test_native_failed_analysis_journal_survives_executor_conversion(tmp_path):
     from test_metrics_service import _signal, NOW
     from tradingagents.strategies.orchestration.session_executor import SessionExecutor
@@ -126,28 +71,3 @@ def test_retained_required_failure_reason_cannot_default_to_no_analysis_required
     flags = signal_eligibility({'signal': {'journal_only': True, 'metadata': {
         'analysis_status': 'failed', 'non_actionable_reason': 'required_analysis_failed'}}})
     assert flags['analysis_valid'] is False
-
-
-def test_validated_neutral_is_not_labeled_failed_screen_hypothesis():
-    from tradingagents.strategies.metrics.populations import population_diagnostics
-    neutral = replace(signal(), direction='neutral', analysis_status='validated')
-    report = population_diagnostics((neutral,), (outcome(neutral),))
-    assert report['validated_neutral']['count'] == 1
-    assert report['provisional']['count'] == 0
-    assert report['all_observation']['valid_outcome_count'] == 1
-
-
-def test_event_and_ticker_clusters_disclose_repeated_evidence_without_claiming_independence():
-    from tradingagents.strategies.metrics.populations import population_diagnostics
-    first = signal()
-    repeated = replace(first, signal_id='second-policy', policy_id='other')
-    another_event = replace(first, signal_id='new-event', event_key='new-event')
-    same_event_other_ticker = replace(first, signal_id='peer', ticker='MSFT')
-    report = population_diagnostics((first, repeated, another_event, same_event_other_ticker), ())
-    clusters = report['validated_actionable']['dependence']
-    assert clusters['event_key_count'] == 2
-    assert clusters['ticker_count'] == 2
-    assert clusters['ticker_session_count'] == 2
-    assert clusters['largest_event_share'] == .75
-    assert clusters['independence_established'] is False
-    assert clusters['effective_sample_size'] is None

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import asdict, replace
-from datetime import date
 from pathlib import Path
 from types import MappingProxyType
 from typing import Mapping
@@ -20,9 +19,9 @@ from tradingagents.strategies.state.portfolio_ledger import (
 )
 
 from .identity import deduplicate_signals
-from .models import MetricEpoch, PairedComparison, PortfolioMetrics, SignalMetricRecord, OUTCOME_WINDOWS
-from .outcomes import OutcomeCalculator, directional_accuracy
-from .populations import signal_eligibility, is_actionable, population_diagnostics, ELIGIBILITY_FIELDS
+from .models import MetricEpoch, PairedComparison, PortfolioMetrics, SignalMetricRecord
+from .outcomes import directional_accuracy
+from .populations import signal_eligibility, is_actionable, ELIGIBILITY_FIELDS
 from .portfolio import (
     daily_net_returns,
     equal_weighted_scenario_return,
@@ -34,7 +33,7 @@ from .portfolio import (
     validate_snapshot_window,
 )
 from .store import MetricStore
-from .research import research_diagnostics, aggregate_realized_contributions
+from .research import research_diagnostics
 
 
 _HEADLINE_BOOKS = frozenset(
@@ -46,9 +45,6 @@ _STRESS_BOOKS = frozenset(
     for size in ("5k", "10k", "50k")
 )
 _SCENARIO_BOOKS = _HEADLINE_BOOKS | _STRESS_BOOKS
-_POLICY_AUDIT_MAX_RECORDS = 4096
-_CANDIDATE_RECOVERY_REPORT_LIMIT = 1_000
-_POLICY_AUDIT_DECISIONS = frozenset({"accepted", "trimmed", "rejected"})
 
 
 class MetricsService:
@@ -84,13 +80,7 @@ class MetricsService:
             if store is not None:
                 self.store = store
             else:
-                unified_path = self.generation_state_dir / GENERATION_DB_FILENAME
-                legacy_path = self.generation_state_dir / "metrics_v2.sqlite3"
-                target = (
-                    unified_path
-                    if unified_path.is_file() or not legacy_path.is_file()
-                    else legacy_path
-                )
+                target = self.generation_state_dir / GENERATION_DB_FILENAME
                 self.store = (
                     MetricStore.open_existing(target)
                     if read_only
@@ -154,7 +144,24 @@ class MetricsService:
         try:
             snapshots = tuple(ledger.read_snapshots(epoch_id=epoch_id))
             benchmarks = tuple(ledger.read_benchmark_observations(epoch_id=epoch_id))
-            signal_observations = ledger.read_signal_observations(epoch_id=epoch_id)
+            owned_signal_ids = ledger.cohort_signal_ids(epoch_id=epoch_id)
+            raw_signal_observations = ledger.read_signal_observations(epoch_id=epoch_id)
+            if owned_signal_ids:
+                signal_observations = [
+                    obs
+                    for obs in raw_signal_observations
+                    if obs[0].signal_id in owned_signal_ids
+                ]
+            elif raw_signal_observations and (
+                connection.execute(
+                    "SELECT 1 FROM signals WHERE epoch_id = ? LIMIT 1",
+                    (epoch_id,),
+                ).fetchone()
+                is None
+            ):
+                signal_observations = list(raw_signal_observations)
+            else:
+                signal_observations = []
             window = (
                 validate_snapshot_series(
                     cohort_id=cohort_id,
@@ -186,7 +193,7 @@ class MetricsService:
                 else ()
             )
         finally:
-            if owns_snapshot:
+            if owns_snapshot and connection.in_transaction:
                 connection.execute("ROLLBACK")
         return window, benchmarks, deduped.records, fills
 
@@ -234,304 +241,56 @@ class MetricsService:
         self._assert_epoch_unchanged(epoch, self.store.load_epoch(epoch_id))
         return report
 
-    @staticmethod
-    def _unavailable_policy_audit(
-        *, epoch_id: str, status: str
-    ) -> dict[str, object]:
-        """Keep audit failures explicit rather than projecting zero activity."""
-        return {
-            "available": False,
-            "status": status,
-            "metric_epoch_id": epoch_id,
-            "policy_version": None,
-            "signals_examined": None,
-            "policy_candidate_decisions_examined": None,
-            "max_records": _POLICY_AUDIT_MAX_RECORDS,
-            "counts": None,
-            "reason_code_counts": None,
-        }
-
     def _policy_audit_for_cohort(
         self, cohort_id: str, epoch_id: str
     ) -> dict[str, object]:
-        """Build one bounded, tamper-evident policy-governance projection.
-
-        Recommendation decisions are counted once from immutable candidate
-        rows; signal companions supply ingress blocks and committee coverage.
-        It is deliberately not a financial-performance metric.
-        """
+        """Compact per-cohort summary over ``committee_decisions``, ``signals``, and ``order_intents``."""
         ledger = self._ledger(cohort_id)
         connection = ledger.connection
         owns_snapshot = not connection.in_transaction
         if owns_snapshot:
             connection.execute("BEGIN")
         try:
-            rows = connection.execute(
-                """SELECT signal_id, reference_session, policy_id
-                   FROM signals WHERE epoch_id = ?
-                   ORDER BY reference_session, signal_id LIMIT ?""",
-                (epoch_id, _POLICY_AUDIT_MAX_RECORDS + 1),
-            ).fetchall()
-            if len(rows) > _POLICY_AUDIT_MAX_RECORDS:
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="projection_limit_exceeded"
-                )
-            staging_rows = connection.execute(
-                """SELECT r.session, r.policy_id, r.epoch_id AS staging_epoch_id,
-                          b.epoch_id AS binding_epoch_id,
-                          json_extract(b.payload_json, '$.policy_version') AS policy_version
-                   FROM staging_runs r
-                   JOIN policy_audit_records b
-                     ON b.cohort_id = r.cohort_id
-                    AND b.record_type = 'policy_session_context'
-                    AND b.record_id = (r.session || ':staging')
-                   WHERE r.cohort_id = ? AND r.epoch_id = ?
-                   ORDER BY r.session, r.policy_id LIMIT ?""",
-                (cohort_id, epoch_id, _POLICY_AUDIT_MAX_RECORDS + 1),
-            ).fetchall()
-            if len(staging_rows) > _POLICY_AUDIT_MAX_RECORDS:
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="projection_limit_exceeded"
-                )
-            if any(row["binding_epoch_id"] != epoch_id for row in staging_rows):
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="provenance_read_failed"
-                )
-            policy_staging_keys = {
-                (date.fromisoformat(str(row["session"])), str(row["policy_id"]))
-                for row in staging_rows
-            }
-            if not rows and not policy_staging_keys:
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="no_policy_provenance"
-                )
-            signal_staging_keys = {
-                (date.fromisoformat(str(row["reference_session"])), str(row["policy_id"]))
-                for row in rows
-            }
-            if any(
-                not ledger.staging_completed(session, epoch_id, policy_id)
-                for session, policy_id in signal_staging_keys
-            ):
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="incomplete_staging"
-                )
-            provenances: list[dict[str, object]] = []
-            for row in rows:
-                try:
-                    provenance = ledger.read_signal_policy_provenance(
-                        str(row["signal_id"])
-                    )
-                except (LedgerConflictError, ValueError, TypeError):
-                    return self._unavailable_policy_audit(
-                        epoch_id=epoch_id, status="provenance_read_failed"
-                    )
-                if provenance is None:
-                    return self._unavailable_policy_audit(
-                        epoch_id=epoch_id, status="missing_policy_provenance"
-                    )
-                provenances.append(provenance)
-
-            candidate_decisions = ledger.read_policy_candidate_decisions(
-                epoch_id=epoch_id,
-                limit=4096,
+            owned_signal_ids = ledger.cohort_signal_ids(epoch_id=epoch_id)
+            decision_count = int(
+                connection.execute(
+                    """SELECT COUNT(*) FROM committee_decisions
+                       WHERE cohort_id = ? AND epoch_id = ?""",
+                    (cohort_id, epoch_id),
+                ).fetchone()[0]
             )
-            decisions = {str(provenance["decision"]) for provenance in provenances}
-            if not decisions <= _POLICY_AUDIT_DECISIONS:
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="invalid_policy_decision"
-                )
-            manifests = ledger.read_policy_staging_audit_manifests(
-                epoch_id=epoch_id,
-                limit=_POLICY_AUDIT_MAX_RECORDS,
-            )
-            manifest_keys = {
-                (manifest["session"], str(manifest["policy_id"]))
-                for manifest in manifests
-            }
-            if manifest_keys != policy_staging_keys:
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="missing_policy_audit_manifest"
-                )
-            policy_versions = {
-                *(str(provenance["policy_version"]) for provenance in provenances),
-                *(str(decision["policy_version"]) for decision in candidate_decisions),
-                *(str(manifest["policy_version"]) for manifest in manifests),
-                *(str(row["policy_version"]) for row in staging_rows),
-            }
-            if len(policy_versions) != 1:
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="mixed_policy_versions"
-                )
-            manifest_decision_ids = {
-                str(decision_id)
-                for manifest in manifests
-                for decision_id in manifest["candidate_decision_ids"]
-            }
-            if manifest_decision_ids != {
-                str(decision["decision_id"]) for decision in candidate_decisions
-            }:
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="policy_audit_partition_mismatch"
-                )
-
-            counts = {
-                "accepted": 0,
-                "trimmed": 0,
-                "rejected": 0,
-                "journal_only": 0,
-                "consumed_event_blocks": 0,
-                "cutoff_late": 0,
-                "committee_not_selected": 0,
-            }
-            reason_code_counts: dict[str, int] = {}
-            candidate_signal_ids: set[str] = set()
-            for candidate in candidate_decisions:
-                decision = str(candidate["decision"])
-                if decision not in _POLICY_AUDIT_DECISIONS:
-                    return self._unavailable_policy_audit(
-                        epoch_id=epoch_id, status="invalid_policy_decision"
-                    )
-                counts[decision] += 1
-                candidate_signal_ids.update(
-                    str(signal_id) for signal_id in candidate["signal_ids"]
-                )
-                for reason in candidate["reason_codes"]:
-                    code = str(reason)
-                    reason_code_counts[code] = reason_code_counts.get(code, 0) + 1
-
-            ingress_eligible_signal_ids: set[str] = set()
-            for provenance in provenances:
-                if bool(provenance["journal_only"]):
-                    counts["journal_only"] += 1
-                reasons = tuple(str(code) for code in provenance["reason_codes"])
-                if "consumed_event" in reasons:
-                    counts["consumed_event_blocks"] += 1
-                if "cutoff_late" in reasons:
-                    counts["cutoff_late"] += 1
-                if bool(provenance["order_eligible"]):
-                    ingress_eligible_signal_ids.add(str(provenance["signal_id"]))
-                else:
-                    for reason in reasons:
-                        reason_code_counts[reason] = (
-                            reason_code_counts.get(reason, 0) + 1
-                        )
-            if not candidate_signal_ids <= ingress_eligible_signal_ids:
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="candidate_signal_mismatch"
-                )
-            manifest_ingress = {
-                str(signal_id)
-                for manifest in manifests
-                for signal_id in manifest["ingress_signal_ids"]
-            }
-            manifest_nonselected = {
-                str(signal_id)
-                for manifest in manifests
-                for signal_id in manifest["committee_not_selected_ids"]
-            }
-            if (
-                manifest_ingress != ingress_eligible_signal_ids
-                or manifest_nonselected
-                != ingress_eligible_signal_ids - candidate_signal_ids
-            ):
-                return self._unavailable_policy_audit(
-                    epoch_id=epoch_id, status="policy_audit_partition_mismatch"
-                )
-            counts["committee_not_selected"] = len(manifest_nonselected)
+            intent_rows = connection.execute(
+                """SELECT i.status, COUNT(DISTINCT i.intent_id) AS n
+                   FROM order_intents i
+                   JOIN intent_signals isg ON isg.intent_id = i.intent_id
+                   JOIN signals s ON s.signal_id = isg.signal_id
+                   WHERE i.cohort_id = ? AND s.epoch_id = ?
+                     AND i.side IN ('buy', 'short')
+                   GROUP BY i.status""",
+                (cohort_id, epoch_id),
+            ).fetchall()
+            intent_counts = {str(r["status"]): int(r["n"]) for r in intent_rows}
+            available = bool(owned_signal_ids or decision_count or intent_counts)
             return {
-                "available": True,
-                "status": "available",
+                "available": available,
+                "status": "available" if available else "no_policy_provenance",
                 "metric_epoch_id": epoch_id,
-                "policy_version": next(iter(policy_versions)),
-                "signals_examined": len(provenances),
-                "policy_candidate_decisions_examined": len(candidate_decisions),
-                "max_records": _POLICY_AUDIT_MAX_RECORDS,
-                "counts": counts,
-                "reason_code_counts": dict(sorted(reason_code_counts.items())),
+                "signals_examined": len(owned_signal_ids),
+                "committee_decisions": decision_count,
+                "entry_intent_counts": intent_counts,
             }
         except (sqlite3.Error, LedgerConflictError, ValueError, TypeError):
-            return self._unavailable_policy_audit(
-                epoch_id=epoch_id, status="provenance_read_failed"
-            )
+            return {
+                "available": False,
+                "status": "provenance_read_failed",
+                "metric_epoch_id": epoch_id,
+                "signals_examined": None,
+                "committee_decisions": None,
+                "entry_intent_counts": None,
+            }
         finally:
-            if owns_snapshot:
+            if owns_snapshot and connection.in_transaction:
                 connection.execute("ROLLBACK")
-
-    def retained_obligation_diagnostics(self) -> dict[str, object]:
-        """Report every original epoch's hypotheses without validating its books.
-
-        The cutoff is each book's latest retained session, including invalid
-        attempts. It never advances to wall-clock today or pools scenario books.
-        """
-        per_cohort = {}
-        calculator = OutcomeCalculator()
-        for cohort_id in self.cohort_ids:
-            ledger = self._ledger(cohort_id)
-            signals = tuple(
-                self._metric_signal(row, obs, journal)
-                for row, obs, journal in ledger.read_signal_observations()
-            )
-            dates = [row.reference_session for row in signals]
-            dates.extend(row.session for row in ledger.read_snapshots())
-            latest_attempt = ledger.connection.execute(
-                "SELECT MAX(session) FROM session_runs WHERE cohort_id=?", (cohort_id,)
-            ).fetchone()[0]
-            if latest_attempt:
-                dates.append(date.fromisoformat(latest_attempt))
-            grouped = {}
-            for signal in signals:
-                grouped.setdefault(signal.epoch_id, []).append(signal)
-            epochs = {}
-            outcomes_by_epoch = {key: self.store.read_outcomes(key) for key in grouped}
-            for epoch_id, rows in outcomes_by_epoch.items():
-                identities = {signal.signal_id for signal in grouped[epoch_id]}
-                dates.extend(row.exit_session for row in rows if row.signal_id in identities
-                             and row.status in {"valid", "invalid"})
-            cutoff = max(dates) if dates else None
-            for original_epoch, epoch_signals in sorted(grouped.items()):
-                try:
-                    epoch_status = self.store.load_epoch(original_epoch).status
-                except KeyError:
-                    epoch_status = "unknown"
-                selected = set()
-                for session, policy in {(row.reference_session, row.policy_id) for row in epoch_signals}:
-                    decision = ledger.committee_decision(session, original_epoch, policy)
-                    if decision is not None:
-                        selected.update(decision.get("status", {}).get("selected_signal_ids", ()))
-                executed = {signal.signal_id
-                            for fill in ledger.read_fills(epoch_id=original_epoch)
-                            if fill.side in {"buy", "short"}
-                            for signal in ledger.signals_for_intent(fill.intent_id)}
-                outcomes = outcomes_by_epoch[original_epoch]
-                windows = {}
-                for window in OUTCOME_WINDOWS:
-                    populations = population_diagnostics(epoch_signals, outcomes,
-                        selected_ids=selected, executed_ids=executed, as_of=cutoff,
-                        holding_sessions=window)
-                    rows = {row.signal_id: row for row in outcomes if row.holding_sessions == window}
-                    obligations = []
-                    for signal in sorted(epoch_signals, key=lambda item: item.signal_id):
-                        entry = calculator.calendar.next_session(signal.reference_session)
-                        maturity = calculator.calendar.held_session(entry, window)
-                        row = rows.get(signal.signal_id)
-                        obligations.append({
-                            "signal_id": signal.signal_id, "epoch_id": original_epoch,
-                            "event_key": signal.event_key, "ticker": signal.ticker,
-                            "outcome_id": calculator.outcome_id(signal, window),
-                            "entry_session": entry, "maturity_session": maturity,
-                            "status": row.status if row else (
-                                "missing_mature" if cutoff is not None and maturity <= cutoff else "pending"),
-                            "invalid_reason": row.invalid_reason if row else "",
-                        })
-                    populations["obligations"] = obligations
-                    windows[str(window)] = populations
-                epochs[original_epoch] = {"epoch_status": epoch_status,
-                    "portfolio_performance_included": False, "holding_windows": windows}
-            per_cohort[cohort_id] = {"as_of_session": cutoff, "epochs": epochs}
-        return {"aggregation_prohibited": True, "aggregate": None,
-                "scope": "original signal epochs; diagnostic obligations only; no portfolio performance",
-                "per_cohort": per_cohort}
 
     def generation_report(self, epoch_id: str | None = None) -> dict[str, object]:
         unexpected = sorted(set(self.cohort_ids) - _SCENARIO_BOOKS)
@@ -544,7 +303,6 @@ class MetricsService:
             return {
                 "metric_schema_version": 2,
                 "epoch": None,
-                "retained_obligation_diagnostics": self.retained_obligation_diagnostics(),
                 "headline_books": {},
                 "scenario_panel": None,
                 "scenario_panel_available": False,
@@ -552,13 +310,6 @@ class MetricsService:
                 "missing_headline_books": sorted(_HEADLINE_BOOKS),
                 "stress_tests": {},
                 "cohort_series": {},
-                "candidate_bar_recoveries": [],
-                "candidate_bar_recovery_scope": {
-                    "total_records": 0,
-                    "returned_records": 0,
-                    "truncated": False,
-                    "order": "newest_first",
-                },
                 "dependent_scenarios": True,
                 "policy_audit": {
                     "aggregation_prohibited": True,
@@ -581,18 +332,6 @@ class MetricsService:
         policy_audit = {
             cohort_id: self._policy_audit_for_cohort(cohort_id, epoch.epoch_id)
             for cohort_id in self.cohort_ids
-        }
-        candidate_records, candidate_total = (
-            self.store.read_candidate_bar_recovery_window(
-                epoch.epoch_id, limit=_CANDIDATE_RECOVERY_REPORT_LIMIT
-            )
-        )
-        candidate_bar_recoveries = [asdict(record) for record in candidate_records]
-        candidate_bar_recovery_scope = {
-            "total_records": candidate_total,
-            "returned_records": len(candidate_records),
-            "truncated": candidate_total > len(candidate_records),
-            "order": "newest_first",
         }
         final_epoch = self.store.load_epoch(epoch.epoch_id)
         self._assert_epoch_unchanged(epoch, final_epoch)
@@ -633,7 +372,6 @@ class MetricsService:
         return {
             "metric_schema_version": 2,
             "epoch": asdict(epoch),
-            "retained_obligation_diagnostics": self.retained_obligation_diagnostics(),
             "headline_books": headline,
             "scenario_panel": panel,
             "scenario_panel_available": panel is not None,
@@ -648,10 +386,6 @@ class MetricsService:
             # calculations.  Keep the raw persisted observations available so all
             # reporting surfaces use the same valuation and benchmark evidence.
             "cohort_series": series,
-            # Persisted candidate staging evidence only.  This reports recovery
-            # and quarantine without synthesizing portfolio performance.
-            "candidate_bar_recoveries": candidate_bar_recoveries,
-            "candidate_bar_recovery_scope": candidate_bar_recovery_scope,
             "dependent_scenarios": True,
             # Policy audit evidence is per dependent scenario only.  Never
             # aggregate it into a cross-cohort event count or alpha statistic.
@@ -662,42 +396,15 @@ class MetricsService:
             },
         }
 
-    def _cohort_diagnostics(self, cohort_id: str, epoch_id: str, inputs: tuple,
-                            outcomes: tuple, series: dict) -> dict[str, object]:
-        snapshots, _benchmarks, signals, fills = inputs
-        ledger = self._ledger(cohort_id)
-        selected: set[str] = set()
-        decision_count = 0
-        for session, policy_id in sorted({(row.reference_session, row.policy_id) for row in signals}):
-            decision = ledger.committee_decision(session, epoch_id, policy_id)
-            if decision is not None:
-                decision_count += 1
-                selected.update(decision.get("status", {}).get("selected_signal_ids", ()))
-        executed: set[str] = set()
-        for fill in fills:
-            if fill.side in {"buy", "short"}:
-                executed.update(row.signal_id for row in ledger.signals_for_intent(fill.intent_id))
-        populations = population_diagnostics(signals, outcomes, selected_ids=selected,
-            executed_ids=executed, as_of=snapshots[-1].session if snapshots else None)
-        populations["committee_selection_evidence"] = {
-            "status": "available" if decision_count else "insufficient_evidence",
-            "immutable_decision_count": decision_count,
-            "scope": "this cohort only; accepted committee recommendations before execution",
-        }
-        realized: dict[str, float] = {}
-        if snapshots:
-            rows = ledger.connection.execute(
-                """SELECT l.ticker, c.realized_pnl FROM lot_closures c
-                   JOIN lots l ON l.lot_id=c.lot_id JOIN fills f ON f.fill_id=c.fill_id
-                   WHERE l.cohort_id=? AND f.session>? AND f.session<=?
-                   AND EXISTS (SELECT 1 FROM intent_signals x JOIN signals s ON s.signal_id=x.signal_id
-                               WHERE x.intent_id=(SELECT intent_id FROM fills WHERE fill_id=l.fill_id)
-                               AND s.epoch_id=?) ORDER BY l.ticker,c.closure_id""",
-                (cohort_id, snapshots[0].session.isoformat(), snapshots[-1].session.isoformat(), epoch_id),
-            ).fetchall()
-            realized = aggregate_realized_contributions(rows)
-        return {"population_diagnostics": populations,
-                "research_diagnostics": research_diagnostics(series, realized_contributions=realized)}
+    def _cohort_diagnostics(
+        self,
+        cohort_id: str,
+        epoch_id: str,
+        inputs: tuple,
+        outcomes: tuple,
+        series: dict,
+    ) -> dict[str, object]:
+        return {"research_diagnostics": research_diagnostics(series)}
 
     def _materialize_cohort(
         self, cohort_id: str, epoch_id: str, outcomes: tuple = ()

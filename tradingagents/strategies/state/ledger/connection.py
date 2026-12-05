@@ -1,30 +1,36 @@
 """SQLite connection, schema initialization, and canonical codec helpers.
 
 Wraps ``GenerationDB`` (WAL mode, ``PRAGMA busy_timeout=10000``,
-``PRAGMA foreign_keys=ON``, ``PRAGMA synchronous=FULL``) and enforces
-deterministic resource cleanup with ``contextlib.closing`` semantics.
+``PRAGMA foreign_keys=ON``, ``PRAGMA synchronous=FULL``) via shared
+``orchestration._io.connect_sqlite`` and enforces ``contextlib.closing``.
 """
 
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
-import json
-import math
 import os
 from pathlib import Path
 import sqlite3
 from typing import Iterator, Mapping, TypeVar
-from urllib.parse import quote
 
-from tradingagents.strategies.execution import stable_id
+from tradingagents.strategies.execution.ids import (
+    canonical_json as _canonical_json,
+    canonical_json_value as _canonical_json_value,
+    stable_id,
+)
+from tradingagents.strategies.orchestration._io import connect_sqlite
 from tradingagents.strategies.orchestration.trading_calendar import session_close
 from tradingagents.strategies.state.generation_db import (
+    DDL_STATEMENTS,
     DEFAULT_BUSY_TIMEOUT_MS,
+    SCHEMA_NAME,
     SCHEMA_VERSION as GENERATION_SCHEMA_VERSION,
+    SUPPORTED_READONLY_SCHEMA_VERSIONS,
     GenerationDB,
+    _SAVEPOINT_COUNTER,
+    effective_immutable,
 )
 
 
@@ -40,137 +46,6 @@ class LedgerConflictError(ValueError):
 class MissingMarkError(ValueError):
     """An authoritative valuation was attempted without every required mark."""
 
-
-@dataclass(frozen=True)
-class TradeProjectionRecord:
-    """Typed, read-only lot/fill view for compatibility projections."""
-
-    trade_id: str
-    signal_ids: tuple[str, ...]
-    intent_id: str
-    execution_id: str
-    exit_fill_ids: tuple[str, ...]
-    strategy: str
-    strategies: tuple[str, ...]
-    ticker: str
-    direction: str
-    entry_session: date
-    entry_price: Decimal
-    shares: int
-    original_shares: int
-    closed_shares: int
-    open_shares: int
-    status: str
-    exit_session: date | None
-    exit_price: Decimal | None
-    realized_pnl: Decimal
-    slippage_cost: Decimal
-    commission_cost: Decimal
-    other_fees: Decimal
-
-
-# Auxiliary ledger-engine tables initialized alongside GenerationDB's 31 tables.
-# Every cohort-scoped auxiliary table carries cohort_id so all 16 cohorts share
-# one generation.sqlite3 cleanly without interference.
-_AUXILIARY_DDL: tuple[str, ...] = (
-    """CREATE TABLE IF NOT EXISTS exit_intent_lots (
-        intent_id TEXT NOT NULL REFERENCES order_intents(intent_id),
-        lot_id TEXT NOT NULL REFERENCES lots(lot_id),
-        quantity INTEGER NOT NULL,
-        PRIMARY KEY(intent_id, lot_id),
-        UNIQUE(lot_id, intent_id)
-    )""",
-    """CREATE TABLE IF NOT EXISTS order_status_transitions (
-        transition_id TEXT PRIMARY KEY,
-        intent_id TEXT NOT NULL REFERENCES order_intents(intent_id),
-        status TEXT NOT NULL,
-        occurred_at TEXT NOT NULL,
-        reason TEXT NOT NULL
-    )""",
-    """CREATE TABLE IF NOT EXISTS fill_costs (
-        fill_cost_id TEXT PRIMARY KEY,
-        fill_id TEXT NOT NULL REFERENCES fills(fill_id),
-        cost_type TEXT NOT NULL,
-        amount TEXT NOT NULL
-    )""",
-    """CREATE TABLE IF NOT EXISTS fee_events (
-        fee_event_id TEXT PRIMARY KEY,
-        fill_id TEXT REFERENCES fills(fill_id),
-        session TEXT NOT NULL,
-        fee_type TEXT NOT NULL,
-        amount TEXT NOT NULL
-    )""",
-    """CREATE TABLE IF NOT EXISTS dividend_payment_observations (
-        action_id TEXT PRIMARY KEY REFERENCES corporate_actions(action_id),
-        payment_date TEXT NOT NULL,
-        source TEXT NOT NULL,
-        reference TEXT NOT NULL,
-        observed_at TEXT NOT NULL,
-        accepted_session TEXT NOT NULL,
-        accepted_at TEXT NOT NULL
-    )""",
-    """CREATE TABLE IF NOT EXISTS dividend_payment_terms (
-        action_id TEXT PRIMARY KEY REFERENCES corporate_actions(action_id),
-        payment_date TEXT
-    )""",
-    """CREATE TABLE IF NOT EXISTS lot_action_applications (
-        application_id TEXT PRIMARY KEY,
-        action_id TEXT NOT NULL REFERENCES corporate_actions(action_id),
-        lot_id TEXT NOT NULL REFERENCES lots(lot_id),
-        applied_at TEXT NOT NULL,
-        detail TEXT NOT NULL,
-        UNIQUE(action_id, lot_id)
-    )""",
-    """CREATE TABLE IF NOT EXISTS intent_action_adjustments (
-        adjustment_id TEXT PRIMARY KEY,
-        action_id TEXT NOT NULL REFERENCES corporate_actions(action_id),
-        intent_id TEXT NOT NULL REFERENCES order_intents(intent_id),
-        adjustment_sequence INTEGER NOT NULL,
-        original_qty INTEGER NOT NULL,
-        adjusted_qty INTEGER NOT NULL,
-        original_stop_price TEXT,
-        adjusted_stop_price TEXT,
-        applied_at TEXT NOT NULL,
-        UNIQUE(action_id, intent_id)
-    )""",
-    """CREATE TABLE IF NOT EXISTS session_invalidations (
-        invalidation_id TEXT PRIMARY KEY,
-        cohort_id TEXT NOT NULL,
-        session TEXT NOT NULL,
-        reason TEXT NOT NULL,
-        invalidated_at TEXT NOT NULL,
-        UNIQUE(cohort_id, session, reason)
-    )""",
-    """CREATE TABLE IF NOT EXISTS ticker_quarantines (
-        quarantine_id TEXT PRIMARY KEY,
-        cohort_id TEXT NOT NULL,
-        ticker TEXT NOT NULL,
-        reason TEXT NOT NULL,
-        quarantined_at TEXT NOT NULL,
-        UNIQUE(cohort_id, ticker, reason)
-    )""",
-    """CREATE TABLE IF NOT EXISTS corporate_action_conflicts (
-        conflict_id TEXT PRIMARY KEY,
-        cohort_id TEXT NOT NULL,
-        session TEXT NOT NULL,
-        ticker TEXT NOT NULL,
-        action_id TEXT NOT NULL,
-        content_hash TEXT NOT NULL,
-        attempted_payload TEXT NOT NULL,
-        detected_at TEXT NOT NULL,
-        UNIQUE(cohort_id, action_id, content_hash)
-    )""",
-    """CREATE TABLE IF NOT EXISTS corporate_action_batch_rejections (
-        batch_id TEXT PRIMARY KEY,
-        cohort_id TEXT NOT NULL,
-        session TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        payload_hash TEXT NOT NULL,
-        errors_json TEXT NOT NULL,
-        rejected_at TEXT NOT NULL,
-        UNIQUE(cohort_id, session, payload_hash)
-    )""",
-)
 
 _IDENTITY_COLUMNS = {
     "schema_metadata": "metadata_key",
@@ -209,6 +84,9 @@ _ALLOWED_INSERT_COLUMNS = {
             "status",
             "stop_price",
             "external_order_id",
+            "terminal_at",
+            "terminal_reason",
+            "meta_json",
         }
     ),
     "cash_events": frozenset(
@@ -251,48 +129,6 @@ def _encode(value: object) -> object:
     return value
 
 
-def _canonical_json_value(value: object) -> object:
-    """Return the small deterministic JSON domain accepted by policy bindings."""
-    if isinstance(value, Mapping):
-        return {
-            str(key): _canonical_json_value(value[key])
-            for key in sorted(value, key=lambda item: str(item))
-        }
-    if isinstance(value, (list, tuple)):
-        return [_canonical_json_value(item) for item in value]
-    if isinstance(value, (set, frozenset)):
-        normalized = [_canonical_json_value(item) for item in value]
-        return sorted(
-            normalized,
-            key=lambda item: json.dumps(
-                item, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-            ),
-        )
-    if isinstance(value, (datetime, date)):
-        return value.isoformat()
-    if isinstance(value, Decimal):
-        if not value.is_finite():
-            raise ValueError("policy payload decimals must be finite")
-        return format(value, "f")
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError("policy payload floats must be finite")
-        return value
-    if value is None or isinstance(value, (str, int, bool)):
-        return value
-    raise TypeError(f"unsupported policy payload value: {type(value).__name__}")
-
-
-def _canonical_json(value: object) -> str:
-    return json.dumps(
-        _canonical_json_value(value),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    )
-
-
 def _require_timezone_aware(value: datetime, label: str) -> None:
     if value.tzinfo is None or value.utcoffset() is None:
         raise MissingMarkError(f"{label} must be timezone-aware")
@@ -306,43 +142,18 @@ def _session_close_timestamp(session: date) -> datetime:
     return session_close(session)
 
 
-def _open_ledger_connection(
-    path: Path,
-    *,
-    readonly: bool,
-    busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
-    immutable: bool = False,
-) -> sqlite3.Connection:
-    """Open a configured SQLite connection with WAL + busy_timeout=10000."""
-    if readonly:
-        encoded = quote(str(path.resolve()), safe="/")
-        suffix = "&immutable=1" if immutable else ""
-        conn = sqlite3.connect(
-            f"file:{encoded}?mode=ro{suffix}",
-            uri=True,
-            isolation_level=None,
-            timeout=busy_timeout_ms / 1000.0,
-        )
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(
-            str(path),
-            isolation_level=None,
-            timeout=busy_timeout_ms / 1000.0,
-        )
-    try:
-        conn.row_factory = sqlite3.Row
-        conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-        conn.execute("PRAGMA foreign_keys=ON")
-        if readonly:
-            conn.execute("PRAGMA query_only=ON")
-        else:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=FULL")
-    except BaseException:
-        conn.close()
-        raise
-    return conn
+def _read_schema_version(conn: sqlite3.Connection) -> int:
+    meta = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_metadata'"
+    ).fetchone()
+    if meta is None:
+        raise ValueError("schema_metadata table missing")
+    row = conn.execute(
+        "SELECT metadata_value FROM schema_metadata WHERE metadata_key = 'schema_version'"
+    ).fetchone()
+    if row is None:
+        raise ValueError("schema_version metadata missing")
+    return int(row["metadata_value"])
 
 
 class LedgerConnection:
@@ -353,6 +164,9 @@ class LedgerConnection:
     cohort_id: str
     _connection: sqlite3.Connection
     _read_only: bool
+    _owns_connection: bool
+    _session_opening_equity: dict[date, Decimal]
+    _active_p0_session: date | None
 
     def _init_connection(
         self,
@@ -361,44 +175,80 @@ class LedgerConnection:
         initial_cash: Decimal,
         *,
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+        connection: sqlite3.Connection | None = None,
     ) -> None:
         if not isinstance(initial_cash, Decimal):
             raise TypeError("initial_cash must be Decimal")
         if not isinstance(cohort_id, str) or not cohort_id.strip():
             raise ValueError("cohort_id must be a nonempty string")
+        self._owns_connection = True
+        self._session_opening_equity = {}
+        self._active_p0_session = None
         if isinstance(path_or_db, GenerationDB):
             if path_or_db.readonly:
-                raise PermissionError("cannot initialize writable ledger on readonly GenerationDB")
+                raise PermissionError(
+                    "cannot initialize writable ledger on readonly GenerationDB"
+                )
             self.db = path_or_db
             self.path = path_or_db.path
             self.cohort_id = cohort_id
             self._read_only = False
-            self._connection = _open_ledger_connection(
-                self.path, readonly=False, busy_timeout_ms=busy_timeout_ms
-            )
+            shared = connection if connection is not None else path_or_db.shared_connection
+            if shared is not None:
+                self._connection = shared
+                self._owns_connection = False
+            else:
+                self._connection = connect_sqlite(
+                    self.path,
+                    readonly=False,
+                    busy_timeout_ms=busy_timeout_ms,
+                    isolation_level=None,
+                )
         elif str(path_or_db) == ":memory:":
-            from tradingagents.strategies.state.generation_db import DDL_STATEMENTS
-
             self.path = Path(":memory:")
             self.db = None  # type: ignore[assignment]
             self.cohort_id = cohort_id
             self._read_only = False
-            conn = sqlite3.connect(":memory:", isolation_level=None)
-            conn.row_factory = sqlite3.Row
-            conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-            conn.execute("PRAGMA foreign_keys=ON")
-            for stmt in DDL_STATEMENTS:
-                conn.execute(stmt)
-            self._connection = conn
+            if connection is not None:
+                self._connection = connection
+                self._owns_connection = False
+            else:
+                conn = sqlite3.connect(":memory:", isolation_level=None)
+                conn.row_factory = sqlite3.Row
+                conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+                conn.execute("PRAGMA foreign_keys=ON")
+                for stmt in DDL_STATEMENTS:
+                    conn.execute(stmt)
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_metadata (metadata_key, metadata_value) VALUES (?, ?)",
+                    ("schema_version", str(SCHEMA_VERSION)),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_metadata (metadata_key, metadata_value) VALUES (?, ?)",
+                    ("schema_name", SCHEMA_NAME),
+                )
+                self._connection = conn
         else:
             self.path = Path(path_or_db)
             self.db = GenerationDB(self.path, busy_timeout_ms=busy_timeout_ms)
             self.cohort_id = cohort_id
             self._read_only = False
-            self._connection = _open_ledger_connection(
-                self.path, readonly=False, busy_timeout_ms=busy_timeout_ms
-            )
+            if connection is not None:
+                self._connection = connection
+                self._owns_connection = False
+            else:
+                self._connection = connect_sqlite(
+                    self.path,
+                    readonly=False,
+                    busy_timeout_ms=busy_timeout_ms,
+                    isolation_level=None,
+                )
         try:
+            version = _read_schema_version(self._connection)
+            if version != SCHEMA_VERSION:
+                raise ValueError(
+                    f"writable PortfolioLedger requires schema v{SCHEMA_VERSION}, got v{version}"
+                )
             self._initialize_cohort(initial_cash)
         except BaseException:
             self.close()
@@ -416,25 +266,29 @@ class LedgerConnection:
         if isinstance(path_or_db, GenerationDB):
             db = path_or_db
             path = db.path
-            use_immutable = immutable or db.immutable
+            use_immutable = effective_immutable(path, immutable or db.immutable)
         else:
             path = Path(path_or_db)
             if not os.path.lexists(path):
                 raise FileNotFoundError(path)
-            try:
-                db = GenerationDB.open_readonly(
-                    path, busy_timeout_ms=busy_timeout_ms, immutable=immutable
-                )
-            except ValueError:
-                db = None
-            use_immutable = immutable
-        conn = _open_ledger_connection(
+            use_immutable = effective_immutable(path, immutable)
+            db = GenerationDB.open_readonly(
+                path, busy_timeout_ms=busy_timeout_ms, immutable=use_immutable
+            )
+        conn = connect_sqlite(
             path,
             readonly=True,
             busy_timeout_ms=busy_timeout_ms,
             immutable=use_immutable,
+            isolation_level=None,
         )
         try:
+            version = _read_schema_version(conn)
+            if version not in SUPPORTED_READONLY_SCHEMA_VERSIONS:
+                raise ValueError(
+                    f"unsupported ledger schema_version {version}; "
+                    f"supported read-only versions: {sorted(SUPPORTED_READONLY_SCHEMA_VERSIONS)}"
+                )
             resolved_cohort = cohort_id
             if resolved_cohort is None:
                 cohort_rows = conn.execute(
@@ -476,6 +330,8 @@ class LedgerConnection:
         return self._connection
 
     def close(self) -> None:
+        if not getattr(self, "_owns_connection", True):
+            return
         conn = getattr(self, "_connection", None)
         if conn is not None:
             with closing(conn):
@@ -490,7 +346,18 @@ class LedgerConnection:
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         if self._connection.in_transaction:
-            yield self._connection
+            sp_name = f"sp_{next(_SAVEPOINT_COUNTER)}"
+            self._connection.execute(f"SAVEPOINT {sp_name}")
+            try:
+                yield self._connection
+            except BaseException:
+                if self._connection.in_transaction:
+                    self._connection.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    self._connection.execute(f"RELEASE SAVEPOINT {sp_name}")
+                raise
+            else:
+                if self._connection.in_transaction:
+                    self._connection.execute(f"RELEASE SAVEPOINT {sp_name}")
             return
         self._connection.execute("BEGIN IMMEDIATE")
         try:
@@ -505,16 +372,6 @@ class LedgerConnection:
 
     def _initialize_cohort(self, initial_cash: Decimal) -> None:
         with self.transaction():
-            for statement in _AUXILIARY_DDL:
-                self._connection.execute(statement)
-            snapshot_columns = {
-                row["name"]
-                for row in self._connection.execute("PRAGMA table_info(account_snapshots)")
-            }
-            if "dividend_receivable" not in snapshot_columns:
-                self._connection.execute(
-                    "ALTER TABLE account_snapshots ADD COLUMN dividend_receivable TEXT NOT NULL DEFAULT '0'"
-                )
             opening_id = stable_id("cash", self.cohort_id, "opening")
             self._insert_idempotent(
                 "cash_events",
@@ -530,84 +387,33 @@ class LedgerConnection:
                     "detail": "initial cohort capital",
                 },
             )
-            self._initialize_accounting_state(initial_cash)
 
-    def _initialize_accounting_state(self, initial_cash: Decimal) -> None:
+    def _insert_row_idempotent(
+        self,
+        table: str,
+        id_column: str,
+        values: Mapping[str, object],
+        *,
+        compare_columns: tuple[str, ...] | None = None,
+    ) -> bool:
+        """Insert one row by primary key; raise LedgerConflictError if payload differs."""
+        encoded = {key: _encode(value) for key, value in values.items()}
+        identity = encoded[id_column]
         existing = self._connection.execute(
-            "SELECT cohort_id FROM accounting_state WHERE cohort_id = ?",
-            (self.cohort_id,),
+            f"SELECT * FROM {table} WHERE {id_column} = ?", (identity,)
         ).fetchone()
         if existing is not None:
-            return
-        cash_rows = self._connection.execute(
-            "SELECT event_type, amount FROM cash_events WHERE cohort_id = ?",
-            (self.cohort_id,),
-        ).fetchall()
-        cash = sum((_decimal(r["amount"]) for r in cash_rows), Decimal("0"))
-        dividend_cash = sum(
-            (_decimal(r["amount"]) for r in cash_rows if r["event_type"] == "dividend"),
-            Decimal("0"),
-        )
-        realized_pnl = sum(
-            (
-                _decimal(r["realized_pnl"])
-                for r in self._connection.execute(
-                    "SELECT realized_pnl FROM lot_closures WHERE cohort_id = ?",
-                    (self.cohort_id,),
-                )
-            ),
-            Decimal("0"),
-        )
-        fill_rows = self._connection.execute(
-            "SELECT slippage, commission, other_fees FROM fills WHERE cohort_id = ?",
-            (self.cohort_id,),
-        ).fetchall()
-        slippage_cost = sum((_decimal(r["slippage"]) for r in fill_rows), Decimal("0"))
-        commission_cost = sum((_decimal(r["commission"]) for r in fill_rows), Decimal("0"))
-        other_fees = sum((_decimal(r["other_fees"]) for r in fill_rows), Decimal("0"))
-        borrow_cost = sum(
-            (
-                _decimal(r["amount"])
-                for r in self._connection.execute(
-                    "SELECT amount FROM borrow_accruals WHERE cohort_id = ?",
-                    (self.cohort_id,),
-                )
-            ),
-            Decimal("0"),
-        )
-        financing_cost = sum(
-            (
-                _decimal(r["amount"])
-                for r in self._connection.execute(
-                    "SELECT amount FROM financing_accruals WHERE cohort_id = ?",
-                    (self.cohort_id,),
-                )
-            ),
-            Decimal("0"),
-        )
-        hwm_rows = self._connection.execute(
-            "SELECT high_water_mark FROM account_snapshots WHERE cohort_id = ? AND valid = 1",
-            (self.cohort_id,),
-        ).fetchall()
-        high_water_mark = max(
-            (_decimal(r["high_water_mark"]) for r in hwm_rows),
-            default=initial_cash,
-        )
+            cols = compare_columns or tuple(encoded)
+            if any(existing[col] != encoded[col] for col in cols):
+                raise LedgerConflictError(f"conflicting {table} identity {identity}")
+            return False
+        cols_sql = ", ".join(encoded)
+        marks_sql = ", ".join("?" for _ in encoded)
         self._connection.execute(
-            "INSERT INTO accounting_state VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                self.cohort_id,
-                _encode(cash),
-                _encode(realized_pnl),
-                _encode(slippage_cost),
-                _encode(commission_cost),
-                _encode(other_fees),
-                _encode(borrow_cost),
-                _encode(financing_cost),
-                _encode(dividend_cash),
-                _encode(max(high_water_mark, initial_cash)),
-            ),
+            f"INSERT INTO {table} ({cols_sql}) VALUES ({marks_sql})",
+            tuple(encoded.values()),
         )
+        return True
 
     def _insert_idempotent(
         self,
@@ -623,20 +429,7 @@ class LedgerConnection:
             or values.get(identity_column) != identity
         ):
             raise ValueError(f"unapproved ledger columns for {table}")
-        existing = self._connection.execute(
-            f"SELECT * FROM {table} WHERE {identity_column} = ?", (identity,)
-        ).fetchone()
-        encoded = {key: _encode(value) for key, value in values.items()}
-        if existing is not None:
-            if any(existing[key] != encoded[key] for key in encoded):
-                raise LedgerConflictError(f"conflicting {table} identity {identity}")
-            return False
-        columns = ", ".join(encoded)
-        marks = ", ".join("?" for _ in encoded)
-        self._connection.execute(
-            f"INSERT INTO {table} ({columns}) VALUES ({marks})", tuple(encoded.values())
-        )
-        return True
+        return self._insert_row_idempotent(table, identity_column, values)
 
     @staticmethod
     def _encode(value: object) -> object:

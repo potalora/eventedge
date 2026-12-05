@@ -4,11 +4,11 @@ from datetime import datetime
 import json
 from types import SimpleNamespace as N
 
+import httpx
 import pytest
-import requests
 
+from tradingagents.strategies import http_client
 from tradingagents.strategies.data_sources import enrichment_source, finra_query
-from tradingagents.strategies.data_sources.finra_query import validated_acquisition
 from tradingagents.strategies.data_sources.request_policy import provider_budget
 
 
@@ -22,24 +22,21 @@ def row(symbol, **changes):
 def query(monkeypatch):
     state = N(rows=[row('AAPL'), row('MSFT')], calls=[], hook=None)
     monkeypatch.setattr(enrichment_source, 'acquisition_time', lambda: '2026-10-31T09:00:00+00:00')
-    class Session:
-        trust_env = True
-        def post(self, url, **kwargs):
-            state.calls.append(kwargs)
-            assert self.trust_env is False and kwargs['allow_redirects'] is False
-            if state.hook:
-                state.hook()
-            symbols = kwargs['json']['domainFilters'][0]['values']
-            rows = [r for r in state.rows if r['symbolCode'] in symbols]
-            content = json.dumps(rows).encode()
-            headers = requests.structures.CaseInsensitiveDict({'Content-Length': str(len(content)),
-                'Content-Type': 'application/json', 'Record-Total': str(len(rows)),
-                'Record-Offset': '0', 'Record-Limit': str(kwargs['json']['limit'])})
-            return N(status_code=200, headers=headers,
-                     iter_content=lambda **_: iter([content]), close=lambda: None)
-        def close(self):
-            pass
-    monkeypatch.setattr(finra_query.requests, 'Session', Session)
+    def post(method, url, **kwargs):
+        assert method.upper() == 'POST'
+        state.calls.append(kwargs)
+        assert http_client.get_http_client().trust_env is False and kwargs['allow_redirects'] is False
+        if state.hook:
+            state.hook()
+        symbols = kwargs['json']['domainFilters'][0]['values']
+        rows = [r for r in state.rows if r['symbolCode'] in symbols]
+        content = json.dumps(rows).encode()
+        headers = httpx.Headers({'Content-Length': str(len(content)),
+            'Content-Type': 'application/json', 'Record-Total': str(len(rows)),
+            'Record-Offset': '0', 'Record-Limit': str(kwargs['json']['limit'])})
+        return N(status_code=200, headers=headers,
+                 iter_content=lambda **_: iter([content]), close=lambda: None)
+    monkeypatch.setattr(finra_query, 'httpx_request', post)
     state.source = enrichment_source.EnrichmentSource()
     return state
 
@@ -48,7 +45,6 @@ def test_public_batch_and_scalar_share_api_cache_without_native_sdk(query):
     first = query.source.fetch_short_interest(['MSFT', 'AAPL', 'MSFT'])
     assert list(first['short_interest']) == ['MSFT', 'AAPL'] and not first['errors']
     assert first['acquisition']['schema_version'] == 4
-    assert validated_acquisition(first['acquisition']) == first['acquisition']
     assert query.source.fetch({'method': 'equity_short_interest', 'ticker': 'AAPL'}) == first['short_interest']['AAPL']
     assert len(query.calls) == 1
     cached = query.source.fetch_short_interest(['AAPL', 'MSFT'])['acquisition']
@@ -83,7 +79,7 @@ def test_transient_query_retries_with_original_clock_and_separate_receipts(query
     clock = [0.0]
     def fail_once():
         if len(query.calls) == 1:
-            raise requests.Timeout('PRIVATE')
+            raise httpx.ReadTimeout('PRIVATE')
     query.hook = fail_once
     with provider_budget('enrichment', 10, clock=lambda: clock[0], sleep=lambda n: clock.__setitem__(0, clock[0]+n),
                          random_fn=lambda: 0, limits=(), max_attempts=5):
@@ -98,11 +94,11 @@ def test_expired_inherited_deadline_starts_no_request_and_caches_nothing(query):
         result = query.source.fetch_short_interest(['AAPL'])
     assert not query.calls and not query.source._cache
     assert result['errors']['AAPL']['reason_code'] == 'timeout'
-    assert validated_acquisition(result['acquisition']) == result['acquisition']
+    assert result['acquisition']['schema_version'] == 4
 
 
 def test_query_timeout_does_not_fall_back_or_exceed_two_attempts(query):
-    query.hook = lambda: (_ for _ in ()).throw(requests.Timeout('PRIVATE'))
+    query.hook = lambda: (_ for _ in ()).throw(httpx.ReadTimeout('PRIVATE'))
     clock = [0.0]
     with provider_budget('enrichment', 10, clock=lambda: clock[0], sleep=lambda n: clock.__setitem__(0, clock[0]+n),
                          random_fn=lambda: 0, limits=(), max_attempts=5):
@@ -111,24 +107,23 @@ def test_query_timeout_does_not_fall_back_or_exceed_two_attempts(query):
     assert result['short_interest'] == {} and query.source._cache == {}
 
 
-def test_committee_replay_keeps_original_schema4_after_different_acquisition(query, tmp_path):
+def test_committee_replay_keeps_original_decision_after_different_acquisition(query, tmp_path):
     from test_session_executor import _policy_enabled_staging_fixture, FRIDAY
-    from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
     first_batch = query.source.fetch_short_interest(['AAPL'])
     ledger, engine, call = _policy_enabled_staging_fixture(tmp_path / 'staging')
     call['annualized_volatility_evidence'] = {'AAPL': .31}
     call['enrichment']['short_interest_acquisition'] = deepcopy(first_batch['acquisition'])
-    assert SourceInputStore.decode(SourceInputStore.encode(first_batch)) == first_batch
+    assert json.loads(json.dumps(first_batch)) == first_batch
     try:
         first = engine.screen_and_stage(**call)
-        expected = deepcopy(first['committee_decision_status']['short_interest_acquisition'])
+        expected = deepcopy(ledger.committee_decision(FRIDAY, 'epoch', 'foundation-30d'))
+        assert expected is not None and first['replayed'] is False
         query.rows = []
         query.source.clear_cache()
         later = query.source.fetch_short_interest(['AAPL'])
         call['enrichment']['short_interest_acquisition'] = later['acquisition']
         replay = engine.screen_and_stage(**call)
         assert replay['replayed'] is True
-        assert replay['committee_decision_status']['short_interest_acquisition'] == expected
-        assert ledger.committee_decision(FRIDAY, 'epoch', 'foundation-30d')['status']['short_interest_acquisition'] == expected
+        assert ledger.committee_decision(FRIDAY, 'epoch', 'foundation-30d') == expected
     finally:
         ledger.close()

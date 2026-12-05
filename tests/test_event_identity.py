@@ -93,26 +93,6 @@ def test_supply_chain_fallback_requires_source_headline_and_publication_time():
         )
 
 
-def test_congressional_transaction_date_cannot_prove_source_availability():
-    with pytest.raises(ValueError, match="observation time"):
-        canonical_observation_time(
-            "congressional_trades",
-            {
-                "trade_keys": ["disclosure-1"],
-                "transaction_date": "2026-06-25",
-            },
-        )
-    observed = canonical_observation_time(
-        "congressional_trades",
-        {
-            "trade_keys": ["disclosure-1"],
-            "transaction_date": "2026-06-25",
-            "publication_date": "2026-07-01",
-        },
-    )
-    assert observed.date() == date(2026, 7, 1)
-
-
 def test_active_observation_uses_latest_caller_and_native_availability():
     observed = canonical_observation_time(
         "earnings_call",

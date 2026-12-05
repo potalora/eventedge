@@ -1,223 +1,412 @@
-"""Pure, strict reporting helpers for daily cohort runs."""
+"""Two-layer daily paper-trading orchestration (``DailyRunner`` + ``SessionExecutor``).
 
+Coordinates the 16-cohort horizon x size matrix over one shared ``GenerationDB``,
+one ``DataAcquisitionService``, one thread-safe ``LLMAnalyzer``, and lightweight
+``CohortBook`` structs.
+"""
 from __future__ import annotations
 
-import hashlib
-import json
-import logging
-import math
-import re
-import traceback
+from collections.abc import Iterable, Mapping
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Iterable
+import json
+import logging
+import math
+from pathlib import Path
+import re
+import time
+import traceback
+from typing import Any
 
-from tradingagents.strategies.metrics.models import GOVERNED_BAR_RECOVERY_CONTRACT, GOVERNED_SIP_RECOVERY_CONTRACT
-from tradingagents.strategies.orchestration.candidate_inputs import (
-    isolated_insufficient_history, qualifying_short_history, short_history_only,
+import pandas as pd
+
+from tradingagents.strategies.candidate_parallel import (
+    CandidateAnalysisOutcome,
+    analyze_candidates,
 )
-from tradingagents.strategies.orchestration.run_outcome import RunOutcome
+from tradingagents.strategies.config import (
+    CohortConfig,
+    GenerationConfig,
+    PortfolioSizeProfile,
+    SIZE_PROFILES,
+    configure_strategies,
+)
+from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+from tradingagents.strategies.data_sources.request_policy import provider_budget
+from tradingagents.strategies.execution import (
+    AccountSnapshot,
+    OrderIntent,
+    SignalRecord,
+    stable_id,
+)
+from tradingagents.strategies.execution.price_source import (
+    CandidateBarAttempt,
+    CandidateBarResolution,
+    GovernedMarketDataError,
+    build_price_source,
+)
+from tradingagents.strategies.learning.llm_analyzer import AnalysisResult, LLMAnalyzer
+from tradingagents.strategies.learning.signal_journal import JournalEntry
+from tradingagents.strategies.llm_utils import response_memo_scope
+from tradingagents.strategies.metrics.health import classify_strategy_run
+from tradingagents.strategies.metrics.identity import (
+    _stable_id as metric_stable_id,
+    signal_id as metric_signal_id,
+)
+from tradingagents.strategies.metrics.models import StrategyHealthRecord
+from tradingagents.strategies.metrics.store import MetricStore
+from tradingagents.strategies.modules import get_paper_trade_strategies
+from tradingagents.strategies.modules.admission import admit_candidates
+from tradingagents.strategies.modules.base import Candidate
+from tradingagents.strategies.modules.commodity_macro import _latest_value
+from tradingagents.strategies.orchestration.data_acquisition import (
+    DataAcquisitionService,
+    evaluate_strategy_circuit_breaker,
+)
+from tradingagents.strategies.orchestration.event_identity import (
+    ACTIVE_STRATEGY_NAMES,
+    _availability_timestamp,
+    canonical_event_key,
+    canonical_observation_time,
+)
+from tradingagents.strategies.orchestration.metric_epoch_context import (
+    build_epoch_context,
+)
+from tradingagents.strategies.orchestration.session_executor import (
+    MARKET_DATA_GAP_ERRORS,
+    CorporateActionBatchError,
+    SessionExecutor,
+    SessionInputAcquisitionError,
+    ensure_reference_bars,
+)
 from tradingagents.strategies.orchestration.source_coverage import (
-    aggregate_source_health_failures, apply_source_coverage,
+    apply_source_coverage,
 )
 from tradingagents.strategies.orchestration.trading_calendar import (
+    exchange_date,
     is_session,
+    next_session,
     previous_session,
     session_close,
+)
+from tradingagents.strategies.runtime_deadline import (
+    ModelDeadlineExceeded,
+    current_model_deadline,
+    model_budget,
+    model_phase_budget_seconds,
+    model_timeout,
+)
+from tradingagents.strategies.state.generation_db import GenerationDB
+from tradingagents.strategies.state.portfolio_ledger import (
+    LedgerConflictError,
+    PortfolioLedger,
+)
+from tradingagents.strategies.trading.execution_bridge import (
+    ExecutionBridge,
+    ZeroShareIntentError,
+)
+from tradingagents.strategies.trading.portfolio_committee import (
+    PortfolioCommittee,
+    TradeRecommendation,
+)
+from tradingagents.strategies.trading.portfolio_policy import (
+    PortfolioPolicy,
+    PortfolioPolicyConfig,
+    build_annualized_volatility_evidence,
+    build_portfolio_risk_context,
 )
 
 logger = logging.getLogger(__name__)
 
-_MAX_GOVERNED_REPORT_ITEMS = 256
-_MAX_GOVERNED_REPORT_COHORTS = 64
-_MAX_GOVERNED_REPORT_TEXT = 4_096
-_MAX_CANDIDATE_ISSUE_REFERENCES = 256
-_MAX_CANDIDATE_ISSUE_COHORTS = 64
-_MAX_CANDIDATE_ISSUE_TEXT = 256
-_CANDIDATE_ISSUE_REFERENCE_KEYS = frozenset(
-    {
-        "issue_id",
-        "epoch_id",
-        "session",
-        "dependency_kind",
-        "reason_code",
-        "ticker",
-        "affected_cohorts",
-    }
-)
-_CANDIDATE_DEPENDENCY_KINDS = frozenset({"reference_bar", "volatility_history"})
+OPTIONAL_ENRICHMENT_SOURCES = frozenset({"openbb", "enrichment"})
 _CANDIDATE_REASON_CODES = frozenset(
     {"provider_error", "missing_data", "stale_data", "invalid_data", "insufficient_history"}
 )
+_MUTABLE_EVIDENCE_KEYS = frozenset(
+    {
+        "llm_analysis",
+        "document_assessment",
+        "filing_assessment",
+        "model_provenance",
+        "llm_conviction",
+        "needs_llm_analysis",
+    }
+)
+_EVENT_DATETIME_KEYS = ("event_at", "published_at", "observed_at")
+_EVENT_DATE_ONLY_KEYS = (
+    "posted_date",
+    "date_filed",
+    "release_date",
+    "file_date",
+    "filing_date",
+    "observation_date",
+    "window_end",
+)
 
-_GOVERNED_FAILURE_KINDS = frozenset(
-    {"missing", "incoherent", "invalid", "invalid_benchmark"}
-)
-_MARKET_TICKER_RE = re.compile(r"[A-Z0-9][A-Z0-9.^_-]{0,31}")
-_COHORT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
-_CANDIDATE_ISSUE_ID_RE = re.compile(r"candidate_input_issue_[0-9a-f]{32}")
-_EPOCH_ID_RE = re.compile(
-    r"(?P<generation>[A-Za-z0-9][A-Za-z0-9_-]{0,127})-(?P<session>[0-9]{4}-[0-9]{2}-[0-9]{2})-[0-9a-f]{16}"
-)
+
+# ---------------------------------------------------------------------------
+# Pure helpers
+# ---------------------------------------------------------------------------
 
 
 def _log_boundary_failure(boundary: str, session: date, error: Exception) -> None:
     """Retain bounded code locations without provider messages or source lines."""
     frames = [
-        {"file": frame.f_code.co_filename.replace("\\", "/").rsplit("/", 1)[-1][:160],
-         "function": frame.f_code.co_name[:160], "line": line}
+        {
+            "file": frame.f_code.co_filename.replace("\\", "/").rsplit("/", 1)[-1][:160],
+            "function": frame.f_code.co_name[:160],
+            "line": line,
+        }
         for frame, line in traceback.walk_tb(error.__traceback__)
     ][-8:]
-    logger.error("%s", json.dumps({
-        "event": boundary + "_boundary_failed", "session": session.isoformat(),
-        "exception_type": type(error).__name__[:128], "code_frames": frames,
-    }))
-
-
-@dataclass
-class DailyRunState:
-    owner: Any
-    trading_date: str
-    session: date
-    processed_at: datetime
-    epoch_id: str | None = None
-    results: dict[str, Any] = field(default_factory=dict)
-    candidate_issue_references: list[dict[str, object]] = field(default_factory=list)
-    candidate_issues_hydrated: bool = False
-    preexisting_candidate_issue_ids: set[str] = field(default_factory=set)
-    candidate_bar_quarantine_suppressions: set[str] = field(default_factory=set)
-    candidate_issue_reference_suppressions: set[str] = field(default_factory=set)
-    governed_summaries_by_cohort: dict[str, list[dict[str, object]]] = field(
-        default_factory=dict
+    logger.error(
+        "%s",
+        json.dumps(
+            {
+                "event": boundary + "_boundary_failed",
+                "session": session.isoformat(),
+                "exception_type": type(error).__name__[:128],
+                "code_frames": frames,
+            }
+        ),
     )
-    completed: list[dict[str, Any]] = field(default_factory=list)
-    stage_only: list[dict[str, Any]] = field(default_factory=list)
-    execution_needed: list[dict[str, Any]] = field(default_factory=list)
-    valid: list[dict[str, Any]] = field(default_factory=list)
-    fresh: list[dict[str, Any]] = field(default_factory=list)
-    stored: list[dict[str, Any]] = field(default_factory=list)
-    persisted: dict[str, Any] = field(default_factory=dict)
-    persisted_borrow: dict[str, dict[str, Decimal | None]] = field(
-        default_factory=dict
-    )
-    cohort_scopes: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    bundle: Any = None
-    outcome_inputs_captured: bool = False
-    outcome_price_failures: dict[str, str] = field(default_factory=dict)
-    outcome_action_failures: dict[str, str] = field(default_factory=dict)
-    first_engine: Any = None
-    shared_data: dict[str, Any] = field(default_factory=dict)
-    horizon_signals: dict[str, tuple[list[dict], dict, list[Any]]] = field(
-        default_factory=dict
-    )
-    governed_reference_bars: dict[str, Any] = field(default_factory=dict)
-    candidate_reference_bars: dict[str, Any] = field(default_factory=dict)
-    issue_identity_scope: tuple[dict[str, str], ...] = ()
-    session_candidate_quarantines: list[str] = field(default_factory=list)
-    existing_quarantines: list[str] = field(default_factory=list)
-    quarantined_tickers: set[str] = field(default_factory=set)
-    volatility_quarantines: set[str] = field(default_factory=set)
-    candidate_bar_quarantines: list[str] = field(default_factory=list)
-    shared_volatility_evidence: dict[str, Any] | None = None
-    model_deadline: float | None = None
-    model_coverage: dict[str, Any] = field(default_factory=lambda: {"complete": True})
-    source_digest: str = ''
-    research_screening_receipt: dict[str, Any] | None = None
-    new_entry_eligibility: dict[str, Any] | None = None
-    ineligible_new_entries: set[str] = field(default_factory=set)
-
-    def finalize(self, finalized: dict[str, Any] | None = None) -> dict[str, Any]:
-        return finalize_daily_results(
-            self, self.results if finalized is None else finalized
-        )
-
-    def critical_gap(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        from .outcome_evidence import capture_outcome_inputs
-        capture_outcome_inputs(self)
-        return self.finalize(
-            self.owner._stop_for_critical_market_data_gap(*args, **kwargs)
-        )
-
-    def fail_candidates(
-        self,
-        reason: str,
-        *,
-        degraded: bool = False,
-        quarantines: object = None,
-    ) -> dict[str, Any]:
-        assign_failures(
-            self.results,
-            self.valid,
-            reason,
-            degraded=degraded,
-            execution_valid=True,
-            staging_valid=False,
-            candidate_bar_quarantines=(
-                self.existing_quarantines if quarantines is None else quarantines
-            ),
-        )
-        return self.finalize()
-
-    def fail_candidate_classification(
-        self, conflicts: list[str]
-    ) -> dict[str, Any]:
-        governed = set(self.governed_reference_bars)
-        self.candidate_bar_quarantine_suppressions.update(governed)
-        safe = sorted(
-            ticker
-            for ticker in set(self.existing_quarantines) | self.quarantined_tickers
-            if ticker not in governed
-        )
-        for result in self.results.values():
-            if isinstance(result, dict):
-                result["candidate_bar_quarantines"] = [
-                    ticker
-                    for ticker in result.get("candidate_bar_quarantines", ())
-                    if ticker not in governed
-                ]
-        assign_failures(
-            self.results,
-            self.valid,
-            _candidate_classification_conflict_reason(conflicts),
-            degraded=bool(safe),
-            execution_valid=True,
-            staging_valid=False,
-            candidate_bar_quarantines=safe,
-        )
-        return self.finalize()
 
 
 def failure_result(reason: str, **optional: object) -> dict[str, Any]:
-    """Build a failure while preserving omitted legacy fields."""
     return {"error": True, "invalid_reason": reason, **optional}
 
 
-def assign_failures(
-    results: dict[str, Any],
-    cohorts_or_names: Iterable[object],
-    reason: str,
-    **optional: object,
-) -> None:
-    """Assign one canonical failure shape to cohorts or explicit names."""
-    for item in cohorts_or_names:
-        name = item if isinstance(item, str) else item["config"].name
-        results[name] = failure_result(reason, **optional)
+def qualifying_short_history(
+    expected_sessions: tuple[date, ...], observed_sessions: tuple[date, ...]
+) -> bool:
+    """True when a recent IPO has a clean contiguous suffix shorter than lookback."""
+    return (
+        bool(observed_sessions)
+        and len(observed_sessions) < len(expected_sessions)
+        and observed_sessions == expected_sessions[-len(observed_sessions) :]
+    )
+
+
+def _short_history_only(references: Iterable[dict[str, object]]) -> bool:
+    refs = list(references)
+    return bool(refs) and all(
+        ref.get("dependency_kind") == "volatility_history"
+        and ref.get("reason_code") == "insufficient_history"
+        for ref in refs
+    )
+
+
+def _issue_reference(issue: Any, affected_cohorts: Iterable[str]) -> dict[str, object]:
+    return {
+        "issue_id": str(issue.issue_id),
+        "epoch_id": str(issue.epoch_id),
+        "session": issue.session.isoformat() if isinstance(issue.session, date) else str(issue.session),
+        "dependency_kind": str(issue.dependency_kind),
+        "reason_code": str(issue.reason_code),
+        "ticker": str(issue.ticker),
+        "affected_cohorts": sorted({str(c) for c in affected_cohorts}),
+    }
+
+
+def _metadata_timestamp(
+    metadata: Mapping[str, Any], key: str, *, allow_date_only: bool
+) -> datetime | None:
+    """Parse supplied provenance strictly via ``event_identity._availability_timestamp``."""
+    if key not in metadata:
+        return None
+    value = metadata[key]
+    if value in (None, ""):
+        raise ValueError(f"invalid candidate timestamp {key}")
+    return _availability_timestamp(value, date_only=allow_date_only, field=key)
+
+
+def _signal_observation_times(
+    strategy: str, metadata: Mapping[str, Any]
+) -> tuple[datetime | None, datetime | None]:
+    """Return ``(observed_at, event_at)`` in UTC for causal cutoff filtering."""
+    if strategy in ACTIVE_STRATEGY_NAMES:
+        observed_at = canonical_observation_time(strategy, metadata)
+        return observed_at, observed_at
+    event_times = [
+        parsed
+        for key in _EVENT_DATETIME_KEYS
+        if (parsed := _metadata_timestamp(metadata, key, allow_date_only=False)) is not None
+    ]
+    event_times.extend(
+        parsed
+        for key in _EVENT_DATE_ONLY_KEYS
+        if (parsed := _metadata_timestamp(metadata, key, allow_date_only=True)) is not None
+    )
+    event_at = max(event_times) if event_times else None
+    observed_at = (
+        _metadata_timestamp(metadata, "observed_at", allow_date_only=False)
+        if "observed_at" in metadata
+        else event_at
+    )
+    return observed_at, event_at
+
+
+_VOLATILE_COVERAGE_KEYS = frozenset(
+    {"publication_assessed_at", "publication_cutoff", "archive_acquired_at"}
+)
+
+
+def _deterministic_source_coverage(coverage: Any) -> Any:
+    """Drop wall-clock acquisition timestamps so immutable health survives crash-resume."""
+    if not isinstance(coverage, Mapping):
+        return coverage
+    return {k: v for k, v in coverage.items() if k not in _VOLATILE_COVERAGE_KEYS}
+
+
+def _canonical_signal_evidence(value: object) -> object:
+    """Normalize heterogeneous metadata without mutable LLM annotations."""
+    if isinstance(value, dict):
+        return {
+            str(key): _canonical_signal_evidence(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+            if str(key) not in _MUTABLE_EVIDENCE_KEYS
+        }
+    if isinstance(value, (list, tuple)):
+        return [_canonical_signal_evidence(item) for item in value]
+    if isinstance(value, (datetime, date, pd.Timestamp)):
+        return pd.Timestamp(value).isoformat()
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("signal evidence contains a non-finite float")
+        return format(Decimal(str(value)), "f")
+    if value is None or isinstance(value, (str, int, bool, Decimal)):
+        return value
+    return str(value)
+
+
+def _enrichment_failures(enrichment: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Retain optional failure identities without provider messages or URLs."""
+    errors = enrichment.get("errors", {})
+    if not isinstance(errors, Mapping):
+        return []
+    reasons = {
+        "timeout",
+        "transport_error",
+        "http_error",
+        "invalid_response",
+        "provider_error",
+        "batch_failure",
+    }
+    single_entry_ops = frozenset({"factors", "ken_french", "openbb", "enrichment"})
+    operations = (
+        "yfinance_profile",
+        "finra_short_interest",
+        "ken_french",
+        "openbb",
+        "enrichment",
+        "commodity_futures_curves",
+        "factors",
+        "profiles",
+        "short_interest",
+    )
+    failures: list[dict[str, Any]] = []
+    for operation in operations:
+        entries = errors.get(operation)
+        if not isinstance(entries, Mapping):
+            continue
+        is_single = operation in single_entry_ops or (
+            any(k in entries for k in ("status", "reason_code", "error"))
+            and not any(isinstance(v, Mapping) for v in entries.values())
+        )
+        items = [(None, entries)] if is_single else list(entries.items())
+        for symbol, details in items:
+            safe_symbol = (
+                symbol
+                if isinstance(symbol, str) and re.fullmatch(r"[A-Za-z0-9.^=_-]{1,32}", symbol)
+                else "unknown"
+            )
+            reason = details.get("reason_code") if isinstance(details, Mapping) else None
+            failures.append(
+                {
+                    "operation": operation,
+                    "symbol": None if is_single else safe_symbol,
+                    "reason_code": reason if isinstance(reason, str) and reason in reasons else "provider_error",
+                }
+            )
+    return sorted(failures, key=lambda item: (item["operation"], item["symbol"] or "", item["reason_code"]))
+
+
+def _provider_errors(
+    data: Mapping[str, Any], sources: Iterable[str], *, include_optional: bool = False
+) -> dict[str, str]:
+    """Return required-source failures, optionally including enrichment diagnostics."""
+    errors: dict[str, str] = {}
+    for source in sources:
+        if source in OPTIONAL_ENRICHMENT_SOURCES and not include_optional:
+            continue
+        if source not in data:
+            errors[str(source)] = "missing from shared data"
+            continue
+        payload = data[source]
+        if not isinstance(payload, Mapping):
+            errors[str(source)] = "invalid shared data payload"
+            continue
+        error = payload.get("error")
+        if error not in (None, ""):
+            errors[str(source)] = str(error)
+    return errors
+
+
+def model_sample_incomplete(signals: Iterable[Mapping[str, Any]], health: Iterable[Any] = ()) -> bool:
+    """Coverage survives removal of unresolved/blocked candidates from signals."""
+    return any(
+        (s.get("metadata") or {}).get("analysis_failure_reason") == "model_deadline_exhausted"
+        for s in signals
+    ) or any(
+        isinstance(record.evidence.get("model_coverage"), dict)
+        and record.evidence["model_coverage"].get("complete") is False
+        for record in health
+    )
+
+
+def hold_incomplete_model_sample(
+    signals: list[dict[str, Any]], health: list[StrategyHealthRecord], *, incomplete: bool = False
+) -> tuple[list[dict[str, Any]], list[StrategyHealthRecord]]:
+    """Keep admitted evidence but prohibit selection of a timeout-biased sample."""
+    if not incomplete and not model_sample_incomplete(signals, health):
+        return signals, health
+    for signal in signals:
+        signal["journal_only"] = True
+        signal.setdefault("metadata", {}).update(
+            analysis_status="failed",
+            analysis_failure_reason="model_deadline_exhausted",
+            non_actionable_reason="model_sample_incomplete",
+        )
+    updated_health = [
+        replace(
+            record,
+            status="data_failure",
+            evidence={
+                **record.evidence,
+                "provider_errors": {
+                    **record.evidence.get("provider_errors", {}),
+                    "analysis": "model_deadline_exhausted",
+                },
+                "model_coverage": {"complete": False, "reason": "model_deadline_exhausted"},
+                "actionable_candidate_count": 0,
+            },
+        )
+        if record.status != "disabled_by_policy"
+        else record
+        for record in health
+    ]
+    return signals, updated_health
 
 
 def filter_horizon_signals(
-    horizon_signals: dict[str, tuple[list[dict], dict, list[Any]]],
+    horizon_signals: dict[str, tuple[list[dict[str, Any]], dict[str, Any], list[StrategyHealthRecord]]],
     excluded_tickers: set[str],
-) -> dict[str, tuple[list[dict], dict, list[Any]]]:
-    """Remove excluded tickers while preserving each horizon's context."""
+) -> dict[str, tuple[list[dict[str, Any]], dict[str, Any], list[StrategyHealthRecord]]]:
     return {
         horizon: (
-            [
-                signal
-                for signal in signals
-                if str(signal.get("ticker", "")).strip().upper()
-                not in excluded_tickers
-            ],
+            [s for s in signals if str(s.get("ticker", "")).strip().upper() not in excluded_tickers],
             regime,
             health,
         )
@@ -225,2207 +414,154 @@ def filter_horizon_signals(
     }
 
 
-def finalize_daily_results(
-    state: DailyRunState,
-    finalized: dict[str, Any],
-) -> dict[str, Any]:
-    """Apply the daily run's canonical result finalization semantics."""
-    if not state.candidate_issues_hydrated:
-        by_id = {
-            str(reference["issue_id"]): reference
-            for reference in state.candidate_issue_references
-            if reference["issue_id"]
-            not in state.candidate_issue_reference_suppressions
-        }
-        if state.epoch_id is not None:
-            issues = state.owner._metric_store.read_session_candidate_input_issues(
-                state.epoch_id, state.session
-            )
-            for issue in issues:
-                if issue.issue_id in state.candidate_issue_reference_suppressions:
-                    continue
-                issue.validate_integrity()
-                if issue.epoch_id != state.epoch_id or issue.session != state.session:
-                    raise ValueError("candidate input issue durable scope is invalid")
-                reference = issue.reference()
-                issue_id = str(reference["issue_id"])
-                if issue_id not in by_id:
-                    by_id[issue_id] = reference
-        state.candidate_issue_references[:] = sorted(
-            by_id.values(),
-            key=lambda reference: (
-                str(reference["session"]),
-                str(reference["dependency_kind"]),
-                str(reference["ticker"]),
-                str(reference["issue_id"]),
-            ),
-        )
-        state.candidate_issues_hydrated = True
-    for name, summaries in state.governed_summaries_by_cohort.items():
-        result = finalized.get(name)
-        if not summaries or not isinstance(result, dict):
-            continue
-        result["degraded"] = True
-        result.setdefault("execution_valid", not bool(result.get("error")))
-        result.setdefault("staging_valid", False)
-        result.setdefault("candidate_bar_quarantines", [])
-        result["governed_bar_recoveries"] = summaries
-        result.setdefault("governed_failure_map", {})
-    for name, result in finalized.items():
-        if not isinstance(result, dict):
-            continue
-        result.setdefault("degraded", False)
-        result.setdefault("execution_valid", not bool(result.get("error")))
-        result.setdefault(
-            "staging_valid",
-            not bool(result.get("error")) and not bool(result["degraded"]),
-        )
-        result.setdefault("candidate_bar_quarantines", [])
-        references = [
-            reference
-            for reference in state.candidate_issue_references
-            if name in reference["affected_cohorts"]
-        ]
-        if not references:
-            continue
-        result["candidate_input_issues"] = references
-        if not short_history_only(state.candidate_issue_references):
-            result["degraded"] = True
-        if not isolated_insufficient_history(state.candidate_issue_references):
-            result["staging_valid"] = False
-        result["candidate_bar_quarantines"] = sorted(
-            {
-                *result["candidate_bar_quarantines"],
-                *(
-                    str(reference["ticker"])
-                    for reference in references
-                    if reference["dependency_kind"] == "reference_bar"
-                    and reference["ticker"]
-                    not in state.candidate_bar_quarantine_suppressions
-                ),
-            }
-            - state.candidate_bar_quarantine_suppressions
-        )
-    # A quarantine observation is not acceptance of a completed staging run.
-    if isolated_insufficient_history(state.candidate_issue_references):
-        from .candidate_inputs import validate_candidate_acceptance
-        durable = state.owner._metric_store.read_session_candidate_input_issues(
-            state.epoch_id, state.session)
-        durable_by_id = {issue.issue_id: issue for issue in durable}
-        expected_by_id = {ref["issue_id"]: ref for ref in state.candidate_issue_references}
-        exact_durable = (
-            len(durable) == len(state.candidate_issue_references)
-            and {issue_id: issue.reference() for issue_id, issue in durable_by_id.items()} == expected_by_id
-        )
-        ordered_issues = (
-            [durable_by_id[ref["issue_id"]] for ref in state.candidate_issue_references]
-            if exact_durable else None
-        )
-        for cohort in state.owner.cohorts:
-            result = finalized.get(cohort["config"].name)
-            if not isinstance(result, dict) or not result.get("staging_valid"):
-                continue
-            try:
-                if not ordered_issues:
-                    raise ValueError("candidate exclusion evidence mismatch")
-                proofs = [json.loads(validate_candidate_acceptance(
-                    cohort["ledger"]._connection, issue, cohort["config"].name))
-                    for issue in ordered_issues]
-                result["candidate_input_acceptance"] = proofs[0] if len(proofs) == 1 else proofs
-            except Exception:
-                result["staging_valid"] = False
-                result["degraded"] = True
-    apply_source_coverage(state, finalized)
-    from .outcome_evidence import outcome_coverage
-    for cohort in getattr(state.owner, "cohorts", ()):
-        if "executor" not in cohort or "ledger" not in cohort:
-            continue
-        result = finalized.get(cohort["config"].name)
-        if not isinstance(result, dict) or state.epoch_id is None:
-            continue
-        coverage = outcome_coverage(cohort["executor"], state.session)
-        result["outcome_coverage_valid"] = coverage["valid"]
-        result["outcome_evidence_failures"] = coverage["failures"]
-        decision = cohort["ledger"].committee_decision(
-            state.session, state.epoch_id,
-            str(cohort["engine"].ar_config.get("paper_ledger", {}).get(
-                "policy_id", "foundation-" + cohort["config"].horizon)),
-        )
-        if state.research_screening_receipt is not None:
-            result['research_screening_receipt'] = state.research_screening_receipt
-        if decision is not None:
-            result["committee_decision_status"] = decision["status"]
-            if decision["status"].get("degraded"):
-                result["degraded"] = True
-        if not coverage["valid"]:
-            result["degraded"] = True
-    return finalized
-
-
-def aggregate_candidate_input_issues(
-    results: dict, trading_date: str | None = None
-) -> list[dict[str, object]]:
-    if not isinstance(results, dict) or len(results) > _MAX_CANDIDATE_ISSUE_COHORTS:
-        raise ValueError("candidate input issue reference collection is invalid")
-    if any(
-        not isinstance(name, str)
-        or _COHORT_ID_RE.fullmatch(name) is None
-        or len(name) > _MAX_CANDIDATE_ISSUE_TEXT
-        for name in results
-    ):
-        raise ValueError("candidate input issue reference cohort is invalid")
-    cohort_names = sorted(results)
-    valid_cohorts = set(cohort_names)
-    normalized: dict[str, dict[str, object]] = {}
-    observed_by_issue: dict[str, set[str]] = {}
-    issue_id_by_scope: dict[tuple[str, str, str, str], str] = {}
-    observed_epochs: set[str] = set()
-    observed_sessions: set[str] = set()
-    for cohort_name in cohort_names:
-        result = results[cohort_name]
-        if not isinstance(result, dict) or "candidate_input_issues" not in result:
-            continue
-        references = result["candidate_input_issues"]
-        if (
-            not isinstance(references, (list, tuple))
-            or not references
-            or len(references) > _MAX_CANDIDATE_ISSUE_REFERENCES
-            or type(result.get("degraded")) is not bool
-            or type(result.get("staging_valid")) is not bool
-        ):
-            raise ValueError("candidate input issue reference collection is invalid")
-        for reference in references:
-            if (
-                not isinstance(reference, dict)
-                or set(reference) != _CANDIDATE_ISSUE_REFERENCE_KEYS
-            ):
-                raise ValueError("candidate input issue reference shape is invalid")
-            issue_id, epoch_id, session_text = (
-                reference["issue_id"],
-                reference["epoch_id"],
-                reference["session"],
-            )
-            dependency_kind, reason_code, ticker, affected = (
-                reference[k]
-                for k in (
-                    "dependency_kind",
-                    "reason_code",
-                    "ticker",
-                    "affected_cohorts",
-                )
-            )
-            if any(
-                not isinstance(value, str)
-                or not value
-                or value != value.strip()
-                or len(value) > _MAX_CANDIDATE_ISSUE_TEXT
-                for value in (issue_id, epoch_id, session_text, ticker)
-            ):
-                raise ValueError("candidate input issue reference text is invalid")
-            epoch_match = _EPOCH_ID_RE.fullmatch(epoch_id)
-            if (
-                _CANDIDATE_ISSUE_ID_RE.fullmatch(issue_id) is None
-                or epoch_match is None
-            ):
-                raise ValueError("candidate input issue reference id is invalid")
-            if (
-                not isinstance(dependency_kind, str)
-                or not isinstance(reason_code, str)
-                or dependency_kind not in _CANDIDATE_DEPENDENCY_KINDS
-                or reason_code not in _CANDIDATE_REASON_CODES
-                or (reason_code == "insufficient_history" and dependency_kind != "volatility_history")
-                or ticker != ticker.upper()
-                or _MARKET_TICKER_RE.fullmatch(ticker) is None
-                or not isinstance(affected, (list, tuple))
-                or not affected
-                or len(affected) > _MAX_CANDIDATE_ISSUE_COHORTS
-            ):
-                raise ValueError("candidate input issue reference value is invalid")
-            try:
-                parsed_session = date.fromisoformat(session_text)
-                if (
-                    parsed_session.isoformat() != session_text
-                    or not is_session(parsed_session)
-                    or (trading_date is not None and session_text != trading_date)
-                ):
-                    raise ValueError
-            except (TypeError, ValueError) as error:
-                raise ValueError(
-                    "candidate input issue reference session is invalid"
-                ) from error
-            try:
-                epoch_start_text = epoch_match.group("session")
-                epoch_start_session = date.fromisoformat(epoch_start_text)
-                if (
-                    epoch_start_session.isoformat() != epoch_start_text
-                    or not is_session(epoch_start_session)
-                    or epoch_start_session > parsed_session
-                ):
-                    raise ValueError
-            except (TypeError, ValueError) as error:
-                raise ValueError("candidate input issue reference id is invalid") from error
-            affected_cohorts = list(affected)
-            if (
-                any(
-                    not isinstance(name, str)
-                    or len(name) > _MAX_CANDIDATE_ISSUE_TEXT
-                    or _COHORT_ID_RE.fullmatch(name) is None
-                    for name in affected_cohorts
-                )
-                or affected_cohorts != sorted(set(affected_cohorts))
-                or not set(affected_cohorts) <= valid_cohorts
-                or cohort_name not in affected_cohorts
-            ):
-                raise ValueError("candidate input issue reference cohorts are invalid")
-            canonical = {
-                "issue_id": issue_id,
-                "epoch_id": epoch_id,
-                "session": session_text,
-                "dependency_kind": dependency_kind,
-                "reason_code": reason_code,
-                "ticker": ticker,
-                "affected_cohorts": affected_cohorts,
-            }
-            existing = normalized.get(issue_id)
-            if existing is not None and existing != canonical:
-                raise ValueError("candidate input issue reference conflict")
-            scope = (epoch_id, session_text, dependency_kind, ticker)
-            existing_scope_id = issue_id_by_scope.get(scope)
-            if existing_scope_id is not None and existing_scope_id != issue_id:
-                raise ValueError("candidate input issue reference scope conflict")
-            issue_id_by_scope[scope] = issue_id
-            observed_epochs.add(epoch_id)
-            observed_sessions.add(session_text)
-            normalized[issue_id] = canonical
-            # Shared observations are repeated by each affected scenario book.
-            # Bound distinct issues, plus each carrier list, rather than charging
-            # the same issue against the global budget once per cohort.
-            if len(normalized) > _MAX_CANDIDATE_ISSUE_REFERENCES:
-                raise ValueError("candidate input issue reference collection is invalid")
-            observed_by_issue.setdefault(issue_id, set()).add(cohort_name)
-    if any(
-        observed_by_issue[issue_id] != set(reference["affected_cohorts"])
-        for issue_id, reference in normalized.items()
-    ):
-        raise ValueError("candidate input issue reference coverage is invalid")
-    if len(observed_epochs) > 1 or len(observed_sessions) > 1:
-        raise ValueError("candidate input issue reference run scope is invalid")
-    for result in results.values():
-        if (isinstance(result, dict) and result.get("candidate_input_issues")
-                and result.get('degraded') is False
-                and (not short_history_only(list(normalized.values()))
-                     or (result.get('error') is not True and result.get('staging_valid') is not True))):
-            raise ValueError("candidate input issue reference collection is invalid")
-        if isinstance(result, dict) and result.get("candidate_input_issues") and result.get("staging_valid") is True:
-            if (not isolated_insufficient_history(list(normalized.values()))
-                    or result.get("error") is not False
-                    or result.get("execution_valid") is not True
-                    or result.get("candidate_bar_quarantines", []) != [
-                        reference["ticker"] for reference in normalized.values()
-                        if reference["dependency_kind"] == "reference_bar"
-                    ]):
-                raise ValueError("candidate input issue reference collection is invalid")
-    return sorted(
-        normalized.values(),
-        key=lambda reference: (
-            str(reference["session"]),
-            str(reference["dependency_kind"]),
-            str(reference["ticker"]),
-            str(reference["issue_id"]),
-        ),
-    )
-
-
-def canonical_candidate_input_issue_summaries(
-    value: object, trading_date: str
-) -> list[dict[str, object]]:
-    if (
-        not isinstance(value, (list, tuple))
-        or not value
-        or len(value) > _MAX_CANDIDATE_ISSUE_REFERENCES
-    ):
-        raise ValueError("candidate input issue reference collection is invalid")
-    cohort_names: set[str] = set()
-    for reference in value:
-        if not isinstance(reference, dict):
-            raise ValueError("candidate input issue reference shape is invalid")
-        affected = reference.get("affected_cohorts")
-        if (
-            not isinstance(affected, (list, tuple))
-            or not affected
-            or len(affected) > _MAX_CANDIDATE_ISSUE_COHORTS
-        ):
-            raise ValueError("candidate input issue reference cohorts are invalid")
-        for cohort_name in affected:
-            if not isinstance(cohort_name, str):
-                raise ValueError("candidate input issue reference cohort is invalid")
-            cohort_names.add(cohort_name)
-            if len(cohort_names) > _MAX_CANDIDATE_ISSUE_COHORTS:
-                raise ValueError(
-                    "candidate input issue reference collection is invalid"
-                )
-    synthetic = {
-        name: {"degraded": True, "staging_valid": False, "candidate_input_issues": []}
-        for name in sorted(cohort_names)
-    }
-    for reference in value:
-        for cohort_name in reference["affected_cohorts"]:
-            synthetic[cohort_name]["candidate_input_issues"].append(reference)
-    return aggregate_candidate_input_issues(synthetic, trading_date)
-
-
-def aggregate_governed_reporting(
-    results: dict,
-) -> tuple[list[dict[str, object]], dict[str, str]]:
-    expected_summary_keys = {
-        "ticker",
-        "session",
-        "recovery_id",
-        "contract_version",
-        "evidence_digest",
-        "affected_cohort_ids",
-    }
-    summaries: dict[tuple[str, str, str], dict[str, object]] = {}
-    summary_conflicts: set[tuple[str, str, str]] = set()
-    failures: dict[str, str] = {}
-    failure_conflicts: set[str] = set()
-    summary_budget = failure_budget = _MAX_GOVERNED_REPORT_ITEMS
-    cohort_names = sorted(
-        key for key in results if isinstance(key, str) and _COHORT_ID_RE.fullmatch(key)
-    )
-    valid_cohort_ids = set(cohort_names)
-    for cohort_name in cohort_names[:_MAX_GOVERNED_REPORT_ITEMS]:
-        result = results[cohort_name]
-        if not isinstance(result, dict):
-            continue
-        raw_summaries = result.get("governed_bar_recoveries", ())
-        if isinstance(raw_summaries, (list, tuple)):
-            for raw in raw_summaries[:summary_budget]:
-                summary_budget -= 1
-                if not isinstance(raw, dict) or set(raw) != expected_summary_keys:
-                    continue
-                ticker, session_text, recovery_id, contract, digest, affected = (
-                    raw.get(k)
-                    for k in (
-                        "ticker",
-                        "session",
-                        "recovery_id",
-                        "contract_version",
-                        "evidence_digest",
-                        "affected_cohort_ids",
-                    )
-                )
-                texts = (ticker, session_text, recovery_id, contract, digest)
-                if (
-                    any(
-                        not isinstance(value, str)
-                        or not value
-                        or len(value) > _MAX_GOVERNED_REPORT_TEXT
-                        for value in texts
-                    )
-                    or ticker != ticker.strip().upper()
-                    or _MARKET_TICKER_RE.fullmatch(ticker) is None
-                    or contract not in {GOVERNED_BAR_RECOVERY_CONTRACT, GOVERNED_SIP_RECOVERY_CONTRACT}
-                    or not recovery_id.startswith("governed_bar_recovery:")
-                    or len(recovery_id.removeprefix("governed_bar_recovery:")) != 64
-                    or any(
-                        c not in "0123456789abcdef"
-                        for c in recovery_id.removeprefix("governed_bar_recovery:")
-                    )
-                    or not digest.startswith("sha256:")
-                    or len(digest.removeprefix("sha256:")) != 64
-                    or any(
-                        c not in "0123456789abcdef"
-                        for c in digest.removeprefix("sha256:")
-                    )
-                    or not isinstance(affected, (list, tuple))
-                    or not affected
-                    or len(affected) > _MAX_GOVERNED_REPORT_COHORTS
-                ):
-                    continue
-                try:
-                    parsed_session = date.fromisoformat(session_text)
-                except ValueError:
-                    continue
-                affected_ids = list(affected)
-                if (
-                    parsed_session.isoformat() != session_text
-                    or any(
-                        not isinstance(v, str)
-                        or not v.strip()
-                        or len(v) > _MAX_GOVERNED_REPORT_TEXT
-                        for v in affected_ids
-                    )
-                    or affected_ids != sorted(set(affected_ids))
-                    or any(_COHORT_ID_RE.fullmatch(v) is None for v in affected_ids)
-                    or not set(affected_ids) <= valid_cohort_ids
-                ):
-                    continue
-                canonical = {
-                    "ticker": ticker,
-                    "session": session_text,
-                    "recovery_id": recovery_id,
-                    "contract_version": contract,
-                    "evidence_digest": digest,
-                    "affected_cohort_ids": affected_ids,
-                }
-                key = (ticker, session_text, recovery_id)
-                existing = summaries.get(key)
-                if existing is not None and existing != canonical:
-                    summary_conflicts.add(key)
-                else:
-                    summaries[key] = canonical
-        raw_failures = result.get("governed_failure_map", {})
-        if not isinstance(raw_failures, dict):
-            continue
-        for ticker, failure in list(raw_failures.items())[:failure_budget]:
-            failure_budget -= 1
-            if (
-                not isinstance(ticker, str)
-                or not ticker
-                or ticker != ticker.strip().upper()
-                or _MARKET_TICKER_RE.fullmatch(ticker) is None
-                or len(ticker) > _MAX_GOVERNED_REPORT_TEXT
-                or not isinstance(failure, str)
-                or len(failure) > _MAX_GOVERNED_REPORT_TEXT
-            ):
-                continue
-            parts = failure.split(" ")
-            scope = parts[1].split("/", 1) if len(parts) == 2 else ()
-            if (
-                len(parts) != 2
-                or parts[0] not in _GOVERNED_FAILURE_KINDS
-                or len(scope) != 2
-                or scope[0] != ticker
-            ):
-                continue
-            try:
-                if date.fromisoformat(scope[1]).isoformat() != scope[1]:
-                    continue
-            except ValueError:
-                continue
-            existing = failures.get(ticker)
-            if existing is not None and existing != failure:
-                failure_conflicts.add(ticker)
-            else:
-                failures[ticker] = failure
-    return (
-        [summaries[key] for key in sorted(summaries) if key not in summary_conflicts],
-        {
-            ticker: failures[ticker]
-            for ticker in sorted(failures)
-            if ticker not in failure_conflicts
-        },
-    )
-
-
-def count_failed_cohorts(results: dict) -> tuple[int, int, list[str]]:
+def count_failed_cohorts(results: Mapping[str, Any]) -> tuple[int, int, list[str]]:
     failed = sorted(
         name
         for name, result in results.items()
-        if isinstance(result, dict)
-        and (
-            result.get("error")
-            or result.get("valid") is False
-            or bool(result.get("invalid_reason"))
-        )
+        if isinstance(result, Mapping)
+        and (result.get("error") or result.get("valid") is False or bool(result.get("invalid_reason")))
     )
     return len(failed), len(results), failed
 
 
-def count_degraded_cohorts(results: dict) -> tuple[int, int, list[str]]:
+def count_degraded_cohorts(results: Mapping[str, Any]) -> tuple[int, int, list[str]]:
     degraded = sorted(
         name
         for name, result in results.items()
-        if isinstance(result, dict)
+        if isinstance(result, Mapping)
         and result.get("degraded")
         and result.get("execution_valid") is True
     )
     return len(degraded), len(results), degraded
 
 
-def _candidate_signal_identity_pairs(
-    signals: list[dict], ticker: str, session: date
-) -> tuple[tuple[str, str], ...]:
-    """Return the canonical, deterministic identities bound to candidate evidence."""
-    from tradingagents.strategies.orchestration.event_identity import (
-        ACTIVE_STRATEGY_NAMES,
-        canonical_event_key,
-    )
-
-    pairs = sorted(
-        {
-            (
-                (
-                    str(signal.get("metadata", {}).get("event_key"))
-                    if isinstance(signal.get("metadata"), dict)
-                    and signal["metadata"].get("event_key")
-                    and str(signal.get("strategy", "")).strip()
-                    not in ACTIVE_STRATEGY_NAMES
-                    else canonical_event_key(
-                        str(signal.get("strategy", "")).strip(),
-                        ticker,
-                        (
-                            signal["metadata"]
-                            if isinstance(signal.get("metadata"), dict)
-                            else {}
-                        ),
-                        session,
-                    )
-                ),
-                str(signal.get("strategy", "")).strip(),
-            )
-            for signal in signals
-            if str(signal.get("ticker", "")).strip().upper() == ticker
-        }
-    )
-    if not pairs or any(not event_key or not strategy for event_key, strategy in pairs):
-        raise ValueError(f"candidate recovery identity is incomplete for {ticker}")
-    return tuple(pairs)
+def _classify_regime(vix: float | None, credit_bps: float | None, yc_slope: float | None, stressed_vix: float) -> str:
+    if any(value is None for value in (vix, credit_bps, yc_slope)):
+        return "unknown"
+    assert vix is not None and credit_bps is not None and yc_slope is not None
+    crisis_signals = int(vix > 35) + int(credit_bps > 600) + int(yc_slope < -0.2)
+    if crisis_signals >= 2:
+        return "crisis"
+    if vix > stressed_vix or credit_bps > 400:
+        return "stressed"
+    if vix < 15 and credit_bps < 300:
+        return "benign"
+    return "normal"
 
 
-def _candidate_replay_conflict_reason(tickers: list[str]) -> str:
-    """Build a clear bounded report reason for deterministic replay conflicts."""
-    displayed = [ticker[:32] for ticker in sorted(tickers)[:10]]
-    suffix = f" (+{len(tickers) - len(displayed)} more)" if len(tickers) > 10 else ""
-    return (
-        "deterministic candidate replay identity conflict: "
-        + ", ".join(displayed)
-        + suffix
-    )
+def _build_regime_model(data: Mapping[str, Any], config: GenerationConfig) -> dict[str, Any]:
+    vix_data = (data.get("yfinance") or {}).get("vix") if isinstance(data.get("yfinance"), Mapping) else None
+    vix_level = None
+    if vix_data is not None and not vix_data.empty:
+        vix_level = float(vix_data["Close"].iloc[-1])
 
+    fred = data.get("fred", {}) if isinstance(data.get("fred"), Mapping) else {}
+    hy_level = _latest_value(fred.get("hy_spread", fred.get("BAMLH0A0HYM2")))
+    credit_bps = None if hy_level is None else hy_level * 100
+    yc_slope = _latest_value(fred.get("yield_curve", fred.get("T10Y2Y")))
 
-def _candidate_classification_conflict_reason(tickers: list[str]) -> str:
-    """Build a bounded report reason for candidate/governed scope conflicts."""
-    displayed = [ticker[:32] for ticker in sorted(tickers)[:10]]
-    suffix = f" (+{len(tickers) - len(displayed)} more)" if len(tickers) > 10 else ""
-    return "candidate/governed classification conflict: " + ", ".join(displayed) + suffix
+    if vix_level is None:
+        vix_level = _latest_value(fred.get("VIXCLS"))
+    if vix_level is not None and not math.isfinite(vix_level):
+        vix_level = None
 
-
-def _candidate_signal_identity_scope(
-    horizon_signals: dict[str, tuple[list[dict], dict, list[Any]]], session: date
-) -> tuple[dict[str, str], ...]:
-    """Return the canonical per-horizon identity universe for staging replay."""
-    identities: list[dict[str, str]] = []
-    for horizon, (signals, _regime, _health) in sorted(horizon_signals.items()):
-        tickers = sorted(
-            {
-                str(signal.get("ticker", "")).strip().upper()
-                for signal in signals
-                if str(signal.get("ticker", "")).strip()
-            }
-        )
-        for ticker in tickers:
-            identities.extend(
-                {
-                    "horizon": horizon,
-                    "ticker": ticker,
-                    "event_key": event_key,
-                    "strategy": strategy,
-                }
-                for event_key, strategy in _candidate_signal_identity_pairs(
-                    signals, ticker, session
-                )
-            )
-    return tuple(
-        sorted(
-            identities,
-            key=lambda identity: (
-                identity["horizon"],
-                identity["ticker"],
-                identity["event_key"],
-                identity["strategy"],
-            ),
-        )
-    )
-
-
-def _candidate_issue_digest(value: object) -> str:
-    """Return a deterministic SHA-256 boundary for candidate issue evidence."""
-
-    def canonical(item: object) -> object:
-        if isinstance(item, datetime):
-            return item.isoformat()
-        if isinstance(item, date):
-            return item.isoformat()
-        if isinstance(item, Decimal):
-            return str(item)
-        if isinstance(item, dict):
-            return {
-                str(key): canonical(child)
-                for key, child in sorted(item.items(), key=lambda pair: str(pair[0]))
-            }
-        if isinstance(item, (list, tuple)):
-            return [canonical(child) for child in item]
-        return item
-
-    payload = json.dumps(
-        canonical(value), sort_keys=True, separators=(",", ":"), ensure_ascii=True
-    )
-    return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def _candidate_bar_recovery_id(
-    *,
-    epoch_id: str,
-    session: date,
-    ticker: str,
-    outcome: str,
-    attempts: tuple[dict[str, object], ...],
-    signal_identities: tuple[dict[str, str], ...],
-) -> str:
-    """Bind compatibility recovery identity to its complete canonical evidence."""
-    from tradingagents.strategies.execution.ids import stable_id
-
-    return stable_id(
-        "candidate_bar_recovery",
-        {
-            "epoch_id": epoch_id,
-            "session": session,
-            "ticker": ticker,
-            "outcome": outcome,
-            "attempts": attempts,
-            "signal_identities": signal_identities,
+    stressed_vix = float(config.risk_discipline.regime_vix_stressed)
+    overall = _classify_regime(vix_level, credit_bps, yc_slope, stressed_vix)
+    return {
+        "vix_level": vix_level,
+        "vix_regime": (
+            "unknown"
+            if vix_level is None
+            else "crisis"
+            if vix_level > 35
+            else "elevated"
+            if vix_level > stressed_vix
+            else "normal"
+            if vix_level > 15
+            else "low"
+        ),
+        "credit_spread_bps": credit_bps,
+        "credit_regime": (
+            "unknown"
+            if credit_bps is None
+            else "crisis"
+            if credit_bps > 600
+            else "stressed"
+            if credit_bps > 400
+            else "normal"
+        ),
+        "yield_curve_slope": yc_slope,
+        "yield_regime": (
+            "unknown"
+            if yc_slope is None
+            else "inverted"
+            if yc_slope < -0.2
+            else "flat"
+            if yc_slope < 0.5
+            else "normal"
+            if yc_slope < 1.5
+            else "steep"
+        ),
+        "overall_regime": overall,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "thresholds": {
+            "vix": {"low": 15, "elevated": stressed_vix, "crisis": 35},
+            "credit_bps": {"stressed": 400, "crisis": 600},
+            "yield_curve": {"inverted": -0.2, "flat": 0.5, "steep": 1.5},
         },
-    )
-
-
-def _candidate_reference_issue(
-    record: Any,
-    *,
-    signal_identity_scope: tuple[dict[str, str], ...],
-    cohorts: list[dict[str, Any]],
-) -> Any:
-    """Rebuild typed reference-bar issue evidence from compatibility recovery."""
-    from tradingagents.strategies.execution.ids import stable_id
-    from tradingagents.strategies.orchestration.candidate_inputs import (
-        CandidateInputIssue,
-    )
-
-    identities = tuple(
-        {
-            "event_key": identity["event_key"],
-            "strategy": identity["strategy"],
-        }
-        for identity in signal_identity_scope
-        if identity["ticker"] == record.ticker
-    )
-    horizons = {
-        identity["horizon"]
-        for identity in signal_identity_scope
-        if identity["ticker"] == record.ticker
     }
-    affected_cohorts = tuple(
-        cohort["config"].name
-        for cohort in cohorts
-        if cohort["config"].horizon in horizons
-    )
-    if not identities or not affected_cohorts:
-        raise ValueError(
-            f"candidate issue scope is incomplete for {record.ticker}"
-        )
-    final_attempt = record.attempts[-1]
-    validation_error = str(final_attempt["validation_error"] or "")
-    if validation_error.startswith("provider_error "):
-        reason_code = "provider_error"
-    elif validation_error.startswith("missing "):
-        reason_code = "missing_data"
-    elif validation_error.startswith(("stale ", "pre-close ")):
-        reason_code = "stale_data"
-    else:
-        reason_code = "invalid_data"
-    observed_sessions = tuple(
-        record.session
-        for attempt in record.attempts
-        if any(attempt[field] is not None for field in ("open", "high", "low", "close"))
-    )
-    return CandidateInputIssue.create(
-        issue_id=stable_id(
-            "candidate_input_issue",
-            record.epoch_id,
-            record.session,
-            "reference_bar",
-            record.ticker,
-        ),
-        epoch_id=record.epoch_id,
-        session=record.session,
-        dependency_kind="reference_bar",
-        reason_code=reason_code,
-        ticker=record.ticker,
-        source=str(final_attempt["source"]),
-        fetched_at=final_attempt["fetched_at"],
-        requested_history_digest=_candidate_issue_digest(
-            {
-                "dependency_kind": "reference_bar",
-                "ticker": record.ticker,
-                "expected_sessions": (record.session,),
-            }
-        ),
-        returned_history_digest=_candidate_issue_digest(record.attempts),
-        expected_sessions=(record.session,),
-        observed_sessions=observed_sessions,
-        retryable=False,
-        affected_signal_identities=identities,
-        affected_cohorts=affected_cohorts,
-    )
 
 
-def _candidate_volatility_scope(
-    ticker: str,
-    *,
-    signal_identity_scope: tuple[dict[str, str], ...],
-    cohorts: list[dict[str, Any]],
-) -> tuple[tuple[dict[str, str], ...], tuple[str, ...]]:
-    """Return the exact signal and cohort scope for one candidate ticker."""
-    identity_pairs = {
-        (identity["event_key"], identity["strategy"])
-        for identity in signal_identity_scope
-        if identity["ticker"] == ticker
-    }
-    identities = tuple(
-        {"event_key": event_key, "strategy": strategy}
-        for event_key, strategy in sorted(identity_pairs)
-    )
-    horizons = {
-        identity["horizon"]
-        for identity in signal_identity_scope
-        if identity["ticker"] == ticker
-    }
-    affected_cohorts = tuple(
-        sorted(
-            {
-                cohort["config"].name
-                for cohort in cohorts
-                if cohort["config"].horizon in horizons
-            }
-        )
-    )
-    if not identities or not affected_cohorts:
-        raise ValueError(f"candidate issue scope is incomplete for {ticker}")
-    return identities, affected_cohorts
-
-
-def _volatility_request_digest(
-    ticker: str, expected_sessions: tuple[date, ...]
+def _classify_volatility_reason(
+    price_cache: Mapping[str, Any], ticker: str, expected_sessions: tuple[date, ...]
 ) -> str:
-    return _candidate_issue_digest(
-        {
-            "dependency_kind": "volatility_history",
-            "ticker": ticker,
-            "expected_sessions": expected_sessions,
-        }
-    )
-
-
-def _candidate_volatility_issue_id(issue: Any) -> str:
-    """Bind an issue identifier to its complete durable evidence payload."""
-    from tradingagents.strategies.execution.ids import stable_id
-
-    return stable_id("candidate_input_issue", issue.evidence_fields())
-
-
-def _candidate_volatility_history_evidence(
-    price_cache: dict[str, Any],
-    ticker: str,
-    expected_sessions: tuple[date, ...],
-) -> tuple[str, tuple[date, ...], str]:
-    """Describe invalid cached history without retaining provider text."""
-    import pandas as pd
-
-    from tradingagents.strategies.orchestration.trading_calendar import is_session
-
-    matches = [
-        frame
-        for raw_ticker, frame in price_cache.items()
-        if str(raw_ticker).strip().upper() == ticker
-    ]
-    if len(matches) != 1:
-        status = "missing" if not matches else "conflicting"
-        reason_code = "missing_data" if not matches else "invalid_data"
-        return reason_code, (), _candidate_issue_digest({"status": status})
-    frame = matches[0]
-    if not isinstance(frame, pd.DataFrame):
-        return "invalid_data", (), _candidate_issue_digest(
-            {"status": "invalid_frame"}
-        )
-    if "Close" not in frame.columns or frame.empty:
-        status = "empty" if frame.empty else "missing_close"
-        return "missing_data", (), _candidate_issue_digest({"status": status})
-
+    frame = price_cache.get(ticker)
+    if not isinstance(frame, pd.DataFrame) or "Close" not in frame.columns or frame.empty:
+        return "missing_data"
     observed: list[date] = []
-    invalid_session = False
-    digest_sessions: list[str] = []
-    for value in frame.index:
+    for idx in frame.index:
         try:
-            if isinstance(value, pd.Timestamp) and not pd.isna(value):
-                normalized = value.date()
-            elif isinstance(value, datetime):
-                normalized = value.date()
-            elif isinstance(value, date):
-                normalized = value
-            else:
-                raise ValueError("invalid session")
-            digest_sessions.append(normalized.isoformat())
-            if is_session(normalized):
-                observed.append(normalized)
-            else:
-                invalid_session = True
-        except (OverflowError, TypeError, ValueError):
-            invalid_session = True
-            digest_sessions.append(
-                "invalid_session:"
-                + hashlib.sha256(repr(value).encode("utf-8")).hexdigest()
-            )
-
-    digest_closes: list[str] = []
-    invalid_close = False
-    for value in frame["Close"]:
-        try:
-            normalized_value = float(value)
-        except (TypeError, ValueError):
-            invalid_close = True
-            digest_closes.append(
-                "invalid_value:"
-                + hashlib.sha256(repr(value).encode("utf-8")).hexdigest()
-            )
-            continue
-        if not math.isfinite(normalized_value) or normalized_value <= 0:
-            invalid_close = True
-            digest_closes.append(
-                "invalid_value:"
-                + hashlib.sha256(repr(value).encode("utf-8")).hexdigest()
-            )
-        else:
-            digest_closes.append(format(normalized_value, ".17g"))
-    returned_digest = _candidate_issue_digest(
-        {
-            "status": "history",
-            "sessions": tuple(digest_sessions),
-            "closes": tuple(digest_closes),
-        }
-    )
-    observed_sessions = tuple(observed)
-    if (
-        invalid_session
-        or invalid_close
-        or len(set(observed_sessions)) != len(observed_sessions)
-        or any(
-            later <= earlier
-            for earlier, later in zip(observed_sessions, observed_sessions[1:])
-        )
+            d = idx.date() if hasattr(idx, "date") else idx
+            if isinstance(d, date) and is_session(d):
+                observed.append(d)
+        except (TypeError, ValueError, OverflowError):
+            return "invalid_data"
+    closes = frame["Close"]
+    if any(
+        not isinstance(v, (int, float))
+        or isinstance(v, bool)
+        or not math.isfinite(float(v))
+        or float(v) <= 0
+        for v in closes
     ):
-        return "invalid_data", observed_sessions, returned_digest
-    if len(observed_sessions) < len(expected_sessions):
-        if observed_sessions and observed_sessions[-1] < expected_sessions[-1]:
-            return "stale_data", observed_sessions, returned_digest
-        if qualifying_short_history(expected_sessions, observed_sessions):
-            return "insufficient_history", observed_sessions, returned_digest
-        return "missing_data", observed_sessions, returned_digest
-    if observed_sessions[-len(expected_sessions) :] != expected_sessions:
-        if observed_sessions[-1] < expected_sessions[-1]:
-            return "stale_data", observed_sessions, returned_digest
-        return "missing_data", observed_sessions, returned_digest
-    return "invalid_data", observed_sessions, returned_digest
+        return "invalid_data"
+    obs_tuple = tuple(observed)
+    if len(set(obs_tuple)) != len(obs_tuple) or any(b <= a for a, b in zip(obs_tuple, obs_tuple[1:])):
+        return "invalid_data"
+    if len(obs_tuple) < len(expected_sessions):
+        if obs_tuple and obs_tuple[-1] < expected_sessions[-1]:
+            return "stale_data"
+        if qualifying_short_history(expected_sessions, obs_tuple):
+            return "insufficient_history"
+        return "missing_data"
+    if obs_tuple[-len(expected_sessions) :] != expected_sessions:
+        return "stale_data" if obs_tuple[-1] < expected_sessions[-1] else "missing_data"
+    return "invalid_data"
 
 
-def _candidate_volatility_issue(
-    *,
-    epoch_id: str,
-    session: date,
-    ticker: str,
-    fetched_at: datetime,
-    expected_sessions: tuple[date, ...],
-    price_cache: dict[str, Any],
-    signal_identity_scope: tuple[dict[str, str], ...],
-    cohorts: list[dict[str, Any]],
-    reason_code: str | None = None,
-) -> Any:
-    """Create bounded generic evidence for an invalid candidate history."""
-    from tradingagents.strategies.orchestration.candidate_inputs import (
-        CandidateInputIssue,
-    )
-
-    identities, affected_cohorts = _candidate_volatility_scope(
-        ticker,
-        signal_identity_scope=signal_identity_scope,
-        cohorts=cohorts,
-    )
-    observed_reason_code, observed_sessions, returned_digest = (
-        _candidate_volatility_history_evidence(
-            price_cache, ticker, expected_sessions
-        )
-    )
-    provisional = CandidateInputIssue.create(
-        issue_id="candidate-volatility-provisional",
-        epoch_id=epoch_id,
-        session=session,
-        dependency_kind="volatility_history",
-        reason_code=reason_code or observed_reason_code,
-        ticker=ticker,
-        source="yfinance",
-        fetched_at=fetched_at,
-        requested_history_digest=_volatility_request_digest(
-            ticker, expected_sessions
-        ),
-        returned_history_digest=returned_digest,
-        expected_sessions=expected_sessions,
-        observed_sessions=observed_sessions,
-        retryable=False,
-        affected_signal_identities=identities,
-        affected_cohorts=affected_cohorts,
-    )
-    issue = replace(
-        provisional,
-        issue_id=_candidate_volatility_issue_id(provisional),
-    )
-    issue.validate_integrity()
-    return issue
-
-
-def _candidate_identity_conflict_tickers(
-    current: tuple[dict[str, str], ...], stored: tuple[dict[str, str], ...]
-) -> list[str]:
-    """Return tickers participating in an immutable identity-scope difference."""
-
-    def canonical(
-        identities: tuple[dict[str, str], ...],
-    ) -> set[tuple[str, str, str, str]]:
-        return {
-            (
-                identity["horizon"],
-                identity["ticker"],
-                identity["event_key"],
-                identity["strategy"],
-            )
-            for identity in identities
-        }
-
-    current_only = canonical(current) - canonical(stored)
-    differences = current_only or (canonical(stored) - canonical(current))
-    return sorted({identity[1] for identity in differences})
-
-
-def partition_daily_replay(state: DailyRunState) -> dict[str, Any] | None:
-    """Partition complete replay, stage-only, stored-resume, and fresh work."""
-    from tradingagents.strategies.orchestration.session_executor import PHASES
-
-    owner, session = state.owner, state.session
-    state.preexisting_candidate_issue_ids = {
-        issue.issue_id for issue in owner._metric_store.read_session_candidate_input_issues(state.epoch_id, session)
-    }
-    state.session_candidate_quarantines = sorted(
-        record.ticker
-        for record in owner._metric_store.read_session_candidate_bar_recoveries(
-            state.epoch_id, session
-        )
-        if record.outcome == "quarantined"
-    )
-    replay_issues = (
-        owner._metric_store.read_session_candidate_input_issues(state.epoch_id, session)
-        if state.session_candidate_quarantines else ()
-    )
-    replay_reference_skip = (
-        isolated_insufficient_history([issue.reference() for issue in replay_issues])
-        and state.session_candidate_quarantines == [
-            issue.ticker for issue in replay_issues if issue.dependency_kind == "reference_bar"
-        ]
-    )
-    complete_replays: dict[str, Any] = {}
-    for cohort in owner.cohorts:
-        name, ledger = cohort["config"].name, cohort["ledger"]
-        invalid_reason = ledger.session_invalid_reason(session)
-        if invalid_reason:
-            state.results[name] = failure_result(invalid_reason)
-            continue
-        snapshots = ledger.read_snapshots(
-            session, session, epoch_id=state.epoch_id, valid_only=True
-        )
-        horizon = cohort["config"].horizon
-        policy_id = str(
-            cohort["engine"].ar_config.get("paper_ledger", {}).get(
-                "policy_id", f"foundation-{horizon}"
-            )
-        )
-        phases_complete = all(
-            ledger.phase_completed(session, phase) for phase in PHASES
-        )
-        staging_complete = ledger.staging_completed(
-            session, state.epoch_id, policy_id
-        )
-        if len(snapshots) == 1 and phases_complete:
-            try:
-                cohort["executor"].validate_bound_context(session, state.epoch_id)
-                persisted = cohort["executor"].persisted_input_bundle(session)
-                state.governed_summaries_by_cohort[name] = [
-                    dict(summary) for summary in persisted.governed_recovery_summaries
-                ]
-                if staging_complete:
-                    replay_signals = (
-                        ledger.read_policy_staging_signals(session, state.epoch_id, policy_id)
-                        if cohort.get("size_profile") is not None
-                        and isinstance(cohort["engine"].ar_config.get("portfolio_policy"), dict)
-                        else ledger.read_signals(
-                            session, session, epoch_id=state.epoch_id, policy_id=policy_id
-                        )
-                    )
-            except Exception as error:
-                state.results[name] = failure_result(str(error))
-                return state.critical_gap(
-                    session,
-                    state.processed_at,
-                    state.results,
-                    {},
-                    str(error),
-                    original_error=error,
-                )
-        if len(snapshots) == 1 and phases_complete and staging_complete:
-            state.completed.append(cohort)
-            summaries = state.governed_summaries_by_cohort.get(name, [])
-            fills = ledger.read_fills(session, session)
-            complete_replays[name] = {
-                "signals": [
-                    signal.__dict__
-                    for signal in replay_signals
-                ],
-                "recommendations": [],
-                "intents_staged": [],
-                "cutoff_late": [],
-                "regime": {},
-                "account": snapshots[0].__dict__,
-                "trades_opened": [
-                    fill.fill_id for fill in fills if fill.side in {"buy", "short"}
-                ],
-                "trades_closed": [
-                    fill.fill_id for fill in fills if fill.side in {"sell", "cover"}
-                ],
-                "replayed": True,
-                "error": False,
-                "degraded": bool(state.session_candidate_quarantines or summaries),
-                "execution_valid": True,
-                "staging_valid": not state.session_candidate_quarantines or replay_reference_skip,
-                "candidate_bar_quarantines": state.session_candidate_quarantines,
-                "governed_bar_recoveries": summaries,
-                "governed_failure_map": {},
-            }
-        elif len(snapshots) == 1 and phases_complete:
-            cohort["marked_account"] = snapshots[0]
-            state.stage_only.append(cohort)
-        else:
-            state.execution_needed.append(cohort)
-    state.results.update(complete_replays)
-    state.valid.extend(state.stage_only)
-    for cohort in state.execution_needed:
-        name = cohort["config"].name
-        try:
-            context = cohort["ledger"].session_execution_context(session)
-            if context is None:
-                state.fresh.append(cohort)
-                continue
-            persisted = cohort["executor"].persisted_input_bundle(session)
-            state.governed_summaries_by_cohort[name] = [
-                dict(summary) for summary in persisted.governed_recovery_summaries
-            ]
-            state.persisted[name] = persisted
-            state.persisted_borrow[name] = cohort["executor"].persisted_borrow_rates(
-                session
-            )
-            state.stored.append(cohort)
-        except Exception as error:
-            logger.error("Cohort %s stored resume preparation failed", name)
-            state.results[name] = failure_result(str(error))
-            return state.critical_gap(
-                session,
-                state.processed_at,
-                state.results,
-                {},
-                str(error),
-                original_error=error,
-            )
-    if state.completed:
-        try:
-            from .decision_clock import validate_completed_replay
-            validate_completed_replay(owner, session, state.epoch_id, state.completed)
-            from .research_resilience import configured as resilience_configured, validate_projection
-            if resilience_configured(owner._base_config.get('autoresearch', {})):
-                from .research_screening import load_screening
-                from .source_inputs import SourceInputError, daily_source_store
-                source_store, source_identity = daily_source_store(owner, state.trading_date)
-                source_data = source_store.load_frozen(source_identity)
-                if not isinstance(source_data, dict):
-                    raise SourceInputError('completed research replay lacks source inputs')
-                source_digest = hashlib.sha256(source_store.encode(source_data,
-                    **source_store.codec_limits).encode()).hexdigest()
-                horizons = tuple(sorted({cohort['config'].horizon for cohort in owner.cohorts}))
-                restored = load_screening(owner, session, source_digest, horizons)
-                if restored is None:
-                    raise SourceInputError('completed research replay lacks screening')
-                state.horizon_signals, state.model_coverage, state.research_screening_receipt = restored
-                for horizon, (_, regime, _) in state.horizon_signals.items():
-                    engine = next(cohort['engine'] for cohort in owner.cohorts if cohort['config'].horizon == horizon)
-                    validate_projection(engine, source_data, regime)
-                for cohort in state.completed:
-                    from .research_resilience import validate_book_source_scope
-                    horizon = cohort['config'].horizon
-                    regime = state.horizon_signals[horizon][1]
-                    decision = cohort['ledger'].committee_decision(session, state.epoch_id,
-                        str(cohort['engine'].ar_config.get('paper_ledger', {}).get('policy_id', 'foundation-' + horizon)))
-                    validate_book_source_scope(decision.get('status', {}) if isinstance(decision, dict) else {},
-                        regime, codec_limits=source_store.codec_limits)
-                    state.results[cohort['config'].name]['regime'] = regime
-        except Exception as error:
-            _log_boundary_failure('decision_replay', session, error)
-            assign_failures(state.results, [*state.completed, *state.stage_only],
-                            'prospective_replay_evidence_invalid', execution_valid=True,
-                            staging_valid=False)
-            for cohort in state.execution_needed:
-                state.results.setdefault(cohort['config'].name,
-                    failure_result('prospective_replay_evidence_invalid', execution_valid=False,
-                                   staging_valid=False))
-            return state.finalize()
-    return None
-
-
-def _record_due_outcomes(
-    state: DailyRunState, cohorts: Iterable[dict[str, Any]]
-) -> dict[str, Any] | None:
-    from .outcome_evidence import capture_outcome_inputs
-    capture_outcome_inputs(state)
-    for cohort in cohorts:
-        name, executor = cohort["config"].name, cohort["executor"]
-        if not executor.due_outcome_signals(state.session, state.epoch_id):
-            continue
-        try:
-            executor.record_due_outcomes(
-                state.session,
-                state.epoch_id,
-                {},
-            )
-        except Exception as error:
-            state.results[name] = failure_result(str(error))
-            return state.critical_gap(
-                state.session,
-                state.processed_at,
-                state.results,
-                {},
-                str(error),
-                original_error=error,
-            )
-    return None
-
-
-def run_governed_execution(state: DailyRunState) -> dict[str, Any] | None:
-    """Fetch, validate, and execute the governed session boundary."""
-    from tradingagents.strategies.orchestration.governed_market_data import (
-        GovernedMarketDataError,
-    )
-    from tradingagents.strategies.orchestration.session_executor import (
-        CorporateActionBatchError,
-        SessionInputAcquisitionError,
-        SessionExecutor,
-    )
-
-    owner, session = state.owner, state.session
-    from .shared_execution import configured, load_shared_execution, prepare_shared_execution, freeze_shared_execution
-    accepted_seal = load_shared_execution(owner, session) if configured(owner) else None
-    if accepted_seal is not None:
-        # Ordinary retries share recovery's no-acquisition/no-new-decision boundary.
-        from .runtime_recovery import recover_owner
-        recovered = recover_owner(owner, session, now=state.processed_at)
-        if recovered['reason_code'] == 'complete':
-            from .runtime_recovery import persisted_only
-            restored = DailyRunState(owner=owner, trading_date=state.trading_date, session=session,
-                                     processed_at=state.processed_at, epoch_id=state.epoch_id)
-            with persisted_only():
-                early = partition_daily_replay(restored)
-            return early if early is not None else restored.finalize()
-        for cohort in owner.cohorts:
-            name, ledger = cohort["config"].name, cohort["ledger"]
-            snapshots = ledger.read_snapshots(session, session)
-            complete = recovered['reason_code'] == 'complete'
-            state.results[name] = {"error": not complete, "execution_valid": bool(snapshots and snapshots[0].valid),
-                "staging_valid": complete, "invalid_reason": '' if complete else recovered['reason_code'],
-                "recovery": recovered, "replayed": True}
-            if snapshots:
-                state.results[name]['account'] = snapshots[0].__dict__
-        return state.finalize()
-    if configured(owner) and state.fresh and len(state.fresh) != len(owner.cohorts):
-        # Old mixed sessions cannot be newly accepted from a replacement fetch.
-        raise ValueError("shared execution seal missing for mixed historical contexts")
-    sealed_books = {}
-    if state.fresh:
-        from .runtime_recovery import require_acquisition_allowed
-        require_acquisition_allowed('execution_inputs')
-        benchmarks: set[str] = set()
-        for cohort in state.fresh:
-            name, executor = cohort["config"].name, cohort["executor"]
-            required = set(executor.required_tickers(session, state.epoch_id))
-            benchmarks.update(executor.benchmark_symbols)
-            state.cohort_scopes[name] = tuple(
-                sorted(required | set(executor.benchmark_symbols))
-            )
-        governed_tickers = tuple(
-            sorted({ticker for scope in state.cohort_scopes.values() for ticker in scope})
-        )
-        memberships: dict[str, set[str]] = {}
-        for cohort in owner.cohorts:
-            name, executor = cohort["config"].name, cohort["executor"]
-            context = cohort["ledger"].session_execution_context(session)
-            required = set(
-                context["required_tickers"]
-                if context is not None
-                else executor.required_tickers(session, state.epoch_id)
-            )
-            for ticker in sorted(
-                (required | set(executor.benchmark_symbols)) & set(governed_tickers)
-            ):
-                memberships.setdefault(ticker, set()).add(name)
-        cohort_ids = {
-            ticker: tuple(sorted(memberships[ticker])) for ticker in governed_tickers
-        }
-        continuity_requirements: dict[date, set[str]] = {}
-        pending_dividends = {}
-        for cohort in state.fresh:
-            for action_session, tickers in cohort["ledger"].inventory_action_requirements(session).items():
-                continuity_requirements.setdefault(action_session, set()).update(tickers)
-            for action in cohort["ledger"].pending_dividend_actions():
-                pending_dividends.setdefault(action.action_id, action)
-        try:
-            state.bundle = SessionExecutor.fetch_input_bundle(
-                session,
-                governed_tickers,
-                owner._price_source,
-                tuple(sorted(benchmarks)),
-                metric_store=owner._metric_store,
-                epoch_id=state.epoch_id,
-                cohort_ids_by_ticker=cohort_ids,
-                processed_at=state.processed_at,
-                persist=True,
-                continuity_requirements={day: tuple(sorted(tickers)) for day, tickers in continuity_requirements.items()},
-                dividend_actions=tuple(pending_dividends[key] for key in sorted(pending_dividends)),
-            )
-            from .outcome_evidence import capture_outcome_inputs
-            capture_outcome_inputs(state)
-            if state.bundle.governed_failure_map:
-                raise GovernedMarketDataError(state.bundle.governed_failure_map)
-            SessionExecutor.validate_shared_action_response(
-                state.bundle.actions, state.bundle.tickers, session
-            )
-            state.processed_at = datetime.now(timezone.utc)
-        except GovernedMarketDataError as error:
-            _log_boundary_failure("governed_market_data", session, error)
-            state.outcome_price_failures.update(error.failure_map)
-            assign_failures(state.results, state.fresh, "critical_market_data_gap")
-            return state.critical_gap(
-                session,
-                state.processed_at,
-                state.results,
-                {},
-                "critical_market_data_gap",
-                governed_failure_map=dict(error.failure_map),
-            )
-        except SessionInputAcquisitionError as error:
-            state.bundle = error.bundle
-            state.outcome_price_failures.update(error.bundle.governed_failure_map)
-            state.outcome_action_failures.update(error.action_failures)
-            reason = "shared session input fetch failed"
-            assign_failures(state.results, state.fresh, reason)
-            return state.critical_gap(
-                session, state.processed_at, state.results, error.bundle.bars, reason,
-                governed_failure_map=dict(error.bundle.governed_failure_map),
-            )
-        except CorporateActionBatchError as error:
-            corporate_errors = {}
-            reason = "invalid corporate action batch: " + "; ".join(
-                sorted(set(error.errors))
-            )
-            for cohort in state.fresh:
-                name = cohort["config"].name
-                state.results[name] = failure_result(reason)
-                corporate_errors[name] = error
-            return state.critical_gap(
-                session,
-                state.processed_at,
-                state.results,
-                state.bundle.bars if state.bundle is not None else {},
-                "critical_market_data_gap",
-                corporate_action_errors=corporate_errors,
-            )
-        except Exception as error:
-            _log_boundary_failure("shared_session_input", session, error)
-            reason = "shared session input fetch failed"
-            assign_failures(state.results, state.fresh, reason)
-            return state.critical_gap(
-                session, state.processed_at, state.results, {}, reason
-            )
-
-        for name, scope in state.cohort_scopes.items():
-            scoped = state.bundle.for_tickers(scope)
-            state.governed_summaries_by_cohort[name] = [
-                dict(summary) for summary in scoped.governed_recovery_summaries
-            ]
-        preflight_gap, corporate_errors = False, {}
-        for cohort in state.fresh:
-            name, executor = cohort["config"].name, cohort["executor"]
-            governed = tuple(
-                sorted(
-                    set(executor.required_tickers(session, state.epoch_id))
-                    | set(executor.benchmark_symbols)
-                )
-            )
-            try:
-                executor.validate_execution_input_bundle(
-                    session,
-                    state.epoch_id,
-                    state.bundle.for_tickers(governed),
-                    state.processed_at,
-                )
-            except CorporateActionBatchError as error:
-                reason = "invalid corporate action batch: " + "; ".join(
-                    sorted(set(error.errors))
-                )
-                state.results[name], corporate_errors[name] = failure_result(reason), error
-                preflight_gap = True
-            except Exception as error:
-                _log_boundary_failure("market_data_validation", session, error)
-                state.results[name] = failure_result(
-                    f"market data validation failed: {error}"
-                )
-                preflight_gap = True
-        if preflight_gap:
-            return state.critical_gap(
-                session,
-                state.processed_at,
-                state.results,
-                state.bundle.bars,
-                "critical_market_data_gap",
-                corporate_action_errors=corporate_errors,
-            )
-
-    if configured(owner) and state.fresh:
-        prepared_seal = prepare_shared_execution(owner, session, state.epoch_id, state.bundle,
-                                                 state.processed_at, {})
-        accepted_seal = freeze_shared_execution(owner, prepared_seal)
-        sealed_books = accepted_seal['books']
-    early = _record_due_outcomes(state, state.completed)
-    if early is not None:
-        return early
-    if not state.execution_needed and not state.stage_only:
-        return state.finalize()
-    for cohort in state.stored:
-        name = cohort["config"].name
-        try:
-            lifecycle = cohort["executor"].execute_open_and_mark(
-                session,
-                state.epoch_id,
-                state.persisted[name],
-                state.persisted_borrow[name],
-                state.processed_at,
-            )
-        except Exception as error:
-            logger.error("Cohort %s stored resume failed", name, exc_info=True)
-            state.results[name] = failure_result(str(error))
-            return state.critical_gap(
-                session,
-                state.processed_at,
-                state.results,
-                {},
-                str(error),
-                original_error=error,
-            )
-        if not lifecycle.valid or lifecycle.snapshot is None:
-            state.results[name] = {
-                "error": True,
-                "invalid_reason": lifecycle.invalid_reason,
-            }
-        else:
-            cohort["marked_account"] = lifecycle.snapshot
-            state.valid.append(cohort)
-    execution_bundle_gap = False
-    if state.bundle is not None:
-        for cohort in state.fresh:
-            name = cohort["config"].name
-            try:
-                lifecycle = cohort["executor"].execute_open_and_mark(
-                    session,
-                    state.epoch_id,
-                    state.bundle.for_tickers(state.cohort_scopes[name]),
-                    {},
-                    state.processed_at,
-                    **({"sealed_precondition": sealed_books[name]} if sealed_books else {}),
-                )
-            except Exception as error:
-                logger.error("Cohort %s execution failed", name, exc_info=True)
-                state.results[name] = failure_result(str(error))
-                continue
-            if not lifecycle.valid or lifecycle.snapshot is None:
-                state.results[name] = failure_result(lifecycle.invalid_reason)
-                execution_bundle_gap |= lifecycle.invalid_reason.startswith(
-                    "market data validation failed:"
-                )
-            else:
-                cohort["marked_account"] = lifecycle.snapshot
-                state.valid.append(cohort)
-    if execution_bundle_gap:
-        return state.critical_gap(
-            session,
-            state.processed_at,
-            state.results,
-            state.bundle.bars if state.bundle is not None else {},
-            "critical_market_data_gap",
-        )
-    if not state.valid:
-        return state.finalize()
-    return _record_due_outcomes(state, state.valid)
-
-
-def _include_retained_late_signals(
-    state: DailyRunState, horizon: str, signals: list[dict], health: list[Any],
-) -> tuple[list[dict], list[Any]]:
-    """Put frozen late observations through the normal candidate input checks."""
-    from tradingagents.strategies.orchestration.event_identity import (
-        ACTIVE_STRATEGY_NAMES, canonical_event_key,
-    )
-
-    def identity(signal: dict) -> tuple[str, str]:
-        strategy = signal["strategy"]
-        metadata = signal.get("metadata", {})
-        key = metadata.get("event_key") if strategy not in ACTIVE_STRATEGY_NAMES else None
-        return strategy, str(key or canonical_event_key(
-            strategy, signal["ticker"], metadata, state.session,
-        ))
-
-    retained: dict[tuple[str, str], dict] = {}
-    evidence: dict[tuple[str, str], str] = {}
-    from .decision_clock import policy, PROSPECTIVE
-    retained_options = {}
-    if policy(state.owner._base_config) == PROSPECTIVE:
-        retained_options['information_cutoff'] = datetime.fromisoformat(
-            state.shared_data['_decision_acquisition']['started_at'])
-    for cohort in [*state.valid, *state.completed]:
-        if cohort["config"].horizon != horizon:
-            continue
-        for signal in cohort["engine"].pending_late_signals(state.session, state.epoch_id, **retained_options):
-            key = identity(signal)
-            original = {**signal, "metadata": {
-                name: value for name, value in signal["metadata"].items()
-                if name != "retained_from_signal_id"
-            }}
-            serialized = json.dumps(original, sort_keys=True, default=str)
-            if key in evidence and evidence[key] != serialized:
-                raise ValueError("conflicting retained candidate evidence across cohort books")
-            evidence[key] = serialized
-            retained.setdefault(key, signal)
-    if not retained:
-        return signals, health
-    # The original accepted thesis wins over fresh analysis of the same event.
-    # New daily windows remain distinct observations with their own source clock.
-    combined = [retained[key] for key in sorted(retained)]
-    combined.extend(signal for signal in signals if identity(signal) not in retained)
-    counts: dict[str, int] = {}
-    for strategy, _ in retained:
-        counts[strategy] = counts.get(strategy, 0) + 1
-    health = [replace(record, evidence={
-        **record.evidence, "retained_late_candidates": counts[record.strategy],
-    }) if record.strategy in counts else record for record in health]
-    return combined, health
-
-
-def _persist_screen_health(state: DailyRunState) -> dict[str, Any] | None:
-    """Compare every accepted discovery before writing any new horizon health.
-
-    Re-screening cannot replace an accepted admission or analysis classification.
-    Conflicts are staging failures; accepted accounting and health remain intact.
-    """
-    owner = state.owner
-    changed: list[str] = []
-    tickers: set[str] = set()
-    for _horizon, (_signals, _regime, health) in sorted(state.horizon_signals.items()):
-        for record in health:
-            try:
-                accepted = owner._metric_store.load_strategy_health(record.health_id)
-            except KeyError:
-                continue
-            if accepted == record:
-                continue
-            changed.append(record.strategy)
-            old_rows = accepted.evidence.get("admission_manifest", {}).get("discovered", ())
-            new_rows = record.evidence.get("admission_manifest", {}).get("discovered", ())
-            old = {json.dumps(row, sort_keys=True, default=str): row for row in old_rows}
-            new = {json.dumps(row, sort_keys=True, default=str): row for row in new_rows}
-            differences = set(new) - set(old) or set(old) - set(new)
-            tickers.update(str((new.get(key) or old[key]).get("ticker", "")) for key in differences)
-    if changed:
-        state.existing_quarantines = list(state.session_candidate_quarantines)
-        # Preserve already accepted quarantine references without recreating
-        # evidence from the conflicting population or making provider calls.
-        known = {reference["issue_id"] for reference in state.candidate_issue_references}
-        for issue in owner._metric_store.read_session_candidate_input_issues(state.epoch_id, state.session):
-            if issue.issue_id not in known:
-                state.candidate_issue_references.append(issue.reference())
-        reason = _candidate_replay_conflict_reason(sorted(ticker for ticker in tickers if ticker))
-        if not tickers:
-            reason = "deterministic strategy admission classification conflict: " + ", ".join(sorted(set(changed)))
-        return state.fail_candidates(reason, degraded=bool(state.existing_quarantines))
-    for horizon, (_signals, _regime, health) in sorted(state.horizon_signals.items()):
-        if not owner._persist_horizon_health(health, state.session, owner._policy_id_for_horizon(horizon)):
-            assign_failures(state.results, state.valid, "unclassified_strategy_silence")
-            return state.finalize()
-    return None
-
-
-def run_horizon_screening(state: DailyRunState) -> dict[str, Any] | None:
-    """Run each required horizon once and merge governed reference bars."""
-    import time
-    owner, session = state.owner, state.session
-    from .research_resilience import configured as resilience_configured
-    resilience = resilience_configured(owner._base_config.get('autoresearch', {}))
-    state.first_engine = owner.cohorts[0]["engine"]
-    lookback_start = (
-        datetime.strptime(state.trading_date, "%Y-%m-%d") - timedelta(days=90)
-    ).strftime("%Y-%m-%d")
-    from tradingagents.strategies.orchestration.source_inputs import (
-        SourceInputError, daily_source_store,
-    )
-
-    try:
-        source_store, source_identity = daily_source_store(owner, state.trading_date)
-        state.shared_data = source_store.load_frozen(source_identity)
-        if state.shared_data is None:
-            from .runtime_recovery import require_acquisition_allowed
-            require_acquisition_allowed('shared_sources')
-            deadline = None
-            fetch_options = {}
-            source_config = owner._base_config.get('autoresearch', {})
-            if (source_config.get('filing_evidence_policy') == 'complete_submission_v1'
-                    or source_config.get('courtlistener_scope_policy')
-                    or source_config.get('award_attribution_policy')
-                    or source_config.get('congress_disclosure_policy')):
-                from tradingagents.strategies.orchestration.multi_strategy_engine import _fetch_timeout_s
-                deadline = time.monotonic() + max(0.0, _fetch_timeout_s())
-                fetch_options['acquisition_deadline'] = deadline
-            if source_config.get('courtlistener_scope_policy'):
-                fetch_options['litigation_target_owner'] = owner
-            acquired = state.first_engine._fetch_all_data(lookback_start, state.trading_date, **fetch_options)
-            # Persist and decode before any strategy/model can mutate observations.
-            state.shared_data = source_store.freeze(source_identity, acquired, deadline=deadline)
-        if not isinstance(state.shared_data, dict):
-            raise SourceInputError("shared source bundle must be a mapping")
-        from .scoped_sources import validate_portfolio_targets
-        try:
-            validate_portfolio_targets(state.shared_data, owner, state.trading_date)
-        except (ValueError, TypeError, KeyError):
-            raise SourceInputError('frozen Court portfolio scope invalid') from None
-        from .decision_clock import policy, PROSPECTIVE
-        if policy(owner._base_config) == PROSPECTIVE or resilience:
-            from .source_inputs import source_codec_limits
-            state.source_digest = hashlib.sha256(source_store.encode(
-                state.shared_data, **source_codec_limits(owner._base_config)).encode()).hexdigest()
-            if 'deadline' in locals() and deadline is not None and time.monotonic() >= deadline:
-                raise SourceInputError('source acquisition deadline exhausted before clock binding')
-        yfinance_inputs = state.shared_data.get("yfinance")
-        shared_prices = yfinance_inputs.get("prices", {}) if isinstance(yfinance_inputs, dict) else {}
-        if isinstance(shared_prices, dict) and hasattr(state.first_engine, "_price_cache"):
-            state.first_engine._price_cache.update(shared_prices)
-    except (OSError, SourceInputError):
-        logger.error("Accepted shared source bundle invalid for %s", state.trading_date)
-        return state.fail_candidates("shared_source_bundle_invalid")
-    logger.info("Shared data fetched: %s", list(state.shared_data.keys()))
-    import time
-    from tradingagents.strategies.runtime_deadline import model_phase_budget_seconds, current_model_deadline, model_budget
-    from tradingagents.strategies.candidate_response_reuse import candidate_response_memo
-    from tradingagents.strategies.orchestration.multi_strategy_engine import hold_incomplete_model_sample, model_sample_incomplete
-    allowance = model_phase_budget_seconds(state.owner._base_config)
-    outer_deadline = current_model_deadline()
-    # Retain the tightest absolute ceiling even after an outer context exits.
-    state.model_deadline = min(time.monotonic() + allowance,
-        state.model_deadline if state.model_deadline is not None else float('inf'),
-        outer_deadline if outer_deadline is not None else float('inf'))
-    horizons = tuple(sorted({cohort["config"].horizon for cohort in
-                             (owner.cohorts if resilience else state.valid)}))
-    restored = None
-    if resilience:
-        from .research_screening import load_screening, freeze_screening
-        try:
-            restored = load_screening(owner, session, state.source_digest, horizons)
-        except (OSError, SourceInputError):
-            logger.exception("Accepted research screening invalid for %s", state.trading_date)
-            return state.fail_candidates("research_screening_invalid")
-    if restored is not None:
-        state.horizon_signals, state.model_coverage, state.research_screening_receipt = restored
-    else:
-        from .runtime_recovery import require_acquisition_allowed
-        require_acquisition_allowed('screening')
-        with candidate_response_memo():
-            for horizon in horizons:
-                with model_budget(state.model_deadline):
-                    signals, regime, health = owner._screen_for_horizon(
-                        state.shared_data, state.trading_date, horizon
-                    )
-                try:
-                    signals, health = _include_retained_late_signals(state, horizon, signals, health)
-                    if resilience and regime['research_hold_reasons']:
-                        from .research_resilience import hold_signals
-                        from .source_inputs import source_codec_limits
-                        hold_signals(signals, regime['research_hold_reasons'][0], codec_limits=source_codec_limits(owner._base_config))
-                except (KeyError, TypeError, ValueError):
-                    logger.error("Retained candidate evidence invalid for %s/%s", state.trading_date, horizon)
-                    return state.fail_candidates("retained_candidate_evidence_invalid")
-                state.horizon_signals[horizon] = (signals, regime, health)
-                logger.info("Horizon %s: %d signals", horizon, len(signals))
-        combined = [signal for signals, _, _ in state.horizon_signals.values() for signal in signals]
-        phase_health = [record for _, _, health in state.horizon_signals.values() for record in health]
-        if model_sample_incomplete(combined, phase_health):
-            state.model_coverage = {"complete": False, "reason": "model_deadline_exhausted"}
-            # Health carries failure even when candidate filters removed every
-            # timeout marker. Include retained-late observations merged above.
-            for horizon, (signals, regime, health) in state.horizon_signals.items():
-                _, health = hold_incomplete_model_sample(combined, health, incomplete=True)
-                state.horizon_signals[horizon] = (signals, regime, health)
-        if resilience:
-            try:
-                (state.horizon_signals, state.model_coverage,
-                 state.research_screening_receipt) = freeze_screening(
-                    owner, session, state.source_digest, state.horizon_signals, state.model_coverage)
-            except (OSError, SourceInputError):
-                logger.exception("Research screening publication failed for %s", state.trading_date)
-                return state.fail_candidates("research_screening_invalid")
-    health_failure = _persist_screen_health(state)
-    if health_failure is not None:
-        return health_failure
-    try:
-        for cohort in [*state.valid, *state.completed]:
-            bars = cohort["executor"].validated_execution_reference_bars(
-                session, state.epoch_id
-            )
-            for ticker, bar in bars.items():
-                existing = state.governed_reference_bars.get(ticker)
-                if existing is not None and existing != bar:
-                    raise ValueError(
-                        f"conflicting governed execution bar for {ticker}/{session}"
-                    )
-                state.governed_reference_bars[ticker] = bar
-    except Exception as error:
-        reason = f"governed execution reference-bar validation failed: {error}"
-        governed_cohorts = [*state.completed, *state.valid]
-        assign_failures(
-            state.results,
-            governed_cohorts,
-            reason,
-            degraded=False,
-            execution_valid=False,
-            staging_valid=False,
-            candidate_bar_quarantines=[],
-        )
-        return state.critical_gap(
-            session,
-            state.processed_at,
-            state.results,
-            state.bundle.bars if state.bundle is not None else {},
-            "critical_market_data_gap",
-            original_error=error,
-        )
-    return None
-
-
-def _all_signals(state: DailyRunState) -> list[dict]:
-    return [
-        signal
-        for signals, _, _ in state.horizon_signals.values()
-        for signal in signals
-    ]
-
-
-def _candidate_identity_scope_for_run(
-    state: DailyRunState,
-    signals: list[dict],
-    stored_recoveries: dict[str, Any],
-) -> set[str]:
-    from tradingagents.strategies.execution.ids import stable_id
-    from tradingagents.strategies.metrics.models import CandidateSignalIdentityBinding
-
-    current = _candidate_signal_identity_scope(state.horizon_signals, state.session)
-    binding = state.owner._metric_store.read_candidate_signal_identity_binding(
-        state.epoch_id, state.session
-    )
-    conflicts: set[str] = set()
-    if binding is None:
-        state.issue_identity_scope = current
-        if state.completed or stored_recoveries:
-            conflicts.update(signal["ticker"] for signal in current)
-            conflicts.update(stored_recoveries)
-            if not conflicts:
-                conflicts.add("identity-scope")
-        else:
-            state.owner._metric_store.save_candidate_signal_identity_binding(
-                CandidateSignalIdentityBinding(
-                    binding_id=stable_id(
-                        "candidate_signal_identity_binding",
-                        state.epoch_id,
-                        state.session,
-                    ),
-                    epoch_id=state.epoch_id,
-                    session=state.session,
-                    identities=current,
-                )
-            )
-    else:
-        state.issue_identity_scope = binding.identities
-        unfinished = set(state.horizon_signals)
-        stored = tuple(
-            identity
-            for identity in binding.identities
-            if identity.get("horizon") in unfinished
-        )
-        conflicts.update(_candidate_identity_conflict_tickers(current, stored))
-    return conflicts
-
-
-def _replay_candidate_reference_issues(
-    state: DailyRunState,
-    stored_recoveries: dict[str, Any],
-    immutable_conflicts: bool,
-) -> None:
-    stored_issues = {
-        issue.ticker: issue
-        for issue in state.owner._metric_store.read_session_candidate_input_issues(
-            state.epoch_id, state.session
-        )
-        if issue.dependency_kind == "reference_bar"
-    }
-    for ticker, record in stored_recoveries.items():
-        stored_issue = stored_issues.pop(ticker, None)
-        if record.outcome != "quarantined":
-            if stored_issue is not None:
-                raise ValueError(
-                    f"candidate reference-bar issue conflicts with resolved {ticker}"
-                )
-            continue
-        expected = _candidate_reference_issue(
-            record,
-            signal_identity_scope=state.issue_identity_scope,
-            cohorts=state.owner.cohorts,
-        )
-        if stored_issue is None:
-            if not immutable_conflicts:
-                state.owner._metric_store.save_candidate_input_issue(expected)
-                state.candidate_issue_references.append(expected.reference())
-        elif stored_issue.canonical_payload() != expected.canonical_payload():
-            raise ValueError(
-                f"candidate reference-bar issue has unequal replay evidence for {ticker}"
-            )
-        else:
-            state.candidate_issue_references.append(expected.reference())
-    if stored_issues:
-        raise ValueError(
-            "candidate reference-bar issue is missing compatibility recovery evidence"
-        )
-
-
-def _restore_candidate_reference_issue_references(
-    state: DailyRunState, stored_recoveries: dict[str, Any]
-) -> None:
-    state.candidate_issue_references[:] = [
-        reference
-        for reference in state.candidate_issue_references
-        if reference["dependency_kind"] != "reference_bar"
-    ]
-    for record in stored_recoveries.values():
-        if record.outcome != "quarantined":
-            continue
-        try:
-            issue = _candidate_reference_issue(
-                record,
-                signal_identity_scope=state.issue_identity_scope,
-                cohorts=state.owner.cohorts,
-            )
-        except Exception:
-            continue
-        state.candidate_issue_references.append(issue.reference())
-
-
-def _accepted_candidate_bar(state: DailyRunState, ticker: str, record: Any) -> Any:
-    from tradingagents.strategies.execution.models import MarketBar
-    from tradingagents.strategies.execution.price_source import validate_required_bars
-
-    evidence = record.attempts[-1]
-    if evidence["validation_error"] is not None or any(
-        evidence[field] is None for field in ("open", "high", "low", "close")
-    ):
-        raise ValueError(f"resolved candidate evidence is incomplete for {ticker}")
-    bar = MarketBar(
-        ticker,
-        state.session,
-        evidence["open"],
-        evidence["high"],
-        evidence["low"],
-        evidence["close"],
-        str(evidence["source"]),
-        evidence["fetched_at"],
-        False,
-    )
-    validate_required_bars(
-        {(ticker, state.session): bar},
-        {ticker},
-        state.session,
-        bar.fetched_at,
-        timedelta.max,
-    )
-    if bar.fetched_at < session_close(state.session):
-        raise ValueError(f"resolved candidate evidence is pre-close for {ticker}")
-    return bar
-
-
-def _eligibility_protected_tickers(state: DailyRunState) -> set[str]:
-    return set(state.governed_reference_bars) | {
-        ticker for scope in state.cohort_scopes.values() for ticker in scope
-    }
-
-
-def _retain_new_entry_eligibility(state: DailyRunState, evidence: dict) -> None:
-    state.new_entry_eligibility = evidence
-    state.ineligible_new_entries = {
-        ticker for ticker, decision in evidence['decisions'].items()
-        if decision['status'] == 'excluded_from_new_entry'
-    }
-
-
-def _save_candidate_bar_attempts(state: DailyRunState, ticker: str, serialized_attempts: tuple,
-                                outcome: str, signals: list[dict]) -> None:
-    from tradingagents.strategies.metrics.models import CandidateBarRecoveryRecord
-    identities = tuple(
-        {'event_key': event_key, 'strategy': strategy}
-        for event_key, strategy in _candidate_signal_identity_pairs(signals, ticker, state.session)
-    )
-    recovery = CandidateBarRecoveryRecord(
-        recovery_id=_candidate_bar_recovery_id(
-            epoch_id=state.epoch_id, session=state.session, ticker=ticker, outcome=outcome,
-            attempts=serialized_attempts, signal_identities=identities),
-        epoch_id=state.epoch_id, session=state.session, ticker=ticker, outcome=outcome,
-        attempts=serialized_attempts, signal_identities=identities)
-    state.owner._metric_store.save_candidate_bar_recovery(recovery)
-    if outcome == 'quarantined':
-        issue = _candidate_reference_issue(recovery, signal_identity_scope=state.issue_identity_scope,
-                                           cohorts=state.owner.cohorts)
-        state.owner._metric_store.save_candidate_input_issue(issue)
-        state.candidate_issue_references.append(issue.reference())
-
-
-def _resolve_candidate_bars(
-    state: DailyRunState,
-    unresolved: set[str],
-    signals: list[dict],
-) -> list[str] | None:
-    from tradingagents.strategies.execution.price_source import (
-        CandidateBarAttempt,
-        CandidateBarResolution,
-    )
-    from tradingagents.strategies.orchestration.session_executor import (
-        ensure_reference_bars,
-    )
-
-    if not unresolved:
-        return None
-    from .runtime_recovery import require_acquisition_allowed
-    require_acquisition_allowed('candidate_bars')
-    max_age = timedelta(
-        hours=float(
-            state.owner._base_config.get("autoresearch", {})
-            .get("paper_ledger", {})
-            .get("bar_max_age_hours", 24)
-        )
-    )
-    resolver = getattr(state.owner._price_source, "resolve_candidate_daily_bars", None)
-    if callable(resolver):
-        resolution = resolver(
-            sorted(unresolved), state.session, state.processed_at, max_age
-        )
-    else:
-        strict = ensure_reference_bars(
-            state.owner._price_source,
-            unresolved,
-            state.session,
-            state.processed_at,
-            max_age,
-        )
-        resolution = CandidateBarResolution(
-            bars={(ticker, state.session): bar for ticker, bar in strict.items()},
-            attempts=tuple(
-                CandidateBarAttempt(
-                    ticker=ticker,
-                    session=state.session,
-                    attempt=1,
-                    source=bar.source,
-                    fetched_at=bar.fetched_at,
-                    open=bar.open,
-                    high=bar.high,
-                    low=bar.low,
-                    close=bar.close,
-                    validation_error=None,
-                )
-                for ticker, bar in sorted(strict.items())
-            ),
-            recovered_tickers=frozenset(),
-            quarantined_tickers=frozenset(),
-        )
-    if any(bar_session != state.session for _, bar_session in resolution.bars):
-        raise ValueError("candidate resolution session mismatch")
-    bars = {ticker for ticker, _ in resolution.bars}
-    recovered, quarantined = (
-        set(resolution.recovered_tickers),
-        set(resolution.quarantined_tickers),
-    )
-    attempt_tickers = {attempt.ticker for attempt in resolution.attempts}
-    scope = bars | recovered | quarantined | attempt_tickers
-    governed_conflicts = sorted(scope & set(state.governed_reference_bars))
-    if governed_conflicts:
-        return governed_conflicts
-    if (
-        scope != unresolved
-        or attempt_tickers != unresolved
-        or bars | quarantined != unresolved
-        or bars & quarantined
-        or recovered & quarantined
-        or not recovered <= bars
-    ):
-        raise ValueError("candidate resolution state is contradictory")
-    attempts_by_ticker = {
-        ticker: tuple(
-            attempt for attempt in resolution.attempts if attempt.ticker == ticker
-        )
-        for ticker in sorted(unresolved)
-    }
-    for ticker, attempts in attempts_by_ticker.items():
-        final = attempts[-1]
-        if ticker in quarantined:
-            if final.validation_error is None:
-                raise ValueError("candidate quarantine has successful final evidence")
-        else:
-            bar = resolution.bars[(ticker, state.session)]
-            if final.validation_error is not None or (
-                bar.ticker,
-                bar.session,
-                bar.open,
-                bar.high,
-                bar.low,
-                bar.close,
-                bar.source,
-                bar.fetched_at,
-            ) != (
-                ticker,
-                state.session,
-                final.open,
-                final.high,
-                final.low,
-                final.close,
-                final.source,
-                final.fetched_at,
-            ):
-                raise ValueError("candidate bar differs from successful final evidence")
-    # A singleton diagnostic is not proof; absence of proof leaves quarantine
-    # uncontained without interrupting eligibility or unrelated inputs.
-    health_proofs = {}
-    from tradingagents.strategies.execution.price_source import BarValidationError, validate_required_bars
-    peers = {**state.governed_reference_bars, **{
-        symbol: bar for (symbol, _), bar in resolution.bars.items()
-    }}
-    for ticker in quarantined:
-        reason = (resolution.local_failures or {}).get(ticker)
-        if reason not in {"missing_data", "stale_data", "invalid_data"}:
-            continue
-        final = attempts_by_ticker[ticker][-1]
-        for symbol, bar in sorted(peers.items()):
-            if symbol == ticker or bar.source != final.source:
-                continue
-            try:
-                validate_required_bars(
-                    {(symbol, state.session): bar}, {symbol}, state.session,
-                    max(state.processed_at, final.fetched_at), max_age,
-                )
-            except BarValidationError:
-                continue
-            health_proofs[ticker] = (reason, bar)
-            break
-    state.candidate_reference_bars.update(
-        {
-            ticker: bar
-            for (ticker, bar_session), bar in resolution.bars.items()
-            if bar_session == state.session
-        }
-    )
-    from tradingagents.strategies.execution.session_activity import POLICY, resolve_new_entry_eligibility
-    if (quarantined and state.owner._base_config.get('autoresearch', {}).get('new_entry_eligibility_policy') == POLICY):
-        eligibility = resolve_new_entry_eligibility(
-            state.owner, state.session, sorted(quarantined), _eligibility_protected_tickers(state),
-            listing_snapshot=state.shared_data.get('equity_universe', {}).get('snapshot'),
-            daily_attempts={ticker: [asdict(attempt) for attempt in attempts_by_ticker[ticker]]
-                            for ticker in sorted(quarantined)},
-            daily_evidence={ticker: (resolution.eligibility_evidence or {}).get(ticker)
-                            for ticker in sorted(quarantined)}, deadline=state.model_deadline)
-        _retain_new_entry_eligibility(state, eligibility)
-        quarantined -= state.ineligible_new_entries
-    state.quarantined_tickers.update(quarantined)
-    for ticker, attempts in attempts_by_ticker.items():
-        if ticker in state.ineligible_new_entries:
-            continue  # The immutable eligibility record retains every failed daily attempt.
-        serialized_attempts = tuple(asdict(attempt) for attempt in attempts)
-        outcome = (
-            "quarantined"
-            if ticker in quarantined
-            else "recovered" if ticker in recovered else "accepted"
-        )
-        _save_candidate_bar_attempts(state, ticker, serialized_attempts, outcome, signals)
-        if ticker in health_proofs:
-            from .candidate_inputs import save_reference_health
-            issue = next(issue for issue in state.owner._metric_store.read_session_candidate_input_issues(
-                state.epoch_id, state.session) if issue.ticker == ticker)
-            for cohort in state.owner.cohorts:
-                save_reference_health(cohort["ledger"]._connection, issue, *health_proofs[ticker])
-    return None
-
-
-def run_candidate_reference_validation(
-    state: DailyRunState,
-) -> dict[str, Any] | None:
-    """Replay or resolve candidate reference bars without crossing governed scope."""
-    signals = _all_signals(state)
-    signal_tickers = {
-        str(signal.get("ticker", "")).strip().upper()
-        for signal in signals
-        if str(signal.get("ticker", "")).strip()
-    }
-    candidate_only = signal_tickers - set(state.governed_reference_bars)
-    stored = {
-        record.ticker: record
-        for record in state.owner._metric_store.read_session_candidate_bar_recoveries(
-            state.epoch_id, state.session
-        )
-    }
-    classification_conflicts = sorted(set(stored) & set(state.governed_reference_bars))
-    recovery_conflicts = sorted(
-        ticker
-        for ticker, record in stored.items()
-        if record.recovery_id
-        != _candidate_bar_recovery_id(
-            epoch_id=record.epoch_id,
-            session=record.session,
-            ticker=record.ticker,
-            outcome=record.outcome,
-            attempts=record.attempts,
-            signal_identities=record.signal_identities,
-        )
-    )
-    state.existing_quarantines = sorted(
-        record.ticker
-        for record in stored.values()
-        if record.outcome == "quarantined"
-        and record.ticker not in state.governed_reference_bars
-    )
-    try:
-        replay_conflicts = _candidate_identity_scope_for_run(state, signals, stored)
-    except Exception as error:
-        _log_boundary_failure("candidate_identity", state.session, error)
-        return state.fail_candidates(
-            f"candidate identity validation failed: {error}",
-            degraded=bool(state.existing_quarantines),
-        )
-    try:
-        _replay_candidate_reference_issues(
-            state,
-            stored,
-            bool(replay_conflicts or recovery_conflicts or classification_conflicts),
-        )
-    except Exception as error:
-        _log_boundary_failure("candidate_reference_replay", state.session, error)
-        _restore_candidate_reference_issue_references(state, stored)
-        return state.fail_candidates(
-            "candidate reference-bar validation failed",
-            degraded=bool(state.existing_quarantines),
-        )
-    if replay_conflicts:
-        return state.fail_candidates(
-            _candidate_replay_conflict_reason(sorted(replay_conflicts)),
-            degraded=bool(state.existing_quarantines),
-        )
-    if recovery_conflicts:
-        return state.fail_candidates(
-            "candidate reference-bar validation failed",
-            degraded=bool(state.existing_quarantines),
-        )
-    if classification_conflicts:
-        return state.fail_candidate_classification(classification_conflicts)
-    existing = {ticker: record for ticker, record in stored.items() if ticker in candidate_only}
-    try:
-        from tradingagents.strategies.execution.session_activity import load_new_entry_eligibility
-        full_candidate_scope = {
-            identity['ticker'] for identity in state.issue_identity_scope
-        } - set(state.governed_reference_bars)
-        eligibility = load_new_entry_eligibility(
-            state.owner, state.session, full_candidate_scope, _eligibility_protected_tickers(state),
-            listing_snapshot=state.shared_data.get('equity_universe', {}).get('snapshot'),
-            deadline=state.model_deadline)
-        frozen_failed = set()
-        if eligibility is not None:
-            _retain_new_entry_eligibility(state, eligibility)
-            frozen_failed = set(eligibility['candidate_tickers'])
-            if state.ineligible_new_entries & set(stored):
-                raise ValueError('excluded new entry conflicts with persisted reference obligation')
-            # Repair a crash between the immutable eligibility freeze and its
-            # unresolved recovery records without another native price request.
-            for ticker in sorted(frozen_failed - state.ineligible_new_entries - set(stored)):
-                attempts = tuple(eligibility['daily_attempts'][ticker])
-                if not attempts or attempts[-1].get('validation_error') is None:
-                    raise ValueError('frozen failed daily evidence is invalid')
-                _save_candidate_bar_attempts(state, ticker, attempts, 'quarantined', signals)
-                state.quarantined_tickers.add(ticker)
-        for ticker, record in existing.items():
-            if record.outcome == "quarantined":
-                state.quarantined_tickers.add(ticker)
-            else:
-                state.candidate_reference_bars[ticker] = _accepted_candidate_bar(
-                    state, ticker, record
-                )
-        conflicts = _resolve_candidate_bars(
-            state, candidate_only - set(existing) - frozen_failed, signals
-        )
-        if conflicts:
-            return state.fail_candidate_classification(conflicts)
-    except Exception as error:
-        _log_boundary_failure("candidate_reference_resolution", state.session, error)
-        quarantines = sorted(
-            set(state.existing_quarantines) | state.quarantined_tickers
-        )
-        return state.fail_candidates(
-            "candidate reference-bar validation failed",
-            degraded=True,
-            quarantines=quarantines,
-        )
-    if state.quarantined_tickers or state.ineligible_new_entries:
-        state.horizon_signals = filter_horizon_signals(
-            state.horizon_signals, state.quarantined_tickers | state.ineligible_new_entries
-        )
-    state.candidate_bar_quarantines = sorted(
-        set(state.existing_quarantines) | state.quarantined_tickers
-    )
-    return None
-
-
-def _invalid_volatility_histories(
-    engine: Any,
-    tickers: set[str],
+def _invalid_volatility_tickers(
+    price_cache: Mapping[str, Any],
+    tickers: Iterable[str],
     *,
     lookback: int,
     floor: float,
     expected_sessions: tuple[date, ...],
 ) -> list[str]:
-    from tradingagents.strategies.trading.portfolio_policy import (
-        build_annualized_volatility_evidence,
-    )
-
-    invalid = []
+    invalid: list[str] = []
     for ticker in sorted(tickers):
         try:
             build_annualized_volatility_evidence(
-                engine._price_cache,
+                price_cache,
                 (ticker,),
                 lookback_sessions=lookback,
                 floor=floor,
@@ -2436,707 +572,2608 @@ def _invalid_volatility_histories(
     return invalid
 
 
-def _restore_staging_volatility(
-    state: DailyRunState,
-    document: Any,
-    required_tickers: set[str],
-    *,
-    lookback: int,
-    floor: float,
-    expected_sessions: tuple[date, ...],
-) -> None:
-    from tradingagents.strategies.trading.portfolio_policy import (
-        build_annualized_volatility_evidence,
+def _has_yfinance_price_outage(yf_payload: Any) -> bool:
+    """Return True when Yahoo price acquisition suffered a provider-level outage.
+
+    Separates genuine price-feed outages from Tier-2 ``^VIX``-only or isolated
+    per-ticker failures recorded in ``yfinance["error"]`` for strategy health.
+    Raw/mock payloads without a boolean ``prices_outage`` fail closed on
+    truthy ``error``.
+    """
+    if not isinstance(yf_payload, Mapping):
+        return False
+    prices_outage = yf_payload.get("prices_outage")
+    if isinstance(prices_outage, bool):
+        return prices_outage
+    return bool(yf_payload.get("error"))
+
+
+# ---------------------------------------------------------------------------
+# Lightweight CohortBook & Run State
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CohortBook:
+    """Lightweight per-cohort handle sharing DB, data acquisition, and analyzer."""
+
+    config: CohortConfig
+    size_profile: PortfolioSizeProfile
+    cohort_config: GenerationConfig
+    ledger: PortfolioLedger
+    executor: SessionExecutor
+    policy_id: str
+    marked_account: AccountSnapshot | None = None
+
+
+@dataclass
+class DailyRunState:
+    owner: DailyRunner
+    trading_date: str
+    session: date
+    processed_at: datetime
+    epoch_id: str | None = None
+    results: dict[str, Any] = field(default_factory=dict)
+    candidate_issue_references: list[dict[str, object]] = field(default_factory=list)
+    candidate_issues_hydrated: bool = False
+    completed: list[CohortBook] = field(default_factory=list)
+    stage_only: list[CohortBook] = field(default_factory=list)
+    execution_needed: list[CohortBook] = field(default_factory=list)
+    valid: list[CohortBook] = field(default_factory=list)
+    fresh: list[CohortBook] = field(default_factory=list)
+    cohort_scopes: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    bundle: Any = None
+    shared_data: dict[str, Any] = field(default_factory=dict)
+    horizon_signals: dict[str, tuple[list[dict[str, Any]], dict[str, Any], list[StrategyHealthRecord]]] = (
+        field(default_factory=dict)
     )
+    governed_reference_bars: dict[str, Any] = field(default_factory=dict)
+    candidate_reference_bars: dict[str, Any] = field(default_factory=dict)
+    quarantined_tickers: set[str] = field(default_factory=set)
+    volatility_quarantines: set[str] = field(default_factory=set)
+    uncontained_reference_issue: bool = False
+    candidate_bar_quarantines: list[str] = field(default_factory=list)
+    shared_volatility_evidence: dict[str, float] | None = None
+    model_deadline: float | None = None
+    model_coverage: dict[str, Any] = field(default_factory=lambda: {"complete": True})
 
-    if (
-        not isinstance(document, dict)
-        or set(document) != {
-            "price_history", "expected_sessions", "lookback", "floor",
-            "quarantined_tickers",
-        }
-        or document["expected_sessions"] != expected_sessions
-        or type(document["lookback"]) is not int
-        or document["lookback"] != lookback
-        or document["floor"] != floor
-        or document["quarantined_tickers"] != tuple(sorted(state.volatility_quarantines))
-        or not isinstance(document["price_history"], dict)
-        or not required_tickers <= set(document["price_history"])
-    ):
-        raise ValueError("accepted staging volatility identity mismatch")
-    histories = document["price_history"]
-    # Recompute from the accepted observations, including any completed horizon's
-    # tickers, so every resumed committee receives the original evidence map.
-    evidence = build_annualized_volatility_evidence(
-        histories, histories, lookback_sessions=lookback, floor=floor,
-        expected_sessions=expected_sessions,
-    )
-    state.first_engine._price_cache.update(histories)
-    state.shared_volatility_evidence = evidence
+    def assign_failures(
+        self, books: Iterable[CohortBook | str], reason: str, **optional: object
+    ) -> None:
+        for item in books:
+            name = item if isinstance(item, str) else item.config.name
+            self.results[name] = failure_result(reason, **optional)
 
-
-def _finish_volatility_validation(state: DailyRunState) -> None:
-    if state.volatility_quarantines:
-        state.horizon_signals = filter_horizon_signals(
-            state.horizon_signals, state.volatility_quarantines
+    def fail_candidates(
+        self, reason: str, *, degraded: bool = False, quarantines: object = None
+    ) -> dict[str, Any]:
+        self.assign_failures(
+            self.valid,
+            reason,
+            degraded=degraded,
+            execution_valid=True,
+            staging_valid=False,
+            candidate_bar_quarantines=list(self.candidate_bar_quarantines)
+            if quarantines is None
+            else quarantines,
         )
-        for ticker in state.volatility_quarantines:
-            state.candidate_reference_bars.pop(ticker, None)
+        return self.owner._finalize_results(self, self.results)
 
-
-def run_candidate_volatility_validation(
-    state: DailyRunState,
-) -> dict[str, Any] | None:
-    """Replay or resolve portfolio-policy volatility evidence."""
-    from tradingagents.strategies.trading.portfolio_policy import (
-        build_annualized_volatility_evidence,
-    )
-    from tradingagents.strategies.orchestration.source_inputs import daily_volatility_store
-
-    settings = state.owner._base_config.get("autoresearch", {}).get(
-        "portfolio_policy"
-    )
-    if not isinstance(settings, dict):
-        return None
-    signals = _all_signals(state)
-    candidate_tickers = {
-        str(signal.get("ticker", "")).strip().upper()
-        for signal in signals
-        if str(signal.get("ticker", "")).strip()
-    }
-    governed_tickers = set(state.governed_reference_bars)
-    lookback = int(settings.get("volatility_lookback_sessions", 60))
-    floor = float(settings.get("annualized_volatility_floor", 0.15))
-    descending = [previous_session(state.session)]
-    for _ in range(lookback):
-        descending.append(previous_session(descending[-1]))
-    expected_sessions = tuple(reversed(descending))
-    buffer_days = max(120, 2 * lookback)
-    volatility_start = (
-        datetime.strptime(state.trading_date, "%Y-%m-%d")
-        - timedelta(days=buffer_days)
-    ).date()
-    volatility_start = min(volatility_start, expected_sessions[0]).isoformat()
-    candidate_boundary = False
-    try:
-        for cohort in state.owner.cohorts:
-            governed_tickers.update(
-                str(row["ticker"]).strip().upper()
-                for row in cohort["ledger"].policy_open_lot_projection(state.session)
-            )
-            governed_tickers.update(
-                str(row["ticker"]).strip().upper()
-                for row in cohort["ledger"].policy_pending_entry_projection()
-            )
-        candidate_tickers -= governed_tickers
-        candidate_boundary = True
-        stored_issues = {
-            issue.ticker: issue
-            for issue in state.owner._metric_store.read_session_candidate_input_issues(
-                state.epoch_id, state.session
-            )
-            if issue.dependency_kind == "volatility_history"
-        }
-        for ticker, stored_issue in sorted(stored_issues.items()):
-            try:
-                identities, cohorts = _candidate_volatility_scope(
-                    ticker,
-                    signal_identity_scope=state.issue_identity_scope,
-                    cohorts=state.owner.cohorts,
-                )
-                valid_replay = (
-                    stored_issue.issue_id == _candidate_volatility_issue_id(stored_issue)
-                    and stored_issue.requested_history_digest
-                    == _volatility_request_digest(ticker, expected_sessions)
-                    and stored_issue.expected_sessions == expected_sessions
-                    and tuple(
-                        dict(identity)
-                        for identity in stored_issue.affected_signal_identities
-                    )
-                    == identities
-                    and stored_issue.affected_cohorts == cohorts
-                    and stored_issue.source == "yfinance"
-                    and stored_issue.retryable is False
-                )
-                if not valid_replay:
-                    raise ValueError(
-                        f"candidate volatility issue has unequal replay evidence for {ticker}"
-                    )
-            except Exception:
-                state.candidate_issue_reference_suppressions.add(
-                    stored_issue.issue_id
-                )
-                raise
-            reference = stored_issue.reference()
-            state.candidate_issue_references.append(reference)
-            # The validated session-wide identity may belong only to a horizon
-            # whose staging already completed. Preserve its quarantine on resume.
-            if ticker in governed_tickers:
-                raise ValueError(
-                    f"stored candidate volatility scope conflicts for {ticker}"
-                )
-            state.volatility_quarantines.add(ticker)
-        candidate_boundary = False
-        volatility_store, volatility_identity = daily_volatility_store(
-            state.owner, state.trading_date
+    def critical_gap(
+        self,
+        session: date,
+        processed_at: datetime,
+        results: dict[str, Any],
+        error: Exception,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        invalidated = self.owner._invalidate_epoch_for_market_data_gap(
+            session, processed_at, results, error, **kwargs
         )
-        accepted = volatility_store.load_frozen(volatility_identity)
-        required = governed_tickers | (candidate_tickers - state.volatility_quarantines)
-        if accepted is not None:
-            _restore_staging_volatility(
-                state, accepted, required, lookback=lookback, floor=floor,
-                expected_sessions=expected_sessions,
+        return self.owner._finalize_results(self, invalidated)
+
+
+class _CrossCohortP0Abort(Exception):
+    """Internal control-flow signal to roll back a cross-cohort P0 transaction."""
+
+
+# ---------------------------------------------------------------------------
+# Layer 1: DailyRunner
+# ---------------------------------------------------------------------------
+
+
+class DailyRunner:
+    """Context-managed daily runner over 1 shared DB, 1 data service, 1 analyzer, 16 books."""
+
+    def __init__(
+        self,
+        cohort_configs: list[CohortConfig],
+        config: GenerationConfig,
+        *,
+        generation_id: str,
+        generation_commit: str,
+        state_dir: str | Path = "data/state",
+        price_source: Any | None = None,
+        data_acquisition: DataAcquisitionService | None = None,
+        strategies: list[Any] | None = None,
+        analyzer: Any | None = None,
+    ) -> None:
+        if not isinstance(config, GenerationConfig):
+            raise TypeError("DailyRunner requires a typed GenerationConfig")
+        if not isinstance(generation_id, str) or not generation_id.strip():
+            raise ValueError("generation_id must be non-empty text")
+        if not isinstance(generation_commit, str) or not generation_commit.strip():
+            raise ValueError("generation_commit must be non-empty text")
+        if config.execution_mode != "paper":
+            raise ValueError("DailyRunner is paper-only")
+
+        self.config = config
+        self.state_dir = Path(state_dir)
+
+        raw_strategies = list(strategies) if strategies is not None else list(get_paper_trade_strategies())
+        self.strategies = configure_strategies(raw_strategies, config)
+        strategy_names = tuple(getattr(s, "name", None) for s in self.strategies)
+        if any(not isinstance(name, str) or not name.strip() for name in strategy_names):
+            raise ValueError("strategy names must be non-empty text")
+        if len(set(strategy_names)) != len(strategy_names):
+            raise ValueError("duplicate strategy name")
+        self._active_strategy_names: frozenset[str] = frozenset(strategy_names)
+        self._disabled_strategies: dict[str, str] = {
+            s.name: s.retirement_reason
+            for s in self.strategies
+            if getattr(s, "retirement_reason", None)
+        }
+
+        cohort_names = [cfg.name for cfg in cohort_configs]
+        if any(not isinstance(name, str) or not name.strip() for name in cohort_names):
+            raise ValueError("cohort names must be non-empty text")
+        if len(set(cohort_names)) != len(cohort_names):
+            raise ValueError("duplicate cohort name")
+
+        self.generation_db = GenerationDB.for_state_dir(self.state_dir, shared_connection=True)
+        self._metric_store = MetricStore(self.generation_db)
+        self.data_acquisition = data_acquisition or DataAcquisitionService(config)
+        self._price_source = price_source or build_price_source(config)
+        self._analyzer = (
+            analyzer
+            if analyzer is not None
+            else (LLMAnalyzer(config) if any(cfg.use_llm for cfg in cohort_configs) else None)
+        )
+        self._epoch_id: str | None = None
+        self._resolved_candidate_bars: dict[tuple[str, date, str], Any] = {}
+
+        self.cohorts: list[CohortBook] = []
+        for cfg in cohort_configs:
+            for label, value in (("horizon", cfg.horizon), ("size_profile", cfg.size_profile)):
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"cohort {label} must be non-empty text")
+            if not isinstance(cfg.use_llm, bool):
+                raise ValueError("cohort use_llm must be boolean")
+            profile = SIZE_PROFILES.get(cfg.size_profile)
+            if profile is None:
+                raise ValueError(f"unknown size profile {cfg.size_profile!r} for cohort {cfg.name}")
+            policy_id = self._policy_id_for_horizon(cfg.horizon)
+            cohort_cfg = config.for_size_profile(profile).with_policy_id(policy_id)
+            ledger = PortfolioLedger(
+                self.generation_db,
+                cfg.name,
+                Decimal(str(profile.total_capital)),
+                paper_ledger_config=cohort_cfg.paper_ledger,
+                short_selling_config=cohort_cfg.short_selling,
             )
-            _finish_volatility_validation(state)
-            return None
-        staging_marker = f"staging_began:{state.epoch_id}:{state.session}"
-        owner_cohorts = getattr(state.owner, "cohorts", ())
-        if (
-            state.completed
-            or any(
-                cohort["ledger"].read_policy_session_context(
-                    state.session, binding_kind="staging"
+            executor = SessionExecutor(
+                ledger,
+                cohort_cfg,
+                metric_store=self._metric_store,
+                size_profile=profile,
+            )
+            self.cohorts.append(
+                CohortBook(
+                    config=cfg,
+                    size_profile=profile,
+                    cohort_config=cohort_cfg,
+                    ledger=ledger,
+                    executor=executor,
+                    policy_id=policy_id,
                 )
-                is not None
-                for cohort in owner_cohorts
             )
-            or (
-                bool(owner_cohorts)
-                and owner_cohorts[0]["ledger"]._connection.execute(
-                    "SELECT 1 FROM schema_metadata WHERE metadata_key = ?",
-                    (staging_marker,),
-                ).fetchone()
-                is not None
+
+        self._metric_epoch_context = build_epoch_context(
+            generation_id=generation_id,
+            generation_commit=generation_commit,
+            config=config,
+            use_llm=any(cfg.use_llm for cfg in cohort_configs),
+        )
+
+        enrichment_source = (
+            self.data_acquisition.registry.get("enrichment")
+            or self.data_acquisition.registry.get("openbb")
+        )
+        if enrichment_source is not None and enrichment_source.is_available():
+            logger.info("Enrichment source: available — sector enforcement and enrichment active")
+        else:
+            logger.warning(
+                "Enrichment source: UNAVAILABLE — optional enrichment skipped (Tier-2 isolated)"
             )
+
+    def __enter__(self) -> DailyRunner:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        for book in self.cohorts:
+            book.ledger.close()
+        if self.generation_db is not None:
+            self.generation_db.close()
+
+    def reset(self) -> None:
+        raise RuntimeError(
+            "reset is disabled for ledger-backed generation state; start a fresh generation instead"
+        )
+
+    def _policy_id_for_horizon(self, horizon: str) -> str:
+        """Always return a horizon-unique policy_id (#78 Blocker #2)."""
+        configured = self.config.paper_ledger.policy_id
+        if configured:
+            base = configured.strip()
+            return base if base.endswith(f":{horizon}") else f"{base}:{horizon}"
+        return f"foundation-{horizon}"
+
+    # ------------------------------------------------------------------
+    # Main entry point
+    # ------------------------------------------------------------------
+
+    def run_daily(self, trading_date: str | None = None) -> dict[str, Any]:
+        """Run the 4-phase daily pipeline atomically across all configured cohorts."""
+        if not trading_date:
+            trading_date = exchange_date().isoformat()
+        session = date.fromisoformat(trading_date)
+        processed_at = datetime.now(timezone.utc)
+        if not is_session(session):
+            raise ValueError(f"{session} is not an XNYS session")
+        if processed_at < session_close(session):
+            raise ValueError("daily cohort run cannot precede the exact XNYS close")
+
+        logger.info("=== DailyRunner session: %s ===", trading_date)
+        state = DailyRunState(
+            owner=self,
+            trading_date=trading_date,
+            session=session,
+            processed_at=processed_at,
+            epoch_id=self._epoch_id,
+        )
+        if not self.cohorts:
+            return state.results
+
+        metric_epoch = self.cohorts[0].executor.ensure_metric_epoch(
+            self._metric_epoch_context, session
+        )
+        self._epoch_id = metric_epoch.epoch_id
+        state.epoch_id = self._epoch_id
+        if metric_epoch.status == "invalid":
+            for book in self.cohorts:
+                reason = book.ledger.session_invalid_reason(session)
+                state.results[book.config.name] = failure_result(
+                    reason or metric_epoch.boundary_reason
+                )
+            return self._finalize_results(state, state.results)
+
+        for phase in (
+            self._partition_replay,
+            self._run_governed_execution,
+            self._run_horizon_screening,
+            self._run_candidate_reference_validation,
+            self._run_candidate_volatility_validation,
         ):
-            raise ValueError("accepted staging volatility missing after staging began")
-        from .runtime_recovery import require_acquisition_allowed
-        require_acquisition_allowed('staging_volatility')
-        governed_refetch = _invalid_volatility_histories(
-            state.first_engine,
-            governed_tickers,
-            lookback=lookback,
-            floor=floor,
-            expected_sessions=expected_sessions,
-        )
-        if governed_refetch:
-            try:
-                # Missing-only acquisition treats any cached frame as a hit.
-                # Evict stale/invalid Tier-1 governed frames before refetching.
-                for ticker in governed_refetch:
-                    state.first_engine._price_cache.pop(ticker, None)
-                state.first_engine._fetch_missing_prices(
-                    governed_refetch, volatility_start, state.trading_date
-                )
-            except Exception:
-                raise ValueError("provider_error") from None
-        governed_evidence = build_annualized_volatility_evidence(
-            state.first_engine._price_cache,
-            governed_tickers,
-            lookback_sessions=lookback,
-            floor=floor,
-            expected_sessions=expected_sessions,
-        )
-        candidate_boundary = True
-        unresolved = candidate_tickers - set(stored_issues)
-        candidate_refetch = _invalid_volatility_histories(
-            state.first_engine,
-            unresolved,
-            lookback=lookback,
-            floor=floor,
-            expected_sessions=expected_sessions,
-        )
-        from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+            early = phase(state)
+            if early is not None:
+                return early
+        return self._stage_daily_results(state)
 
-        # Cache presence alone proves neither provenance nor provider health. Use
-        # independently valid histories from this run's same-source acquisition.
-        yahoo_payload = state.shared_data.get("yfinance", {})
-        healthy_source = False
-        if isinstance(yahoo_payload, dict) and not yahoo_payload.get("error"):
-            for healthy_ticker, history in yahoo_payload.get("prices", {}).items():
-                if healthy_ticker in candidate_refetch:
-                    continue
-                try:
-                    evidence = build_annualized_volatility_evidence(
-                        {healthy_ticker: history}, {healthy_ticker},
-                        lookback_sessions=lookback, floor=floor,
-                        expected_sessions=expected_sessions,
-                    )
-                    healthy_source = bool(evidence)
-                except (ValueError, TypeError, KeyError):
-                    continue
-                if healthy_source:
-                    break
-        invalid_response_errors: set[str] = set()
-        retry_times: dict[str, datetime] = {}
-        for ticker in candidate_refetch:
+    # ------------------------------------------------------------------
+    # Phase 1: Replay partition & cross-cohort atomic P0 execution
+    # ------------------------------------------------------------------
+
+    def _partition_replay(self, state: DailyRunState) -> dict[str, Any] | None:
+        session = state.session
+        tampered_issues = False
+        all_cohort_names = sorted(b.config.name for b in self.cohorts)
+        try:
+            existing_issues = (
+                self._metric_store.read_session_candidate_input_issues(state.epoch_id, session)
+                if state.epoch_id is not None
+                else ()
+            )
+        except ValueError as error:
+            _log_boundary_failure("partition_daily_replay", session, error)
+            existing_issues = ()
+            tampered_issues = True
             try:
-                # Missing-only acquisition treats any cached frame as a hit.
-                # Evict only this already-invalid candidate before the strict fetch.
-                state.first_engine._price_cache.pop(ticker, None)
-                state.first_engine.data_acquisition.fetch_missing_prices(
-                    [ticker], volatility_start, state.trading_date, strict=True
+                with self._metric_store.db.connect(readonly=True) as conn:
+                    rows = conn.execute(
+                        """SELECT issue_id, epoch_id, session, dependency_kind, ticker, payload_json
+                           FROM candidate_input_issues WHERE epoch_id = ? AND session = ?
+                           ORDER BY dependency_kind, ticker""",
+                        (state.epoch_id, session.isoformat()),
+                    ).fetchall()
+                for r_id, r_ep, r_sess, r_dep, r_tk, r_json in rows:
+                    try:
+                        raw = json.loads(r_json) if r_json else {}
+                    except ValueError:
+                        raw = {}
+                    r_code = (
+                        raw.get("reason_code")
+                        if isinstance(raw, dict) and raw.get("reason_code") in _CANDIDATE_REASON_CODES
+                        else "invalid_data"
+                    )
+                    state.candidate_issue_references.append(
+                        {
+                            "issue_id": str(r_id),
+                            "epoch_id": str(r_ep),
+                            "session": str(r_sess),
+                            "dependency_kind": str(r_dep),
+                            "reason_code": str(r_code),
+                            "ticker": str(r_tk),
+                            "affected_cohorts": all_cohort_names,
+                        }
+                    )
+            except Exception:
+                pass
+        ref_bar_quarantines = sorted(
+            issue.ticker for issue in existing_issues if issue.dependency_kind == "reference_bar"
+        )
+        non_ipo_issues = [
+            issue
+            for issue in existing_issues
+            if not (
+                issue.dependency_kind == "volatility_history"
+                and issue.reason_code == "insufficient_history"
+            )
+        ]
+
+        for book in self.cohorts:
+            name, ledger = book.config.name, book.ledger
+            invalid_reason = ledger.session_failed(session) or ledger.session_invalid_reason(session)
+            if invalid_reason:
+                state.results[name] = failure_result(invalid_reason)
+                continue
+            snapshots = ledger.read_snapshots(
+                session, session, epoch_id=state.epoch_id, valid_only=True
+            )
+            p0_complete = ledger.session_completed(session)
+            staging_complete = ledger.staging_completed(session, state.epoch_id, book.policy_id)
+            if len(snapshots) == 1 and p0_complete and staging_complete:
+                replay_signals = ledger.read_signals(
+                    session, session, epoch_id=state.epoch_id, policy_id=book.policy_id
                 )
-            except SourceFetchError as error:
-                # A singleton request is not evidence of singleton failure.
-                # Unknown transport/provider errors and implementation defects
-                # must halt, even when a cache mutation happened before failure.
-                if (
-                    not healthy_source
-                    or set(error.failed_operations) != {ticker}
-                    or error.reason_code != "invalid_response"
-                    or set(error.failed_operations.values()) != {"invalid_response"}
+                fills = ledger.read_fills(session, session)
+                state.completed.append(book)
+                state.results[name] = {
+                    "signals": [s.__dict__ for s in replay_signals],
+                    "recommendations": [],
+                    "intents_staged": [],
+                    "cutoff_late": [],
+                    "regime": {},
+                    "account": snapshots[0].__dict__,
+                    "trades_opened": [f.fill_id for f in fills if f.side in {"buy", "short"}],
+                    "trades_closed": [f.fill_id for f in fills if f.side in {"sell", "cover"}],
+                    "replayed": True,
+                    "error": False,
+                    "degraded": bool(non_ipo_issues),
+                    "execution_valid": True,
+                    "staging_valid": not non_ipo_issues,
+                    "candidate_bar_quarantines": ref_bar_quarantines,
+                    "governed_failure_map": {},
+                    **(
+                        {
+                            "candidate_input_issues": [
+                                _issue_reference(i, all_cohort_names) for i in existing_issues
+                            ]
+                        }
+                        if existing_issues
+                        else {}
+                    ),
+                }
+            elif len(snapshots) == 1 and p0_complete:
+                book.marked_account = snapshots[0]
+                state.stage_only.append(book)
+            else:
+                state.execution_needed.append(book)
+                state.fresh.append(book)
+
+        state.valid.extend(state.stage_only)
+        if tampered_issues:
+            return state.fail_candidates("candidate reference-bar validation failed", degraded=True)
+        return None
+
+    def _record_due_outcomes(
+        self, state: DailyRunState, books: Iterable[CohortBook]
+    ) -> None:
+        seen_outcome_ids: set[str] = set()
+        fetched_bars_cache: dict[tuple[str, date], Any] = {}
+        fetched_errors_cache: dict[tuple[str, date], str] = {}
+        raw_bars = state.bundle.bars if state.bundle is not None else {}
+        current_actions = state.bundle.actions if state.bundle is not None else ()
+        replay_without_fetch = state.bundle is None and not state.fresh
+        price_source = None if replay_without_fetch else self._price_source
+        for book in books:
+            if not book.executor.due_outcome_signals(state.session, state.epoch_id):
+                continue
+            try:
+                book.executor.record_due_outcomes(
+                    state.session,
+                    state.epoch_id,
+                    raw_bars,
+                    preserve_existing_valid=replay_without_fetch,
+                    seen_outcome_ids=seen_outcome_ids,
+                    price_source=price_source,
+                    current_actions=current_actions,
+                    fetched_bars_cache=fetched_bars_cache,
+                    fetched_errors_cache=fetched_errors_cache,
+                )
+            except Exception as error:
+                _log_boundary_failure("due_outcomes", state.session, error)
+                raise
+
+    def _run_governed_execution(self, state: DailyRunState) -> dict[str, Any] | None:
+        session = state.session
+        if state.fresh:
+            benchmarks: set[str] = set()
+            for book in state.fresh:
+                required = set(book.executor.required_tickers(session, state.epoch_id))
+                benchmarks.update(book.executor.benchmark_symbols)
+                state.cohort_scopes[book.config.name] = tuple(
+                    sorted(required | set(book.executor.benchmark_symbols))
+                )
+            governed_tickers = tuple(
+                sorted({t for scope in state.cohort_scopes.values() for t in scope})
+            )
+            memberships: dict[str, set[str]] = {}
+            for book in self.cohorts:
+                required = set(book.executor.required_tickers(session, state.epoch_id))
+                for ticker in sorted(
+                    (required | set(book.executor.benchmark_symbols)) & set(governed_tickers)
                 ):
-                    raise
-                invalid_response_errors.add(ticker)
-            retry_times[ticker] = datetime.now(timezone.utc)
-        remaining_invalid = set(
-            _invalid_volatility_histories(
-                state.first_engine,
-                set(candidate_refetch) - invalid_response_errors,
+                    memberships.setdefault(ticker, set()).add(book.config.name)
+            cohort_ids = {t: tuple(sorted(memberships[t])) for t in governed_tickers}
+            continuity_requirements: dict[date, set[str]] = {}
+            pending_dividends: dict[str, Any] = {}
+            for book in state.fresh:
+                for action_session, tickers in book.ledger.inventory_action_requirements(session).items():
+                    continuity_requirements.setdefault(action_session, set()).update(tickers)
+                for action in book.ledger.pending_dividend_actions():
+                    pending_dividends.setdefault(action.action_id, action)
+            try:
+                state.bundle = SessionExecutor.fetch_input_bundle(
+                    session,
+                    governed_tickers,
+                    self._price_source,
+                    tuple(sorted(benchmarks)),
+                    metric_store=self._metric_store,
+                    epoch_id=state.epoch_id,
+                    cohort_ids_by_ticker=cohort_ids,
+                    processed_at=state.processed_at,
+                    persist=True,
+                    continuity_requirements={
+                        d: tuple(sorted(ts)) for d, ts in continuity_requirements.items()
+                    },
+                    dividend_actions=tuple(pending_dividends[k] for k in sorted(pending_dividends)),
+                )
+                if state.bundle.governed_failure_map:
+                    raise GovernedMarketDataError(state.bundle.governed_failure_map)
+                SessionExecutor.validate_shared_action_response(
+                    state.bundle.actions, state.bundle.tickers, session
+                )
+                state.processed_at = datetime.now(timezone.utc)
+            except GovernedMarketDataError as error:
+                _log_boundary_failure("governed_market_data", session, error)
+                state.assign_failures(state.fresh, "critical_market_data_gap")
+                return state.critical_gap(
+                    session,
+                    state.processed_at,
+                    state.results,
+                    error,
+                    raw_bars={},
+                    reason="critical_market_data_gap",
+                    governed_failure_map=dict(error.failure_map),
+                )
+            except SessionInputAcquisitionError as error:
+                state.bundle = error.bundle
+                reason = "shared session input fetch failed"
+                state.assign_failures(state.fresh, reason)
+                return state.critical_gap(
+                    session,
+                    state.processed_at,
+                    state.results,
+                    error,
+                    raw_bars=error.bundle.bars,
+                    reason=reason,
+                    governed_failure_map=dict(error.bundle.governed_failure_map),
+                )
+            except CorporateActionBatchError as error:
+                corporate_errors: dict[str, Any] = {}
+                reason = "invalid corporate action batch: " + "; ".join(sorted(set(error.errors)))
+                for book in state.fresh:
+                    state.results[book.config.name] = failure_result(reason)
+                    corporate_errors[book.config.name] = error
+                return state.critical_gap(
+                    session,
+                    state.processed_at,
+                    state.results,
+                    error,
+                    raw_bars=state.bundle.bars if state.bundle is not None else {},
+                    reason="critical_market_data_gap",
+                    corporate_action_errors=corporate_errors,
+                )
+            except MARKET_DATA_GAP_ERRORS as error:
+                _log_boundary_failure("shared_session_input", session, error)
+                reason = "shared session input fetch failed"
+                state.assign_failures(state.fresh, reason)
+                return state.critical_gap(
+                    session, state.processed_at, state.results, error, raw_bars={}, reason=reason
+                )
+            except Exception as error:
+                _log_boundary_failure("shared_session_input", session, error)
+                raise
+
+            preflight_gap_error: Exception | None = None
+            corporate_errors = {}
+            for book in state.fresh:
+                name = book.config.name
+                governed = tuple(
+                    sorted(
+                        set(book.executor.required_tickers(session, state.epoch_id))
+                        | set(book.executor.benchmark_symbols)
+                    )
+                )
+                try:
+                    book.executor.validate_execution_input_bundle(
+                        session, state.epoch_id, state.bundle.for_tickers(governed), state.processed_at
+                    )
+                except CorporateActionBatchError as error:
+                    reason = "invalid corporate action batch: " + "; ".join(sorted(set(error.errors)))
+                    state.results[name] = failure_result(reason)
+                    corporate_errors[name] = error
+                    if preflight_gap_error is None:
+                        preflight_gap_error = error
+                except MARKET_DATA_GAP_ERRORS as error:
+                    _log_boundary_failure("market_data_validation", session, error)
+                    state.results[name] = failure_result(f"market data validation failed: {error}")
+                    if preflight_gap_error is None:
+                        preflight_gap_error = error
+            if preflight_gap_error is not None:
+                return state.critical_gap(
+                    session,
+                    state.processed_at,
+                    state.results,
+                    preflight_gap_error,
+                    raw_bars=state.bundle.bars,
+                    reason="critical_market_data_gap",
+                    corporate_action_errors=corporate_errors,
+                )
+
+        self._record_due_outcomes(state, state.completed)
+        if not state.execution_needed and not state.stage_only:
+            return self._finalize_results(state, state.results)
+
+        execution_gap_error: Exception | None = None
+        execution_ca_errors: dict[str, Any] = {}
+        if state.bundle is not None and state.fresh:
+            fresh_valid: list[tuple[CohortBook, AccountSnapshot]] = []
+            try:
+                with self.generation_db.transaction(immediate=True):
+                    for book in state.fresh:
+                        name = book.config.name
+                        # No live borrow-rate feed is wired; pass {} so new shorts fail closed at T+1 open.
+                        lifecycle = book.executor.execute_open_and_mark(
+                            session,
+                            state.epoch_id,
+                            state.bundle.for_tickers(state.cohort_scopes[name]),
+                            {},
+                            state.processed_at,
+                        )
+                        if not lifecycle.valid or lifecycle.snapshot is None:
+                            state.results[name] = failure_result(lifecycle.invalid_reason)
+                            if isinstance(lifecycle.error, MARKET_DATA_GAP_ERRORS):
+                                execution_gap_error = lifecycle.error
+                                if isinstance(lifecycle.error, CorporateActionBatchError):
+                                    execution_ca_errors[name] = lifecycle.error
+                            raise _CrossCohortP0Abort()
+                        fresh_valid.append((book, lifecycle.snapshot))
+            except _CrossCohortP0Abort:
+                for book in state.fresh:
+                    book.ledger.clear_session_opening_equity(session)
+                if execution_gap_error is not None:
+                    return state.critical_gap(
+                        session,
+                        state.processed_at,
+                        state.results,
+                        execution_gap_error,
+                        raw_bars=state.bundle.bars,
+                        reason="critical_market_data_gap",
+                        corporate_action_errors=execution_ca_errors or None,
+                    )
+                for book in state.fresh:
+                    state.results.setdefault(
+                        book.config.name, failure_result("cross-cohort P0 execution aborted")
+                    )
+                return self._finalize_results(state, state.results)
+            except BaseException:
+                for book in state.fresh:
+                    book.ledger.clear_session_opening_equity(session)
+                raise
+            for book, snapshot in fresh_valid:
+                book.marked_account = snapshot
+                state.valid.append(book)
+
+        if not state.valid:
+            return self._finalize_results(state, state.results)
+        self._record_due_outcomes(state, state.valid)
+        return None
+
+    def _invalidate_epoch_for_market_data_gap(
+        self,
+        session: date,
+        processed_at: datetime,
+        results: dict[str, Any],
+        error: Exception,
+        *,
+        raw_bars: dict[Any, Any] | None = None,
+        reason: str = "critical_market_data_gap",
+        corporate_action_errors: dict[str, Any] | None = None,
+        governed_failure_map: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically invalidate uncommitted cohorts and close metric_epochs in one SQLite TX."""
+        if not isinstance(error, MARKET_DATA_GAP_ERRORS):
+            raise error
+        if self._epoch_id is None:
+            raise RuntimeError("metric epoch is not initialized")
+        epoch_id = self._epoch_id
+        bars = raw_bars or {}
+        failure_map = dict(sorted((governed_failure_map or {}).items()))
+
+        with self._metric_store.db.transaction(immediate=True) as conn:
+            seen_outcome_ids: set[str] = set()
+            for book in self.cohorts:
+                name, ledger, executor = book.config.name, book.ledger, book.executor
+                tx_conn = conn if ledger.path == self._metric_store.path else None
+                committed = bool(
+                    ledger.session_completed(session)
+                    and ledger.read_snapshots(session, session, epoch_id=epoch_id, valid_only=True)
+                )
+                due = executor.due_outcome_signals(session, epoch_id)
+                if due:
+                    _, invalid_reasons = executor.validated_outcome_bars(
+                        session, epoch_id, bars, processed_at
+                    )
+                    for signal, _ in due:
+                        invalid_reasons.setdefault(signal.ticker, "critical_market_data_gap")
+                    executor.record_due_invalid_outcomes(
+                        session,
+                        epoch_id,
+                        invalid_reasons,
+                        preserve_existing=True,
+                        seen_outcome_ids=seen_outcome_ids,
+                    )
+                action_error = (corporate_action_errors or {}).get(name)
+                if action_error is not None:
+                    ledger.reject_corporate_action_batch(
+                        session,
+                        action_error.actions,
+                        executor.required_tickers(session, epoch_id),
+                        action_error.errors,
+                        processed_at,
+                        preserve_committed_session=committed,
+                        conn=tx_conn,
+                    )
+                if committed:
+                    results.setdefault(
+                        name,
+                        failure_result(
+                            reason or "critical_market_data_gap",
+                            degraded=False,
+                            execution_valid=False,
+                            staging_valid=False,
+                            candidate_bar_quarantines=[],
+                        ),
+                    )
+                    continue
+                if not ledger.session_invalid_reason(session):
+                    ledger.invalidate_session_and_cancel_due(
+                        session, "critical_market_data_gap", processed_at, conn=tx_conn
+                    )
+                results[name] = failure_result(
+                    ledger.session_invalid_reason(session) or reason or "critical_market_data_gap",
+                    degraded=False,
+                    execution_valid=False,
+                    staging_valid=False,
+                    candidate_bar_quarantines=[],
+                )
+            if self.cohorts:
+                self.cohorts[0].executor.invalidate_metric_epoch(
+                    session, epoch_id=epoch_id, conn=conn
+                )
+            else:
+                self._metric_store.invalidate_epoch(
+                    epoch_id, session, "critical_market_data_gap", conn=conn
+                )
+
+        for result in results.values():
+            if not isinstance(result, dict):
+                continue
+            result.setdefault("degraded", False)
+            result.setdefault("execution_valid", False)
+            result.setdefault("staging_valid", False)
+            result.setdefault("candidate_bar_quarantines", [])
+            result.setdefault("governed_failure_map", dict(failure_map))
+        return results
+
+    # ------------------------------------------------------------------
+    # Phase 2: Shared Tier-2 data fetch, screening, & thread-safe LLM enrichment
+    # ------------------------------------------------------------------
+
+    def _needed_sources(self) -> set[str]:
+        needed = {"yfinance", "fred"}
+        for strategy in self.strategies:
+            if strategy.name not in self._disabled_strategies:
+                needed.update(getattr(strategy, "data_sources", ()))
+        return needed
+
+    def _screen_for_horizon(
+        self, data: Mapping[str, Any], trading_date: str, horizon: str
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], list[StrategyHealthRecord]]:
+        if self._epoch_id is None:
+            raise RuntimeError("metric epoch must exist before strategy screening")
+        policy_id = self._policy_id_for_horizon(horizon)
+        session_date = date.fromisoformat(trading_date)
+        signal_data = dict(data)
+        regime_model = _build_regime_model(signal_data, self.config)
+        circuit_breaker = evaluate_strategy_circuit_breaker(signal_data, self.strategies)
+        regime_model["strategy_circuit_breaker"] = circuit_breaker
+
+        all_signals: list[dict[str, Any]] = []
+        health: list[StrategyHealthRecord] = []
+
+        for strategy in self.strategies:
+            disabled_reason = self._disabled_strategies.get(strategy.name)
+            if disabled_reason:
+                health.append(
+                    StrategyHealthRecord(
+                        health_id=metric_stable_id(
+                            "health", self._epoch_id, session_date, policy_id, strategy.name
+                        ),
+                        epoch_id=self._epoch_id,
+                        session=session_date,
+                        policy_id=policy_id,
+                        strategy=strategy.name,
+                        status="disabled_by_policy",
+                        signal_count=0,
+                        evidence={
+                            "reason": disabled_reason,
+                            "data_sources": sorted(strategy.data_sources),
+                            "candidate_count": 0,
+                        },
+                    )
+                )
+                continue
+
+            breaker_state = circuit_breaker.get(
+                strategy.name, {"available": True, "failed_sources": []}
+            )
+            if not breaker_state["available"]:
+                failed_sources = list(breaker_state.get("failed_sources", []))
+                provider_errors = _provider_errors(data, strategy.data_sources)
+                logger.warning(
+                    "Tier-2 circuit breaker: strategy %s marked unavailable due to failed sources %s",
+                    strategy.name,
+                    failed_sources,
+                )
+                health.append(
+                    StrategyHealthRecord(
+                        health_id=metric_stable_id(
+                            "health", self._epoch_id, session_date, policy_id, strategy.name
+                        ),
+                        epoch_id=self._epoch_id,
+                        session=session_date,
+                        policy_id=policy_id,
+                        strategy=strategy.name,
+                        status="data_failure",
+                        signal_count=0,
+                        evidence={
+                            "tier": "tier2_strategy",
+                            "circuit_breaker": "unavailable",
+                            "failed_sources": failed_sources,
+                            "provider_errors": provider_errors,
+                            "data_sources": sorted(strategy.data_sources),
+                            "candidate_count": 0,
+                            "admission_manifest": admit_candidates(
+                                strategy.name, [], budget=None
+                            ).admission_manifest,
+                        },
+                    )
+                )
+                continue
+
+            try:
+                params = strategy.get_default_params(horizon=horizon)
+                candidates = strategy.screen(signal_data, trading_date, params)
+                if not hasattr(candidates, "admission_manifest"):
+                    candidates = admit_candidates(strategy.name, candidates, budget=None)
+                admission_manifest = candidates.admission_manifest
+                error: Exception | None = None
+            except Exception as exc:
+                candidates = []
+                admission_manifest = None
+                error = exc
+                logger.exception("Strategy %s screen failed", strategy.name)
+
+            if candidates:
+                candidates = self._enrich_with_llm(
+                    candidates, strategy.name, regime_context=regime_model
+                )
+
+            provider_errors = _provider_errors(data, strategy.data_sources)
+            non_actionable = sorted(
+                {
+                    c.metadata["non_actionable_reason"]
+                    for c in candidates
+                    if c.metadata.get("non_actionable_reason")
+                }
+            )
+            if non_actionable:
+                provider_errors = dict(provider_errors, analysis="required_evidence_unavailable")
+            if error is None and any(
+                str(c.metadata.get("analysis_failure_reason", "")).startswith(
+                    "unsupported_required_analysis:"
+                )
+                for c in candidates
+            ):
+                error = ValueError("unsupported_required_analysis")
+
+            health_record = classify_strategy_run(
+                epoch_id=self._epoch_id,
+                session=session_date,
+                policy_id=policy_id,
+                strategy=strategy.name,
+                data_sources=tuple(strategy.data_sources),
+                candidates=candidates,
+                provider_errors=provider_errors,
+                exception=error,
+                admission_manifest=admission_manifest,
+            )
+            if non_actionable:
+                health_record.evidence["non_actionable_reasons"] = non_actionable
+                health_record.evidence["actionable_candidate_count"] = sum(
+                    not c.journal_only for c in candidates
+                )
+            source_coverage = {
+                source: _deterministic_source_coverage(data[source]["coverage"])
+                for source in strategy.data_sources
+                if isinstance(data.get(source), Mapping) and "coverage" in data[source]
+            }
+            if source_coverage:
+                health_record.evidence["source_coverage"] = source_coverage
+            health.append(health_record)
+
+            for c in candidates:
+                all_signals.append(
+                    {
+                        "ticker": c.ticker,
+                        "direction": c.direction,
+                        "score": c.score,
+                        "raw_signal_score": getattr(c, "raw_signal_score", c.score),
+                        "llm_conviction": getattr(c, "llm_conviction", None),
+                        "strategy": strategy.name,
+                        "metadata": c.metadata,
+                        "event_key": c.event_key,
+                        "source_event_keys": c.source_event_keys,
+                        "strategy_tags": c.strategy_tags,
+                        "risk_tags": c.risk_tags,
+                        "journal_only": c.journal_only,
+                    }
+                )
+
+        all_signals, health = hold_incomplete_model_sample(all_signals, health)
+        deduped = [s for s in all_signals if str(s.get("ticker", "")).strip()]
+        blocked = {t.upper() for t in self.config.blocked_tickers}
+        if blocked:
+            before = len(deduped)
+            deduped = [s for s in deduped if str(s["ticker"]).upper() not in blocked]
+            if len(deduped) < before:
+                logger.info("Blocked %d signals for tickers: %s", before - len(deduped), blocked)
+        return deduped, regime_model, health
+
+    def _enrich_with_llm(
+        self,
+        candidates: list[Candidate],
+        strategy_name: str,
+        regime_context: dict[str, Any] | None = None,
+    ) -> list[Candidate]:
+        """Run thread-safe parallel LLM analysis over candidates needing analysis."""
+        if current_model_deadline() is None:
+            allowance = model_phase_budget_seconds(self.config)
+            with model_budget(time.monotonic() + allowance):
+                return self._enrich_with_llm(candidates, strategy_name, regime_context)
+
+        enriched = list(candidates)
+        required = [c for c in enriched if c.metadata.get("needs_llm_analysis")]
+        try:
+            outcomes = analyze_candidates(
+                required,
+                analyzer=self._analyzer,
+                analyze_one=lambda c, worker: self._analyze_candidate(
+                    c, strategy_name, regime_context, worker
+                ),
+                max_workers=self.config.candidate_analysis_workers,
+            )
+        except ValueError:
+            outcomes = [CandidateAnalysisOutcome(c, "analysis_unavailable") for c in required]
+
+        for outcome in outcomes:
+            if not outcome.failure:
+                continue
+            c = outcome.candidate
+            c.metadata.update(analysis_status="failed", analysis_failure_reason=outcome.failure)
+            optional = (
+                c.metadata.get("analysis_type") in {"commodity_macro", "ag_weather"}
+                and c.metadata.get("deterministic_evidence_complete") is True
+            )
+            if not optional or outcome.failure == "model_deadline_exhausted":
+                c.journal_only = True
+                c.metadata.setdefault("non_actionable_reason", "required_analysis_failed")
+
+        if any(
+            c.metadata.get("analysis_failure_reason") == "model_deadline_exhausted"
+            for c in enriched
+        ):
+            for c in enriched:
+                c.journal_only = True
+                c.metadata.update(
+                    analysis_status="failed",
+                    analysis_failure_reason="model_deadline_exhausted",
+                    non_actionable_reason="model_sample_incomplete",
+                )
+        return enriched
+
+    def _analyze_candidate(
+        self,
+        c: Candidate,
+        strategy_name: str,
+        regime_context: dict[str, Any] | None,
+        analyzer: Any,
+    ) -> str:
+        """Analyze one candidate via immutable ``AnalysisResult`` (zero analyzer mutation)."""
+        analysis_type = c.metadata.get("analysis_type", "")
+        optional = (
+            analysis_type in {"commodity_macro", "ag_weather"}
+            and c.metadata.get("deterministic_evidence_complete") is True
+        )
+        try:
+            model_timeout()
+            if analyzer is None:
+                raise ValueError("analysis_unavailable")
+            required_text_fields = {
+                "earnings_call": ("analysis_text", "transcript_text"),
+                "supply_chain": ("headline", "summary"),
+            }
+            fields = required_text_fields.get(analysis_type)
+            if fields and not any(
+                isinstance(c.metadata.get(key), str) and c.metadata[key].strip() for key in fields
+            ):
+                raise ValueError("missing_source_text")
+
+            if analysis_type == "earnings_call":
+                raw_result = analyzer.analyze_earnings_call(
+                    c.metadata.get("analysis_text", c.metadata.get("transcript_text", "")),
+                    c.ticker,
+                    regime_context=regime_context,
+                    text_source=c.metadata.get("text_source", "earnings_news"),
+                )
+            elif analysis_type == "supply_chain":
+                raw_result = analyzer.analyze_supply_chain(
+                    c.metadata.get("headline", ""),
+                    c.metadata.get("summary", ""),
+                    c.ticker,
+                    c.metadata.get("affected_peers", []),
+                    regime_context=regime_context,
+                )
+            elif analysis_type == "commodity_macro":
+                raw_result = analyzer.analyze_commodity_macro(
+                    ticker=c.ticker,
+                    commodity_name=c.metadata.get("commodity", ""),
+                    cot_context=c.metadata.get("cot_evidence", {}),
+                    macro_context=c.metadata.get("macro_evidence", {}),
+                    regime_context=regime_context,
+                )
+            elif analysis_type == "ag_weather":
+                raw_result = analyzer.analyze_ag_weather(
+                    ticker=c.ticker,
+                    commodity_name=c.metadata.get("commodity", c.ticker),
+                    ag_context={
+                        "drought_score": c.metadata.get("drought_score", 0),
+                        "drought_states": c.metadata.get("drought_states", {}),
+                        "noaa_data": c.metadata.get("noaa_data", {}),
+                        "usda_data": c.metadata.get("usda_data", {}),
+                    },
+                    trailing_return=c.metadata.get("trailing_return", 0),
+                    hold_days=c.metadata.get("hold_days", 21),
+                    regime_context=regime_context,
+                )
+            else:
+                raise ValueError(f"unsupported_required_analysis:{analysis_type}")
+
+            model_timeout()
+            if isinstance(raw_result, AnalysisResult):
+                if raw_result.provenance:
+                    c.metadata["model_provenance"] = dict(raw_result.provenance)
+                if raw_result.failure == "model_deadline_exhausted":
+                    raise ModelDeadlineExceeded("model_deadline_exhausted")
+                llm_result = dict(raw_result.payload) if isinstance(raw_result.payload, Mapping) else {}
+            elif isinstance(raw_result, Mapping):
+                llm_result = dict(raw_result)
+            else:
+                llm_result = {}
+
+            if not llm_result:
+                raise ValueError("analysis_unavailable")
+            if llm_result.get("direction") not in {"long", "short", "neutral"}:
+                raise ValueError("invalid_direction")
+            score_key = "conviction" if "conviction" in llm_result else "score"
+            value = llm_result.get(score_key)
+            if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+                raise ValueError("invalid_score")
+            score = float(value)
+            if not math.isfinite(score) or not 0 <= score <= 1:
+                raise ValueError("invalid_score")
+            llm_result[score_key] = score
+            if not optional and not any(
+                isinstance(llm_result.get(key), str) and llm_result[key].strip()
+                for key in ("rationale", "reasoning", "evidence_claim")
+            ):
+                raise ValueError("missing_analysis_explanation")
+            for key in (
+                "rationale",
+                "reasoning",
+                "evidence_claim",
+                "tone_assessment",
+                "primary_impact",
+                "duration_estimate",
+            ):
+                if key in llm_result and not isinstance(llm_result[key], str):
+                    raise ValueError(f"invalid_{key}")
+            for key in ("red_flags", "guidance_changes"):
+                if key in llm_result and (
+                    not isinstance(llm_result[key], list)
+                    or len(llm_result[key]) > 50
+                    or any(not isinstance(item, str) for item in llm_result[key])
+                ):
+                    raise ValueError(f"invalid_{key}")
+            if "secondary_impacts" in llm_result:
+                impacts = llm_result["secondary_impacts"]
+                if (
+                    not isinstance(impacts, list)
+                    or len(impacts) > 50
+                    or any(
+                        not isinstance(item, dict)
+                        or not isinstance(item.get("ticker"), str)
+                        or not isinstance(item.get("relationship"), str)
+                        or not isinstance(item.get("estimated_impact", item.get("impact")), str)
+                        for item in impacts
+                    )
+                ):
+                    raise ValueError("invalid_secondary_impacts")
+            if not c.ticker:
+                raise ValueError("unresolved_issuer")
+
+            c.direction = llm_result["direction"]
+            c.score = score
+            if hasattr(c, "set_llm_conviction"):
+                c.set_llm_conviction(score)
+            else:
+                c.llm_conviction = score
+            c.metadata["llm_analysis"] = llm_result
+            c.metadata["analysis_status"] = "validated"
+            if c.metadata.get("non_actionable_reason") == "missing_source_text":
+                c.metadata.pop("non_actionable_reason", None)
+                c.journal_only = False
+            return ""
+        except Exception as exc:
+            c.metadata["analysis_status"] = "failed"
+            reason = str(exc)
+            if isinstance(exc, ModelDeadlineExceeded):
+                reason = "model_deadline_exhausted"
+            elif not isinstance(exc, ValueError) or not reason.startswith(
+                (
+                    "invalid_",
+                    "missing_",
+                    "unsupported_required_analysis:",
+                    "analysis_unavailable",
+                    "unresolved_issuer",
+                )
+            ):
+                reason = "analysis_unavailable"
+            reason = reason[:160]
+            c.metadata["analysis_failure_reason"] = reason
+            if not optional or isinstance(exc, ModelDeadlineExceeded):
+                c.journal_only = True
+                c.metadata.setdefault("non_actionable_reason", "required_analysis_failed")
+            logger.warning("LLM analysis failed for %s/%s: %s", strategy_name, c.ticker, reason)
+            return reason
+
+    def _pending_late_signals(
+        self, book: CohortBook, session: date, epoch_id: str
+    ) -> list[dict[str, Any]]:
+        cutoff = session_close(session)
+        disabled = set(self._disabled_strategies)
+        consumed: set[tuple[str, str]] = set()
+        pending: dict[tuple[str, str], dict[str, Any]] = {}
+        owned_signal_ids = book.ledger.cohort_signal_ids(
+            epoch_id=epoch_id, policy_id=book.policy_id, end_session=session
+        )
+        for record in book.ledger.read_signals(
+            end_session=session, epoch_id=epoch_id, policy_id=book.policy_id
+        ):
+            if record.signal_id not in owned_signal_ids or record.reference_session >= session:
+                continue
+            identity = (record.event_key, record.strategy)
+            observation = book.ledger.signal_observation(record.signal_id)
+            if observation is None:
+                consumed.add(identity)
+                continue
+            _, context, journal = observation
+            if journal.get("status", "timely") != "cutoff-late":
+                consumed.add(identity)
+                continue
+            signal = context.get("signal")
+            if not isinstance(signal, dict):
+                raise ValueError(f"signal {record.signal_id} lacks canonical committee context")
+            metadata = signal.get("metadata", {})
+            if (
+                record.strategy in disabled
+                or signal.get("journal_only")
+                or record.direction not in {"long", "short"}
+                or not isinstance(metadata, dict)
+                or metadata.get("non_actionable_reason")
+                or (
+                    metadata.get("needs_llm_analysis")
+                    and metadata.get("analysis_status") != "validated"
+                    and not metadata.get("deterministic_evidence_complete")
+                )
+                or record.observed_at > cutoff
+            ):
+                continue
+            if identity not in pending:
+                retained = dict(signal)
+                retained["metadata"] = {**metadata, "retained_from_signal_id": record.signal_id}
+                pending[identity] = retained
+        return [pending[key] for key in sorted(pending) if key not in consumed]
+
+    def _include_retained_late_signals(
+        self,
+        state: DailyRunState,
+        horizon: str,
+        signals: list[dict[str, Any]],
+        health: list[StrategyHealthRecord],
+    ) -> tuple[list[dict[str, Any]], list[StrategyHealthRecord]]:
+        def identity(signal: Mapping[str, Any]) -> tuple[str, str]:
+            strategy = str(signal["strategy"])
+            metadata = signal.get("metadata", {})
+            key = metadata.get("event_key") if strategy not in ACTIVE_STRATEGY_NAMES else None
+            return strategy, str(
+                key or canonical_event_key(strategy, str(signal["ticker"]), metadata, state.session)
+            )
+
+        retained: dict[tuple[str, str], dict[str, Any]] = {}
+        assert state.epoch_id is not None
+        for book in [*state.valid, *state.completed]:
+            if book.config.horizon != horizon:
+                continue
+            for signal in self._pending_late_signals(book, state.session, state.epoch_id):
+                retained.setdefault(identity(signal), signal)
+        if not retained:
+            return signals, health
+        combined = [retained[k] for k in sorted(retained)]
+        combined.extend(s for s in signals if identity(s) not in retained)
+        counts: dict[str, int] = {}
+        for strategy, _ in retained:
+            counts[strategy] = counts.get(strategy, 0) + 1
+        updated_health = [
+            replace(r, evidence={**r.evidence, "retained_late_candidates": counts[r.strategy]})
+            if r.strategy in counts
+            else r
+            for r in health
+        ]
+        return combined, updated_health
+
+    def _persist_horizon_health(
+        self, health: list[StrategyHealthRecord], session: date, policy_id: str
+    ) -> bool:
+        valid = (
+            len(health) == len(self._active_strategy_names)
+            and {record.strategy for record in health} == self._active_strategy_names
+            and all(record.epoch_id == self._epoch_id for record in health)
+            and all(record.session == session for record in health)
+            and all(record.policy_id == policy_id for record in health)
+        )
+        if valid:
+            for record in health:
+                self._metric_store.save_strategy_health(record)
+            return True
+        if self._epoch_id is None:
+            raise RuntimeError("metric epoch must exist before health validation")
+        self._metric_store.invalidate_epoch(
+            self._epoch_id, session, "unclassified_strategy_silence"
+        )
+        return False
+
+    def _validate_candidate_identities(self, state: DailyRunState) -> dict[str, Any] | None:
+        """Validate candidate signal event_key identity before any candidate-bar I/O."""
+        screened_by_horizon: dict[str, dict[tuple[str, str, str], set[str]]] = {}
+        for horizon, (signals, _regime, _health) in state.horizon_signals.items():
+            h_keys = screened_by_horizon.setdefault(horizon, {})
+            for signal in signals:
+                ticker = str(signal.get("ticker", "")).strip().upper()
+                strategy = str(signal.get("strategy", "")).strip()
+                raw_dir = signal.get("direction")
+                direction = str(raw_dir).strip() if raw_dir is not None else ""
+                if not ticker or not strategy or (direction and direction not in {"long", "short", "neutral"}):
+                    return state.fail_candidates("candidate identity is incomplete", degraded=False)
+                metadata = signal.get("metadata") if isinstance(signal.get("metadata"), dict) else {}
+                explicit_key = metadata.get("event_key")
+                try:
+                    event_key = (
+                        str(explicit_key)
+                        if explicit_key and strategy not in ACTIVE_STRATEGY_NAMES
+                        else canonical_event_key(strategy, ticker, metadata, state.session)
+                    )
+                except (TypeError, ValueError):
+                    return state.fail_candidates("candidate identity is incomplete", degraded=False)
+                h_keys.setdefault((strategy, ticker, direction), set()).add(event_key)
+
+        if state.completed and state.epoch_id is not None:
+            for book in state.completed:
+                h_keys = screened_by_horizon.get(book.config.horizon)
+                if not h_keys:
+                    continue
+                persisted = book.ledger.read_signals(
+                    start_session=state.session, end_session=state.session, epoch_id=state.epoch_id
+                )
+                for row in persisted:
+                    key = (row.strategy, row.ticker, row.direction)
+                    if key in h_keys and row.event_key not in h_keys[key]:
+                        return state.fail_candidates(
+                            f"deterministic candidate replay identity conflict: {row.ticker}",
+                            degraded=False,
+                        )
+        return None
+
+    def _run_horizon_screening(self, state: DailyRunState) -> dict[str, Any] | None:
+        lookback_start = (
+            datetime.strptime(state.trading_date, "%Y-%m-%d") - timedelta(days=90)
+        ).strftime("%Y-%m-%d")
+        state.shared_data = self.data_acquisition.fetch_all_data(
+            lookback_start, state.trading_date, needed_sources=self._needed_sources()
+        )
+        if not isinstance(state.shared_data, dict):
+            return state.fail_candidates("shared_source_bundle_invalid")
+        yf_inputs = state.shared_data.get("yfinance")
+        shared_prices = yf_inputs.get("prices", {}) if isinstance(yf_inputs, dict) else {}
+        if isinstance(shared_prices, dict):
+            self.data_acquisition.price_cache.update(shared_prices)
+
+        logger.info("Shared data fetched: %s", list(state.shared_data.keys()))
+        allowance = model_phase_budget_seconds(self.config)
+        outer_deadline = current_model_deadline()
+        state.model_deadline = min(
+            time.monotonic() + allowance,
+            state.model_deadline if state.model_deadline is not None else float("inf"),
+            outer_deadline if outer_deadline is not None else float("inf"),
+        )
+
+        horizons = tuple(sorted({b.config.horizon for b in state.valid}))
+        with response_memo_scope():
+            for horizon in horizons:
+                with model_budget(state.model_deadline):
+                    signals, regime, health = self._screen_for_horizon(
+                        state.shared_data, state.trading_date, horizon
+                    )
+                try:
+                    signals, health = self._include_retained_late_signals(
+                        state, horizon, signals, health
+                    )
+                except (KeyError, TypeError, ValueError):
+                    logger.error(
+                        "Retained candidate evidence invalid for %s/%s", state.trading_date, horizon
+                    )
+                    return state.fail_candidates("retained_candidate_evidence_invalid")
+                state.horizon_signals[horizon] = (signals, regime, health)
+                logger.info("Horizon %s: %d signals", horizon, len(signals))
+
+        combined = [s for sigs, _, _ in state.horizon_signals.values() for s in sigs]
+        phase_health = [r for _, _, h in state.horizon_signals.values() for r in h]
+        if model_sample_incomplete(combined, phase_health):
+            state.model_coverage = {"complete": False, "reason": "model_deadline_exhausted"}
+            for horizon, (signals, regime, health) in state.horizon_signals.items():
+                _, health = hold_incomplete_model_sample(combined, health, incomplete=True)
+                state.horizon_signals[horizon] = (signals, regime, health)
+
+        for horizon, (_signals, _regime, health) in sorted(state.horizon_signals.items()):
+            try:
+                ok = self._persist_horizon_health(
+                    health, state.session, self._policy_id_for_horizon(horizon)
+                )
+            except ValueError as error:
+                if "immutable health_id" in str(error):
+                    tickers = sorted(
+                        {
+                            str(s.get("ticker", "")).strip().upper()
+                            for sigs, _, _ in state.horizon_signals.values()
+                            for s in sigs
+                            if str(s.get("ticker", "")).strip()
+                        }
+                    )
+                    suffix = f": {','.join(tickers)}" if tickers else ""
+                    return state.fail_candidates(
+                        f"deterministic candidate replay identity conflict{suffix}",
+                        degraded=False,
+                    )
+                raise
+            if not ok:
+                state.assign_failures(state.valid, "unclassified_strategy_silence")
+                return self._finalize_results(state, state.results)
+
+        identity_failure = self._validate_candidate_identities(state)
+        if identity_failure is not None:
+            return identity_failure
+
+        try:
+            for book in [*state.valid, *state.completed]:
+                name = book.config.name
+                cohort_bundle = (
+                    state.bundle.for_tickers(state.cohort_scopes[name])
+                    if state.bundle is not None and name in state.cohort_scopes
+                    else state.bundle
+                )
+                bars = (
+                    book.executor.validated_execution_reference_bars(
+                        state.session, state.epoch_id, cohort_bundle
+                    )
+                    if cohort_bundle is not None
+                    else book.executor.validated_execution_reference_bars(
+                        state.session, state.epoch_id
+                    )
+                )
+                for ticker, bar in bars.items():
+                    existing = state.governed_reference_bars.get(ticker)
+                    if existing is not None and existing != bar:
+                        raise ValueError(
+                            f"conflicting governed execution bar for {ticker}/{state.session}"
+                        )
+                    state.governed_reference_bars[ticker] = bar
+        except Exception as error:
+            _log_boundary_failure("governed_reference_bars", state.session, error)
+            raise
+        return None
+
+    # ------------------------------------------------------------------
+    # Phase 3: Candidate reference bars & volatility validation
+    # ------------------------------------------------------------------
+
+    def _affected_cohorts_for_ticker(self, state: DailyRunState, ticker: str) -> list[str]:
+        horizons = {
+            h
+            for h, (sigs, _, _) in state.horizon_signals.items()
+            if any(str(s.get("ticker", "")).strip().upper() == ticker for s in sigs)
+        }
+        cohorts = sorted(b.config.name for b in self.cohorts if b.config.horizon in horizons)
+        return cohorts or sorted(b.config.name for b in self.cohorts)
+
+    def _record_skipped_candidate(
+        self,
+        state: DailyRunState,
+        *,
+        dependency_kind: str,
+        ticker: str,
+        reason_code: str,
+        detail: str = "",
+    ) -> None:
+        issue = self._metric_store.record_candidate_input_issue(
+            epoch_id=state.epoch_id,
+            session=state.session,
+            dependency_kind=dependency_kind,
+            ticker=ticker,
+            reason_code=reason_code,
+            detail=detail,
+        )
+        ref = _issue_reference(issue, self._affected_cohorts_for_ticker(state, ticker))
+        if not any(r["issue_id"] == ref["issue_id"] for r in state.candidate_issue_references):
+            state.candidate_issue_references.append(ref)
+
+    def _reuse_persisted_candidate_bars(
+        self, state: DailyRunState, candidate_only: set[str]
+    ) -> set[str]:
+        """On partial replay, reuse persisted reference_bar issues and raw marks without I/O."""
+        unresolved = set(candidate_only)
+        if not state.completed or state.epoch_id is None:
+            return unresolved
+        for issue in self._metric_store.read_session_candidate_input_issues(
+            state.epoch_id, state.session
+        ):
+            if issue.dependency_kind == "reference_bar" and issue.ticker in unresolved:
+                state.quarantined_tickers.add(issue.ticker)
+                if not issue.detail or "local_proven" not in issue.detail:
+                    state.uncontained_reference_issue = True
+                ref = _issue_reference(issue, self._affected_cohorts_for_ticker(state, issue.ticker))
+                if not any(r["issue_id"] == ref["issue_id"] for r in state.candidate_issue_references):
+                    state.candidate_issue_references.append(ref)
+                unresolved.discard(issue.ticker)
+        if not unresolved:
+            return unresolved
+        for ticker in sorted(unresolved):
+            cached_bar = self._resolved_candidate_bars.get((state.epoch_id, state.session, ticker))
+            if cached_bar is not None:
+                state.candidate_reference_bars[ticker] = cached_bar
+                unresolved.discard(ticker)
+        return unresolved
+
+    def _run_candidate_reference_validation(self, state: DailyRunState) -> dict[str, Any] | None:
+        # Detect stored candidate-vs-governed classification conflicts BEFORE subtracting governed tickers,
+        # and fail closed cleanly if any persisted candidate_input_issues row was tampered with.
+        try:
+            if state.completed and state.epoch_id is not None:
+                for issue in self._metric_store.read_session_candidate_input_issues(
+                    state.epoch_id, state.session
+                ):
+                    if (
+                        issue.dependency_kind == "reference_bar"
+                        and issue.ticker in state.governed_reference_bars
+                    ):
+                        return state.fail_candidates(
+                            f"candidate/governed classification conflict: {issue.ticker}",
+                            degraded=False,
+                        )
+                for eid, sess, tk in list(self._resolved_candidate_bars):
+                    if (
+                        eid == state.epoch_id
+                        and sess == state.session
+                        and tk in state.governed_reference_bars
+                    ):
+                        return state.fail_candidates(
+                            f"candidate/governed classification conflict: {tk}",
+                            degraded=False,
+                        )
+        except Exception as error:
+            _log_boundary_failure("candidate_reference_resolution", state.session, error)
+            return state.fail_candidates("candidate reference-bar validation failed", degraded=True)
+
+        signals = [s for sigs, _, _ in state.horizon_signals.values() for s in sigs]
+        signal_tickers = {
+            str(s.get("ticker", "")).strip().upper()
+            for s in signals
+            if str(s.get("ticker", "")).strip()
+        }
+        candidate_only = signal_tickers - set(state.governed_reference_bars)
+        if not candidate_only:
+            return None
+
+        try:
+            unresolved = self._reuse_persisted_candidate_bars(state, candidate_only)
+        except Exception as error:
+            _log_boundary_failure("candidate_reference_resolution", state.session, error)
+            return state.fail_candidates("candidate reference-bar validation failed", degraded=True)
+        if not unresolved:
+            if state.quarantined_tickers:
+                state.horizon_signals = filter_horizon_signals(
+                    state.horizon_signals, state.quarantined_tickers
+                )
+            state.candidate_bar_quarantines = sorted(state.quarantined_tickers)
+            return None
+
+        max_age = timedelta(hours=float(self.config.paper_ledger.bar_max_age_hours))
+        try:
+            resolver = getattr(self._price_source, "resolve_candidate_daily_bars", None)
+            if callable(resolver):
+                resolution = resolver(
+                    sorted(unresolved), state.session, state.processed_at, max_age
+                )
+            else:
+                strict = ensure_reference_bars(
+                    self._price_source, unresolved, state.session, state.processed_at, max_age
+                )
+                resolution = CandidateBarResolution(
+                    bars={(t, state.session): bar for t, bar in strict.items()},
+                    attempts=tuple(
+                        CandidateBarAttempt(
+                            t,
+                            state.session,
+                            1,
+                            bar.source,
+                            bar.fetched_at,
+                            bar.open,
+                            bar.high,
+                            bar.low,
+                            bar.close,
+                            None,
+                        )
+                        for t, bar in sorted(strict.items())
+                    ),
+                    recovered_tickers=frozenset(),
+                    quarantined_tickers=frozenset(),
+                )
+            attempts_by_ticker: dict[str, CandidateBarAttempt] = {}
+            for attempt in resolution.attempts:
+                attempts_by_ticker[attempt.ticker] = attempt
+            bar_tickers: set[str] = set()
+            for (ticker, bar_session), bar in resolution.bars.items():
+                if ticker in state.governed_reference_bars:
+                    return state.fail_candidates(
+                        f"candidate/governed classification conflict: {ticker}",
+                        degraded=False,
+                    )
+                if (
+                    bar_session != state.session
+                    or bar.ticker != ticker
+                    or bar.session != state.session
+                    or ticker not in unresolved
+                ):
+                    raise ValueError(f"unexpected candidate bar for {ticker}/{bar_session}")
+                final_attempt = attempts_by_ticker.get(ticker)
+                if (
+                    final_attempt is None
+                    or final_attempt.validation_error is not None
+                    or final_attempt.ticker != bar.ticker
+                    or final_attempt.session != bar.session
+                    or final_attempt.source != bar.source
+                    or final_attempt.fetched_at != bar.fetched_at
+                    or final_attempt.open != bar.open
+                    or final_attempt.high != bar.high
+                    or final_attempt.low != bar.low
+                    or final_attempt.close != bar.close
+                ):
+                    raise ValueError(
+                        f"candidate bar does not match final successful attempt for {ticker}"
+                    )
+                bar_tickers.add(ticker)
+
+            quarantined = set(resolution.quarantined_tickers)
+            if (
+                (bar_tickers & quarantined)
+                or not (quarantined <= unresolved)
+                or (bar_tickers | quarantined) != unresolved
+            ):
+                raise ValueError("contradictory candidate bar resolution")
+            for ticker in sorted(quarantined):
+                final_attempt = attempts_by_ticker.get(ticker)
+                if final_attempt is None or final_attempt.validation_error is None:
+                    raise ValueError(f"quarantined candidate missing failed attempt for {ticker}")
+
+            for (ticker, _bar_session), bar in resolution.bars.items():
+                state.candidate_reference_bars[ticker] = bar
+                if state.epoch_id is not None:
+                    self._resolved_candidate_bars[(state.epoch_id, state.session, ticker)] = bar
+
+            local_failures = getattr(resolution, "local_failures", None) or {}
+            for ticker in sorted(quarantined):
+                state.quarantined_tickers.add(ticker)
+                attempt = attempts_by_ticker.get(ticker)
+                err_text = str(attempt.validation_error or "") if attempt else ""
+                local_reason = local_failures.get(ticker)
+                if local_reason in _CANDIDATE_REASON_CODES:
+                    reason_code = local_reason
+                    detail = f"local_proven:{local_reason}"
+                else:
+                    state.uncontained_reference_issue = True
+                    if err_text.startswith("missing "):
+                        reason_code = "missing_data"
+                    elif err_text.startswith("provider_error "):
+                        reason_code = "provider_error"
+                    elif err_text.startswith(("stale ", "pre-close ")):
+                        reason_code = "stale_data"
+                    else:
+                        reason_code = "invalid_data"
+                    detail = err_text
+                self._record_skipped_candidate(
+                    state,
+                    dependency_kind="reference_bar",
+                    ticker=ticker,
+                    reason_code=reason_code,
+                    detail=detail,
+                )
+        except Exception as error:
+            _log_boundary_failure("candidate_reference_resolution", state.session, error)
+            return state.fail_candidates("candidate reference-bar validation failed", degraded=True)
+
+        if state.quarantined_tickers:
+            state.horizon_signals = filter_horizon_signals(
+                state.horizon_signals, state.quarantined_tickers
+            )
+        state.candidate_bar_quarantines = sorted(state.quarantined_tickers)
+        return None
+
+    def _run_candidate_volatility_validation(self, state: DailyRunState) -> dict[str, Any] | None:
+        price_cache = self.data_acquisition.price_cache
+        signals = [s for sigs, _, _ in state.horizon_signals.values() for s in sigs]
+        candidate_tickers = {
+            str(s.get("ticker", "")).strip().upper()
+            for s in signals
+            if str(s.get("ticker", "")).strip()
+        }
+        governed_tickers = set(state.governed_reference_bars)
+        lookback = int(self.config.portfolio_policy.volatility_lookback_sessions)
+        floor = float(self.config.portfolio_policy.annualized_volatility_floor)
+        descending = [previous_session(state.session)]
+        for _ in range(lookback):
+            descending.append(previous_session(descending[-1]))
+        expected_sessions = tuple(reversed(descending))
+        buffer_days = max(120, 2 * lookback)
+        volatility_start = min(
+            (datetime.strptime(state.trading_date, "%Y-%m-%d") - timedelta(days=buffer_days)).date(),
+            expected_sessions[0],
+        ).isoformat()
+
+        try:
+            for book in self.cohorts:
+                governed_tickers.update(
+                    str(r["ticker"]).strip().upper()
+                    for r in book.ledger.policy_open_lot_projection(state.session)
+                )
+                governed_tickers.update(
+                    str(r["ticker"]).strip().upper()
+                    for r in book.ledger.policy_pending_entry_projection()
+                )
+            candidate_tickers -= governed_tickers
+
+            governed_refetch = _invalid_volatility_tickers(
+                price_cache,
+                governed_tickers,
                 lookback=lookback,
                 floor=floor,
                 expected_sessions=expected_sessions,
             )
-        )
-        if (invalid_response_errors or remaining_invalid) and not healthy_source:
-            raise ValueError("candidate failure lacks same-source healthy evidence")
-        if (invalid_response_errors or remaining_invalid) and (
-            not isinstance(yahoo_payload, dict) or yahoo_payload.get("error")
-        ):
-            raise ValueError("candidate failure conflicts with source health")
-        for ticker in candidate_refetch:
-            if ticker not in invalid_response_errors and ticker not in remaining_invalid:
-                continue
-            issue = _candidate_volatility_issue(
-                epoch_id=state.epoch_id,
-                session=state.session,
-                ticker=ticker,
-                fetched_at=retry_times[ticker],
+            if governed_refetch:
+                for tk in governed_refetch:
+                    price_cache.pop(tk, None)
+                self.data_acquisition.fetch_missing_prices(
+                    governed_refetch, volatility_start, state.trading_date, strict=True
+                )
+            governed_evidence = build_annualized_volatility_evidence(
+                price_cache,
+                governed_tickers,
+                lookback_sessions=lookback,
+                floor=floor,
                 expected_sessions=expected_sessions,
-                price_cache=state.first_engine._price_cache,
-                signal_identity_scope=state.issue_identity_scope,
-                cohorts=state.owner.cohorts,
-                reason_code="invalid_data" if ticker in invalid_response_errors else None,
             )
-            state.owner._metric_store.save_candidate_input_issue(issue)
-            state.candidate_issue_references.append(issue.reference())
-            state.volatility_quarantines.add(ticker)
-        candidate_evidence = build_annualized_volatility_evidence(
-            state.first_engine._price_cache,
-            candidate_tickers - state.volatility_quarantines,
-            lookback_sessions=lookback,
-            floor=floor,
-            expected_sessions=expected_sessions,
-        )
-        state.shared_volatility_evidence = dict(governed_evidence)
-        state.shared_volatility_evidence.update(candidate_evidence)
-        candidate_boundary = False
-        accepted = volatility_store.freeze(volatility_identity, {
-            "price_history": {
-                # Full histories were validated above; retain exactly the Close
-                # observations used by the policy, with their pandas metadata.
-                ticker: state.first_engine._price_cache[ticker]
-                .loc[:, ["Close"]].tail(lookback + 1).copy()
-                for ticker in sorted(state.shared_volatility_evidence)
-            },
-            "expected_sessions": expected_sessions,
-            "lookback": lookback,
-            "floor": floor,
-            "quarantined_tickers": tuple(sorted(state.volatility_quarantines)),
-        })
-        _restore_staging_volatility(
-            state, accepted, set(state.shared_volatility_evidence),
-            lookback=lookback, floor=floor, expected_sessions=expected_sessions,
-        )
-    except Exception as error:
-        _log_boundary_failure("staging_volatility", state.session, error)
-        reason = (
-            "candidate volatility-history validation failed"
-            if candidate_boundary
-            else f"shared staging volatility evidence failed: {error}"
-        )
-        assign_failures(
-            state.results,
-            state.valid,
-            reason,
-            degraded=bool(state.candidate_bar_quarantines),
-            execution_valid=True,
-            staging_valid=False,
-            candidate_bar_quarantines=state.candidate_bar_quarantines,
-        )
-        return state.finalize()
-    _finish_volatility_validation(state)
-    return None
 
-
-def stage_daily_results(state: DailyRunState) -> dict[str, Any]:
-    """Persist regime snapshots, enrich once, and stage eligible cohorts."""
-    all_signals = _all_signals(state)
-    containment_issues = []
-    if isolated_insufficient_history(state.candidate_issue_references):
-        # Validate the complete run-wide set before any staging side effect.
-        try:
-            durable = state.owner._metric_store.read_session_candidate_input_issues(
-                state.epoch_id, state.session)
-            if (len(durable) != len(state.candidate_issue_references)
-                    or {issue.issue_id: issue.reference() for issue in durable} != {
-                        ref['issue_id']: ref for ref in state.candidate_issue_references
-                    }):
-                raise ValueError("candidate exclusion evidence mismatch")
-            from .candidate_inputs import (reference_health_recorded, validate_candidate_obligations,
-                                           validate_candidate_acceptance)
-            tickers = {issue.ticker for issue in durable}
-            for issue in durable:
-                issue.validate_integrity()
-                ticker = issue.ticker
-                if issue.dependency_kind == "reference_bar" and not all(
-                    reference_health_recorded(cohort["ledger"]._connection, issue)
-                    for cohort in state.owner.cohorts
-                ):
-                    continue
-                accepted_resume = False
-                for cohort in state.owner.cohorts:
-                    ledger = cohort["ledger"]
-                    validate_candidate_obligations(ledger._connection, issue)
-                    if issue.issue_id in state.preexisting_candidate_issue_ids:
-                        try:
-                            validate_candidate_acceptance(ledger._connection, issue, cohort["config"].name)
-                            accepted_resume = True
-                        except ValueError:
-                            pass
-                    if (
-                        any(row["ticker"] == ticker for row in ledger.policy_open_lot_projection(state.session))
-                        or any(row["ticker"] == ticker for row in ledger.policy_pending_entry_projection())
-                        or any(signal.ticker == ticker for signal in ledger.read_signals(
-                            state.session, state.session, epoch_id=state.epoch_id))
-                        or any(row["ticker"] == ticker for row in ledger.read_policy_candidate_decisions(
-                            state.session, state.session, epoch_id=state.epoch_id))
-                    ):
-                        raise ValueError("candidate exclusion conflicts with book obligations")
-                if issue.issue_id in state.preexisting_candidate_issue_ids and not accepted_resume:
-                    raise ValueError("persisted candidate receipt lacks accepted staging proof")
-                if (
-                    ticker in _eligibility_protected_tickers(state)
-                    or state.shared_data.get("yfinance", {}).get("error")
-                    or ticker in state.candidate_reference_bars
-                    or any(signal["ticker"] == ticker for signal in all_signals)
-                    or (set(state.candidate_bar_quarantines) | state.volatility_quarantines) != tickers
-                ):
-                    raise ValueError("candidate exclusion is not contained")
-                containment_issues.append(issue)
-        except Exception as error:
-            _log_boundary_failure("candidate_containment", state.session, error)
-            return state.fail_candidates("candidate input containment failed", degraded=True)
-    staging_valid = not (
-        (state.candidate_bar_quarantines or state.volatility_quarantines)
-        and (not containment_issues or len(containment_issues) != len(state.candidate_issue_references))
-    )
-    if state.horizon_signals:
-        selected_horizon = (
-            "3m" if "3m" in state.horizon_signals else sorted(state.horizon_signals)[0]
-        )
-        owner_horizons = {
-            c["config"].horizon for c in getattr(state.owner, "cohorts", ())
-        }
-        canonical_horizon = (
-            "3m"
-            if "3m" in owner_horizons
-            else (sorted(owner_horizons)[0] if owner_horizons else selected_horizon)
-        )
-        _, regime, _ = state.horizon_signals[selected_horizon]
-        state.first_engine.state.save_regime_snapshot(
-            regime,
-            session=state.session,
-            epoch_id=state.epoch_id,
-            horizon=canonical_horizon,
-            execution_valid=True,
-            staging_valid=staging_valid,
-            candidate_bar_quarantines=tuple(state.candidate_bar_quarantines),
-        )
-    conflicts = sorted(
-        set(state.governed_reference_bars) & set(state.candidate_reference_bars)
-    )
-    if conflicts:
-        return state.fail_candidate_classification(conflicts)
-    from tradingagents.strategies.runtime_deadline import model_phase_budget_seconds, current_model_deadline, model_budget
-    from tradingagents.strategies.data_sources.request_policy import provider_budget
-    import time
-    allowance = model_phase_budget_seconds(state.owner._base_config)
-    outer_deadline = current_model_deadline()
-    # Retain the tightest absolute ceiling even after an outer context exits.
-    state.model_deadline = min(time.monotonic() + allowance,
-        state.model_deadline if state.model_deadline is not None else float('inf'),
-        outer_deadline if outer_deadline is not None else float('inf'))
-    # Reference/volatility/enrichment wall time consumes the original model
-    # allowance. No later SDK operation may start on a fresh per-call clock.
-    from .decision_clock import prepare_decision_inputs
-    from .research_resilience import configured as resilience_configured
-    resilience = resilience_configured(state.owner._base_config.get('autoresearch', {}))
-    hold_reasons = ()
-    if resilience:
-        if state.model_coverage.get('complete') is False or time.monotonic() >= state.model_deadline:
-            hold_reasons = ('model_deadline_exhausted',)
-        elif state.horizon_signals and all(regime.get('research_hold_reasons')
-                for _, regime, _ in state.horizon_signals.values()):
-            hold_reasons = tuple(sorted({reason for _, regime, _ in state.horizon_signals.values()
-                                        for reason in regime['research_hold_reasons']}))
-    def fetch_enrichment():
-        from .runtime_recovery import require_acquisition_allowed
-        require_acquisition_allowed('decision_enrichment')
-        from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
-        try:
-            return state.owner._fetch_openbb_enrichment(all_signals)
-        except SourceFetchError as error:
-            # Tier-2 optional enrichment failure never aborts staging.
-            return {'errors': {'openbb': {'reason_code': error.reason_code, 'status': 'unavailable'}}}
-    try:
-        with provider_budget("openbb", state.model_deadline):
-            enrichment, decision_context = prepare_decision_inputs(
-                state.owner, state.session, state.shared_data, state.source_digest,
-                fetch_enrichment,
-                eligibility=state.new_entry_eligibility, deadline=state.model_deadline,
-                **({'hold_reasons': hold_reasons} if resilience else {}))
-    except Exception as error:
-        _log_boundary_failure('decision_inputs', state.session, error)
-        return state.fail_candidates('decision_inputs_invalid')
-    if decision_context is not None:
-        state.shared_data['_decision_context'] = decision_context
-    reference_bars = dict(state.governed_reference_bars)
-    reference_bars.update(state.candidate_reference_bars)
-    state.shared_data["_execution_reference_bars"] = reference_bars
-
-    # 1 committee synthesis call per horizon (4/day, not 16/day).
-    # Each size tier (5k/10k/50k/100k) then applies deterministic PortfolioPolicy sizing.
-    from tradingagents.strategies.trading.portfolio_committee import PortfolioCommittee
-    from .research_resilience import project_enrichment
-    horizon_enrichment = project_enrichment(enrichment)[0] if resilience else enrichment
-    horizon_committee_cache: dict[str, tuple[list[Any], dict[str, Any]]] = {}
-    if hasattr(PortfolioCommittee, "synthesize_horizon"):
-        if state.valid:
-            staging_marker = f"staging_began:{state.epoch_id}:{state.session}"
-            conn = getattr(state.valid[0].get("ledger"), "_connection", None)
-            if conn is not None:
-                with conn:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO schema_metadata (metadata_key, metadata_value) VALUES (?, '1')",
-                        (staging_marker,),
+            candidate_refetch = _invalid_volatility_tickers(
+                price_cache,
+                candidate_tickers,
+                lookback=lookback,
+                floor=floor,
+                expected_sessions=expected_sessions,
+            )
+            yf_payload = (
+                state.shared_data.get("yfinance")
+                if isinstance(state.shared_data, Mapping)
+                else None
+            )
+            known_failed_core = (
+                {
+                    str(tk).strip().upper()
+                    for tk in (yf_payload.get("prices_failed_tickers") or ())
+                    if str(tk).strip()
+                }
+                if isinstance(yf_payload, Mapping)
+                and not _has_yfinance_price_outage(yf_payload)
+                else set()
+            )
+            fetch_errors: dict[str, str] = {}
+            for ticker in candidate_refetch:
+                price_cache.pop(ticker, None)
+                try:
+                    self.data_acquisition.fetch_missing_prices(
+                        [ticker], volatility_start, state.trading_date, strict=True
                     )
-        seen_horizons = sorted({c["config"].horizon for c in state.valid})
+                except SourceFetchError as exc:
+                    failed_ops = getattr(exc, "failed_operations", None) or {}
+                    if exc.reason_code == "invalid_response" and (
+                        failed_ops.get(ticker) == "invalid_response"
+                        or ticker in known_failed_core
+                    ):
+                        fetch_errors[ticker] = "invalid_response"
+                    else:
+                        raise
+
+            still_invalid = set(
+                _invalid_volatility_tickers(
+                    price_cache,
+                    set(candidate_refetch) - set(fetch_errors),
+                    lookback=lookback,
+                    floor=floor,
+                    expected_sessions=expected_sessions,
+                )
+            )
+            to_quarantine = sorted(set(fetch_errors) | still_invalid)
+            if to_quarantine:
+                if _has_yfinance_price_outage(yf_payload):
+                    raise RuntimeError("yahoo provider outage")
+                peer_candidates = sorted(
+                    set(price_cache) - set(to_quarantine) - known_failed_core
+                )
+                has_healthy_peer = any(
+                    not _invalid_volatility_tickers(
+                        price_cache,
+                        [peer],
+                        lookback=lookback,
+                        floor=floor,
+                        expected_sessions=expected_sessions,
+                    )
+                    for peer in peer_candidates
+                )
+                if not has_healthy_peer:
+                    raise RuntimeError("unproven candidate volatility miss without healthy peer")
+
+            for ticker in to_quarantine:
+                reason = (
+                    "invalid_data"
+                    if fetch_errors.get(ticker) == "invalid_response"
+                    else _classify_volatility_reason(price_cache, ticker, expected_sessions)
+                )
+                self._record_skipped_candidate(
+                    state,
+                    dependency_kind="volatility_history",
+                    ticker=ticker,
+                    reason_code=reason,
+                )
+                state.volatility_quarantines.add(ticker)
+
+            candidate_evidence = build_annualized_volatility_evidence(
+                price_cache,
+                candidate_tickers - state.volatility_quarantines,
+                lookback_sessions=lookback,
+                floor=floor,
+                expected_sessions=expected_sessions,
+            )
+            state.shared_volatility_evidence = {**governed_evidence, **candidate_evidence}
+        except Exception as error:
+            _log_boundary_failure("staging_volatility", state.session, error)
+            reason_code = (
+                error.reason_code
+                if isinstance(error, SourceFetchError)
+                else ("invalid_data" if isinstance(error, ValueError) else "provider_error")
+            )
+            state.assign_failures(
+                state.valid,
+                f"shared staging volatility evidence failed: {reason_code}",
+                degraded=bool(state.candidate_bar_quarantines),
+                execution_valid=True,
+                staging_valid=False,
+                candidate_bar_quarantines=state.candidate_bar_quarantines,
+            )
+            return self._finalize_results(state, state.results)
+
+        if state.volatility_quarantines:
+            state.horizon_signals = filter_horizon_signals(
+                state.horizon_signals, state.volatility_quarantines
+            )
+            for ticker in state.volatility_quarantines:
+                state.candidate_reference_bars.pop(ticker, None)
+        return None
+
+    # ------------------------------------------------------------------
+    # Phase 4: Enrichment, 1-committee-per-horizon, & per-cohort staging
+    # ------------------------------------------------------------------
+
+    def _fetch_enrichment(self, signals: list[dict[str, Any]]) -> dict[str, Any]:
+        """Fetch optional Tier-2 enrichment (profiles, short interest, Ken French factors)."""
+        tickers = sorted({str(s.get("ticker", "")) for s in signals if s.get("ticker")})
+        enrichment: dict[str, Any] = {}
+        if not tickers:
+            return enrichment
+        source = (
+            self.data_acquisition.registry.get("enrichment")
+            or self.data_acquisition.registry.get("openbb")
+        )
+        if source is None or not source.is_available():
+            return enrichment
+
+        errors: dict[str, Any] = {}
+        try:
+            profile_batch = source.fetch_profiles(tickers)
+            if profile_batch.get("profiles"):
+                enrichment["profiles"] = profile_batch["profiles"]
+            if profile_batch.get("errors"):
+                errors["yfinance_profile"] = profile_batch["errors"]
+        except Exception as exc:
+            errors["yfinance_profile"] = {"status": "unavailable", "error": str(exc)}
+
+        try:
+            short_batch = source.fetch_short_interest(tickers)
+            if short_batch.get("short_interest"):
+                enrichment["short_interest"] = short_batch["short_interest"]
+            if short_batch.get("errors"):
+                errors["finra_short_interest"] = short_batch["errors"]
+        except Exception as exc:
+            errors["finra_short_interest"] = {"status": "unavailable", "error": str(exc)}
+
+        try:
+            factors = source.fetch({"method": "factors_fama_french"})
+            if isinstance(factors, dict) and "error" not in factors:
+                enrichment["factors"] = factors.get("factors", {})
+            else:
+                errors["ken_french"] = factors
+        except Exception as exc:
+            errors["ken_french"] = {"status": "unavailable", "error": str(exc)}
+
+        if errors:
+            enrichment["errors"] = errors
+        return enrichment
+
+    def _build_exit_specs(
+        self,
+        book: CohortBook,
+        session: date,
+        cutoff: datetime,
+        eligible_session: date,
+        raw_bars: Mapping[str, Any],
+        data: dict[str, Any],
+        horizon: str,
+    ) -> tuple[list[tuple[OrderIntent, tuple[tuple[str, int], ...]]], list[OrderIntent]]:
+        """Build deterministic next-open exits or one persistent resting stop per lot."""
+        exit_specs: list[tuple[OrderIntent, tuple[tuple[str, int], ...]]] = []
+        cancellations: list[OrderIntent] = []
+        long_stop = Decimal(str(book.cohort_config.risk_gate.global_stop_loss_pct))
+        short_stop = Decimal("0.15")
+        for position in book.ledger.open_exit_positions():
+            ticker = str(position["ticker"])
+            bar = raw_bars.get(ticker)
+            if bar is None or bar.session != session or bar.adjusted:
+                raise ValueError(f"missing exact exit reference bar for {ticker}/{session}")
+            pending = book.ledger.pending_exit_intents(ticker, str(position["lot_id"]))
+            should_exit = False
+            for strategy_name in position["strategies"]:
+                strategy = next((s for s in self.strategies if s.name == strategy_name), None)
+                if strategy is None:
+                    continue
+                should_exit, _ = strategy.check_exit(
+                    ticker=ticker,
+                    entry_price=float(position["entry_price"]),
+                    current_price=float(bar.close),
+                    holding_days=(session - position["opened_session"]).days,
+                    params=strategy.get_default_params(horizon=horizon),
+                    data=data,
+                    direction=position["direction"],
+                )
+                if should_exit:
+                    break
+            if should_exit:
+                cancellations.extend(i for i in pending if i.price_rule == "resting_stop")
+                pending = [i for i in pending if i.price_rule != "resting_stop"]
+                price_rule = "next_session_open"
+                stop_price = None
+            elif pending:
+                continue
+            else:
+                price_rule = "resting_stop"
+                stop_price = (
+                    position["entry_price"] * (Decimal("1") + short_stop)
+                    if position["direction"] == "short"
+                    else position["entry_price"] * (Decimal("1") - long_stop)
+                )
+            if pending:
+                continue
+            side = "cover" if position["direction"] == "short" else "sell"
+            signal_ids = tuple(sorted(position["signal_ids"]))
+            intent = OrderIntent(
+                stable_id(
+                    "intent",
+                    book.ledger.cohort_id,
+                    signal_ids,
+                    side,
+                    position["quantity"],
+                    cutoff,
+                    eligible_session,
+                    price_rule,
+                    stop_price,
+                    position["lot_id"],
+                ),
+                signal_ids,
+                book.ledger.cohort_id,
+                side,
+                int(position["quantity"]),
+                cutoff,
+                eligible_session,
+                price_rule,
+                "pending",
+                stop_price,
+                None,
+            )
+            exit_specs.append((intent, ((str(position["lot_id"]), int(position["quantity"])),)))
+        return exit_specs, cancellations
+
+    def _stage_cohort(
+        self,
+        book: CohortBook,
+        state: DailyRunState,
+        shared_signals: list[dict[str, Any]],
+        shared_regime: dict[str, Any],
+        enrichment: dict[str, Any],
+        reference_bars: Mapping[str, Any],
+        horizon_recommendations: list[TradeRecommendation],
+        horizon_decision_status: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Persist cutoff-safe signals, committee decision, exits, and sized entry intents."""
+        session = state.session
+        marked_account = book.marked_account
+        if not isinstance(marked_account, AccountSnapshot):
+            raise TypeError("marked_account must be AccountSnapshot")
+        if (
+            not marked_account.valid
+            or marked_account.session != session
+            or marked_account.cohort_id != book.ledger.cohort_id
+        ):
+            raise ValueError("marked_account is not the valid current cohort snapshot")
+        account_state = book.ledger.account_state(max_mark_session=session)
+        if (
+            account_state.cash != marked_account.cash
+            or account_state.net_equity != marked_account.net_equity
+            or account_state.buying_power != marked_account.buying_power
+            or account_state.high_water_mark != marked_account.high_water_mark
+        ):
+            raise ValueError("marked_account does not match authoritative ledger")
+
+        epoch_id = marked_account.epoch_id
+        policy_id = book.policy_id
+        cutoff = session_close(session)
+        eligible_session = next_session(session)
+        if not book.ledger.session_completed(session):
+            raise LedgerConflictError(f"missing completed P0 session for {session}")
+
+        policy_config = PortfolioPolicyConfig.from_size_profile(
+            book.size_profile,
+            book.cohort_config.portfolio_policy,
+            margin_requirement=float(book.executor.cost_model.margin_requirement),
+        )
+        if state.shared_volatility_evidence is None:
+            raise ValueError("fresh policy staging requires explicit annualized volatility evidence")
+
+        profiles = enrichment.get("profiles", {}) if isinstance(enrichment, Mapping) else {}
+        sectors = {
+            str(s.get("ticker", "")).strip().upper(): str(
+                profiles.get(str(s.get("ticker", "")).strip().upper(), {}).get("sector", "Unknown")
+            )
+            for s in shared_signals
+            if s.get("ticker")
+        }
+        risk_context = build_portfolio_risk_context(
+            portfolio_value=float(marked_account.net_equity),
+            cash=float(marked_account.cash),
+            current_positions=book.ledger.policy_open_lot_projection(session),
+            pending_positions=book.ledger.policy_pending_entry_projection(),
+            price_cache=None,
+            annualized_volatility_evidence=state.shared_volatility_evidence,
+            earnings_dates={},
+            short_interest={},
+            borrow_available={},
+            margin_used=float(marked_account.margin_used),
+            consumed_event_keys=book.ledger.consumed_event_keys(),
+            config=policy_config,
+            sectors=sectors,
+            require_borrow=False,
+        )
+        candidate_tickers = {
+            str(s.get("ticker", "")).strip().upper()
+            for s in shared_signals
+            if str(s.get("ticker", "")).strip()
+        }
+        missing_candidates = sorted(candidate_tickers - set(risk_context.annualized_volatility))
+        if missing_candidates:
+            raise ValueError(
+                "missing annualized volatility evidence for governed ticker(s): "
+                + ", ".join(missing_candidates)
+            )
+
+        records: list[SignalRecord] = []
+        timely: list[tuple[dict[str, Any], SignalRecord]] = []
+        late_ids: list[str] = []
+        seen_signal_ids: set[str] = set()
+        prior_by_event: dict[tuple[str, str], list[SignalRecord]] = {}
+        owned_prior_signal_ids = book.ledger.cohort_signal_ids(
+            epoch_id=epoch_id, policy_id=policy_id, end_session=session
+        )
+        for row in book.ledger.read_signals(
+            end_session=session, epoch_id=epoch_id, policy_id=policy_id
+        ):
+            if row.signal_id in owned_prior_signal_ids and row.reference_session < session:
+                prior_by_event.setdefault((row.event_key, row.strategy), []).append(row)
+
+        for signal in shared_signals:
+            ticker = str(signal.get("ticker", "")).strip().upper()
+            strategy = str(signal.get("strategy", "")).strip()
+            direction = str(signal.get("direction", "")).strip()
+            if not ticker or not strategy or direction not in {"long", "short", "neutral"}:
+                raise ValueError("candidate identity is incomplete")
+            bar = reference_bars.get(ticker)
+            if (
+                bar is None
+                or bar.ticker != ticker
+                or bar.session != session
+                or bar.adjusted
+                or bar.fetched_at < cutoff
+            ):
+                raise ValueError(f"missing exact raw reference bar for {ticker}/{session}")
+            metadata = signal.get("metadata") if isinstance(signal.get("metadata"), dict) else {}
+            explicit_event_key = metadata.get("event_key")
+            event_key = (
+                str(explicit_event_key)
+                if explicit_event_key and strategy not in ACTIVE_STRATEGY_NAMES
+                else canonical_event_key(strategy, ticker, metadata, session)
+            )
+            sig_id = metric_signal_id(epoch_id, strategy, policy_id, direction, event_key)
+            prior_events = prior_by_event.get((event_key, strategy), [])
+            prior_timely = [
+                row
+                for row in prior_events
+                if (obs := book.ledger.signal_observation(row.signal_id)) is None
+                or obs[2].get("status", "timely") != "cutoff-late"
+            ]
+            if prior_timely:
+                continue
+            if prior_events:
+                sig_id = metric_signal_id(
+                    epoch_id,
+                    strategy,
+                    policy_id,
+                    direction,
+                    stable_id("eligible_event", event_key, session),
+                )
+            if sig_id in seen_signal_ids:
+                continue
+            seen_signal_ids.add(sig_id)
+
+            existing_obs = book.ledger.signal_observation(sig_id)
+            if existing_obs is not None:
+                record, candidate_context, journal_payload = existing_obs
+                if record.reference_session != session:
+                    continue
+                records.append(record)
+                status = str(journal_payload.get("status", "timely"))
+                if status == "cutoff-late":
+                    late_ids.append(sig_id)
+                else:
+                    stored_signal = candidate_context.get("signal")
+                    if not isinstance(stored_signal, dict):
+                        raise ValueError(f"signal {sig_id} lacks canonical committee context")
+                    enriched = dict(stored_signal)
+                    enriched["_signal_id"] = sig_id
+                    enriched["event_key"] = record.event_key
+                    timely.append((enriched, record))
+                continue
+
+            evidence = _canonical_signal_evidence(
+                {
+                    "metadata": metadata,
+                    "score": signal.get("score", 0),
+                    "ticker": ticker,
+                    "strategy": strategy,
+                    "direction": direction,
+                }
+            )
+            observed_at, event_at = _signal_observation_times(strategy, metadata)
+            if observed_at is None:
+                raise ValueError(f"{strategy} candidate lacks observation time")
+            decision_at = max(
+                [cutoff, observed_at] + ([event_at] if event_at is not None else [])
+            )
+            record = SignalRecord(
+                sig_id,
+                epoch_id,
+                policy_id,
+                event_key,
+                strategy,
+                ticker,
+                direction,
+                event_at,
+                observed_at,
+                session,
+                bar.close,
+                decision_at,
+                stable_id("evidence", evidence),
+            )
+            records.append(record)
+            is_late = observed_at > cutoff or (event_at is not None and event_at > cutoff)
+            if is_late:
+                late_ids.append(sig_id)
+                status = "cutoff-late"
+            else:
+                enriched = dict(signal)
+                enriched["ticker"] = ticker
+                enriched["_signal_id"] = sig_id
+                enriched["event_key"] = event_key
+                timely.append((enriched, record))
+                status = "timely"
+
+            llm = metadata.get("llm_analysis")
+            journal_payload = asdict(
+                JournalEntry(
+                    timestamp=record.reference_session.isoformat(),
+                    strategy=record.strategy,
+                    ticker=record.ticker,
+                    direction=record.direction,
+                    score=float(signal.get("score", 0) or 0),
+                    signal_id=record.signal_id,
+                    llm_conviction=(
+                        float(llm.get("conviction", llm.get("score", 0)) or 0)
+                        if isinstance(llm, dict)
+                        else 0.0
+                    ),
+                    regime=(shared_regime or {}).get("overall_regime", ""),
+                    traded=False,
+                    entry_price=None,
+                    metadata={},
+                    status=status,
+                )
+            )
+            book.ledger.record_signal_with_journal(
+                record,
+                journal_payload,
+                record.decision_at,
+                {
+                    "signal": json.loads(
+                        json.dumps(
+                            {
+                                **signal,
+                                "ticker": ticker,
+                                "strategy": strategy,
+                                "direction": direction,
+                            },
+                            sort_keys=True,
+                            default=str,
+                        )
+                    )
+                },
+            )
+
+        consumed = risk_context.consumed_event_keys
+        timely = [
+            (signal, record)
+            for signal, record in timely
+            if not signal.get("journal_only", False)
+            and record.direction in {"long", "short"}
+            and record.event_key not in consumed
+            and (record.direction != "short" or book.size_profile.short_eligible)
+        ]
+        committee_signals = [signal for signal, _ in timely]
+        incomplete_model_phase = model_sample_incomplete(shared_signals) or (
+            state.model_coverage.get("complete") is False
+        )
+        phase_model_coverage: dict[str, Any] = {"complete": not incomplete_model_phase}
+        if incomplete_model_phase:
+            phase_model_coverage["reason"] = "model_deadline_exhausted"
+
+        frozen_decision = book.ledger.committee_decision(session, epoch_id, policy_id)
+        if frozen_decision is None:
+            committee = PortfolioCommittee(
+                book.cohort_config,
+                enabled=book.config.use_llm,
+            )
+            raw_recs = [
+                deepcopy(rec)
+                for rec in horizon_recommendations
+                if rec.direction != "short" or book.size_profile.short_eligible
+            ]
+            eligible_recs = (
+                committee._finalize_recommendations(raw_recs, committee_signals)
+                if committee_signals and raw_recs
+                else []
+            )
+            recommendations, policy_decisions = PortfolioPolicy().evaluate(
+                eligible_recs, risk_context
+            )
+            decision_status = dict(horizon_decision_status)
+            decision_status.setdefault("model_coverage", phase_model_coverage)
+            decision_status.setdefault("shared_horizon_synthesis", True)
+            decision_status["input_count"] = len(committee_signals)
+            decision_status["eligible_count"] = len(committee_signals)
+            decision_status["selected_count"] = len(recommendations)
+            if decision_status.get("status") not in {"failed", "research_hold"}:
+                if not committee_signals:
+                    decision_status["status"] = "no_candidates"
+                elif recommendations:
+                    decision_status["status"] = "selected"
+                else:
+                    decision_status["status"] = "abstained"
+            failures = _enrichment_failures(enrichment)
+            if failures:
+                decision_status["enrichment_failures"] = failures
+            decision_status["selected_signal_ids"] = sorted(
+                {
+                    record.signal_id
+                    for _, record in timely
+                    for rec in recommendations
+                    if record.ticker == rec.ticker
+                    and record.direction == rec.direction
+                    and record.strategy in rec.contributing_strategies
+                }
+            )
+            frozen_decision = {
+                "status": decision_status,
+                "recommendations": [asdict(rec) for rec in recommendations],
+                "policy_decisions": [asdict(row) for row in policy_decisions],
+            }
+            book.ledger.record_committee_decision(session, epoch_id, policy_id, frozen_decision)
+        else:
+            recommendations = [
+                TradeRecommendation(
+                    **{k: v for k, v in row.items() if k not in {"vehicle", "option_spec"}}
+                )
+                for row in frozen_decision["recommendations"]
+            ]
+            decision_status = frozen_decision["status"]
+
+        bridge = ExecutionBridge(book.cohort_config, ledger=book.ledger)
+        rec_specs: list[tuple[TradeRecommendation, tuple[SignalRecord, ...]]] = []
+        for rec in recommendations:
+            contributors = set(rec.contributing_strategies)
+            contributor_records = tuple(
+                sorted(
+                    (
+                        record
+                        for _, record in timely
+                        if record.ticker == rec.ticker
+                        and record.direction == rec.direction
+                        and record.strategy in contributors
+                    ),
+                    key=lambda r: r.signal_id,
+                )
+            )
+            if not contributor_records:
+                continue
+            rec.contributing_signal_ids = tuple(r.signal_id for r in contributor_records)
+            rec_specs.append((rec, contributor_records))
+
+        exit_specs, cancellations = self._build_exit_specs(
+            book, session, cutoff, eligible_session, reference_bars, state.shared_data, book.config.horizon
+        )
+        staged_ids: list[str] = []
+
+        def persist_staging() -> None:
+            for intent in cancellations:
+                book.ledger.cancel_intent(
+                    intent.intent_id, cutoff, "strategy exit superseded resting stop"
+                )
+            for intent, lot_quantities in exit_specs:
+                book.ledger.stage_exit_intent(intent, lot_quantities)
+                staged_ids.append(intent.intent_id)
+            held = {str(p["ticker"]) for p in book.ledger.open_positions()}
+            for rec, contributor_records in rec_specs:
+                if rec.ticker in held or book.ledger.pending_exit_intents(rec.ticker):
+                    continue
+                intent_meta = {
+                    "sector": str(risk_context.sectors.get(rec.ticker, "Unknown")),
+                    "event_key": rec.event_key,
+                    "source_event_keys": list(rec.source_event_keys),
+                    "strategy_tags": list(rec.strategy_tags),
+                    "risk_tags": list(rec.risk_tags),
+                    "annualized_volatility": dict(risk_context.annualized_volatility),
+                }
+                try:
+                    intent = bridge.stage_intent(
+                        rec,
+                        contributor_records,
+                        book.ledger.account_state(max_mark_session=session),
+                        cutoff,
+                        eligible_session,
+                        meta=intent_meta,
+                    )
+                except ZeroShareIntentError:
+                    logger.info(
+                        "Skipping %s %s: approved allocation sizes to zero shares",
+                        rec.ticker,
+                        rec.direction,
+                    )
+                    continue
+                staged_ids.append(intent.intent_id)
+
+        executed, _ = book.ledger.complete_staging(
+            session, epoch_id, policy_id, cutoff, persist_staging
+        )
+        if not executed:
+            staged_ids = []
+        return {
+            "signals": [r.__dict__ for r in records],
+            "recommendations": [rec.__dict__ for rec, _ in rec_specs],
+            "intents_staged": staged_ids,
+            "cutoff_late": late_ids,
+            "regime": shared_regime,
+            "account": marked_account.__dict__,
+            "replayed": not executed,
+            "committee_decision_status": decision_status,
+        }
+
+    def _stage_daily_results(self, state: DailyRunState) -> dict[str, Any]:
+        all_signals = [s for sigs, _, _ in state.horizon_signals.values() for s in sigs]
+        if state.volatility_quarantines:
+            yf_payload = state.shared_data.get("yfinance") if isinstance(state.shared_data, dict) else None
+            leaked_signal = any(
+                str(s.get("ticker", "")).strip().upper() in state.volatility_quarantines
+                for s in all_signals
+            )
+            leaked_scope = any(
+                str(tk).strip().upper() in state.volatility_quarantines
+                for scope in state.cohort_scopes.values()
+                for tk in scope
+            )
+            if _has_yfinance_price_outage(yf_payload) or leaked_signal or leaked_scope:
+                return state.fail_candidates("unproven candidate exclusion", degraded=False)
+
+        non_ipo_degraded = bool(state.candidate_issue_references) and not _short_history_only(
+            state.candidate_issue_references
+        )
+        staging_valid = not non_ipo_degraded and not state.uncontained_reference_issue
+        snap_staging_valid = staging_valid
+        snap_quarantines = set(state.candidate_bar_quarantines)
+        if state.epoch_id is not None:
+            for persisted_issue in self._metric_store.read_session_candidate_input_issues(
+                state.epoch_id, state.session
+            ):
+                if persisted_issue.dependency_kind == "reference_bar":
+                    snap_quarantines.add(persisted_issue.ticker)
+                if not (
+                    persisted_issue.dependency_kind == "volatility_history"
+                    and persisted_issue.reason_code == "insufficient_history"
+                ):
+                    snap_staging_valid = False
+
+        if state.horizon_signals:
+            selected_horizon = (
+                "3m" if "3m" in state.horizon_signals else sorted(state.horizon_signals)[0]
+            )
+            owner_horizons = {b.config.horizon for b in self.cohorts}
+            canonical_horizon = (
+                "3m"
+                if "3m" in owner_horizons
+                else (sorted(owner_horizons)[0] if owner_horizons else selected_horizon)
+            )
+            _, regime, _ = state.horizon_signals[selected_horizon]
+            self.generation_db.save_regime_snapshot(
+                regime,
+                session=state.session,
+                epoch_id=state.epoch_id,
+                horizon=canonical_horizon,
+                execution_valid=True,
+                staging_valid=snap_staging_valid,
+                candidate_bar_quarantines=tuple(sorted(snap_quarantines)),
+            )
+
+        allowance = model_phase_budget_seconds(self.config)
+        outer_deadline = current_model_deadline()
+        state.model_deadline = min(
+            time.monotonic() + allowance,
+            state.model_deadline if state.model_deadline is not None else float("inf"),
+            outer_deadline if outer_deadline is not None else float("inf"),
+        )
+
+        try:
+            with provider_budget("enrichment", state.model_deadline):
+                enrichment = self._fetch_enrichment(all_signals)
+        except SourceFetchError as error:
+            enrichment = {
+                "errors": {"openbb": {"reason_code": error.reason_code, "status": "unavailable"}}
+            }
+        except Exception as error:
+            _log_boundary_failure("decision_enrichment", state.session, error)
+            enrichment = {
+                "errors": {"openbb": {"reason_code": "provider_error", "status": "unavailable"}}
+            }
+
+        reference_bars = {**state.governed_reference_bars, **state.candidate_reference_bars}
+        cutoff = session_close(state.session)
+
+        # 1 committee synthesis call per horizon (4/day, not 16/day).
+        # Exclude post-cutoff (16:00 ET) late signals before synthesis to prevent causal lookahead;
+        # full h_signals still reach _stage_cohort so late signals persist for T+1 pending_late_signals.
+        horizon_committee_cache: dict[str, tuple[list[TradeRecommendation], dict[str, Any]]] = {}
+        seen_horizons = sorted({b.config.horizon for b in state.valid})
         for h in seen_horizons:
             h_signals, h_regime, _ = state.horizon_signals[h]
-            h_cohorts = [c for c in state.valid if c["config"].horizon == h]
-            if h_cohorts and all(
-                callable(getattr(c.get("ledger"), "committee_decision", None))
-                and c["ledger"].committee_decision(
-                    state.session,
-                    state.epoch_id,
-                    c["engine"].ar_config.get("paper_ledger", {}).get("policy_id")
-                    or state.owner._policy_id_for_horizon(h),
-                )
-                is not None
-                for c in h_cohorts
+            h_books = [b for b in state.valid if b.config.horizon == h]
+            if h_books and all(
+                b.ledger.committee_decision(state.session, state.epoch_id, b.policy_id) is not None
+                for b in h_books
             ):
+                horizon_committee_cache[h] = ([], {"status": "replayed"})
                 continue
-            h_committee_cfg = state.owner._base_config
-            if h_cohorts and all(
-                not getattr(c["engine"], "config", {}).get("autoresearch", {}).get("paper_trade", {}).get("portfolio_committee_enabled", True)
-                for c in h_cohorts
-            ):
-                h_committee_cfg = {
-                    **state.owner._base_config,
-                    "autoresearch": {
-                        **state.owner._base_config.get("autoresearch", {}),
-                        "paper_trade": {
-                            **state.owner._base_config.get("autoresearch", {}).get("paper_trade", {}),
-                            "portfolio_committee_enabled": False,
-                        },
-                    },
-                }
-            h_committee = PortfolioCommittee(h_committee_cfg)
+            timely_h_signals: list[dict[str, Any]] = []
+            for sig in h_signals:
+                sig_strategy = str(sig.get("strategy", "")).strip()
+                sig_meta = sig.get("metadata") if isinstance(sig.get("metadata"), Mapping) else {}
+                try:
+                    obs_at, ev_at = _signal_observation_times(sig_strategy, sig_meta)
+                except (TypeError, ValueError):
+                    continue
+                if (obs_at is not None and obs_at > cutoff) or (
+                    ev_at is not None and ev_at > cutoff
+                ):
+                    continue
+                timely_h_signals.append(sig)
+            h_enabled = any(b.config.use_llm for b in h_books)
+            h_committee = PortfolioCommittee(self.config, enabled=h_enabled)
             with model_budget(state.model_deadline):
                 h_recs = h_committee.synthesize_horizon(
                     horizon=h,
-                    signals=h_signals,
+                    signals=timely_h_signals,
                     regime=h_regime,
-                    enrichment=horizon_enrichment,
+                    enrichment=enrichment,
                     model_coverage=state.model_coverage,
                 )
             h_status = dict(
-                getattr(h_committee, "last_decision_status", None)
+                h_committee.last_decision_status
                 or {
                     "status": "selected" if h_recs else "no_candidates",
-                    "model_coverage": dict(state.model_coverage or {"complete": True}),
+                    "model_coverage": dict(state.model_coverage),
                     "shared_horizon_synthesis": True,
                 }
             )
             horizon_committee_cache[h] = (list(h_recs), h_status)
 
-    for cohort in state.valid:
-        cfg, engine = cohort["config"], cohort["engine"]
-        signals, regime, _ = state.horizon_signals[cfg.horizon]
-        summaries = state.governed_summaries_by_cohort.get(cfg.name, [])
-        h_cached = horizon_committee_cache.get(cfg.horizon)
-        try:
-            with model_budget(state.model_deadline):
-                staged = engine.screen_and_stage(
-                    trading_date=state.trading_date,
-                    data=state.shared_data,
-                    shared_signals=signals,
-                    shared_regime=regime,
-                    enrichment=enrichment,
-                    size_profile=cohort.get("size_profile"),
-                    marked_account=cohort["marked_account"],
-                    annualized_volatility_evidence=state.shared_volatility_evidence,
-                    model_coverage=state.model_coverage,
-                    horizon_recommendations=h_cached[0] if h_cached is not None else None,
-                    horizon_decision_status=h_cached[1] if h_cached is not None else None,
+        for book in state.valid:
+            signals, regime, _ = state.horizon_signals[book.config.horizon]
+            h_recs, h_status = horizon_committee_cache[book.config.horizon]
+            try:
+                with model_budget(state.model_deadline):
+                    staged = self._stage_cohort(
+                        book,
+                        state,
+                        signals,
+                        regime,
+                        enrichment,
+                        reference_bars,
+                        h_recs,
+                        h_status,
+                    )
+                fills = book.ledger.read_fills(state.session, state.session)
+                staged.update(
+                    trades_opened=[f.fill_id for f in fills if f.side in {"buy", "short"}],
+                    trades_closed=[f.fill_id for f in fills if f.side in {"sell", "cover"}],
+                    error=False,
+                    degraded=non_ipo_degraded,
+                    execution_valid=True,
+                    staging_valid=staging_valid,
+                    candidate_bar_quarantines=state.candidate_bar_quarantines,
+                    governed_failure_map={},
                 )
-            fills = cohort["ledger"].read_fills(state.session, state.session)
-            staged.update(
-                trades_opened=[
-                    fill.fill_id for fill in fills if fill.side in {"buy", "short"}
-                ],
-                trades_closed=[
-                    fill.fill_id for fill in fills if fill.side in {"sell", "cover"}
-                ],
-                error=False,
-                degraded=bool(state.candidate_bar_quarantines or summaries),
-                execution_valid=True,
-                staging_valid=staging_valid,
-                candidate_bar_quarantines=state.candidate_bar_quarantines,
-                governed_bar_recoveries=summaries,
-                governed_failure_map={},
-            )
-            if state.new_entry_eligibility is not None:
-                staged['new_entry_eligibility'] = {
-                    'policy': state.new_entry_eligibility['policy'],
-                    'reference_session': state.trading_date,
-                    'decisions': state.new_entry_eligibility['decisions'],
-                    'excluded_tickers': sorted(state.ineligible_new_entries),
-                }
-            if containment_issues:
-                from .candidate_inputs import (candidate_acceptance_payload, containment_key,
-                                               validate_candidate_obligations)
-                ledger = cohort["ledger"]
-                acceptances = []
-                for issue in containment_issues:
-                    validate_candidate_obligations(ledger._connection, issue)
-                    acceptances.append((
-                        containment_key(issue, cfg.name),
-                        candidate_acceptance_payload(ledger._connection, issue, cfg.name),
-                    ))
-                with ledger.transaction():
-                    for key, proof in acceptances:
-                        ledger._connection.execute(
-                            "INSERT OR IGNORE INTO schema_metadata(metadata_key,metadata_value) VALUES (?,?)",
-                            (key, proof))
-            state.results[cfg.name] = staged
-        except Exception as error:
-            logger.error("Cohort %s staging failed", cfg.name, exc_info=True)
-            state.results[cfg.name] = failure_result(
-                str(error),
-                degraded=bool(state.candidate_bar_quarantines),
-                execution_valid=True,
-                staging_valid=False,
-                candidate_bar_quarantines=state.candidate_bar_quarantines,
-                governed_bar_recoveries=summaries,
-                governed_failure_map={},
-            )
-    return state.finalize()
+                state.results[book.config.name] = staged
+            except Exception as error:
+                logger.error("Cohort %s staging failed", book.config.name, exc_info=True)
+                state.results[book.config.name] = failure_result(
+                    str(error),
+                    degraded=bool(state.candidate_bar_quarantines),
+                    execution_valid=True,
+                    staging_valid=False,
+                    candidate_bar_quarantines=state.candidate_bar_quarantines,
+                    governed_failure_map={},
+                )
+        return self._finalize_results(state, state.results)
 
+    # ------------------------------------------------------------------
+    # Finalization
+    # ------------------------------------------------------------------
 
-@dataclass(frozen=True)
-class DailyRunSummary:
-    outcome: str
-    total: int
-    failed: tuple[str, ...]
-    degraded: tuple[str, ...]
-    execution_valid: bool
-    candidate_bar_quarantines: tuple[str, ...]
-    governed_bar_recoveries: tuple[dict[str, object], ...]
-    governed_failure_map: dict[str, str]
-    candidate_input_issues: tuple[dict[str, object], ...]
-    degradation_label: str | None
-    input_coverage_valid: bool
-    source_health_failures: tuple[dict[str, object], ...]
-
-
-def summarize_cohort_results(
-    results: dict, trading_date: str | None = None
-) -> DailyRunSummary:
-    issue_results = {
-        name: result
-        for name, result in results.items()
-        if isinstance(result, dict) and result.get("candidate_input_issues")
-    }
-    candidate_issues = (
-        tuple(aggregate_candidate_input_issues(issue_results, trading_date))
-        if issue_results
-        else ()
-    )
-    source_failures = tuple(aggregate_source_health_failures(results, trading_date))
-    coverage_valid = bool(results) and all(
-        isinstance(result, dict) and result.get("input_coverage_valid", True) is True
-        for result in results.values()
-    )
-    recoveries, failures = aggregate_governed_reporting(results)
-    n_failed, total, failed = count_failed_cohorts(results)
-    n_degraded, _, degraded = count_degraded_cohorts(results)
-    quarantines = tuple(
-        sorted(
-            {
-                str(ticker)
-                for name in degraded
-                for ticker in results[name].get("candidate_bar_quarantines", [])
+    def _finalize_results(
+        self, state: DailyRunState, finalized: dict[str, Any]
+    ) -> dict[str, Any]:
+        all_cohort_names = sorted(b.config.name for b in self.cohorts)
+        if not state.candidate_issues_hydrated:
+            by_id: dict[str, dict[str, Any]] = {
+                str(ref["issue_id"]): dict(ref) for ref in state.candidate_issue_references
             }
-        )
-    )
-    execution_valid = bool(results) and all(
-        isinstance(result, dict) and result.get("execution_valid") is True
-        for result in results.values()
-    )
-    label = None
-    if n_degraded:
-        if recoveries and candidate_issues:
-            label = "candidate input issue; governed bar recovery"
-        elif recoveries and quarantines:
-            label = "candidate data quarantined; governed bar recovery"
-        elif recoveries:
-            label = "governed bar recovery"
-        elif candidate_issues:
-            label = "candidate input issue"
-        elif quarantines:
-            label = "candidate data quarantined"
-        if source_failures:
-            label = (label + "; " if label else "") + "source coverage incomplete"
-        committees = [result.get('committee_decision_status', {}) for result in results.values() if isinstance(result, dict)]
-        if any(status.get('degraded') and (status.get('status') not in {'selected', 'abstained', 'no_candidates'}
-                or status.get('model_coverage', {}).get('complete') is False) for status in committees):
-            label = (label + "; " if label else "") + "committee decision unavailable"
-        if any(status.get('enrichment_failures') or status.get('research_enrichment_scope', {}).get('excluded')
-                for status in committees):
-            label = (label + "; " if label else "") + "optional enrichment incomplete"
-        if any(result.get("outcome_coverage_valid") is False for result in results.values() if isinstance(result, dict)):
-            label = (label + "; " if label else "") + "outcome evidence incomplete"
-    outcome = (
-        RunOutcome.FAILED.value
-        if n_failed
-        else RunOutcome.DEGRADED.value
-        if n_degraded
-        else RunOutcome.CLEAN.value
-    )
-    return DailyRunSummary(
-        outcome,
-        total,
-        tuple(failed),
-        tuple(degraded),
-        execution_valid,
-        quarantines,
-        tuple(recoveries),
-        failures,
-        candidate_issues,
-        label,
-        coverage_valid,
-        source_failures,
-    )
+            for res in finalized.values():
+                if not isinstance(res, dict):
+                    continue
+                for ref in res.get("candidate_input_issues") or ():
+                    if not isinstance(ref, dict) or "issue_id" not in ref:
+                        continue
+                    iid = str(ref["issue_id"])
+                    if iid in by_id:
+                        merged = sorted(
+                            {*by_id[iid].get("affected_cohorts", ()), *ref.get("affected_cohorts", ())}
+                        )
+                        by_id[iid] = {**by_id[iid], "affected_cohorts": merged}
+                    else:
+                        by_id[iid] = dict(ref)
+            if state.epoch_id is not None:
+                try:
+                    persisted_issues = self._metric_store.read_session_candidate_input_issues(
+                        state.epoch_id, state.session
+                    )
+                except ValueError:
+                    persisted_issues = ()
+                for issue in persisted_issues:
+                    if issue.dependency_kind == "reference_bar" and "local_proven" not in (
+                        issue.detail or ""
+                    ):
+                        state.uncontained_reference_issue = True
+                    if issue.issue_id not in by_id:
+                        by_id[issue.issue_id] = _issue_reference(issue, all_cohort_names)
+                    elif state.completed:
+                        merged = sorted(
+                            {*by_id[issue.issue_id].get("affected_cohorts", ()), *all_cohort_names}
+                        )
+                        by_id[issue.issue_id] = {
+                            **by_id[issue.issue_id],
+                            "affected_cohorts": merged,
+                        }
+            state.candidate_issue_references[:] = sorted(
+                by_id.values(),
+                key=lambda r: (
+                    str(r["session"]),
+                    str(r["dependency_kind"]),
+                    str(r["ticker"]),
+                    str(r["issue_id"]),
+                ),
+            )
+            state.candidate_issues_hydrated = True
+
+        for name, result in finalized.items():
+            if not isinstance(result, dict):
+                continue
+            result.setdefault("degraded", False)
+            result.setdefault("execution_valid", not bool(result.get("error")))
+            result.setdefault(
+                "staging_valid", not bool(result.get("error")) and not bool(result["degraded"])
+            )
+            result.setdefault("candidate_bar_quarantines", [])
+            references = [
+                ref
+                for ref in state.candidate_issue_references
+                if name in ref.get("affected_cohorts", ())
+            ]
+            if references:
+                result["candidate_input_issues"] = references
+                if not _short_history_only(references):
+                    result["degraded"] = True
+                    result["staging_valid"] = False
+                result["candidate_bar_quarantines"] = sorted(
+                    {
+                        *result["candidate_bar_quarantines"],
+                        *(
+                            str(r["ticker"])
+                            for r in references
+                            if r["dependency_kind"] == "reference_bar"
+                            and not (
+                                result.get("error")
+                                and str(r["ticker"]) in state.governed_reference_bars
+                            )
+                        ),
+                    }
+                )
+
+        apply_source_coverage(state, finalized)
+        for book in self.cohorts:
+            result = finalized.get(book.config.name)
+            if not isinstance(result, dict) or state.epoch_id is None:
+                continue
+            decision = book.ledger.committee_decision(state.session, state.epoch_id, book.policy_id)
+            if decision is not None:
+                result["committee_decision_status"] = decision["status"]
+                if decision["status"].get("degraded"):
+                    result["degraded"] = True
+        return finalized
+
+
+__all__ = [
+    "OPTIONAL_ENRICHMENT_SOURCES",
+    "CohortBook",
+    "DailyRunState",
+    "DailyRunner",
+    "_metadata_timestamp",
+    "count_degraded_cohorts",
+    "count_failed_cohorts",
+    "failure_result",
+    "filter_horizon_signals",
+    "hold_incomplete_model_sample",
+    "model_sample_incomplete",
+    "qualifying_short_history",
+]

@@ -4,7 +4,10 @@ import pandas as pd
 import pytest
 
 from tradingagents.strategies.data_sources import cftc_source as mod
-from tradingagents.strategies.orchestration.source_inputs import successful_source
+
+
+def successful_source(payload) -> bool:
+    return isinstance(payload, dict) and payload.get("error") in (None, "")
 
 
 def install(monkeypatch, latest="2026-10-13", acquired="2026-10-21T22:00:00+00:00", *, col=None):

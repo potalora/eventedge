@@ -6,7 +6,7 @@ from typing import Iterable, Mapping
 
 from tradingagents.strategies.execution.models import CorporateAction, MarketBar
 
-from .calendar import XNYSCalendar
+from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
 from .identity import _stable_id
 from .models import OutcomeRecord, SignalMetricRecord
 from .populations import ELIGIBILITY_FIELDS, is_actionable

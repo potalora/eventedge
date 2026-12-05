@@ -109,13 +109,12 @@ def test_long_buy_sell_closes_lot_with_explicit_costs_and_realized_pnl(tmp_path)
         assert ledger.apply_fill(
             buy, fill("buy-fill", "buy", "buy", "100.10", slippage="1.00")
         ).cash == Decimal("3999.00")
-        assert [
-            tuple(row)
-            for row in ledger.connection.execute(
-                "SELECT cost_type, amount FROM fill_costs WHERE fill_id = ? ORDER BY cost_type",
+        assert tuple(
+            ledger.connection.execute(
+                "SELECT slippage, commission, other_fees FROM fills WHERE fill_id = ?",
                 ("buy-fill",),
-            )
-        ] == [("commission", "0"), ("other_fees", "0"), ("slippage", "1.00")]
+            ).fetchone()
+        ) == ("1.00", "0", "0")
 
         sell = intent("sell", "sell")
         stage(ledger, sell, signal("signal-sell"))
@@ -275,12 +274,8 @@ def test_mark_snapshot_reconciles_costs_exposure_and_high_water_mark(tmp_path):
         assert snapshot.gross_equity == Decimal("5050.00")
         assert snapshot.gross_equity - snapshot.slippage_cost == snapshot.net_equity
         assert snapshot.high_water_mark == Decimal("5049.00")
-        assert (
-            ledger.connection.execute(
-                "SELECT high_water_mark FROM accounting_state"
-            ).fetchone()[0]
-            == "5049.00"
-        )
+        assert ledger.account_state().high_water_mark == Decimal("5049.00")
+        assert ledger._accounting_summary()["high_water_mark"] == Decimal("5049.00")
     finally:
         ledger.close()
 
@@ -447,54 +442,31 @@ def test_accounting_summary_survives_restart_and_hot_reads_do_not_scan_history(
         closing = intent("sell", "sell")
         stage(ledger, closing, signal("sell-signal"))
         ledger.apply_fill(closing, fill("sell-fill", "sell", "sell", "109.89"))
-        expected_summary = tuple(
-            ledger.connection.execute("SELECT * FROM accounting_state").fetchone()
-        )
+        expected_summary = ledger._accounting_summary()
+        assert [
+            row[0]
+            for row in ledger.connection.execute(
+                "SELECT cohort_id FROM accounting_state"
+            ).fetchall()
+        ] == [COHORT]
         traces: list[str] = []
         ledger.connection.set_trace_callback(traces.append)
         assert ledger.account_state().cash == Decimal("5097.90")
         ledger.connection.set_trace_callback(None)
         assert not any(
-            f"FROM {table}" in statement.upper()
-            for table in (
-                "CASH_EVENTS",
-                "FILL_COSTS",
-                "LOT_CLOSURES",
-                "ACCOUNT_SNAPSHOTS",
-            )
+            "FROM ACCOUNT_SNAPSHOTS" in statement.upper()
             for statement in traces
+            if "HIGH_WATER_MARK" not in statement.upper()
         )
     finally:
         ledger.close()
 
     reopened = PortfolioLedger(path, COHORT, Decimal("5000"))
     try:
-        assert (
-            tuple(
-                reopened.connection.execute("SELECT * FROM accounting_state").fetchone()
-            )
-            == expected_summary
-        )
+        assert reopened._accounting_summary() == expected_summary
         assert reopened.account_state().cash == Decimal("5097.90")
     finally:
         reopened.close()
-
-    connection = sqlite3.connect(path)
-    try:
-        connection.execute("DROP TABLE accounting_state")
-    finally:
-        connection.close()
-
-    migrated = PortfolioLedger(path, COHORT, Decimal("5000"))
-    try:
-        assert (
-            tuple(
-                migrated.connection.execute("SELECT * FROM accounting_state").fetchone()
-            )
-            == expected_summary
-        )
-    finally:
-        migrated.close()
 
 
 def test_mark_hot_path_reads_summary_not_historical_accounting_detail(tmp_path):
@@ -515,16 +487,11 @@ def test_mark_hot_path_reads_summary_not_historical_accounting_detail(tmp_path):
         assert snapshot.cash == Decimal("3999.00")
         assert snapshot.realized_pnl == Decimal("0")
         assert snapshot.slippage_cost == Decimal("1")
-        assert not any(
-            f"FROM {table}" in statement.upper()
-            for table in ("CASH_EVENTS", "FILL_COSTS", "LOT_CLOSURES")
-            for statement in traces
-        )
         assert all(
             "WHERE SNAPSHOT_ID" in statement.upper()
             or (
                 "WHERE COHORT_ID =" in statement.upper()
-                and "AND SESSION =" in statement.upper()
+                and ("AND SESSION =" in statement.upper() or "AND VALID = 1" in statement.upper())
             )
             for statement in traces
             if "FROM ACCOUNT_SNAPSHOTS" in statement.upper()

@@ -18,19 +18,14 @@ import threading
 import time
 from typing import Callable
 
-import requests
-
 from .fetch_errors import SourceFetchError, source_fetch_error
 
 PROVIDER_LIMITS = {
     "alpaca": ((200, 60),),
-    "courtlistener": ((5, 60), (50, 3600), (125, 86400)),
-    "edgar": ((1, 0.1),),
     "noaa": ((5, 1), (10000, 86400)),
     "finnhub": ((60, 60),),
     # Official FRED API errors policy: 120 requests per minute.
     "fred": ((120, 60),),
-    "regulations": ((1, 0.5),),
     "usaspending": ((1, 0.5),),
 }
 _RETRY_STATUS = {429, 500, 502, 503, 504}
@@ -132,19 +127,46 @@ def provider_timeout(provider, maximum=15):
     return min(maximum, remaining)
 
 
-def read_bounded_response(response, *, provider: str, max_bytes: int,
-                          chunk_size: int = 65536) -> bytes:
+_DEFAULT_READ_TIMEOUT = 15.0
+
+
+def read_bounded_response(response, *, provider: str | None = None, max_bytes: int,
+                          chunk_size: int = 65536, deadline: float | None = None) -> bytes:
     """Read streamed, decompressed bytes within the caller's active budget.
 
-    The request must use stream=True. The caller owns response.close in a
-    finally block. Checks surround every read; an existing socket inactivity
-    timeout remains cooperative, but a late chunk is never accepted.
+    Uses ``httpx.Response.iter_bytes`` (with an ``iter_content`` duck-type
+    fallback for test fakes). The caller owns ``response.close`` in a finally
+    block. Monotonic deadline checks surround every chunk so slow trickle
+    streams never bypass wall-clock bounds.
     """
     if type(max_bytes) is not int or max_bytes < 0:
         raise ValueError("invalid response byte limit")
     if type(chunk_size) is not int or not 1 <= chunk_size <= 65536:
         raise ValueError("invalid response chunk size")
-    provider_timeout(provider)
+    if deadline is not None and (
+        isinstance(deadline, bool)
+        or not isinstance(deadline, (int, float))
+        or not math.isfinite(deadline)
+    ):
+        raise ValueError("invalid response deadline")
+
+    budget = _CURRENT.get()
+    has_matching_budget = (
+        provider is not None and budget is not None and budget.provider == provider
+    )
+    effective_deadline = (
+        deadline
+        if deadline is not None
+        else (None if has_matching_budget else time.monotonic() + _DEFAULT_READ_TIMEOUT)
+    )
+
+    def _check_deadline() -> None:
+        if provider is not None:
+            provider_timeout(provider)
+        if effective_deadline is not None and time.monotonic() >= effective_deadline:
+            raise SourceFetchError("Provider acquisition deadline exhausted", reason_code="timeout")
+
+    _check_deadline()
     length = response.headers.get("Content-Length")
     if isinstance(length, str) and length.isascii() and length.isdigit():
         # A declared over-limit wire body can be rejected before acquisition.
@@ -153,27 +175,32 @@ def read_bounded_response(response, *, provider: str, max_bytes: int,
             raise SourceFetchError("Provider response exceeds byte limit", reason_code="invalid_response")
     content = bytearray()
     try:
-        chunks = iter(response.iter_content(chunk_size=chunk_size))
+        if hasattr(response, "iter_bytes") and callable(response.iter_bytes):
+            # Pass chunk_size=None so httpx yields decoded wire chunks immediately
+            # instead of buffering up to chunk_size (64 KiB) in ByteChunker, allowing
+            # _check_deadline() to abort slow trickle bodies on every chunk.
+            chunks = iter(response.iter_bytes(chunk_size=None))
+        else:
+            chunks = iter(response.iter_content(chunk_size=chunk_size))
         while True:
-            provider_timeout(provider)
+            _check_deadline()
             try:
                 chunk = next(chunks)
             except StopIteration:
-                provider_timeout(provider)
+                _check_deadline()
                 break
-            provider_timeout(provider)
+            _check_deadline()
             if not isinstance(chunk, bytes):
                 raise SourceFetchError("Provider response chunk invalid", reason_code="invalid_response")
             if len(content) + len(chunk) > max_bytes:
                 raise SourceFetchError("Provider response exceeds byte limit", reason_code="invalid_response")
             content.extend(chunk)
-        provider_timeout(provider)
+        _check_deadline()
         result = bytes(content)
-        provider_timeout(provider)
+        _check_deadline()
         return result
     except Exception as error:
-        # requests wraps urllib3 body-read timeouts in ConnectionError or
-        # ChunkedEncodingError. Preserve a typed timeout in that bounded chain,
+        # Preserve a typed timeout anywhere in the bounded exception chain
         # without inspecting messages, URLs or provider bodies.
         failure = source_fetch_error("Provider response acquisition failed", error)
         current, seen = error, set()
@@ -316,10 +343,10 @@ def _run(provider, operation, attempt, *, before_attempt=None, return_statuses=(
 
 def provider_request(provider, method, url, *, operation=None, transport=None,
                      before_attempt=None, return_statuses=(), response_validator=None, **kwargs):
-    """Request with bounded retries, retaining requests.get/post monkeypatches.
+    """Request via shared httpx.Client with bounded retries and rate limits.
 
-    transport optionally supplies a session's bound get/post for providers with
-    required transport adapters. It has the same (url, **kwargs) protocol.
+    transport optionally supplies a custom (url, **kwargs) callable for tests
+    or provider-specific wrappers.
     before_attempt can reject a capped acquisition before any rate slot is
     reserved. It runs for every retry and must not acquire or count requests.
     return_statuses explicitly transfers selected non-retryable HTTP errors to
@@ -335,8 +362,15 @@ def provider_request(provider, method, url, *, operation=None, transport=None,
                    or status in _RETRY_STATUS for status in return_statuses)
             or len(set(return_statuses)) != len(return_statuses)):
         raise ValueError("invalid returned HTTP status policy")
-    method = method.lower()
-    request = transport or getattr(requests, method)
+    method_lower = method.lower()
+    method_upper = method.upper()
+    if transport is not None:
+        request = transport
+    else:
+        from tradingagents.strategies import http_client
+
+        def request(target_url, **opts):
+            return http_client.httpx_request(method_upper, target_url, **opts)
     def attempt(remaining):
         options = dict(kwargs)
         timeout = options.get("timeout", 15)
@@ -352,7 +386,7 @@ def provider_request(provider, method, url, *, operation=None, transport=None,
         options['before_attempt'] = before_attempt
     if response_validator is not None:
         options['response_validator'] = response_validator
-    return _run(provider, operation or method, attempt, **options)
+    return _run(provider, operation or method_lower, attempt, **options)
 
 
 def provider_call(provider, operation, callable, *, maximum_seconds=None):

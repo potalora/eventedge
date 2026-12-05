@@ -1,4 +1,4 @@
-"""Finnhub data source for earnings transcripts and company news.
+"""Finnhub data source for earnings calendar, company news, and supply-chain peers.
 
 Free tier: 60 calls/min. Used by P1/P2 (earnings call analysis)
 and P6 (supply chain disruption news).
@@ -6,41 +6,48 @@ and P6 (supply chain disruption news).
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
-import random
-import re
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-import requests
-from urllib3.exceptions import ProtocolError as Urllib3ProtocolError
-from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
+import httpx
+
+from tradingagents.strategies.http_client import httpx_request
+
+from .fetch_errors import (
+    SourceFetchError,
+    source_date,
+    source_fetch_error,
+    source_number,
+    source_text,
+)
+from .request_policy import (
+    current_provider_deadline,
+    provider_budget,
+    provider_clock_time,
+    provider_request,
+    provider_subbudget,
+    read_bounded_response,
+)
 
 logger = logging.getLogger(__name__)
 
-_RATE_DELAY = 1.1  # ~60 calls/min → 1 call/sec with margin
 _MIN_REQUEST_BUDGET_S = 0.05
 _MAX_ATTEMPTS_CAP = 4
 _MAX_REQUEST_TIMEOUT_S = 60.0
 _MAX_BACKOFF_S = 30.0
+_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 _FINNHUB_API_BASE_URL = "https://api.finnhub.io/api/v1"
 
-# The engine normally stops waiting for all API-key sources after 300 seconds.
-# This source's one scheduling budget defaults to 240 seconds and is capped at
-# 270 seconds, preserving at least a 30-second margin. Requests connect/read
-# values are inactivity timeouts, not total wall-clock cancellation: a current
-# request can overrun this deadline, but no later request or retry may start.
 _DEFAULT_WORKFLOW_BUDGET_S = 240.0
 _MAX_WORKFLOW_BUDGET_S = 270.0
-_RETRYABLE_SERVER_STATUS_CODES = frozenset({500, 502, 503, 504})
 
 _DEFAULT_RELIABILITY: dict[str, Any] = {
-    "rate_delay_s": _RATE_DELAY,
     "workflow_budget_s": _DEFAULT_WORKFLOW_BUDGET_S,
     "earnings_calendar": {
         "connect_timeout_s": 5.0,
@@ -95,32 +102,6 @@ def _company_news_publication_time(value: object) -> str | None:
         return None
 
 
-@dataclass(frozen=True)
-class _RetryPolicy:
-    connect_timeout_s: float
-    read_timeout_s: float
-    max_attempts: int
-    base_backoff_s: float
-    max_backoff_s: float
-    jitter_s: float
-    retry_transport: bool = True
-    retry_server_errors: bool = True
-    pass_timeout: bool = True
-
-
-_RATE_LIMIT_POLICY = _RetryPolicy(
-    connect_timeout_s=0.0,
-    read_timeout_s=0.0,
-    max_attempts=4,
-    base_backoff_s=2.0,
-    max_backoff_s=8.0,
-    jitter_s=0.0,
-    retry_transport=True,
-    retry_server_errors=True,
-    pass_timeout=False,
-)
-
-
 def _bounded_float(
     value: Any,
     default: float,
@@ -137,94 +118,49 @@ def _bounded_float(
     return min(parsed, maximum)
 
 
-def _build_policy(config: Mapping[str, Any], endpoint: str) -> _RetryPolicy:
+def _endpoint_settings(config: Mapping[str, Any], endpoint: str) -> dict[str, Any]:
     defaults = _DEFAULT_RELIABILITY[endpoint]
     supplied = config.get(endpoint, {})
     if not isinstance(supplied, Mapping):
         supplied = {}
-
     try:
         max_attempts = int(supplied.get("max_attempts", defaults["max_attempts"]))
     except (OverflowError, TypeError, ValueError):
         max_attempts = defaults["max_attempts"]
-
-    return _RetryPolicy(
-        connect_timeout_s=_bounded_float(
+    return {
+        "connect_timeout_s": _bounded_float(
             supplied.get("connect_timeout_s"),
             defaults["connect_timeout_s"],
             minimum=_MIN_REQUEST_BUDGET_S,
             maximum=_MAX_REQUEST_TIMEOUT_S,
         ),
-        read_timeout_s=_bounded_float(
+        "read_timeout_s": _bounded_float(
             supplied.get("read_timeout_s"),
             defaults["read_timeout_s"],
             minimum=_MIN_REQUEST_BUDGET_S,
             maximum=_MAX_REQUEST_TIMEOUT_S,
         ),
-        max_attempts=min(max(max_attempts, 1), _MAX_ATTEMPTS_CAP),
-        base_backoff_s=_bounded_float(
+        "max_attempts": min(max(max_attempts, 1), _MAX_ATTEMPTS_CAP),
+        "base_backoff_s": _bounded_float(
             supplied.get("base_backoff_s"),
             defaults["base_backoff_s"],
             maximum=_MAX_BACKOFF_S,
         ),
-        max_backoff_s=_bounded_float(
+        "max_backoff_s": _bounded_float(
             supplied.get("max_backoff_s"),
             defaults["max_backoff_s"],
             maximum=_MAX_BACKOFF_S,
         ),
-        jitter_s=_bounded_float(
+        "jitter_s": _bounded_float(
             supplied.get("jitter_s"),
             defaults["jitter_s"],
             maximum=_MAX_BACKOFF_S,
         ),
-    )
-
-
-from .fetch_errors import SourceFetchError, source_fetch_error, source_text, source_date, source_number
-from .request_policy import (
-    current_provider_deadline,
-    provider_budget,
-    provider_call,
-    provider_subbudget,
-)
-
-
-class _FinnhubHTTPAdapter:
-    """Small project-owned adapter for Finnhub's documented HTTP endpoints."""
-
-    def __init__(
-        self,
-        api_key: str,
-        session: requests.Session,
-        base_url: str = _FINNHUB_API_BASE_URL,
-    ) -> None:
-        self._api_key = api_key
-        self._session = session
-        self._base_url = base_url.rstrip("/")
-        self.last_status_code: int | None = None
-
-    def get(
-        self,
-        path: str,
-        *,
-        params: Mapping[str, Any] | None = None,
-        timeout: tuple[float, float],
-    ) -> Any:
-        self.last_status_code = None
-        query = dict(params or {})
-        query["token"] = self._api_key
-        response = self._session.get(
-            f"{self._base_url}/{path.lstrip('/')}",
-            params=query,
-            timeout=timeout,
-        )
-        self.last_status_code = getattr(response, "status_code", None)
-        response.raise_for_status()
-        return response.json()
+    }
 
 
 class FinnhubSource:
-    """Data source backed by the Finnhub API."""
+    """Data source backed by the Finnhub REST API via shared httpx transport."""
 
     name: str = "finnhub"
     requires_api_key: bool = True
@@ -237,24 +173,18 @@ class FinnhubSource:
         sleep_fn: Callable[[float], None] | None = None,
         monotonic_fn: Callable[[], float] | None = None,
         jitter_fn: Callable[[float], float] | None = None,
-        http_session: requests.Session | None = None,
+        http_client: httpx.Client | None = None,
         http_base_url: str = _FINNHUB_API_BASE_URL,
     ) -> None:
         self._api_key = api_key or os.environ.get("FINNHUB_API_KEY", "")
         self._cache: dict[str, Any] = {}
-        self._client = None
         reliability = (
             reliability_config if isinstance(reliability_config, Mapping) else {}
         )
-        self._policies = {
-            endpoint: _build_policy(reliability, endpoint)
+        self._settings = {
+            endpoint: _endpoint_settings(reliability, endpoint)
             for endpoint in ("earnings_calendar", "company_peers", "company_news")
         }
-        self._rate_delay_s = _bounded_float(
-            reliability.get("rate_delay_s"),
-            _DEFAULT_RELIABILITY["rate_delay_s"],
-            maximum=10.0,
-        )
         self._workflow_budget_s = _bounded_float(
             reliability.get("workflow_budget_s"),
             _DEFAULT_RELIABILITY["workflow_budget_s"],
@@ -264,19 +194,8 @@ class FinnhubSource:
         self._sleep_fn = sleep_fn
         self._monotonic_fn = monotonic_fn
         self._jitter_fn = jitter_fn
-        session = http_session or requests.Session()
-        self._http = _FinnhubHTTPAdapter(
-            self._api_key,
-            session,
-            base_url=http_base_url,
-        )
-
-    def _get_client(self):
-        if self._client is None:
-            import finnhub
-
-            self._client = finnhub.Client(api_key=self._api_key)
-        return self._client
+        self._http_client = http_client
+        self._base_url = http_base_url.rstrip("/")
 
     def _sleep(self, delay: float) -> None:
         if delay > 0:
@@ -285,25 +204,20 @@ class FinnhubSource:
     def _monotonic(self) -> float:
         return (self._monotonic_fn or time.monotonic)()
 
-    def new_workflow_deadline(self, max_budget_s: float | None = None) -> float:
-        """Return the one cooperative scheduling deadline for a Finnhub fetch.
+    def _clock_now(self) -> float:
+        if current_provider_deadline("finnhub") is not None:
+            return provider_clock_time("finnhub")
+        return self._monotonic()
 
-        The deadline prevents subsequent HTTP calls and retries from starting.
-        It cannot interrupt a request already blocked inside requests; requests'
-        connect and read values bound connection attempts and socket inactivity,
-        respectively, rather than total end-to-end wall-clock time.
-        """
+    def new_workflow_deadline(self, max_budget_s: float | None = None) -> float:
+        """Return the cooperative scheduling deadline for a Finnhub fetch."""
         budget_s = self._workflow_budget_s
         if max_budget_s is not None:
             budget_s = min(
                 budget_s,
-                _bounded_float(
-                    max_budget_s,
-                    0.0,
-                    maximum=_MAX_WORKFLOW_BUDGET_S,
-                ),
+                _bounded_float(max_budget_s, 0.0, maximum=_MAX_WORKFLOW_BUDGET_S),
             )
-        return self._monotonic() + budget_s
+        return self._clock_now() + budget_s
 
     def _resolve_deadline(self, deadline: float | None) -> float:
         own = deadline if deadline is not None else self.new_workflow_deadline()
@@ -311,30 +225,25 @@ class FinnhubSource:
         return min(own, shared) if shared is not None else own
 
     def _has_budget(self, deadline: float) -> bool:
-        return deadline - self._monotonic() > _MIN_REQUEST_BUDGET_S
-
-    def _jitter(self, maximum: float) -> float:
-        if maximum <= 0:
-            return 0.0
-        if self._jitter_fn is not None:
-            return min(max(self._jitter_fn(maximum), 0.0), maximum)
-        return random.uniform(0.0, maximum)
+        return deadline - self._clock_now() > _MIN_REQUEST_BUDGET_S
 
     def _safe_error_message(self, exc: BaseException) -> str:
         """Return a bounded exception message with API credentials redacted."""
-        error = source_fetch_error("Finnhub acquisition failed", exc)
-        return str(error)
+        return str(source_fetch_error("Finnhub acquisition failed", exc))
 
-    def _wait_for_request_slot(
+    def _request_json(
         self,
-        deadline: float,
+        path: str,
         *,
-        strategy: str,
+        params: Mapping[str, Any] | None = None,
         endpoint: str,
+        strategy: str,
         symbol: str = "",
-    ) -> bool:
-        """Check remaining budget; rolling 60/min pacing is enforced by request_policy."""
-        remaining = deadline - self._monotonic()
+        deadline: float | None = None,
+        max_bytes: int = _MAX_RESPONSE_BYTES,
+    ) -> Any:
+        workflow_deadline = self._resolve_deadline(deadline)
+        remaining = workflow_deadline - self._clock_now()
         if remaining <= _MIN_REQUEST_BUDGET_S:
             logger.warning(
                 "Finnhub request skipped strategy=%s endpoint=%s symbol=%s "
@@ -343,168 +252,68 @@ class FinnhubSource:
                 endpoint,
                 symbol or "-",
             )
-            return False
-        return True
+            raise SourceFetchError("Finnhub acquisition deadline exhausted", reason_code="timeout")
 
-    @staticmethod
-    def _status_code(exc: BaseException) -> int | None:
-        current: BaseException | None = exc
-        seen: set[int] = set()
-        while current is not None and id(current) not in seen:
-            seen.add(id(current))
-            status = getattr(current, "status_code", None)
-            if status is None:
-                status = getattr(
-                    getattr(current, "response", None), "status_code", None
-                )
-            if status is None:
-                status = getattr(current, "http_status", None)
-            try:
-                if status is not None:
-                    return int(status)
-            except (TypeError, ValueError):
-                pass
-            current = current.__cause__ or current.__context__
-        return None
-
-    @staticmethod
-    def _request_timeout(
-        policy: _RetryPolicy, remaining_s: float
-    ) -> tuple[float, float]:
-        """Cap inactivity timeouts to the remaining cooperative budget."""
-        inactivity_cap = max(remaining_s, _MIN_REQUEST_BUDGET_S)
-        return (
-            min(policy.connect_timeout_s, inactivity_cap),
-            min(policy.read_timeout_s, inactivity_cap),
+        cfg = self._settings[endpoint]
+        query = dict(params or {})
+        query["token"] = self._api_key
+        url = f"{self._base_url}/{path.lstrip('/')}"
+        transport = (
+            (lambda target_url, **opts: httpx_request("GET", target_url, client=self._http_client, **opts))
+            if self._http_client is not None
+            else None
         )
 
-    def _call_with_retry(
-        self,
-        fn,
-        *args,
-        policy: _RetryPolicy | None = None,
-        strategy: str = "shared",
-        endpoint: str | None = None,
-        symbol: str = "",
-        deadline: float | None = None,
-        **kwargs,
-    ):
-        """Delegate retries, backoff, and 60/min pacing to request_policy."""
-        selected = policy or _RATE_LIMIT_POLICY
-        endpoint_name = endpoint or getattr(fn, "__name__", "unknown")
-        started = self._monotonic()
-        effective_deadline = self._resolve_deadline(deadline)
-        shared_deadline = current_provider_deadline("finnhub")
-        diagnostics: list[dict[str, Any]] = []
-        last_raw_exc: list[BaseException | None] = [None]
-
-        def attempt_fn():
-            self._http.last_status_code = None
-            remaining = effective_deadline - self._monotonic()
-            if remaining <= 0:
-                raise SourceFetchError("Finnhub acquisition deadline exhausted", reason_code="timeout")
-            options = dict(kwargs)
-            if selected.pass_timeout:
-                options["timeout"] = self._request_timeout(selected, remaining)
+        def _do_request() -> Any:
+            response = provider_request(
+                "finnhub",
+                "GET",
+                url,
+                operation=endpoint,
+                transport=transport,
+                params=query,
+                timeout=(cfg["connect_timeout_s"], cfg["read_timeout_s"]),
+                stream=True,
+                allow_redirects=False,
+            )
             try:
-                return fn(*args, **options)
-            except Exception as exc:
-                last_raw_exc[0] = exc
-                status = self._status_code(exc)
-                if status is not None and not isinstance(exc, (SourceFetchError, requests.HTTPError)):
-                    raise SourceFetchError("Finnhub acquisition failed", reason_code="http_error", http_status=status) from exc
-                if status is None and ("429" in str(exc) or "limit reached" in str(exc).lower()):
-                    raise SourceFetchError("Finnhub acquisition failed", reason_code="http_error", http_status=429) from exc
-                raise
+                raw = read_bounded_response(response, provider="finnhub", max_bytes=max_bytes)
+            finally:
+                response.close()
+            try:
+                return json.loads(raw)
+            except ValueError:
+                raise SourceFetchError("Finnhub response invalid", reason_code="invalid_response") from None
 
-        try:
-            if shared_deadline is not None:
-                remaining = max(_MIN_REQUEST_BUDGET_S, effective_deadline - self._monotonic())
-                with provider_subbudget(
-                    "finnhub",
-                    maximum_seconds=remaining,
-                    absolute_deadline=effective_deadline,
-                    max_attempts=selected.max_attempts,
-                    base_backoff=selected.base_backoff_s,
-                    max_backoff=selected.max_backoff_s,
-                    jitter=selected.jitter_s,
-                ) as sub_diag:
-                    result = provider_call("finnhub", endpoint_name, attempt_fn)
-                    diagnostics = sub_diag
-            else:
-                random_fn = (
-                    (lambda: min(max(self._jitter_fn(1.0), 0.0), 1.0))
-                    if self._jitter_fn is not None
-                    else None
-                )
-                with provider_budget(
-                    "finnhub",
-                    effective_deadline,
-                    clock=self._monotonic,
-                    sleep=self._sleep,
-                    random_fn=random_fn,
-                    max_attempts=selected.max_attempts,
-                    diagnostics=diagnostics,
-                    base_backoff=selected.base_backoff_s,
-                    max_backoff=selected.max_backoff_s,
-                    jitter=selected.jitter_s,
-                ):
-                    result = provider_call("finnhub", endpoint_name, attempt_fn)
-            if (
-                diagnostics
-                and diagnostics[-1].get("http_status") is None
-                and isinstance(self._http.last_status_code, int)
+        if current_provider_deadline("finnhub") is not None:
+            with provider_subbudget(
+                "finnhub",
+                maximum_seconds=max(_MIN_REQUEST_BUDGET_S, remaining),
+                absolute_deadline=workflow_deadline,
+                max_attempts=cfg["max_attempts"],
+                base_backoff=cfg["base_backoff_s"],
+                max_backoff=cfg["max_backoff_s"],
+                jitter=cfg["jitter_s"],
             ):
-                diagnostics[-1]["http_status"] = self._http.last_status_code
-            if diagnostics and diagnostics[-1].get("recovered"):
-                recovered_status = self._status_code(last_raw_exc[0]) if last_raw_exc[0] is not None else None
-                logger.info(
-                    "Finnhub request recovered strategy=%s endpoint=%s symbol=%s "
-                    "attempt=%d/%d status=%s elapsed_s=%.3f",
-                    strategy,
-                    endpoint_name,
-                    symbol or "-",
-                    diagnostics[-1].get("attempts", 1),
-                    selected.max_attempts,
-                    recovered_status if recovered_status is not None else "-",
-                    self._monotonic() - started,
-                )
-            return result
-        except Exception as exc:
-            raw_exc = last_raw_exc[0] or exc
-            status = self._status_code(exc) or self._status_code(raw_exc)
-            attempts_made = getattr(exc, "attempts", 0) or (diagnostics[-1].get("attempts", 1) if diagnostics else 1)
-            elapsed = self._monotonic() - started
-            safe_msg = self._safe_error_message(raw_exc)
-            if isinstance(exc, SourceFetchError) and exc.reason_code == "http_error" and status not in (429, *_RETRYABLE_SERVER_STATUS_CODES):
-                logger.error(
-                    "Finnhub request non_retryable strategy=%s endpoint=%s symbol=%s "
-                    "attempt=%d/%d status=%s error_type=%s error_message=%s elapsed_s=%.3f",
-                    strategy,
-                    endpoint_name,
-                    symbol or "-",
-                    attempts_made,
-                    selected.max_attempts,
-                    status if status is not None else "-",
-                    type(raw_exc).__name__,
-                    safe_msg,
-                    elapsed,
-                )
-            else:
-                logger.error(
-                    "Finnhub request exhausted strategy=%s endpoint=%s symbol=%s "
-                    "attempt=%d/%d status=%s error_type=%s error_message=%s elapsed_s=%.3f",
-                    strategy,
-                    endpoint_name,
-                    symbol or "-",
-                    attempts_made,
-                    selected.max_attempts,
-                    status if status is not None else "-",
-                    type(raw_exc).__name__,
-                    safe_msg,
-                    elapsed,
-                )
-            raise
+                return _do_request()
+
+        random_fn = (
+            (lambda: min(max(self._jitter_fn(1.0), 0.0), 1.0))
+            if self._jitter_fn is not None
+            else None
+        )
+        with provider_budget(
+            "finnhub",
+            workflow_deadline,
+            clock=self._monotonic,
+            sleep=self._sleep,
+            random_fn=random_fn,
+            max_attempts=cfg["max_attempts"],
+            base_backoff=cfg["base_backoff_s"],
+            max_backoff=cfg["max_backoff_s"],
+            jitter=cfg["jitter_s"],
+        ):
+            return _do_request()
 
     def fetch(self, params: dict[str, Any]) -> dict[str, Any]:
         method = params.get("method", "earnings_transcripts")
@@ -534,25 +343,13 @@ class FinnhubSource:
         *,
         deadline: float | None = None,
     ) -> list[dict]:
-        """Fetch earnings calendar — which companies just reported.
-
-        Returns list of dicts with symbol, date, epsActual, epsEstimate, etc.
-        Free tier endpoint (transcripts require paid plan).
-        """
+        """Fetch earnings calendar — which companies just reported."""
         cache_key = f"earnings_cal|{date_from}|{date_to}"
         if cache_key in self._cache:
             return self._cache[cache_key]
 
-        workflow_deadline = self._resolve_deadline(deadline)
-        if not self._wait_for_request_slot(
-            workflow_deadline,
-            strategy="earnings_call",
-            endpoint="earnings_calendar",
-        ):
-            raise SourceFetchError("Finnhub acquisition deadline exhausted", reason_code="timeout")
         try:
-            result = self._call_with_retry(
-                self._http.get,
+            result = self._request_json(
                 "/calendar/earnings",
                 params={
                     "from": date_from,
@@ -560,27 +357,36 @@ class FinnhubSource:
                     "symbol": "",
                     "international": "false",
                 },
-                policy=self._policies["earnings_calendar"],
-                strategy="earnings_call",
                 endpoint="earnings_calendar",
-                deadline=workflow_deadline,
+                strategy="earnings_call",
+                deadline=deadline,
             )
-            if not isinstance(result, dict) or not isinstance(result.get("earningsCalendar"), list) or not all(isinstance(item, dict) for item in result["earningsCalendar"]):
+            if (
+                not isinstance(result, dict)
+                or not isinstance(result.get("earningsCalendar"), list)
+                or not all(isinstance(item, dict) for item in result["earningsCalendar"])
+            ):
                 raise SourceFetchError("Finnhub earnings response invalid", reason_code="invalid_response")
             events = result["earningsCalendar"]
             valid_events, invalid = [], False
             for event in events:
-                if (not source_text(event.get("symbol")) or not source_date(event.get("date"))
-                        or "epsActual" not in event
-                        or (event["epsActual"] is not None and not source_number(event["epsActual"]))
-                        or (event.get("epsEstimate") is not None and not source_number(event["epsEstimate"]))):
+                if (
+                    not source_text(event.get("symbol"))
+                    or not source_date(event.get("date"))
+                    or "epsActual" not in event
+                    or (event["epsActual"] is not None and not source_number(event["epsActual"]))
+                    or (event.get("epsEstimate") is not None and not source_number(event["epsEstimate"]))
+                ):
                     invalid = True
                 else:
                     valid_events.append(event)
             reported = [event for event in valid_events if event["epsActual"] is not None]
             if invalid:
-                raise SourceFetchError("Finnhub earnings records invalid", reason_code="invalid_response",
-                                       partial_data={"earnings": reported})
+                raise SourceFetchError(
+                    "Finnhub earnings records invalid",
+                    reason_code="invalid_response",
+                    partial_data={"earnings": reported},
+                )
             self._cache[cache_key] = reported
             logger.info(
                 "Finnhub fetch complete strategy=earnings_call endpoint=earnings_calendar "
@@ -605,13 +411,7 @@ class FinnhubSource:
         *,
         deadline: float | None = None,
     ) -> list[dict]:
-        """Fetch news around an earnings date as a proxy for transcript analysis.
-
-        Gets news from 1 day before to 2 days after earnings to capture
-        call commentary, analyst reactions, and guidance discussion.
-        """
-        from datetime import date, timedelta
-
+        """Fetch news around an earnings date as a proxy for transcript analysis."""
         try:
             dt = date.fromisoformat(earnings_date)
         except ValueError as exc:
@@ -625,13 +425,7 @@ class FinnhubSource:
             raise source_fetch_error("Finnhub fetch failed", exc) from None
         date_from = (dt - timedelta(days=1)).strftime("%Y-%m-%d")
         date_to = (dt + timedelta(days=2)).strftime("%Y-%m-%d")
-
-        return self.fetch_company_news(
-            symbol,
-            date_from,
-            date_to,
-            deadline=deadline,
-        )
+        return self.fetch_company_news(symbol, date_from, date_to, deadline=deadline)
 
     def fetch_company_news(
         self,
@@ -646,24 +440,14 @@ class FinnhubSource:
         if cache_key in self._cache:
             return self._cache[cache_key]
 
-        workflow_deadline = self._resolve_deadline(deadline)
-        if not self._wait_for_request_slot(
-            workflow_deadline,
-            strategy="company_news",
-            endpoint="company_news",
-            symbol=symbol,
-        ):
-            raise SourceFetchError("Finnhub acquisition deadline exhausted", reason_code="timeout")
         try:
-            news = self._call_with_retry(
-                self._http.get,
+            news = self._request_json(
                 "/company-news",
                 params={"symbol": symbol, "from": date_from, "to": date_to},
-                policy=self._policies["company_news"],
-                strategy="company_news",
                 endpoint="company_news",
+                strategy="company_news",
                 symbol=symbol,
-                deadline=workflow_deadline,
+                deadline=deadline,
             )
             if not isinstance(news, list) or not all(isinstance(item, dict) for item in news):
                 raise SourceFetchError("Finnhub news response invalid", reason_code="invalid_response")
@@ -671,26 +455,28 @@ class FinnhubSource:
             result = []
             invalid = False
             for n in news or []:
-                if (not source_text(n.get("headline"))
-                        or _company_news_publication_time(n.get("datetime")) is None):
+                published_at = _company_news_publication_time(n.get("datetime"))
+                if not source_text(n.get("headline")) or published_at is None:
                     invalid = True
                     continue
-                item = {
-                    "headline": n.get("headline", ""),
-                    "summary": n.get("summary", ""),
-                    "source": n.get("source", ""),
-                    "datetime": n.get("datetime", 0),
-                    "url": n.get("url", ""),
-                    "category": n.get("category", ""),
-                    "observed_at": observed_at,
-                }
-                published_at = _company_news_publication_time(n.get("datetime"))
-                if published_at is not None:
-                    item["published_at"] = published_at
-                result.append(item)
+                result.append(
+                    {
+                        "headline": n["headline"] if isinstance(n.get("headline"), str) else "",
+                        "summary": n["summary"] if isinstance(n.get("summary"), str) else "",
+                        "source": n["source"] if isinstance(n.get("source"), str) else "",
+                        "datetime": n.get("datetime", 0),
+                        "url": n["url"] if isinstance(n.get("url"), str) else "",
+                        "category": n["category"] if isinstance(n.get("category"), str) else "",
+                        "observed_at": observed_at,
+                        "published_at": published_at,
+                    }
+                )
             if invalid:
-                raise SourceFetchError("Finnhub news records invalid", reason_code="invalid_response",
-                                       partial_data={"news": result})
+                raise SourceFetchError(
+                    "Finnhub news records invalid",
+                    reason_code="invalid_response",
+                    partial_data={"news": result},
+                )
             self._cache[cache_key] = result
             return result
         except Exception as exc:  # noqa: BLE001 - graceful source degradation boundary
@@ -714,24 +500,14 @@ class FinnhubSource:
         if cache_key in self._cache:
             return self._cache[cache_key]
 
-        workflow_deadline = self._resolve_deadline(deadline)
-        if not self._wait_for_request_slot(
-            workflow_deadline,
-            strategy="supply_chain",
-            endpoint="company_peers",
-            symbol=symbol,
-        ):
-            raise SourceFetchError("Finnhub acquisition deadline exhausted", reason_code="timeout")
         try:
-            peers = self._call_with_retry(
-                self._http.get,
+            peers = self._request_json(
                 "/stock/peers",
                 params={"symbol": symbol},
-                policy=self._policies["company_peers"],
-                strategy="supply_chain",
                 endpoint="company_peers",
+                strategy="supply_chain",
                 symbol=symbol,
-                deadline=workflow_deadline,
+                deadline=deadline,
             )
             if not isinstance(peers, list) or not all(source_text(item) for item in peers):
                 raise SourceFetchError("Finnhub peers response invalid", reason_code="invalid_response")
@@ -762,13 +538,9 @@ class FinnhubSource:
         *,
         deadline: float | None = None,
     ) -> dict[str, list[dict]]:
-        """Fetch a deduplicated peer batch serially under one shared deadline.
-
-        Serial concurrency is intentional: the source uses a shared requests
-        session and Finnhub's free tier permits roughly one call per second.
-        """
+        """Fetch a deduplicated peer batch serially under one shared deadline."""
         unique_symbols = list(dict.fromkeys(symbol for symbol in symbols if symbol))
-        started = self._monotonic()
+        started = self._clock_now()
         workflow_deadline = self._resolve_deadline(deadline)
         chains: dict[str, list[dict]] = {}
         attempted = 0
@@ -798,63 +570,17 @@ class FinnhubSource:
             attempted,
             len(chains),
             str(deadline_exhausted).lower(),
-            self._monotonic() - started,
+            self._clock_now() - started,
         )
         if failures:
-            raise SourceFetchError("Finnhub peer coverage incomplete", reason_code="batch_failure",
-                                   failed_operations=failures, failed_http_statuses=statuses,
-                                   partial_data=chains)
-        return chains
-
-    def fetch_earnings_transcript(
-        self,
-        symbol: str,
-        year: int,
-        quarter: int,
-    ) -> str | None:
-        """Fetch real earnings call transcript from Finnhub.
-
-        Returns full transcript text, or None if unavailable (paid-tier, not found, etc).
-        """
-        cache_key = f"transcript|{symbol}|{year}|{quarter}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
-
-        client = self._get_client()
-        self._sleep(self._rate_delay_s)
-        try:
-            result = client.earnings_call_transcripts(symbol, year, quarter)
-        except Exception as exc:
-            # 403 / payment-required / network errors
-            logger.debug(
-                "Transcript unavailable for %s %dQ%d: %s",
-                symbol,
-                year,
-                quarter,
-                exc,
+            raise SourceFetchError(
+                "Finnhub peer coverage incomplete",
+                reason_code="batch_failure",
+                failed_operations=failures,
+                failed_http_statuses=statuses,
+                partial_data=chains,
             )
-            return None
-
-        if not result:
-            return None
-
-        # Response is a list of segments: [{name, speech}, ...]
-        transcript = (
-            result if isinstance(result, list) else result.get("transcript", [])
-        )
-        if not transcript:
-            return None
-
-        text = "\n".join(
-            f"{seg.get('name', 'Speaker')}: {seg.get('speech', '')}"
-            for seg in transcript
-            if seg.get("speech")
-        )
-        if not text:
-            return None
-
-        self._cache[cache_key] = text
-        return text
+        return chains
 
     def clear_cache(self) -> None:
         self._cache.clear()

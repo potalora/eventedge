@@ -6,10 +6,8 @@ from .connection import (
     LedgerConflictError,
     LedgerConnection,
     MissingMarkError,
-    TradeProjectionRecord,
 )
 from .corporate_actions import CorporateActionsMixin
-from .policy_audit import PolicyAuditMixin
 from .session_lifecycle import SessionLifecycleMixin
 
 __all__ = [
@@ -17,9 +15,7 @@ __all__ = [
     "LedgerConflictError",
     "LedgerConnection",
     "MissingMarkError",
-    "TradeProjectionRecord",
     "LedgerBookMixin",
     "CorporateActionsMixin",
-    "PolicyAuditMixin",
     "SessionLifecycleMixin",
 ]

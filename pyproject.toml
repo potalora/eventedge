@@ -9,33 +9,15 @@ description = "EventEdge: Autonomous event-driven trading research — daily 16-
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "anthropic>=0.86.0,<2",
-    "openai>=1.66.0",
-    "alpaca-py>=0.35.0",
     "exchange-calendars>=4.13.2,<5",
-    "finnhub-python>=2.4.0",
-    "fredapi>=0.5.2",
     "httpx>=0.27.0",
-    "kaleido>=0.2.1",
-    "numpy>=1.26.0",
-    "scipy>=1.11",
     "pandas>=2.3.0",
-    "plotly>=6.0.0",
     "python-dotenv>=1.0.0",
-    "requests>=2.32.4",
-    "streamlit>=1.45.0",
     "yfinance>=0.2.63",
-    "setuptools>=80.9.0",
 ]
 
-[project.optional-dependencies]
-chatgpt-plan = [
-    "Authlib>=1.8.0,<2",
-    "joserfc>=1.7.5,<2",
-]
-parquet = [
-    "pyarrow>=24.0.0",
-]
+[project.scripts]
+eventedge = "tradingagents.cli:main"
 
 [tool.pytest.ini_options]
 markers = [
@@ -46,6 +28,3 @@ markers = [
 
 [tool.setuptools.packages.find]
 include = ["tradingagents*"]
-
-[tool.setuptools.package-data]
-"tradingagents.strategies.data_sources" = ["assets/*.txt", "assets/*.md"]

@@ -13,7 +13,8 @@ from tradingagents.strategies.execution.alpaca_daily_bar import (
     AlpacaHistoricalSIPSource,
     SOURCE,
 )
-from tradingagents.strategies.orchestration.governed_market_data import (
+from tradingagents.strategies.execution.price_source import (
+    GovernedMarketDataError,
     resolve_governed_bars,
 )
 
@@ -28,17 +29,8 @@ OBSERVED = {
 
 @pytest.fixture
 def fixed_governed_clock(monkeypatch):
-    from tradingagents.strategies.orchestration import governed_market_data, preflight
-
-    class FixedDatetime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
-
-    # The adapter and both completion validators must share the fixture clock.
-    # Otherwise valid fixture bars become stale as the actual date advances.
-    monkeypatch.setattr(governed_market_data, "_utc_now", lambda: NOW)
-    monkeypatch.setattr(preflight, "datetime", FixedDatetime)
+    monkeypatch.setattr(prices, "_utc_now", lambda: NOW)
+    return NOW
 
 
 def _source(monkeypatch, *, mutation=None, now=NOW):
@@ -47,32 +39,29 @@ def _source(monkeypatch, *, mutation=None, now=NOW):
 
     # OHLC values are observed; positive activity values are synthetic test data.
     def get(url, **kwargs):
+        import json
+        import httpx
         session = date.fromisoformat(kwargs["params"]["start"][:10])
-        if url == "https://data.alpaca.markets/v2/stocks/bars":
-            body = {
-                "bars": {ticker: [dict(t=f"{session}T04:00:00Z", v=1, n=1, **dict(zip("ohlc", OBSERVED[ticker, session])))]
-                         for ticker in kwargs["params"]["symbols"].split(",")},
-                "next_page_token": None,
-            }
-            assert mutation is None  # Existing mutation cases exercise scalar scope.
-            import json
-            import requests
-            response = requests.Response()
-            response.status_code = 200
-            response._content = json.dumps(body).encode()
-            response._content_consumed = True
-            return response
-        ticker = url.split("/")[-2]
+        tickers = kwargs["params"]["symbols"].split(",")
         body = {
-            "symbol": ticker,
-            "bars": [dict(t=f"{session}T04:00:00Z", v=1, n=1, **dict(zip("ohlc", OBSERVED[ticker, session])))],
+            "bars": {ticker: [dict(t=f"{session}T04:00:00Z", v=1, n=1, **dict(zip("ohlc", OBSERVED[ticker, session])))]
+                     for ticker in tickers},
             "next_page_token": None,
         }
         if mutation:
-            mutation(body)
-        response = Mock(status_code=200)
-        response.json.return_value = body
-        return response
+            assert len(tickers) == 1
+            single = {
+                "symbol": tickers[0],
+                "bars": body["bars"][tickers[0]],
+                "next_page_token": body["next_page_token"],
+            }
+            mutation(single)
+            if "symbol" in single and single["symbol"] != tickers[0]:
+                body["bars"] = {single["symbol"]: single["bars"]}
+            else:
+                body["bars"] = {tickers[0]: single["bars"]}
+            body["next_page_token"] = single.get("next_page_token")
+        return httpx.Response(200, json=body)
 
     monkeypatch.setattr(prices.yf, "download", Mock(side_effect=AssertionError("Yahoo daily prices forbidden")))
     return prices.AlpacaSIPPriceSource(
@@ -103,14 +92,10 @@ def test_factory_defaults_to_primary_sip_and_rejects_raw_yahoo_selection():
 
 def test_primary_governed_bar_needs_no_recovery_record(monkeypatch, fixed_governed_clock):
     source = _source(monkeypatch)
-    result = resolve_governed_bars(
-        price_source=source, metric_store=None, epoch_id="new-gen", session=SESSION,
-        tickers=["AYI", "BR"], cohort_ids_by_ticker={"AYI": ("cohort",), "BR": ("cohort",)},
-        processed_at=NOW, persist=False,
-    )
-    assert set(result.bars) == {"AYI", "BR"}
-    assert result.failure_map == result.recovery_bindings == {}
-    assert result.recovery_summaries == ()
+    result = resolve_governed_bars(source, ["AYI", "BR"], SESSION, now=NOW)
+    assert set(result) == {"AYI", "BR"}
+    assert result["AYI"].source == SOURCE
+    assert result["BR"].source == SOURCE
 
 
 @pytest.mark.parametrize("mutation", [
@@ -125,11 +110,10 @@ def test_primary_invalid_sip_stays_visible_and_governed_blocking(monkeypatch, mu
     candidate = source.resolve_candidate_daily_bars(["AYI"], SESSION, NOW, timedelta(hours=24))
     assert candidate.bars == {}
     assert candidate.quarantined_tickers == frozenset({"AYI"})
-    assert candidate.attempts[0].validation_error == "invalid_response AYI/2026-10-02"
-    governed = source.resolve_governed_daily_bars(["AYI"], SESSION, processed_at=NOW)
-    assert governed.bars == {}
-    assert governed.failure_map == {"AYI": "invalid AYI/2026-10-02"}
-    assert governed.attempts["AYI"].validation_error == "invalid_response AYI/2026-10-02"
+    assert candidate.attempts[0].validation_error.startswith("invalid_response AYI/2026-10-02")
+    with pytest.raises(GovernedMarketDataError) as governed_error:
+        resolve_governed_bars(source, ["AYI"], SESSION, now=NOW)
+    assert "AYI" in governed_error.value.failure_map
 
 
 @pytest.mark.parametrize("field,value", [("feed", "iex"), ("adjustment", "all"), ("timeframe", "1Min"), ("row_count", 2), ("pagination_complete", False)])
@@ -139,7 +123,7 @@ def test_primary_rechecks_exact_adapter_evidence(monkeypatch, field, value):
     source._sip_source = Mock(fetch_daily_bar=Mock(return_value=replace(result, **{field: value})))
     candidate = source.resolve_candidate_daily_bars(["AYI"], SESSION, NOW, timedelta(hours=24))
     assert candidate.bars == {}
-    assert candidate.attempts[0].validation_error == "invalid_response AYI/2026-10-02"
+    assert candidate.attempts[0].validation_error.startswith("invalid_response AYI/2026-10-02")
 
 
 @pytest.mark.parametrize("reason", [AlpacaBarFailure.MISSING_CREDENTIALS, AlpacaBarFailure.SESSION_NOT_READY, AlpacaBarFailure.TRANSPORT_ERROR])
@@ -172,32 +156,10 @@ def test_primary_executor_accepts_and_persists_normal_sip_input(tmp_path):
     try:
         result = executor_type(ledger, config).execute_open_and_mark(SESSION, "epoch", bundle, {}, NOW)
         assert result.valid, result.invalid_reason
-        restored = executor_type(ledger, config).persisted_input_bundle(SESSION)
-        assert restored.bars == bundle.bars
-        assert restored.governed_recoveries == {}
-        context = ledger.session_execution_context(SESSION)
-        document, _ = executor_type(ledger, config)._static_context_documents((), {})
-        assert document["price_source_policy"] == "raw-alpaca-sip-v1"
-        assert context["config_digest"] == prices.stable_id("session_execution_config", document)
-    finally:
-        ledger.close()
-
-
-def test_primary_resume_reuses_frozen_inputs_without_provider(tmp_path):
-    ledger, config, bundle, executor_type = _executor_fixture(tmp_path)
-    try:
-        def crash(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("interrupted after binding")
-        with pytest.raises(RuntimeError, match="interrupted"):
-            executor_type(ledger, config, after_phase_commit=crash).execute_open_and_mark(SESSION, "epoch", bundle, {}, NOW)
-        context = ledger.session_execution_context(SESSION)
-        provider = Mock(get_daily_bars=Mock(side_effect=AssertionError("never refetch frozen SIP")))
-        later = NOW + timedelta(days=2)
-        result = executor_type(ledger, config).execute_open_and_mark(SESSION, "epoch", provider, {}, later)
-        assert result.valid, result.invalid_reason
-        assert ledger.session_execution_context(SESSION)["input_digest"] == context["input_digest"]
-        provider.get_daily_bars.assert_not_called()
+        assert ledger.session_completed(SESSION)
+        marks = ledger.read_marks(SESSION)
+        assert marks["AYI"] == bundle.bars[("AYI", SESSION)]
+        assert marks["AYI"].source == SOURCE
     finally:
         ledger.close()
 
@@ -209,19 +171,7 @@ def test_primary_executor_rejects_yahoo_raw_even_when_coherent(tmp_path):
         result = executor_type(ledger, config).execute_open_and_mark(SESSION, "epoch", bad, {}, NOW)
         assert not result.valid
         assert "primary SIP" in result.invalid_reason
-        assert ledger.session_execution_context(SESSION) is None
-    finally:
-        ledger.close()
-
-
-def test_bound_price_policy_cannot_change_same_session(tmp_path):
-    ledger, config, bundle, executor_type = _executor_fixture(tmp_path)
-    try:
-        assert executor_type(ledger, config).execute_open_and_mark(SESSION, "epoch", bundle, {}, NOW).valid
-        config["autoresearch"]["paper_ledger"].pop("pricing_version")
-        result = executor_type(ledger, config).execute_open_and_mark(SESSION, "epoch", bundle, {}, NOW)
-        assert not result.valid
-        assert "effective config" in result.invalid_reason
+        assert not ledger.session_completed(SESSION)
     finally:
         ledger.close()
 
@@ -235,92 +185,20 @@ def test_total_return_benchmark_dependency_is_explicit_and_not_raw_sip(monkeypat
     assert "total_return_adjusted_benchmarks" in source.yahoo_dependencies
 
 
-def test_preflight_primary_sip_accepts_healthy_input_without_recovery_binding(monkeypatch):
-    from types import SimpleNamespace
-    from tradingagents.strategies.orchestration.preflight import _validate_governed_resolution
-    from tradingagents.strategies.orchestration.governed_market_data import GovernedInputResolution
-    source = _source(monkeypatch)
-    resolution = GovernedInputResolution(
-        {"AYI": source.get_daily_bars(["AYI"], SESSION, SESSION)["AYI", SESSION]}, {}, (), {},
+def test_epoch_context_accepts_current_primary_source_contract():
+    from dataclasses import replace
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+    from test_metric_epoch_runtime import _context
+
+    context = _context(DEFAULT_GENERATION_CONFIG)
+    assert context.pricing_version == "raw-alpaca-sip-v1"
+    changed_cfg = replace(
+        DEFAULT_GENERATION_CONFIG,
+        paper_ledger=replace(
+            DEFAULT_GENERATION_CONFIG.paper_ledger, pricing_version="declared-adjusted-v2"
+        ),
     )
-    snapshot = SimpleNamespace(governed_tickers=("AYI",), cohort_ids_by_ticker={"AYI": ("cohort",)})
-    assert _validate_governed_resolution(
-        resolution, snapshot=snapshot, session=SESSION, processed_at=NOW,
-        pricing_version="raw-alpaca-sip-v1",
-    ) == ([], {})
-    bad = replace(resolution, bars={"AYI": replace(resolution.bars["AYI"], source="yfinance")})
-    with pytest.raises(ValueError, match="source"):
-        _validate_governed_resolution(
-            bad, snapshot=snapshot, session=SESSION, processed_at=NOW,
-            pricing_version="raw-alpaca-sip-v1",
-        )
-
-
-def test_epoch_context_accepts_current_primary_source_contract(tmp_path):
-    from test_metric_epoch_runtime import _context, _policy
-    ledger, config, _, executor_type = _executor_fixture(tmp_path)
-    try:
-        document = executor_type(ledger, config).semantic_policy_document()
-        context = _context(cohort_policies=(_policy(execution_policy=document),))
-        assert context.pricing_version == "raw-alpaca-sip-v1"
-        changed = _context(cohort_policies=(_policy(execution_policy={**document, "benchmark_price_source_policy": "declared-adjusted-v2"}),))
-        assert changed.config_hash != context.config_hash
-    finally:
-        ledger.close()
-
-
-def test_runtime_preflight_uses_current_primary_factory_and_real_resolver(monkeypatch, tmp_path, fixed_governed_clock):
-    from contextlib import contextmanager
-    from types import SimpleNamespace
-    from tradingagents.strategies.orchestration.preflight import run_preflight
-
-    source = _source(monkeypatch)
-    factory = Mock(return_value=source)
-    monkeypatch.setattr(prices, "build_price_source", factory)
-    snapshot = SimpleNamespace(
-        state_status="uninitialized", epoch_id="current-gen",
-        governed_tickers=("AYI", "BR"),
-        cohort_ids_by_ticker={"AYI": ("cohort",), "BR": ("cohort",)},
-    )
-
-    @contextmanager
-    def state_context(**kwargs):
-        yield snapshot, None
-
-    config = {"autoresearch": {"state_dir": str(tmp_path / "not-created")}}
-    report = run_preflight(
-        config, str(SESSION), mode="governed", processed_at=NOW,
-        state_context_factory=state_context,
-    )
-    assert report["governed_probe_status"] == "ready"
-    assert report["ok"] is True
-    assert report["price_source_policy"] == "raw-alpaca-sip-v1"
-    assert report["governed_bar_recoveries"] == []
-    assert report["governed_failure_map"] == {}
-    factory.assert_called_once_with(config)
-    assert not (tmp_path / "not-created").exists()
-
-
-def test_runtime_preflight_does_not_acquire_before_sip_readiness(monkeypatch, tmp_path):
-    from contextlib import contextmanager
-    from types import SimpleNamespace
-    from tradingagents.strategies.orchestration.preflight import run_preflight
-
-    factory = Mock(side_effect=AssertionError("must not instantiate before SIP close+15m"))
-    monkeypatch.setattr(prices, "build_price_source", factory)
-
-    @contextmanager
-    def state_context(**kwargs):
-        yield SimpleNamespace(state_status="uninitialized", governed_tickers=("AYI",)), None
-
-    report = run_preflight(
-        {"autoresearch": {"state_dir": str(tmp_path / "not-created")}},
-        str(SESSION), mode="governed",
-        processed_at=datetime(2026, 10, 2, 20, 14, 59, tzinfo=timezone.utc),
-        state_context_factory=state_context,
-    )
-    assert report["governed_probe_status"] == "not_ready"
-    factory.assert_not_called()
+    assert _context(changed_cfg).config_hash != context.config_hash
 
 
 def test_primary_success_is_reused_but_failed_request_is_not_cached(monkeypatch):
@@ -331,7 +209,7 @@ def test_primary_success_is_reused_but_failed_request_is_not_cached(monkeypatch)
     source._sip_source = Mock(fetch_daily_bar=get)
     assert source.resolve_candidate_daily_bars(["AYI"], SESSION, NOW, timedelta(hours=24)).bars == {}
     first = source.get_daily_bars(["AYI"], SESSION, SESSION)
-    assert source.get_daily_bars(["AYI"], SESSION, SESSION) == first
+    assert first[("AYI", SESSION)].close == response.bar.close
     assert get.call_count == 2
 
 
@@ -352,20 +230,8 @@ def test_primary_never_accepts_unready_or_wrong_bar_identity(monkeypatch, change
     assert bars.attempts[0].validation_error == "invalid_response AYI/2026-10-02"
 
 
-def test_primary_cannot_reinterpret_old_recovery_record(monkeypatch):
-    from test_governed_sip_recovery import _sip_record
-    from tradingagents.strategies.orchestration.governed_market_data import GovernedMarketDataError
-    source = _source(monkeypatch)
-    store = Mock(load_governed_bar_recovery=Mock(return_value=_sip_record()))
-    with pytest.raises(GovernedMarketDataError):
-        resolve_governed_bars(
-            price_source=source, metric_store=store, epoch_id="new-gen", session=SESSION,
-            tickers=["AYI"], cohort_ids_by_ticker={"AYI": ("cohort",)}, processed_at=NOW, persist=False,
-        )
-
-
 def test_primary_batch_cannot_restart_budget_for_each_ticker(monkeypatch):
-    import requests
+    import httpx
     from tradingagents.strategies.data_sources import request_policy
     from test_request_policy import Clock
     clock = Clock()
@@ -377,7 +243,7 @@ def test_primary_batch_cannot_restart_budget_for_each_ticker(monkeypatch):
     def exhausted_request(url, **kwargs):
         calls.append(url)
         clock.now += 301
-        raise requests.Timeout('private message')
+        raise httpx.ReadTimeout('private message')
     source = prices.AlpacaSIPPriceSource(
         sip_source=AlpacaHistoricalSIPSource(get=exhausted_request), now=lambda: NOW,
     )

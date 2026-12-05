@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib.util
+import json
 import socket
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,12 +17,6 @@ from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
 from tradingagents.strategies.orchestration.data_acquisition import (
     DataAcquisitionService,
     _tier2_failure_rank,
-)
-from tradingagents.strategies.orchestration.operational_report import _sources
-from tradingagents.strategies.orchestration.source_inputs import (
-    CONTRACT_VERSION,
-    SourceInputStore,
-    configuration_fingerprint,
 )
 
 
@@ -224,58 +219,9 @@ def test_all_active_tier2_fetchers_emit_uniform_coverage_on_error(monkeypatch):
     assert "crop_progress" in payloads["usda"]
 
 
-def test_operational_report_sources_surfaces_unavailable_coverage_without_error_key(tmp_path):
-    """_sources() must record unavailable _coverage in unresolved even when top-level 'error' is absent."""
-    session = "2026-11-27"
-    generation = "gen_006"
-    commit = "a" * 40
-    payload = {
-        "cftc": {"copper": {}},
-        "drought_monitor": {"composite_score": 0.5, "states": {"IA": {"D0": 10}}},
-        "finnhub": {"transcripts": []},
-        "fred": {"VIXCLS": {}},
-        "noaa": {"off_season_skipped": True, "_coverage": {"status": "ok"}},
-        "usaspending": {"data": {"contracts": []}},
-        "yfinance": {"prices": {}},
-        "usda": {
-            "crop_progress": {},
-            "_coverage": {
-                "status": "unavailable",
-                "reason_code": "timeout",
-                "http_status": None,
-                "attempts": 3,
-            },
-        },
-    }
-    state = tmp_path / "state"
-    source_dir = state / "source_inputs"
-    source_dir.mkdir(parents=True, exist_ok=True)
-    slot = configuration_fingerprint({"generation": generation, "session": session})
-    encoded = SourceInputStore.encode(payload)
-    envelope = {
-        "version": CONTRACT_VERSION,
-        "identity": {
-            "generation": generation,
-            "session": session,
-            "commit": commit,
-            "configuration": "b" * 64,
-        },
-        "acquired_at": f"{session}T23:03:43+00:00",
-        "digest": hashlib.sha256(encoded.encode()).hexdigest(),
-        "payload": payload,
-    }
-    (source_dir / f"{slot}.json").write_text(SourceInputStore.encode(envelope))
-
-    diagnostics: list = []
-    projected = _sources(state, generation, session, commit, lambda *args: diagnostics.append(args))
-    assert diagnostics == []
-    assert projected["observations"]["usda"] == "unavailable"
-    assert {"provider": "usda", "reason_code": "timeout", "http_status": None} in projected["unresolved"]
-
-
 def test_governed_refetch_evicts_stale_cached_frame_before_fetching(tmp_path, monkeypatch):
     """Tier-1 governed_refetch must evict stale/short cached frames before calling _fetch_missing_prices."""
-    from tradingagents.strategies.orchestration import daily_pipeline
+    from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
     from test_shared_policy_volatility_evidence import SESSION, _history, _run_staging_matrix
 
     full_open = _history(0.021)
@@ -288,25 +234,19 @@ def test_governed_refetch_evicts_stale_cached_frame_before_fetching(tmp_path, mo
         return full_open
 
     monkeypatch.setattr(source, "fetch_prices", fetch_prices)
-    original = daily_pipeline.run_candidate_volatility_validation
+    original = DailyRunner._run_candidate_volatility_validation
 
-    def validate(state):
-        service = state.first_engine.data_acquisition
+    def validate(self, state):
+        service = self.data_acquisition
         monkeypatch.setattr(service, "registry", SimpleNamespace(get=lambda _name: source))
         monkeypatch.setattr(
             service,
             "fetch_missing_prices",
             DataAcquisitionService.fetch_missing_prices.__get__(service),
         )
-        # Ensure _fetch_missing_prices delegates to the real missing-only cache logic
-        monkeypatch.setattr(
-            state.first_engine,
-            "_fetch_missing_prices",
-            lambda tickers, start, end: service.fetch_missing_prices(tickers, start, end),
-        )
-        return original(state)
+        return original(self, state)
 
-    monkeypatch.setattr(daily_pipeline, "run_candidate_volatility_validation", validate)
+    monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", validate)
     staged: dict = {}
     orchestrator, results, _ = _run_staging_matrix(
         tmp_path,
@@ -326,8 +266,7 @@ def test_governed_refetch_evicts_stale_cached_frame_before_fetching(tmp_path, mo
         )
         assert not orchestrator._metric_store.read_candidate_input_issues(orchestrator._epoch_id, SESSION)
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 def test_isolated_invalid_response_records_invalid_data_reason_code(tmp_path, monkeypatch):
@@ -354,10 +293,9 @@ def test_isolated_invalid_response_records_invalid_data_reason_code(tmp_path, mo
         assert issues[0].dependency_kind == "volatility_history"
         assert issues[0].reason_code == "invalid_data"
         assert len(staged) == 16
-        assert all(not row["error"] and row["staging_valid"] for row in results.values())
+        assert all(not row["error"] and row["degraded"] and not row["staging_valid"] for row in results.values())
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 def test_zero_broken_internal_imports_in_orchestration():

@@ -1,8 +1,8 @@
 """A narrowed audit scope cannot retry or reset its owner's request policy."""
 from types import SimpleNamespace
 
+import httpx
 import pytest
-import requests
 
 from tradingagents.strategies.data_sources import request_policy as policy
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
@@ -26,7 +26,7 @@ def test_narrowed_attempt_cap_is_one_physical_request_and_parent_restores():
 
     def fail():
         calls.append(clock.now)
-        raise requests.Timeout()
+        raise httpx.ReadTimeout('')
 
     with policy.provider_budget('congress', 200, clock=clock, sleep=clock.sleep,
                                 random_fn=lambda: 0, limits=(), max_attempts=3,
@@ -54,7 +54,7 @@ def test_requested_attempts_cannot_widen_parent_or_its_deadline():
                                        absolute_deadline=200, max_attempts=5):
             assert policy.current_provider_deadline('congress') == 15
             with pytest.raises(SourceFetchError) as error:
-                policy.provider_call('congress', 'audit', lambda: calls.append(1) or (_ for _ in ()).throw(requests.Timeout()))
+                policy.provider_call('congress', 'audit', lambda: calls.append(1) or (_ for _ in ()).throw(httpx.ReadTimeout('')))
             assert error.value.attempts == 1
     assert calls == [1]
     assert clock.waits == []
@@ -92,7 +92,7 @@ def test_default_subbudget_preserves_retry_count():
                                 random_fn=lambda: 0, limits=(), max_attempts=2):
         with policy.provider_subbudget('congress', maximum_seconds=30, absolute_deadline=100):
             with pytest.raises(SourceFetchError) as error:
-                policy.provider_call('congress', 'legacy', lambda: calls.append(1) or (_ for _ in ()).throw(requests.Timeout()))
+                policy.provider_call('congress', 'legacy', lambda: calls.append(1) or (_ for _ in ()).throw(httpx.ReadTimeout('')))
             assert error.value.attempts == 2
     assert calls == [1, 1]
 

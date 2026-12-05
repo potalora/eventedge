@@ -4,7 +4,6 @@ from unittest.mock import Mock
 import pytest
 
 from tradingagents.strategies.data_sources.registry import build_default_registry
-from tradingagents.strategies.orchestration.source_inputs import source_configuration_fingerprint
 
 
 def test_registry_registers_public_station_adapter_without_noaa_credentials(monkeypatch):
@@ -26,9 +25,6 @@ def test_unknown_explicit_policy_rejected_before_provider_construction(policy, m
     constructor.assert_not_called()
 
 
-def test_yearly_policy_binds_source_identity():
-    default_cfg = source_configuration_fingerprint({"autoresearch": {}})
-    explicit_cfg = source_configuration_fingerprint(
-        {"autoresearch": {"noaa_delivery_policy": "ghcnd_yearly_v1"}}
-    )
-    assert default_cfg != explicit_cfg
+def test_yearly_policy_accepted_explicitly():
+    source = build_default_registry({"noaa_delivery_policy": "ghcnd_yearly_v1"}).get("noaa")
+    assert type(source).__name__ == "NOAAYearlySource"

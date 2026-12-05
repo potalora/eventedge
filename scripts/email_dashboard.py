@@ -3,7 +3,7 @@
 
 Usage:
     .venv/bin/python scripts/email_dashboard.py [--gen GEN_ID] [--date YYYY-MM-DD]
-                                                [--out PATH] [--no-prices]
+                                                [--out PATH]
 
 Defaults: all active generations, today's date, data/dashboard_emails/<date>.html.
 """
@@ -27,7 +27,15 @@ def _load_manifest_generations() -> list[dict]:
         print(f"ERROR: manifest not found at {path}", file=sys.stderr)
         sys.exit(1)
     data = json.loads(path.read_text())
-    return data.get("generations", [])
+    gens = data.get("generations", [])
+    resolved: list[dict] = []
+    for gen in gens:
+        item = dict(gen)
+        state_dir = item.get("state_dir")
+        if isinstance(state_dir, str) and state_dir and not Path(state_dir).is_absolute():
+            item["state_dir"] = str(REPO_ROOT / state_dir)
+        resolved.append(item)
+    return resolved
 
 
 def _select_generations(args_gens: list[str]) -> list[dict]:
@@ -51,10 +59,7 @@ def main() -> None:
     parser.add_argument("--gen", action="append", default=[], help="Generation ID (repeatable). Default: all active.")
     parser.add_argument("--date", default=None, help="Snapshot date label, YYYY-MM-DD. Default: today.")
     parser.add_argument("--out", default=None, help="Output HTML path. Default: data/dashboard_emails/<date>.html.")
-    parser.add_argument("--no-prices", action="store_true", help="Skip yfinance price fetch (mark open positions at entry).")
     args = parser.parse_args()
-
-    email_export.suppress_streamlit_warnings()
 
     date = args.date or datetime.now().strftime("%Y-%m-%d")
 
@@ -67,7 +72,7 @@ def main() -> None:
     gens = _select_generations(args.gen)
     print(f"Rendering {len(gens)} generation(s): {', '.join(g['gen_id'] for g in gens)}", file=sys.stderr)
 
-    html = email_export.render_dashboard_html(gens, date, no_prices=args.no_prices)
+    html = email_export.render_dashboard_html(gens, date)
     out_path.write_text(html, encoding="utf-8")
     size_kb = out_path.stat().st_size / 1024
     print(f"Wrote {out_path} ({size_kb:.1f} KB)")

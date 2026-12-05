@@ -8,11 +8,9 @@ import pytest
 from tradingagents.strategies.metrics.identity import (
     deduplicate_signals,
     event_key,
-    execution_id,
     signal_id,
 )
 from tradingagents.strategies.metrics.models import (
-    LEGACY_SCHEMA_LABEL,
     METRIC_SCHEMA_VERSION,
     OUTCOME_WINDOWS,
     DeduplicationResult,
@@ -92,7 +90,6 @@ def test_metric_records_are_frozen_dataclasses(record_type: type[object]) -> Non
 
 def test_metric_record_fields_and_schema_constants_are_exact() -> None:
     assert METRIC_SCHEMA_VERSION == 2
-    assert LEGACY_SCHEMA_LABEL == "1_legacy_calendar_signed"
     assert OUTCOME_WINDOWS == (5, 10, 20, 30)
     assert tuple(field.name for field in fields(MetricEpoch)) == (
         "epoch_id",
@@ -254,17 +251,6 @@ def test_signal_id_changes_for_every_semantic_identity_part() -> None:
         changed = parts.copy()
         changed[index] = replacement
         assert signal_id(*changed) != baseline
-
-
-def test_execution_id_changes_for_every_semantic_identity_part() -> None:
-    parts = ["cohort-1", "signal-1", "fill-1"]
-    baseline = execution_id(*parts)
-    assert baseline == _expected_id("execution", *parts)
-    assert baseline.startswith("execution_")
-    for index, replacement in enumerate(["cohort-2", "signal-2", "fill-2"]):
-        changed = parts.copy()
-        changed[index] = replacement
-        assert execution_id(*changed) != baseline
 
 
 def _record_for(

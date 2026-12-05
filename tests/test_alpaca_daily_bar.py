@@ -2,10 +2,11 @@
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+import json
 from unittest.mock import Mock
 
+import httpx
 import pytest
-import requests
 
 from tradingagents.strategies.execution.alpaca_daily_bar import (
     AlpacaBarFailure,
@@ -27,15 +28,15 @@ PRICES = {
 
 def payload(ticker="BRC"):
     return {
-        "symbol": ticker,
-        "bars": [dict(t="2026-09-22T04:00:00Z", v=1, n=1, **dict(zip("ohlc", PRICES[ticker])))],
+        "bars": {ticker: [dict(t="2026-09-22T04:00:00Z", v=1, n=1, **dict(zip("ohlc", PRICES[ticker])))]},
         "next_page_token": None,
     }
 
 
-def source_for(body=None, *, status=200):
-    response = Mock(status_code=status)
-    response.json.return_value = payload() if body is None else body
+def source_for(body=None, *, status=200, raw_bytes=None):
+    content = raw_bytes if raw_bytes is not None else json.dumps(payload() if body is None else body).encode()
+    response = Mock(status_code=status, headers={})
+    response.iter_bytes.side_effect = lambda **_: iter([content])
     get = Mock(return_value=response)
     return AlpacaHistoricalSIPSource(get=get), get
 
@@ -63,14 +64,15 @@ def test_sep22_observed_ohlc_with_synthetic_positive_activity(ticker):
     assert result.request_end == NOW - timedelta(minutes=15)
     get.assert_called_once()
     args, kwargs = get.call_args
-    assert args == (f"https://data.alpaca.markets/v2/stocks/{ticker}/bars",)
+    assert args == ("https://data.alpaca.markets/v2/stocks/bars",)
     assert kwargs["params"] == {
-        "feed": "sip", "adjustment": "raw", "timeframe": "1Day", "limit": 2,
+        "symbols": ticker, "feed": "sip", "adjustment": "raw", "timeframe": "1Day", "limit": 201,
         "start": "2026-09-22T00:00:00-04:00", "end": "2026-09-22T21:45:00+00:00",
         "asof": "-", "currency": "USD", "sort": "asc",
     }
     assert kwargs["timeout"] == REQUEST_TIMEOUT
     assert kwargs["allow_redirects"] is False
+    assert kwargs["stream"] is True
     get.return_value.close.assert_called_once()
     assert "test-key" not in repr(result) and "test-secret" not in repr(result)
 
@@ -112,20 +114,20 @@ def test_invalid_scope_never_requests(ticker, session, now):
 
 
 @pytest.mark.parametrize("mutation", [
-    lambda p: p.update(symbol="ICE"),
+    lambda p: p.update(bars={"ICE": p["bars"]["BRC"]}),
     lambda p: p.update(next_page_token="more"),
     lambda p: p.update(next_page_token=""),
     lambda p: p.pop("next_page_token"),
-    lambda p: p.update(bars=[]),
-    lambda p: p["bars"].append(deepcopy(p["bars"][0])),
-    lambda p: p.update(bars={"BRC": p["bars"]}),
-    lambda p: p["bars"][0].update(t="2026-09-21T04:00:00Z"),
-    lambda p: p["bars"][0].update(t="2026-09-22T13:30:00Z"),
-    lambda p: p["bars"][0].update(t="2026-09-22T00:00:00"),
-    lambda p: p["bars"][0].pop("t"),
-    lambda p: p["bars"][0].pop("o"),
-    lambda p: p["bars"][0].update(h="84.30500030517578"),  # original Yahoo BRC defect
-    lambda p: p["bars"][0].update(l="84"),
+    lambda p: p.update(bars={}),
+    lambda p: p["bars"]["BRC"].append(deepcopy(p["bars"]["BRC"][0])),
+    lambda p: p.update(bars=p["bars"]["BRC"]),
+    lambda p: p["bars"]["BRC"][0].update(t="2026-09-21T04:00:00Z"),
+    lambda p: p["bars"]["BRC"][0].update(t="2026-09-22T13:30:00Z"),
+    lambda p: p["bars"]["BRC"][0].update(t="2026-09-22T00:00:00"),
+    lambda p: p["bars"]["BRC"][0].pop("t"),
+    lambda p: p["bars"]["BRC"][0].pop("o"),
+    lambda p: p["bars"]["BRC"][0].update(h="84.30500030517578"),  # original Yahoo BRC defect
+    lambda p: p["bars"]["BRC"][0].update(l="84"),
 ])
 def test_malformed_ambiguous_incoherent_evidence_is_rejected(mutation):
     body = payload()
@@ -133,15 +135,21 @@ def test_malformed_ambiguous_incoherent_evidence_is_rejected(mutation):
     source, get = source_for(body)
     result = source.fetch_daily_bar("BRC", SESSION, now=NOW)
     assert result.bar is None and result.failure == AlpacaBarFailure.INVALID_RESPONSE
-    assert not result.pagination_complete
-    get.assert_called_once()  # no retry / alternative feed
+    if body.get("bars") == {}:
+        assert result.reason_code == "missing_data"
+    else:
+        assert not result.pagination_complete
+    if body.get("next_page_token") == "more":
+        assert get.call_count == 2  # duplicate page_token stops pagination
+    else:
+        get.assert_called_once()  # no retry / alternative feed
 
 
 @pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "0", "-1", None, True, [], {}])
 @pytest.mark.parametrize("field", "ohlc")
 def test_every_price_is_finite_positive_decimal(field, value):
     body = payload()
-    body["bars"][0][field] = value
+    body["bars"]["BRC"][0][field] = value
     source, _ = source_for(body)
     assert source.fetch_daily_bar("BRC", SESSION, now=NOW).failure == AlpacaBarFailure.INVALID_RESPONSE
 
@@ -152,11 +160,11 @@ def test_http_failures_do_not_fallback_or_parse_provider_body(status):
     result = source.fetch_daily_bar("BRC", SESSION, now=NOW)
     assert result.failure == AlpacaBarFailure.HTTP_ERROR
     assert get.call_count == (3 if status in {429, 500} else 1)
-    get.return_value.json.assert_not_called()
+    get.return_value.iter_bytes.assert_not_called()
 
 
 def test_transport_error_is_sanitized_and_has_no_fallback(caplog):
-    get = Mock(side_effect=requests.Timeout("test-secret-do-not-persist"))
+    get = Mock(side_effect=httpx.ReadTimeout("test-secret-do-not-persist"))
     result = AlpacaHistoricalSIPSource(get=get).fetch_daily_bar("BRC", SESSION, now=NOW)
     assert result.failure == AlpacaBarFailure.TRANSPORT_ERROR
     assert "test-secret" not in repr(result) + caplog.text
@@ -164,8 +172,7 @@ def test_transport_error_is_sanitized_and_has_no_fallback(caplog):
 
 
 def test_invalid_json_is_sanitized_and_closed():
-    source, get = source_for()
-    get.return_value.json.side_effect = ValueError("test-secret-do-not-persist")
+    source, get = source_for(raw_bytes=b"test-secret-do-not-persist")
     result = source.fetch_daily_bar("BRC", SESSION, now=NOW)
     assert result.failure == AlpacaBarFailure.INVALID_RESPONSE
     assert "test-secret" not in repr(result)

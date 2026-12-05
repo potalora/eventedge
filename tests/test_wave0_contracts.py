@@ -12,7 +12,7 @@ import subprocess
 
 import pytest
 
-from tradingagents.default_config import DEFAULT_CONFIG, DEFAULT_GENERATION_CONFIG
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.config import (
     ACTIVE_STRATEGIES,
     ConfigValidationError,
@@ -21,7 +21,7 @@ from tradingagents.strategies.config import (
     PortfolioPolicyConfig,
     RiskDisciplineConfig,
     ShortSellingConfig,
-    load_generation_config,
+    read_generation_config_bytes,
 )
 from tradingagents.strategies.orchestration._io import (
     CANONICAL_COHORTS,
@@ -33,7 +33,6 @@ from tradingagents.strategies.orchestration._io import (
     load_json_strict,
     open_sqlite,
     snapshot_sqlite,
-    verify_git_worktree,
 )
 from tradingagents.strategies.state.generation_db import (
     ALL_TABLES,
@@ -56,7 +55,7 @@ GEMINI4_PROFILE = REPO_ROOT / "config" / "profiles" / "gemini4-clean.json"
 
 class TestGenerationConfig:
     def test_gemini4_clean_profile_matches_exact_contract(self) -> None:
-        cfg = load_generation_config(GEMINI4_PROFILE)
+        _, cfg, _ = read_generation_config_bytes(GEMINI4_PROFILE)
         assert cfg.enabled_strategies == (
             "earnings_call",
             "supply_chain",
@@ -64,14 +63,12 @@ class TestGenerationConfig:
             "weather_ag",
             "commodity_macro",
         )
-        assert cfg.llm_billing_mode == "api"
         assert cfg.thesis_model == "gemini-4-neon"
         assert cfg.thesis_effort == "high"
         assert cfg.portfolio_committee_model == "gemini-4-neon"
         assert cfg.portfolio_committee_effort == "high"
         assert cfg.bounded_model == "gemini-4-hydrogen"
         assert cfg.bounded_effort == "high"
-        assert cfg.chatgpt_plan_auth_path is None
         assert cfg.blocked_tickers == ("GOOGL", "GOOG")
 
         pl = cfg.paper_ledger
@@ -93,7 +90,6 @@ class TestGenerationConfig:
         assert pp.version == "portfolio_policy_v2"
         assert pp.annualized_volatility_floor == 0.15
         assert pp.volatility_lookback_sessions == 60
-        assert pp.options_overlays_enabled is False
         assert pp.max_open_chase_pct == 0.05
 
         rd = cfg.risk_discipline
@@ -103,13 +99,11 @@ class TestGenerationConfig:
 
         ss = cfg.short_selling
         assert ss.borrow_cost_reject_above == 0.05
-        assert dict(ss.borrow_cost_tiers) == {"5": 0.005, "15": 0.02, "30": 0.05}
-        assert ss.hard_to_borrow_si_pct == 30
 
         assert cfg == DEFAULT_GENERATION_CONFIG
 
     def test_roundtrip_canonical_json_and_sha256_pinning(self, tmp_path: Path) -> None:
-        cfg = load_generation_config(GEMINI4_PROFILE)
+        _, cfg, _ = read_generation_config_bytes(GEMINI4_PROFILE)
         roundtripped = GenerationConfig.from_dict(cfg.to_dict())
         assert roundtripped == cfg
         assert roundtripped.canonical_json() == cfg.canonical_json()
@@ -118,7 +112,7 @@ class TestGenerationConfig:
 
         # Verify expected_sha256 and expected_file_sha256 checks
         raw_sha = hashlib.sha256(GEMINI4_PROFILE.read_bytes()).hexdigest()
-        loaded = load_generation_config(
+        _, loaded, _ = read_generation_config_bytes(
             GEMINI4_PROFILE,
             expected_sha256=cfg.sha256(),
             expected_file_sha256=raw_sha,
@@ -126,14 +120,15 @@ class TestGenerationConfig:
         assert loaded == cfg
 
         with pytest.raises(ConfigValidationError, match="canonical sha256 mismatch"):
-            load_generation_config(GEMINI4_PROFILE, expected_sha256="0" * 64)
+            read_generation_config_bytes(GEMINI4_PROFILE, expected_sha256="0" * 64)
         with pytest.raises(ConfigValidationError, match="file sha256 mismatch"):
-            load_generation_config(GEMINI4_PROFILE, expected_file_sha256="f" * 64)
+            read_generation_config_bytes(GEMINI4_PROFILE, expected_file_sha256="f" * 64)
 
         # Compact file produces same canonical sha256 despite different file bytes
         compact = tmp_path / "compact.json"
         compact.write_text(cfg.canonical_json(), encoding="utf-8")
-        assert load_generation_config(compact, expected_sha256=cfg.sha256()) == cfg
+        _, compact_cfg, _ = read_generation_config_bytes(compact, expected_sha256=cfg.sha256())
+        assert compact_cfg == cfg
 
     def test_rejects_unknown_keys_at_all_nesting_levels(self) -> None:
         base = GenerationConfig().to_dict()
@@ -195,19 +190,19 @@ class TestGenerationConfig:
         link = tmp_path / "link.json"
         link.symlink_to(real)
         with pytest.raises(ConfigValidationError, match="symlink"):
-            load_generation_config(link)
+            read_generation_config_bytes(link)
 
         dup = tmp_path / "dup.json"
-        dup.write_text('{"thesis_model": "gpt-6.2-sol", "thesis_model": "gpt-6.2-sol"}', encoding="utf-8")
+        dup.write_text('{"thesis_model": "gemini-4-neon", "thesis_model": "gemini-4-neon"}', encoding="utf-8")
         with pytest.raises(ConfigValidationError, match="duplicate JSON key"):
-            load_generation_config(dup)
+            read_generation_config_bytes(dup)
 
     def test_default_config_is_clean_and_obsolete_profiles_removed(self) -> None:
-        ar = DEFAULT_CONFIG["autoresearch"]
-        assert DEFAULT_CONFIG["execution"]["mode"] == "paper"
-        assert ar["enabled_strategies"] == list(ACTIVE_STRATEGIES)
-        assert ar["portfolio_policy"]["max_open_chase_pct"] == 0.05
-        assert ar["risk_discipline"]["reentry_cooldown_days"] == 7
+        cfg = DEFAULT_GENERATION_CONFIG
+        assert cfg.execution_mode == "paper"
+        assert cfg.enabled_strategies == ACTIVE_STRATEGIES
+        assert cfg.portfolio_policy.max_open_chase_pct == 0.05
+        assert cfg.risk_discipline.reentry_cooldown_days == 7
         for dead_key in (
             "cache_model",
             "live_model",
@@ -220,9 +215,12 @@ class TestGenerationConfig:
             "fmp_api_key",
             "walk_forward_windows",
             "fast_backtest",
+            "llm_billing_mode",
+            "chatgpt_plan_auth_path",
+            "proposals_per_strategy",
+            "disabled_strategies",
         ):
-            assert dead_key not in ar
-        assert "decision_shadow" not in DEFAULT_CONFIG
+            assert not hasattr(cfg, dead_key)
         assert not (REPO_ROOT / "configs").exists()
         assert not (REPO_ROOT / "config" / "profiles" / "gen003-clean.json").exists()
         for v in (1, 2, 3):
@@ -336,49 +334,6 @@ class TestOrchestrationIO:
         with pytest.raises(ValueError, match="distinct"):
             snapshot_sqlite(src, src)
 
-    def test_verify_git_worktree_host_and_container_fallback(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        head = subprocess.run(
-            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-        info = verify_git_worktree(REPO_ROOT, expected_commit=head)
-        assert info["verified"] is True
-        assert info["mode"] == "git"
-        assert info["commit"] == head
-
-        # Short SHA prefix matches
-        assert verify_git_worktree(REPO_ROOT, expected_commit=head[:8])["commit"] == head
-
-        with pytest.raises(ValueError, match="commit mismatch"):
-            verify_git_worktree(REPO_ROOT, expected_commit="0" * 40)
-
-        # Container fallback in non-git directory
-        non_git = tmp_path / "container_app"
-        non_git.mkdir()
-        monkeypatch.delenv("EVENTEDGE_GENERATION_COMMIT", raising=False)
-        unverified = verify_git_worktree(non_git)
-        assert unverified["verified"] is False
-        assert unverified["mode"] == "unavailable"
-
-        # Fail-closed when expected_commit is demanded without git or marker
-        with pytest.raises(ValueError, match="unable to verify expected commit"):
-            verify_git_worktree(non_git, expected_commit="a" * 40)
-
-        # Container marker file works cleanly
-        commit_hex = "a" * 40
-        (non_git / ".generation-commit").write_text(commit_hex + "\n", encoding="utf-8")
-        cinfo = verify_git_worktree(non_git, expected_commit=commit_hex)
-        assert cinfo["verified"] is True
-        assert cinfo["mode"] == "container"
-        assert cinfo["commit"] == commit_hex
-
-        with pytest.raises(ValueError, match="container commit mismatch"):
-            verify_git_worktree(non_git, expected_commit="b" * 40)
-
     def test_canonical_cohorts_and_source_taxonomy(self) -> None:
         assert len(CANONICAL_COHORTS) == 16
         assert len(set(CANONICAL_COHORTS)) == 16
@@ -430,10 +385,20 @@ class TestGenerationDB:
         assert db.check_integrity() is True
 
         tables = db.table_names()
-        assert len(SHARED_TABLES) == 14
+        assert len(SHARED_TABLES) == 11
         assert len(COHORT_TABLES) == 17
-        assert len(ALL_TABLES) == 31
+        assert len(ALL_TABLES) == 28
         assert tables == ALL_TABLES
+        for retired in (
+            "session_shared_seals",
+            "session_phases",
+            "session_execution_contexts",
+            "critical_gap_markers",
+            "bar_recoveries",
+            "policy_audit_records",
+            "dividend_events",
+        ):
+            assert retired not in tables
 
         with db.connect(readonly=False) as conn:
             assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
@@ -441,8 +406,13 @@ class TestGenerationDB:
             assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
             assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 10000
 
-            # Every cohort-scoped table must carry cohort_id and have a PK or index on cohort_id
-            for table in sorted(COHORT_TABLES):
+            # Every cohort-scoped table (except FK-scoped child tables) must carry cohort_id and index it
+            fk_child_tables = {
+                "exit_intent_lots",
+                "lot_action_applications",
+                "intent_action_adjustments",
+            }
+            for table in sorted(COHORT_TABLES - fk_child_tables):
                 cols = [row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()]
                 assert "cohort_id" in cols, f"missing cohort_id column on {table}"
                 indexes = conn.execute(f"PRAGMA index_list({table})").fetchall()
@@ -460,21 +430,11 @@ class TestGenerationDB:
                     "cohort_id" in indexed_leading or pk_cols == ["cohort_id"]
                 ), f"cohort_id not indexed on {table}"
 
-            # Exact policy_audit_records columns
-            audit_cols = [
-                row["name"]
-                for row in conn.execute("PRAGMA table_info(policy_audit_records)").fetchall()
-            ]
-            assert audit_cols == [
-                "cohort_id",
-                "record_type",
-                "record_id",
-                "session",
-                "epoch_id",
-                "payload_json",
-                "payload_sha256",
-                "created_at",
-            ]
+            # accounting_state is a SQL VIEW over fills, cash_events, borrow_accruals, and financing_accruals
+            view_row = conn.execute(
+                "SELECT type FROM sqlite_master WHERE name = 'accounting_state'"
+            ).fetchone()
+            assert view_row is not None and view_row["type"] == "view"
 
     def test_foreign_keys_and_transactions_enforced(self, tmp_path: Path) -> None:
         db = GenerationDB.for_state_dir(tmp_path)
@@ -500,105 +460,17 @@ class TestGenerationDB:
         with db.connect(readonly=True) as conn:
             assert conn.execute("SELECT COUNT(*) FROM order_intents").fetchone()[0] == 0
 
-    def test_policy_audit_records_idempotency_conflict_and_tamper_detection(
-        self, tmp_path: Path
-    ) -> None:
+    def test_readonly_and_snapshot_preserve_integrity(self, tmp_path: Path) -> None:
         db = GenerationDB.for_state_dir(tmp_path)
-        sha1 = db.write_policy_audit_record(
-            cohort_id="horizon_30d_size_5k",
-            record_type="staging_manifest",
-            record_id="manifest_001",
-            session="2026-11-10",
-            epoch_id="epoch_001",
-            payload={"approved_count": 2, "tickers": ["AAPL", "MSFT"]},
+        db.save_regime_snapshot(
+            {"session": "2026-11-10", "overall_regime": "normal", "vix_close": 16.5}
         )
-        # Idempotent replay succeeds with identical digest
-        sha2 = db.write_policy_audit_record(
-            cohort_id="horizon_30d_size_5k",
-            record_type="staging_manifest",
-            record_id="manifest_001",
-            session="2026-11-10",
-            epoch_id="epoch_001",
-            payload={"tickers": ["AAPL", "MSFT"], "approved_count": 2},
-        )
-        assert sha1 == sha2
-
-        # Conflict on changed payload raises ValueError
-        with pytest.raises(ValueError, match="conflict"):
-            db.write_policy_audit_record(
-                cohort_id="horizon_30d_size_5k",
-                record_type="staging_manifest",
-                record_id="manifest_001",
-                session="2026-11-10",
-                epoch_id="epoch_001",
-                payload={"approved_count": 3, "tickers": ["AAPL", "MSFT"]},
-            )
-
-        rows = db.read_policy_audit_records(
-            cohort_id="horizon_30d_size_5k",
-            record_type="staging_manifest",
-            session="2026-11-10",
-        )
-        assert len(rows) == 1
-        assert rows[0]["payload"] == {"approved_count": 2, "tickers": ["AAPL", "MSFT"]}
-        assert rows[0]["payload_sha256"] == sha1
-
-        # Tamper detection on read
-        with db.transaction() as conn:
-            conn.execute(
-                "UPDATE policy_audit_records SET payload_json = ? WHERE record_id = ?",
-                ('{"approved_count":99}', "manifest_001"),
-            )
-        with pytest.raises(ValueError, match="digest mismatch"):
-            db.read_policy_audit_records(cohort_id="horizon_30d_size_5k")
-
-    def test_session_shared_seals_readonly_and_snapshot(self, tmp_path: Path) -> None:
-        db = GenerationDB.for_state_dir(tmp_path)
-        seal_sha = db.write_session_shared_seal(
-            session="2026-11-10",
-            epoch_id="epoch_001",
-            generation_id="gen_003",
-            config_sha256=GenerationConfig().sha256(),
-            source_digest="1" * 64,
-            regime_digest="2" * 64,
-            signals_digest="3" * 64,
-            marks_digest="4" * 64,
-            payload={"signal_count": 5, "cohorts": list(CANONICAL_COHORTS)},
-        )
-        # Idempotent replay
-        assert (
-            db.write_session_shared_seal(
-                session="2026-11-10",
-                epoch_id="epoch_001",
-                generation_id="gen_003",
-                config_sha256=GenerationConfig().sha256(),
-                source_digest="1" * 64,
-                regime_digest="2" * 64,
-                signals_digest="3" * 64,
-                marks_digest="4" * 64,
-                payload={"cohorts": list(CANONICAL_COHORTS), "signal_count": 5},
-            )
-            == seal_sha
-        )
-        # Conflicting seal raises ValueError
-        with pytest.raises(ValueError, match="conflict"):
-            db.write_session_shared_seal(
-                session="2026-11-10",
-                epoch_id="epoch_001",
-                generation_id="gen_003",
-                config_sha256=GenerationConfig().sha256(),
-                source_digest="9" * 64,
-                regime_digest="2" * 64,
-                signals_digest="3" * 64,
-                marks_digest="4" * 64,
-                payload={"signal_count": 5, "cohorts": list(CANONICAL_COHORTS)},
-            )
 
         ro = GenerationDB.open_readonly(db.path)
-        seal = ro.read_session_shared_seal("2026-11-10")
-        assert seal is not None
-        assert seal["payload_sha256"] == seal_sha
-        assert seal["generation_id"] == "gen_003"
+        with ro.connect(readonly=True) as conn:
+            rows = conn.execute("SELECT session, regime_label FROM regime_snapshots").fetchall()
+        assert len(rows) == 1
+        assert rows[0]["session"] == "2026-11-10"
         with pytest.raises(PermissionError):
             with ro.transaction():
                 pass
@@ -608,4 +480,8 @@ class TestGenerationDB:
         db.snapshot(snap_path)
         snap_db = GenerationDB.open_readonly(snap_path)
         assert snap_db.check_integrity() is True
-        assert snap_db.read_session_shared_seal("2026-11-10") == seal
+        with snap_db.connect(readonly=True) as conn:
+            snap_rows = conn.execute("SELECT session, regime_label FROM regime_snapshots").fetchall()
+        assert [(r["session"], r["regime_label"]) for r in snap_rows] == [
+            (r["session"], r["regime_label"]) for r in rows
+        ]

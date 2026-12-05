@@ -109,7 +109,6 @@ def _install():
     sys.path.insert(0, os.environ['EVENTEDGE_ACCEPTANCE_WORKTREE'])
     from test_source_reliability_pipeline import TransportFixture
     import pandas as pd
-    import requests
     import httpx
     import yfinance
 
@@ -154,9 +153,7 @@ def _install():
             else {}
         )
         trace('http', method=method, url=url, params=safe_params, **boundary)
-        if fault == 'stall_transport' or (
-            fault == 'stall_transport_worker' and any('transport_worker.py' in arg for arg in sys.argv)
-        ):
+        if fault == 'stall_transport':
             trace('stalled_transport', url=url)
             time.sleep(120)
         if fault == 'midday_universe_503' and url.endswith('/v2/assets'):
@@ -281,10 +278,6 @@ def _install():
         result.url = url
         return result
 
-    requests.sessions.Session.request = request
-    noaa_yearly_source = importlib.import_module('tradingagents.strategies.data_sources.noaa_yearly_source')
-    noaa_yearly_source._yearly_http_get = lambda url, **kwargs: request(None, 'GET', url, _yearly=True, **kwargs)
-
     def yahoo(*args, **kwargs):
         url = 'https://query1.finance.yahoo.com/v8/finance/chart'
         trace('sdk', endpoint='yfinance.download', tickers=args[0] if args else kwargs.get('tickers'))
@@ -371,26 +364,29 @@ def _install():
             request=request,
         )
 
-    httpx.HTTPTransport.handle_request = lambda transport, request: model_response(httpx, request)
-    # Current OpenAI SDKs can use the independently named HTTPX2 transport.
-    # Substitute the same physical response boundary, never the SDK request.
-    try:
-        import httpx2
-    except ImportError:
-        pass
-    else:
-        httpx2.HTTPTransport.handle_request = lambda transport, request: model_response(httpx2, request)
+    def handle_httpx(transport, req):
+        if req.url.host == 'generativelanguage.googleapis.com':
+            return model_response(httpx, req)
+        raw_url = str(req.url)
+        base_url = raw_url.split('?', 1)[0]
+        params = {
+            k: (vs if len(vs) > 1 else vs[0])
+            for k in req.url.params
+            if (vs := req.url.params.get_list(k))
+        }
+        kwargs = {'params': params, 'headers': dict(req.headers), 'stream': True, 'allow_redirects': False}
+        if req.content:
+            try:
+                kwargs['json'] = json.loads(req.content.decode('utf-8'))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                kwargs['data'] = req.content
+        res = request(None, req.method, base_url, **kwargs)
+        return httpx.Response(res.status_code, headers=dict(res.headers), content=res.content, request=req)
+
+    httpx.HTTPTransport.handle_request = handle_httpx
     trace(
         'bootstrap',
         network_denied=True,
         now=current['now'],
         ancestor_dotenv_present='EVENTEDGE_ACCEPTANCE_ANCESTOR_CANARY' in os.environ,
     )
-    if current.get('preflight_timeout') is not None:
-        from tradingagents.strategies.orchestration import generation_manager
-
-        generation_manager._GENERATION_TIMEOUT_S = current['preflight_timeout']
-    if current.get('daily_timeout') is not None:
-        from tradingagents.strategies.orchestration import runtime_recovery
-
-        runtime_recovery.DAILY_TIMEOUT_SECONDS = current['daily_timeout']

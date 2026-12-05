@@ -7,16 +7,22 @@ API docs: https://droughtmonitor.unl.edu/DmData/DataDownload/WebServiceInfo.aspx
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
+import copy
+import json
 import logging
 import time
 from datetime import datetime, timedelta, time as day_time
 from typing import Any
 from zoneinfo import ZoneInfo
 
-import requests
-
 from .evidence import current_session_date, require_current_vintage, acquisition_time
-from .request_policy import provider_request
+from .request_policy import (
+    current_provider_deadline,
+    provider_budget,
+    provider_request,
+    read_bounded_response,
+)
 from .fetch_errors import SourceFetchError, source_fetch_error, source_text, source_date, source_number
 
 logger = logging.getLogger(__name__)
@@ -53,7 +59,7 @@ class DroughtMonitorSource:
     requires_api_key: bool = False
 
     def __init__(self) -> None:
-        self._cache: dict[str, Any] = {}
+        self._cache: dict[tuple[tuple[str, ...], str, str, str | None], dict[str, dict[str, Any]]] = {}
 
     def fetch(self, params: dict[str, Any]) -> dict[str, Any]:
         method = params.get("method", "drought_severity")
@@ -104,6 +110,11 @@ class DroughtMonitorSource:
         if start is None:
             start = _published_observation_start(end)
 
+        cache_key = (tuple(states), start, end, vintage_as_of)
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            return copy.deepcopy(cached)
+
         # Convert dates to API format (M/d/yyyy)
         start_fmt = datetime.strptime(start, "%Y-%m-%d").strftime("%-m/%-d/%Y")
         end_fmt = datetime.strptime(end, "%Y-%m-%d").strftime("%-m/%-d/%Y")
@@ -115,14 +126,33 @@ class DroughtMonitorSource:
             "statisticsType": 2,  # Disjoint categorical areas, not cumulative exceedances
         }
 
-        response = provider_request("drought_monitor", "GET", BASE_URL, operation="severity",
-                                    params=params, headers={"Accept": "application/json"}, timeout=60)
-        try:
-            data = response.json()
-            if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
-                raise ValueError("invalid drought schema")
-        except Exception:
-            raise SourceFetchError("Drought Monitor response invalid", reason_code="invalid_response") from None
+        budget_ctx = (
+            provider_budget("drought_monitor", time.monotonic() + 60)
+            if current_provider_deadline("drought_monitor") is None
+            else nullcontext()
+        )
+        with budget_ctx:
+            response = provider_request(
+                "drought_monitor",
+                "GET",
+                BASE_URL,
+                operation="severity",
+                params=params,
+                headers={"Accept": "application/json"},
+                timeout=60,
+                stream=True,
+            )
+            try:
+                raw = read_bounded_response(response, provider="drought_monitor", max_bytes=8 * 1024 * 1024)
+                data = json.loads(raw)
+                if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+                    raise ValueError("invalid drought schema")
+            except SourceFetchError:
+                raise
+            except Exception:
+                raise SourceFetchError("Drought Monitor response invalid", reason_code="invalid_response") from None
+            finally:
+                response.close()
 
         acquired_at = acquisition_time()
         result: dict[str, dict[str, Any]] = {}
@@ -160,6 +190,7 @@ class DroughtMonitorSource:
         if invalid:
             raise SourceFetchError("Drought Monitor records invalid", reason_code="invalid_response",
                                    partial_data={"states": result})
+        self._cache[cache_key] = copy.deepcopy(result)
         return result
 
     def fetch_composite_score(

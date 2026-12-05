@@ -19,6 +19,10 @@ from tradingagents.strategies.state.portfolio_ledger import (
 )
 from tradingagents.strategies.trading.execution_bridge import ExecutionBridge
 from tradingagents.strategies.trading.portfolio_committee import TradeRecommendation
+from tradingagents.strategies.trading.portfolio_policy import (
+    PortfolioPolicyConfig,
+    build_portfolio_risk_context,
+)
 
 
 UTC = timezone.utc
@@ -406,12 +410,12 @@ def test_unknown_borrow_short_is_rejected_before_fill(tmp_path):
         assert ledger.read_fills() == []
         assert ledger.account_state() == before
         assert ledger.intent(intent.intent_id).status == "rejected"
-        transition = ledger.connection.execute(
-            "SELECT status, reason FROM order_status_transitions WHERE intent_id = ?",
+        row = ledger.connection.execute(
+            "SELECT status, terminal_reason FROM order_intents WHERE intent_id = ?",
             (intent.intent_id,),
         ).fetchone()
-        assert transition["status"] == "rejected"
-        assert "borrow" in transition["reason"]
+        assert row["status"] == "rejected"
+        assert "borrow" in row["terminal_reason"]
     finally:
         ledger.close()
 
@@ -524,7 +528,7 @@ def test_resting_stop_survives_eligible_day_and_fills_on_later_raw_bar(tmp_path)
         assert triggered.status == "filled"
         assert triggered.fill is not None
         assert triggered.fill.reference_price == Decimal("90")
-        assert bridge.get_positions() == []
+        assert bridge.ledger.open_positions() == []
     finally:
         ledger.close()
 
@@ -696,8 +700,15 @@ def test_restart_uses_authoritative_high_water_mark_for_drawdown(tmp_path):
             MONDAY,
         )
         ledger.connection.execute(
-            "UPDATE accounting_state SET high_water_mark = '6000' "
-            "WHERE cohort_id = 'cohort'"
+            """INSERT INTO account_snapshots
+               (snapshot_id, cohort_id, epoch_id, session, valuation_at, cash,
+                long_market_value, short_liability, gross_exposure, net_exposure,
+                margin_used, buying_power, realized_pnl, unrealized_pnl, gross_equity,
+                slippage_cost, commission_cost, other_fees, borrow_cost, financing_cost,
+                dividend_cash, dividend_receivable, net_equity, high_water_mark, valid, invalid_reason)
+               VALUES ('snap-hwm', 'cohort', 'epoch', '2026-07-31', '2026-07-31T20:00:00+00:00',
+                       '6000', '0', '0', '0', '0', '0', '6000', '0', '0', '6000',
+                       '0', '0', '0', '0', '0', '0', '0', '6000', '6000', 1, '')"""
         )
         restarted = ExecutionBridge(bridge.config, ledger=ledger)
 
@@ -718,10 +729,7 @@ def test_restart_uses_authoritative_high_water_mark_for_drawdown(tmp_path):
 def test_restart_rejects_second_short_from_authoritative_margin(tmp_path):
     bridge, ledger = _bridge(
         tmp_path,
-        risk_overrides={
-            "long_only": False,
-            "max_margin_utilization_pct": 0.25,
-        },
+        risk_overrides={"long_only": False},
     )
     first_signal = _signal(direction="short")
     second_signal = _signal(
@@ -760,19 +768,56 @@ def test_restart_rejects_second_short_from_authoritative_margin(tmp_path):
             second_signal.decision_at,
             MONDAY,
         )
+        acct = ledger.account_state()
+        policy_cfg = PortfolioPolicyConfig(
+            profile_name="50k",
+            version="portfolio_policy_v1",
+            max_positions=8,
+            max_position_pct=0.20,
+            max_sector_exposure_pct=1.0,
+            max_strategy_exposure_pct=1.0,
+            max_event_cluster_exposure_pct=1.0,
+            max_position_risk_contribution_pct=1.0,
+            short_eligible=True,
+            max_short_exposure_pct=0.25,
+            max_single_short_pct=0.20,
+            max_correlated_shorts=4,
+            cash_reserve_pct=0.0,
+            margin_cash_buffer_pct=0.91,
+            volatility_lookback_sessions=60,
+            annualized_volatility_floor=0.15,
+            max_open_chase_pct=0.05,
+        )
+        policy_ctx = build_portfolio_risk_context(
+            portfolio_value=float(acct.net_equity),
+            cash=float(acct.cash),
+            current_positions=[{"ticker": "AAPL", "direction": "short", "marked_value": 500.0}],
+            pending_positions=[],
+            price_cache=None,
+            annualized_volatility_evidence={"AAPL": 0.25, "MSFT": 0.25},
+            earnings_dates={},
+            short_interest={},
+            borrow_available={},
+            margin_used=float(acct.margin_used),
+            consumed_event_keys=frozenset(),
+            config=policy_cfg,
+            require_borrow=False,
+        )
         result = restarted.execute_due_intent(
             second,
             _bar(ticker="MSFT", open_="100"),
-            ledger.account_state(),
+            acct,
             {
                 "borrow_rate": Decimal("0.02"),
                 "processing_at": datetime(2026, 8, 3, 22, tzinfo=UTC),
+                "portfolio_context": policy_ctx,
+                "recommendation": _recommendation("short", ticker="MSFT", contributors=["supply_chain"]),
             },
             PaperCostModel(),
         )
 
         assert result.status == "rejected"
-        assert "margin_utilization" in result.reason
+        assert "margin_cash_buffer" in result.reason
     finally:
         ledger.close()
 
@@ -813,13 +858,50 @@ def test_prior_pending_entries_participate_in_portfolio_constraints(
             MONDAY,
         )
 
+        acct = ledger.account_state()
+        policy_cfg = PortfolioPolicyConfig(
+            profile_name="50k",
+            version="portfolio_policy_v1",
+            max_positions=int(risk_overrides.get("max_positions", 8)),
+            max_position_pct=0.20,
+            max_sector_exposure_pct=1.0,
+            max_strategy_exposure_pct=1.0,
+            max_event_cluster_exposure_pct=1.0,
+            max_position_risk_contribution_pct=1.0,
+            short_eligible=True,
+            max_short_exposure_pct=0.50,
+            max_single_short_pct=0.20,
+            max_correlated_shorts=4,
+            cash_reserve_pct=0.0,
+            margin_cash_buffer_pct=0.0,
+            volatility_lookback_sessions=60,
+            annualized_volatility_floor=0.15,
+            max_open_chase_pct=0.05,
+        )
+        policy_ctx = build_portfolio_risk_context(
+            portfolio_value=float(acct.net_equity),
+            cash=float(acct.cash),
+            current_positions=[],
+            pending_positions=[{"ticker": prior_ticker, "direction": "long", "marked_value": 505.0}],
+            price_cache=None,
+            annualized_volatility_evidence={prior_ticker: 0.25, current_ticker: 0.25},
+            earnings_dates={},
+            short_interest={},
+            borrow_available={},
+            margin_used=float(acct.margin_used),
+            consumed_event_keys=frozenset(),
+            config=policy_cfg,
+            require_borrow=False,
+        )
         result = bridge.execute_due_intent(
             current,
             _bar(ticker=current_ticker),
-            ledger.account_state(),
+            acct,
             {
                 "processing_at": datetime(2026, 8, 3, 22, tzinfo=UTC),
                 "opening_prices": {prior_ticker: Decimal("101")},
+                "portfolio_context": policy_ctx,
+                "recommendation": _recommendation(ticker=current_ticker),
             },
             PaperCostModel(),
         )
@@ -834,10 +916,7 @@ def test_prior_pending_entries_participate_in_portfolio_constraints(
 def test_prior_pending_short_margin_participates_in_margin_limit(tmp_path):
     bridge, ledger = _bridge(
         tmp_path,
-        risk_overrides={
-            "long_only": False,
-            "max_margin_utilization_pct": 0.25,
-        },
+        risk_overrides={"long_only": False},
     )
     prior_signal = _signal(
         signal_id="prior",
@@ -869,20 +948,57 @@ def test_prior_pending_short_margin_participates_in_margin_limit(tmp_path):
             MONDAY,
         )
 
+        acct = ledger.account_state()
+        policy_cfg = PortfolioPolicyConfig(
+            profile_name="50k",
+            version="portfolio_policy_v1",
+            max_positions=8,
+            max_position_pct=0.20,
+            max_sector_exposure_pct=1.0,
+            max_strategy_exposure_pct=1.0,
+            max_event_cluster_exposure_pct=1.0,
+            max_position_risk_contribution_pct=1.0,
+            short_eligible=True,
+            max_short_exposure_pct=0.25,
+            max_single_short_pct=0.20,
+            max_correlated_shorts=4,
+            cash_reserve_pct=0.0,
+            margin_cash_buffer_pct=0.91,
+            volatility_lookback_sessions=60,
+            annualized_volatility_floor=0.15,
+            max_open_chase_pct=0.05,
+        )
+        policy_ctx = build_portfolio_risk_context(
+            portfolio_value=float(acct.net_equity),
+            cash=float(acct.cash),
+            current_positions=[],
+            pending_positions=[{"ticker": "AAPL", "direction": "short", "marked_value": 500.0}],
+            price_cache=None,
+            annualized_volatility_evidence={"AAPL": 0.25, "MSFT": 0.25},
+            earnings_dates={},
+            short_interest={},
+            borrow_available={},
+            margin_used=float(acct.margin_used),
+            consumed_event_keys=frozenset(),
+            config=policy_cfg,
+            require_borrow=False,
+        )
         result = bridge.execute_due_intent(
             current,
             _bar(ticker="MSFT", open_="100"),
-            ledger.account_state(),
+            acct,
             {
                 "borrow_rate": Decimal("0.02"),
                 "processing_at": datetime(2026, 8, 3, 22, tzinfo=UTC),
                 "opening_prices": {"AAPL": Decimal("100")},
+                "portfolio_context": policy_ctx,
+                "recommendation": _recommendation("short", ticker="MSFT", contributors=["supply_chain"]),
             },
             PaperCostModel(),
         )
 
         assert result.status == "rejected"
-        assert "margin_utilization" in result.reason
+        assert "margin_cash_buffer" in result.reason
     finally:
         ledger.close()
 

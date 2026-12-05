@@ -14,16 +14,14 @@ from __future__ import annotations
 import os
 import re
 import json
-import hashlib
 import time as clock_time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from enum import Enum
+from functools import partial
 from typing import Callable
 from zoneinfo import ZoneInfo
-
-import requests
 
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.data_sources.request_policy import (
@@ -80,7 +78,6 @@ class AlpacaDailyBarResult:
     reason_code: str | None = None
     http_status: int | None = None
     attempts: int = 0
-    eligibility_evidence: dict | None = None
 
     def __post_init__(self) -> None:
         if (self.bar is None) == (self.failure is None):
@@ -118,15 +115,17 @@ def _validate_activity(row: dict) -> None:
         raise ValueError("invalid stock bar activity")
 
 
+from tradingagents.strategies.http_client import httpx_request
+
+
 class AlpacaHistoricalSIPSource:
     """Validated historical observations; credentials come from env."""
 
     def __init__(self, *, get: Callable | None = None) -> None:
-        self._get = get or requests.get
+        self._get = get or partial(httpx_request, "GET")
 
     def fetch_daily_bars(
         self, tickers: list[str], session: date, *, now: datetime | None = None,
-        capture_eligibility: bool = False,
     ) -> dict[str, AlpacaDailyBarResult]:
         """Collect an exact-symbol SIP batch before publishing any observations.
 
@@ -138,22 +137,15 @@ class AlpacaHistoricalSIPSource:
         """
         if current_provider_deadline("alpaca") is None:
             with provider_budget("alpaca", clock_time.monotonic() + 300):
-                return self.fetch_daily_bars(tickers, session, now=now,
-                                             capture_eligibility=capture_eligibility)
+                return self.fetch_daily_bars(tickers, session, now=now)
         symbols = list(dict.fromkeys(tickers))
         fetched_at = now if now is not None else datetime.now(timezone.utc)
         start = end = None
-        eligibility_pages = []
 
         def fail_all(reason, reason_code, *, http_status=None, attempts=0):
-            evidence = None
-            if capture_eligibility and isinstance(session, date) and isinstance(fetched_at, datetime):
-                evidence = {'source': SOURCE, 'session': session.isoformat(),
-                            'symbols': symbols, 'observed_at': fetched_at.isoformat(),
-                            'complete': False, 'pages': eligibility_pages}
             return {symbol: AlpacaDailyBarResult(
                 None, reason, start, end, reason_code=reason_code,
-                http_status=http_status, attempts=attempts, eligibility_evidence=evidence,
+                http_status=http_status, attempts=attempts,
             ) for symbol in symbols}
 
         try:
@@ -209,18 +201,16 @@ class AlpacaHistoricalSIPSource:
                 )
                 provider_timeout("alpaca")
                 if response.status_code != 200:
-                    return fail_all(AlpacaBarFailure.HTTP_ERROR, "http_error", http_status=response.status_code)
+                    return fail_all(
+                        AlpacaBarFailure.HTTP_ERROR,
+                        "http_error",
+                        http_status=response.status_code,
+                        attempts=1,
+                    )
                 content = read_bounded_response(
                     response, provider="alpaca", max_bytes=MAX_BATCH_BYTES - total_bytes,
                 )
                 total_bytes += len(content)
-                if capture_eligibility:
-                    eligibility_pages.append({
-                        'url': 'https://data.alpaca.markets/v2/stocks/bars',
-                        'params': {**params, **({'page_token': token} if token is not None else {})},
-                        'status': response.status_code, 'body': content.decode('utf-8'),
-                        'sha256': hashlib.sha256(content).hexdigest(),
-                    })
                 provider_timeout("alpaca")
                 payload = json.loads(content, parse_float=Decimal, object_pairs_hook=unique_fields)
                 provider_timeout("alpaca")
@@ -304,13 +294,6 @@ class AlpacaHistoricalSIPSource:
                 results[symbol] = AlpacaDailyBarResult(
                     None, AlpacaBarFailure.INVALID_RESPONSE, start, end, reason_code="invalid_response",
                 )
-        if capture_eligibility:
-            evidence = {'source': SOURCE, 'session': session.isoformat(),
-                        'symbols': symbols, 'observed_at': fetched_at.isoformat(),
-                        'complete': True, 'pages': eligibility_pages}
-            results = {symbol: replace(result, eligibility_evidence=evidence)
-                       if result.failure is not None else result
-                       for symbol, result in results.items()}
         try:
             provider_timeout("alpaca")
         except SourceFetchError:
@@ -320,107 +303,7 @@ class AlpacaHistoricalSIPSource:
     def fetch_daily_bar(
         self, ticker: str, session: date, *, now: datetime | None = None
     ) -> AlpacaDailyBarResult:
-        """Fetch after XNYS close + 15m, with an end at least 15m in the past.
-
-        ``now`` is a deterministic clock seam. Older sessions end immediately
-        before next New York midnight; today's request ends at now minus 15m.
-        The single-symbol response must name the exact symbol and contain one
-        bar timestamped at the session's New York midnight, with no next page.
-        """
-        fetched_at = now if now is not None else datetime.now(timezone.utc)
-        try:
-            if (
-                not isinstance(ticker, str)
-                or _SYMBOL.fullmatch(ticker) is None
-                or type(session) is not date
-                or not isinstance(fetched_at, datetime)
-                or fetched_at.tzinfo is None
-                or fetched_at.utcoffset() is None
-            ):
-                raise ValueError("invalid request")
-            close_at = session_close(session)
-            start = datetime.combine(session, time.min, _ET)
-            next_midnight = datetime.combine(session + timedelta(days=1), time.min, _ET)
-            end = min(
-                fetched_at - HISTORICAL_DELAY,
-                next_midnight - timedelta(microseconds=1),
-            )
-        except (ValueError, TypeError, OverflowError):
-            return AlpacaDailyBarResult(None, AlpacaBarFailure.INVALID_REQUEST)
-
-        def fail(reason: AlpacaBarFailure) -> AlpacaDailyBarResult:
-            return AlpacaDailyBarResult(None, reason, start, end)
-
-        if fetched_at < close_at + HISTORICAL_DELAY:
-            return fail(AlpacaBarFailure.SESSION_NOT_READY)
-        key = os.environ.get("ALPACA_API_KEY", "").strip()
-        secret = os.environ.get("ALPACA_SECRET_KEY", "").strip()
-        if not key or not secret:
-            return fail(AlpacaBarFailure.MISSING_CREDENTIALS)
-        try:
-            response = provider_request(
-                "alpaca", "GET",
-                f"https://data.alpaca.markets/v2/stocks/{ticker}/bars",
-                operation="raw_daily_bar", transport=self._get,
-                params={
-                    "feed": FEED,
-                    "adjustment": ADJUSTMENT,
-                    "timeframe": TIMEFRAME,
-                    "start": start.isoformat(),
-                    "end": end.isoformat(),
-                    "asof": "-",  # disable automatic historical symbol remapping
-                    "currency": "USD",
-                    "sort": "asc",
-                    "limit": 2,  # expose unexpected extra rows; never truncate to one
-                },
-                headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret},
-                timeout=REQUEST_TIMEOUT,
-                allow_redirects=False,
-            )
-        except SourceFetchError as error:
-            return fail(AlpacaBarFailure.HTTP_ERROR if error.http_status is not None
-                        else AlpacaBarFailure.TRANSPORT_ERROR)
-        except Exception:
-            # Provider exceptions may contain URLs, headers or body text. Never
-            # retain, interpolate, log or chain them into persisted evidence.
-            return fail(AlpacaBarFailure.TRANSPORT_ERROR)
-        try:
-            if response.status_code != 200:
-                return fail(AlpacaBarFailure.HTTP_ERROR)
-            payload = response.json(parse_float=Decimal)
-            if (
-                not isinstance(payload, dict)
-                or payload.get("symbol") != ticker
-                or "next_page_token" not in payload
-                or payload["next_page_token"] is not None
-                or not isinstance(payload.get("bars"), list)
-                or len(payload["bars"]) != 1
-            ):
-                return fail(AlpacaBarFailure.INVALID_RESPONSE)
-            row = payload["bars"][0]
-            if not isinstance(row, dict) or not isinstance(row.get("t"), str):
-                return fail(AlpacaBarFailure.INVALID_RESPONSE)
-            stamp = datetime.fromisoformat(row["t"].replace("Z", "+00:00"))
-            if stamp.tzinfo is None or stamp.utcoffset() is None or stamp != start:
-                return fail(AlpacaBarFailure.INVALID_RESPONSE)
-            _validate_activity(row)
-            op, high, low, close = (_price(row[key]) for key in ("o", "h", "l", "c"))
-            if high < max(op, close) or low > min(op, close) or high < low:
-                return fail(AlpacaBarFailure.INVALID_RESPONSE)
-            bar = MarketBar(
-                ticker, session, op, high, low, close, SOURCE, fetched_at, False
-            )
-            return AlpacaDailyBarResult(
-                bar,
-                None,
-                start,
-                end,
-                stamp,
-                response_symbol=ticker,
-                row_count=1,
-                pagination_complete=True,
-            )
-        except (KeyError, ValueError, TypeError, InvalidOperation, OverflowError):
-            return fail(AlpacaBarFailure.INVALID_RESPONSE)
-        finally:
-            response.close()
+        """Fetch one validated SIP daily bar by delegating to fetch_daily_bars."""
+        if not isinstance(ticker, str):
+            return AlpacaDailyBarResult(None, AlpacaBarFailure.INVALID_REQUEST, reason_code="invalid_request")
+        return self.fetch_daily_bars([ticker], session, now=now)[ticker]

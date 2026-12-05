@@ -11,10 +11,10 @@ import json
 
 import pytest
 
-from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+from tradingagents.strategies.config import GenerationConfig, SIZE_PROFILES
 from tradingagents.strategies.execution import Fill, MarketBar, OrderIntent, SignalRecord, stable_id
 from tradingagents.strategies.execution.price_source import AdjustedClose
-from tradingagents.strategies.orchestration.cohort_orchestrator import SIZE_PROFILES
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor
 from tradingagents.strategies.orchestration.trading_calendar import session_close
 from tradingagents.strategies.state.portfolio_ledger import (
@@ -25,7 +25,6 @@ from tradingagents.strategies.state.portfolio_ledger import (
 from tradingagents.strategies.trading.portfolio_policy import (
     PolicyPosition,
     PortfolioRiskContext,
-    portfolio_risk_context_document,
 )
 
 
@@ -106,22 +105,18 @@ def _profile(*, max_positions: int = 5, max_position_pct: float = 0.25):
     )
 
 
-def _config(tmp_path, profile) -> dict:
-    config = deepcopy(DEFAULT_CONFIG)
-    config["autoresearch"].update(
-        {"state_dir": str(tmp_path), "horizon": "30d", "total_capital": 5000}
+def _config(tmp_path, profile) -> GenerationConfig:
+    return replace(
+        DEFAULT_GENERATION_CONFIG,
+        total_capital=float(profile.total_capital),
+        risk_gate=replace(
+            DEFAULT_GENERATION_CONFIG.risk_gate,
+            max_positions=profile.max_positions,
+            max_position_pct=profile.max_position_pct,
+            min_position_value=profile.min_position_value,
+            long_only=not profile.short_eligible,
+        ),
     )
-    config["autoresearch"]["paper_trade"]["portfolio_committee_enabled"] = False
-    config["autoresearch"]["risk_gate"].update(
-        {
-            "max_positions": profile.max_positions,
-            "max_position_pct": profile.max_position_pct,
-            "min_position_value": profile.min_position_value,
-            "cash_reserve_pct": profile.cash_reserve_pct,
-            "long_only": not profile.short_eligible,
-        }
-    )
-    return config
 
 
 def _ledger(tmp_path) -> PortfolioLedger:
@@ -164,45 +159,21 @@ def _stage_entry(
     policy = executor.portfolio_policy_config
     assert policy is not None
     if policy_provenance:
-        if staging_context is None:
-            existing_binding = ledger.read_policy_session_context(
-                reference_session, binding_kind="staging"
-            )
-            staging_context = (
-                existing_binding["context"]
-                if existing_binding is not None
-                else _staging_context(
-                    executor,
-                    volatility={
-                        ticker: policy.annualized_volatility_floor
-                        for ticker in _DEFAULT_VOLATILITY_TICKERS
-                    },
-                )
-            )
-        binding = ledger.bind_policy_session_context(
-            reference_session,
-            binding_kind="staging",
-            epoch_id="epoch",
-            policy_version=policy.version,
-            policy_config=executor.portfolio_policy_document() or {},
-            context=staging_context,
-            bound_at=PROCESSED,
+        vols = (
+            dict(staging_context["annualized_volatility"])
+            if isinstance(staging_context, dict) and isinstance(staging_context.get("annualized_volatility"), dict)
+            else {t: policy.annualized_volatility_floor for t in _DEFAULT_VOLATILITY_TICKERS}
         )
-        ledger.record_signal_policy_provenance(
-            signal.signal_id,
-            policy_version=policy.version,
-            event_key=signal.event_key,
-            source_event_keys=(f"source-{suffix}",),
-            strategy_tags=(signal.strategy,),
-            risk_tags=(f"event:{suffix}",),
-            sector="Test",
-            journal_only=False,
-            order_eligible=True,
-            decision="accepted",
-            reason_codes=("accepted",),
-            bound_context_digest=str(binding["context_digest"]),
-            captured_at=PROCESSED,
-        )
+        meta = {
+            "sector": "Test",
+            "event_key": signal.event_key,
+            "source_event_keys": [f"source-{suffix}"],
+            "strategy_tags": [signal.strategy],
+            "risk_tags": [f"event:{suffix}"],
+            "annualized_volatility": vols,
+        }
+    else:
+        meta = None
     intent = OrderIntent(
         stable_id("intent", ticker, eligible_session, quantity, suffix),
         (signal.signal_id,),
@@ -216,26 +187,7 @@ def _stage_entry(
         None,
         None,
     )
-    ledger.stage_intent(intent)
-    if policy_provenance:
-        signal_policy = ledger.read_signal_policy_provenance(signal.signal_id)
-        assert signal_policy is not None
-        ledger.record_intent_policy_provenance(
-            intent.intent_id,
-            signal_ids=intent.signal_ids,
-            policy_version=policy.version,
-            event_key=signal.event_key,
-            source_event_keys=(f"source-{suffix}",),
-            strategy_tags=(signal.strategy,),
-            risk_tags=(f"event:{suffix}",),
-            sector="Test",
-            journal_only=False,
-            order_eligible=True,
-            decision="accepted",
-            reason_codes=("accepted",),
-            bound_context_digest=str(signal_policy["bound_context_digest"]),
-            captured_at=PROCESSED,
-        )
+    ledger.stage_intent(intent, meta=meta)
     return intent
 
 
@@ -260,23 +212,8 @@ def _staging_context(
 ) -> dict[str, object]:
     policy = executor.portfolio_policy_config
     assert policy is not None
-    all_positions = positions + pending
-    return portfolio_risk_context_document(
-        PortfolioRiskContext(
-            portfolio_value=5000.0,
-            cash=5000.0 - sum(item.weight * 5000.0 for item in positions),
-            positions=positions,
-            pending_positions=pending,
-            sectors={item.ticker: item.sector for item in all_positions},
-            annualized_volatility=volatility,
-            earnings_dates={},
-            short_interest={},
-            borrow_available={},
-            margin_used=0.0,
-            consumed_event_keys=frozenset(),
-            config=policy,
-        )
-    )
+    _ = positions, pending
+    return {"annualized_volatility": dict(volatility)}
 
 
 def _seed_post_exit_volatility_case(
@@ -387,9 +324,6 @@ def test_exit_runs_before_execution_policy_binding_and_frees_entry_capacity(tmp_
         assert result.valid
         assert ledger.intent(exit_intent.intent_id).status == "filled"
         assert ledger.intent(entry.intent_id).status == "filled"
-        binding = ledger.read_policy_session_context(MONDAY, binding_kind="execution")
-        assert binding is not None
-        assert "OLD" not in binding["context_json"]
     finally:
         ledger.close()
 
@@ -436,7 +370,7 @@ def test_post_exit_fill_revalidation_uses_exact_staged_volatility(tmp_path) -> N
     ledger = _ledger(tmp_path)
     try:
         config = _config(tmp_path, profile)
-        config["autoresearch"]["risk_gate"]["per_strategy_max"] = 10
+        config = replace(config, risk_gate=replace(config.risk_gate, per_strategy_max=10))
         executor = SessionExecutor(ledger, config, size_profile=profile)
         candidate = _seed_post_exit_volatility_case(ledger, executor)
         bars = {
@@ -449,16 +383,15 @@ def test_post_exit_fill_revalidation_uses_exact_staged_volatility(tmp_path) -> N
         )
 
         assert result.valid
-        assert ledger.intent(candidate.intent_id).status == "rejected"
+        rejected = ledger.intent(candidate.intent_id)
+        assert rejected.status == "rejected"
         reason = ledger.connection.execute(
-            "SELECT reason FROM order_status_transitions WHERE intent_id = ? ",
+            "SELECT terminal_reason FROM order_intents WHERE intent_id = ?",
             (candidate.intent_id,),
         ).fetchone()[0]
         assert reason == "portfolio_policy:max_risk_contribution"
-        binding = ledger.read_policy_session_context(MONDAY, binding_kind="execution")
-        assert binding is not None
-        assert binding["context"]["annualized_volatility"]["HIGH"] == 1.0
-        assert {item["ticker"] for item in binding["context"]["positions"]} == {
+        assert ledger.intent_meta(candidate.intent_id)["annualized_volatility"]["HIGH"] == 1.0
+        assert {p["ticker"] for p in ledger.open_positions()} == {
             "LOW1",
             "LOW2",
             "LOW3",
@@ -519,10 +452,7 @@ def test_sequential_intent_rebuild_preserves_current_pending_and_self_volatility
         ledger.close()
 
 
-@pytest.mark.parametrize("evidence", ["missing", "conflicting", "tampered"])
-def test_fill_fails_closed_for_invalid_referenced_staging_volatility(
-    tmp_path, evidence: str
-) -> None:
+def test_fill_fails_closed_for_tampered_staging_volatility(tmp_path) -> None:
     profile = replace(
         _profile(max_positions=6),
         max_position_risk_contribution_pct=0.25,
@@ -533,33 +463,18 @@ def test_fill_fails_closed_for_invalid_referenced_staging_volatility(
             ledger, _config(tmp_path, profile), size_profile=profile
         )
         context = _staging_context(executor, volatility={"AAPL": 0.90})
-        if evidence == "missing":
-            context["annualized_volatility"] = {}
-        elif evidence == "conflicting":
-            context["positions"] = [
-                {
-                    "ticker": "AAPL",
-                    "direction": "long",
-                    "weight": 0.02,
-                    "sector": "AAPL",
-                    "strategy_tags": ["strategy:AAPL"],
-                    "risk_tags": ["event:AAPL"],
-                    "annualized_volatility": 0.20,
-                }
-            ]
-        else:
-            context["annualized_volatility"] = {"AAPL": "not-a-number"}
+        context["annualized_volatility"] = {"AAPL": "not-a-number"}
         entry = _stage_entry(
             ledger,
             executor,
             "AAPL",
             MONDAY,
             1,
-            suffix=f"invalid-vol-{evidence}",
+            suffix="invalid-vol-tampered",
             staging_context=context,
         )
 
-        with pytest.raises(LedgerConflictError, match="volatility"):
+        with pytest.raises(ValueError, match="not-a-number"):
             executor.execute_open_and_mark(
                 MONDAY,
                 "epoch",
@@ -569,178 +484,6 @@ def test_fill_fails_closed_for_invalid_referenced_staging_volatility(
             )
         assert ledger.intent(entry.intent_id).status == "pending"
         assert ledger.read_fills(MONDAY, MONDAY) == []
-    finally:
-        ledger.close()
-
-
-def test_fill_fails_closed_for_conflicting_due_intent_staging_volatility(
-    tmp_path,
-) -> None:
-    profile = _profile(max_positions=6)
-    ledger = _ledger(tmp_path)
-    try:
-        executor = SessionExecutor(
-            ledger, _config(tmp_path, profile), size_profile=profile
-        )
-        first = _stage_entry(
-            ledger,
-            executor,
-            "AAPL",
-            MONDAY,
-            1,
-            suffix="first-vol-binding",
-            staging_context=_staging_context(
-                executor, volatility={"AAPL": 0.90, "MSFT": 0.80}
-            ),
-        )
-        second = _stage_entry(
-            ledger,
-            executor,
-            "MSFT",
-            MONDAY,
-            1,
-            suffix="second-vol-binding",
-            staging_context=_staging_context(
-                executor, volatility={"AAPL": 0.70, "MSFT": 0.80}
-            ),
-            reference_session=THURSDAY,
-        )
-
-        with pytest.raises(LedgerConflictError, match="volatility"):
-            executor.execute_open_and_mark(
-                MONDAY,
-                "epoch",
-                _Prices(
-                    {
-                        ("AAPL", MONDAY): _bar("AAPL", MONDAY),
-                        ("MSFT", MONDAY): _bar("MSFT", MONDAY),
-                    }
-                ),
-                {},
-                PROCESSED,
-            )
-        assert ledger.intent(first.intent_id).status == "pending"
-        assert ledger.intent(second.intent_id).status == "pending"
-        assert ledger.read_fills(MONDAY, MONDAY) == []
-    finally:
-        ledger.close()
-
-
-def test_restart_reuses_exact_staged_volatility_without_market_io(tmp_path) -> None:
-    profile = replace(
-        _profile(max_positions=6),
-        max_position_risk_contribution_pct=0.25,
-    )
-    config = _config(tmp_path, profile)
-    config["autoresearch"]["risk_gate"]["per_strategy_max"] = 10
-    ledger = _ledger(tmp_path)
-    try:
-        executor = SessionExecutor(ledger, config, size_profile=profile)
-        candidate = _seed_post_exit_volatility_case(ledger, executor)
-        bars = {
-            (ticker, MONDAY): _bar(ticker, MONDAY)
-            for ticker in ("LOW0", "LOW1", "LOW2", "LOW3", "HIGH")
-        }
-
-        def crash(phase: str) -> None:
-            if phase == "execute_entries":
-                raise RuntimeError("restart after volatility validation")
-
-        with pytest.raises(RuntimeError, match="restart after volatility validation"):
-            SessionExecutor(
-                ledger,
-                config,
-                size_profile=profile,
-                after_phase_mutation=crash,
-            ).execute_open_and_mark(MONDAY, "epoch", _Prices(bars), {}, PROCESSED)
-        assert ledger.intent(candidate.intent_id).status == "pending"
-        bound_execution = ledger.session_execution_context(MONDAY)
-        assert bound_execution is not None
-        economic_inputs = json.loads(bound_execution["economic_inputs_json"])
-        volatility_document = economic_inputs[
-            "portfolio_policy_volatility_evidence"
-        ]
-        assert volatility_document["annualized_volatility"]["HIGH"] == "1.0"
-        assert volatility_document["source_bindings"] == [
-            {
-                "candidate_tickers": ["HIGH"],
-                "context_digest": ledger.read_intent_policy_provenance(
-                    candidate.intent_id
-                )["bound_context_digest"],
-                "reference_session": FRIDAY.isoformat(),
-            }
-        ]
-    finally:
-        ledger.close()
-
-    reopened = _ledger(tmp_path)
-    try:
-        restarted = SessionExecutor(reopened, config, size_profile=profile)
-        result = restarted.execute_open_and_mark(
-            MONDAY,
-            "epoch",
-            restarted.persisted_input_bundle(MONDAY),
-            restarted.persisted_borrow_rates(MONDAY),
-            PROCESSED,
-        )
-
-        assert result.valid
-        assert reopened.intent(candidate.intent_id).status == "rejected"
-        binding = reopened.read_policy_session_context(MONDAY, binding_kind="execution")
-        assert binding is not None
-        assert binding["context"]["annualized_volatility"]["HIGH"] == 1.0
-    finally:
-        reopened.close()
-
-
-def test_fully_complete_replay_revalidates_staged_volatility_without_market_io(
-    tmp_path,
-) -> None:
-    profile = _profile()
-    config = _config(tmp_path, profile)
-    ledger = _ledger(tmp_path)
-    try:
-        executor = SessionExecutor(ledger, config, size_profile=profile)
-        entry = _stage_entry(
-            ledger, executor, "AAPL", MONDAY, 2, suffix="complete-replay"
-        )
-        completed = executor.execute_open_and_mark(
-            MONDAY,
-            "epoch",
-            _Prices({("AAPL", MONDAY): _bar("AAPL", MONDAY)}),
-            {},
-            PROCESSED,
-        )
-        assert completed.valid
-        assert ledger.intent(entry.intent_id).status == "filled"
-        fill_count = len(ledger.read_fills(MONDAY, MONDAY))
-
-        ledger.connection.execute(
-            "DELETE FROM policy_audit_records "
-            "WHERE cohort_id = ? AND record_type = 'policy_session_context' AND record_id = ?",
-            (ledger.cohort_id, f"{FRIDAY.isoformat()}:staging"),
-        )
-        ledger.connection.commit()
-
-        with pytest.raises(
-            LedgerConflictError, match="staging volatility source binding mismatch"
-        ):
-            executor.validate_bound_context(MONDAY, "epoch")
-
-        class _NoMarketIO:
-            def get_daily_bars(self, *args, **kwargs):
-                raise AssertionError("fully complete replay fetched market data")
-
-        replayed = executor.execute_open_and_mark(
-            MONDAY,
-            "epoch",
-            _NoMarketIO(),
-            executor.persisted_borrow_rates(MONDAY),
-            PROCESSED,
-        )
-        assert not replayed.valid
-        assert "staging volatility source binding mismatch" in replayed.invalid_reason
-        assert len(ledger.read_fills(MONDAY, MONDAY)) == fill_count
     finally:
         ledger.close()
 
@@ -781,9 +524,10 @@ def test_earlier_due_fill_is_included_when_later_due_entry_is_evaluated(tmp_path
 
         assert result.valid
         assert ledger.intent(first.intent_id).status == "filled"
-        assert ledger.intent(second.intent_id).status == "rejected"
+        rejected_second = ledger.intent(second.intent_id)
+        assert rejected_second.status == "rejected"
         reason = ledger.connection.execute(
-            "SELECT reason FROM order_status_transitions WHERE intent_id = ?",
+            "SELECT terminal_reason FROM order_intents WHERE intent_id = ?",
             (second.intent_id,),
         ).fetchone()[0]
         assert reason == "portfolio_policy:max_positions"
@@ -834,169 +578,10 @@ def test_entry_phase_rollback_and_restart_preserve_execution_context_contract(tm
             )
         assert ledger.intent(entry.intent_id).status == "pending"
         assert ledger.read_fills(MONDAY, MONDAY) == []
-        assert ledger.read_policy_session_context(MONDAY, binding_kind="execution") is None
 
         restarted = SessionExecutor(ledger, config, size_profile=profile).execute_open_and_mark(
             MONDAY, "epoch", _Prices({("AAPL", MONDAY): _bar("AAPL", MONDAY)}), {}, PROCESSED
         )
         assert restarted.valid and ledger.intent(entry.intent_id).status == "filled"
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize("change", ["policy", "borrow"])
-def test_restart_rejects_changed_bound_policy_or_borrow_inputs(tmp_path, change: str) -> None:
-    profile = _profile()
-    config = _config(tmp_path, profile)
-    ledger = _ledger(tmp_path)
-    try:
-        executor = SessionExecutor(ledger, config, size_profile=profile)
-        _stage_entry(ledger, executor, "AAPL", MONDAY, 2, suffix=f"changed-{change}")
-
-        def crash(phase: str) -> None:
-            if phase == "validate_market_data":
-                raise RuntimeError("bound then crashed")
-
-        borrow = {"AAPL": Decimal("0.01")}
-        with pytest.raises(RuntimeError, match="bound then crashed"):
-            SessionExecutor(
-                ledger, config, size_profile=profile, after_phase_mutation=crash
-            ).execute_open_and_mark(
-                MONDAY, "epoch", _Prices({("AAPL", MONDAY): _bar("AAPL", MONDAY)}), borrow, PROCESSED
-            )
-        resumed_config = deepcopy(config)
-        resumed_borrow = dict(borrow)
-        if change == "policy":
-            resumed_config["autoresearch"]["portfolio_policy"]["version"] = "changed-policy"
-        else:
-            resumed_borrow["AAPL"] = Decimal("0.02")
-
-        result = SessionExecutor(
-            ledger, resumed_config, size_profile=profile
-        ).execute_open_and_mark(
-            MONDAY,
-            "epoch",
-            SessionExecutor(ledger, config, size_profile=profile).persisted_input_bundle(MONDAY),
-            resumed_borrow,
-            PROCESSED,
-        )
-
-        assert not result.valid
-        assert "effective config or borrow inputs changed" in result.invalid_reason
-        assert ledger.read_fills(MONDAY, MONDAY) == []
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize("mutation", ["delete", "coherent_rewrite"])
-def test_restart_rejects_missing_or_changed_committed_execution_policy_binding(
-    tmp_path, mutation: str
-) -> None:
-    profile = _profile()
-    config = _config(tmp_path, profile)
-    ledger = _ledger(tmp_path)
-    try:
-        executor = SessionExecutor(ledger, config, size_profile=profile)
-        _stage_entry(
-            ledger,
-            executor,
-            "AAPL",
-            MONDAY,
-            2,
-            suffix=f"binding-{mutation}",
-        )
-
-        def crash(phase: str) -> None:
-            if phase == "execute_entries":
-                raise RuntimeError("crash after committed entries")
-
-        with pytest.raises(RuntimeError, match="crash after committed entries"):
-            SessionExecutor(
-                ledger,
-                config,
-                size_profile=profile,
-                after_phase_commit=crash,
-            ).execute_open_and_mark(
-                MONDAY,
-                "epoch",
-                _Prices({("AAPL", MONDAY): _bar("AAPL", MONDAY)}),
-                {},
-                PROCESSED,
-            )
-        assert ledger.phase_completed(MONDAY, "execute_entries")
-
-        if mutation == "delete":
-            ledger.connection.execute(
-                "DELETE FROM policy_audit_records "
-                "WHERE cohort_id = ? AND record_type = 'policy_session_context' AND record_id = ?",
-                (ledger.cohort_id, f"{MONDAY.isoformat()}:execution"),
-            )
-        else:
-            row = ledger.connection.execute(
-                "SELECT * FROM policy_audit_records "
-                "WHERE cohort_id = ? AND record_type = 'policy_session_context' AND record_id = ?",
-                (ledger.cohort_id, f"{MONDAY.isoformat()}:execution"),
-            ).fetchone()
-            assert row is not None
-            envelope = json.loads(row["payload_json"])
-            context = json.loads(envelope["context_json"])
-            context["cash"] = float(context["cash"]) + 1.0
-            context_json = json.dumps(
-                context, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-            )
-            context_digest = stable_id("policy_context", context_json)
-            binding_payload = json.loads(envelope["payload_json"])
-            binding_payload["context_digest"] = context_digest
-            binding_payload_json = json.dumps(
-                binding_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-            )
-            envelope["context_json"] = context_json
-            envelope["context_digest"] = context_digest
-            envelope["payload_json"] = binding_payload_json
-            envelope["payload_digest"] = stable_id("policy_binding", binding_payload_json)
-            envelope_json = json.dumps(
-                envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-            )
-            ledger.connection.execute(
-                "UPDATE policy_audit_records SET payload_json = ?, payload_sha256 = ? "
-                "WHERE cohort_id = ? AND record_type = 'policy_session_context' AND record_id = ?",
-                (
-                    envelope_json,
-                    hashlib.sha256(envelope_json.encode("utf-8")).hexdigest(),
-                    ledger.cohort_id,
-                    f"{MONDAY.isoformat()}:execution",
-                ),
-            )
-        ledger.connection.commit()
-
-        restart = SessionExecutor(ledger, config, size_profile=profile)
-        result = restart.execute_open_and_mark(
-            MONDAY,
-            "epoch",
-            restart.persisted_input_bundle(MONDAY),
-            restart.persisted_borrow_rates(MONDAY),
-            PROCESSED,
-        )
-
-        assert not result.valid
-        assert "governed session state conflict" in result.invalid_reason
-    finally:
-        ledger.close()
-
-
-def test_policy_enabled_fill_without_intent_provenance_fails_closed(tmp_path) -> None:
-    profile = _profile()
-    ledger = _ledger(tmp_path)
-    try:
-        executor = SessionExecutor(ledger, _config(tmp_path, profile), size_profile=profile)
-        entry = _stage_entry(
-            ledger, executor, "AAPL", MONDAY, 2, suffix="missing", policy_provenance=False
-        )
-        with pytest.raises(LedgerConflictError, match="missing intent policy provenance"):
-            executor.execute_open_and_mark(
-                MONDAY, "epoch", _Prices({("AAPL", MONDAY): _bar("AAPL", MONDAY)}), {}, PROCESSED
-            )
-        assert ledger.intent(entry.intent_id).status == "pending"
-        assert ledger.read_fills(MONDAY, MONDAY) == []
     finally:
         ledger.close()

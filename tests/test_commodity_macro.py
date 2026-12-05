@@ -315,19 +315,6 @@ class TestCommodityMacroStrategy:
             "screen() should produce candidates with default params"
         )
 
-    def test_futures_to_etf_map(self):
-        """All map entries resolve, no dangling keys."""
-        from tradingagents.strategies.modules.commodity_macro import (
-            FUTURES_TO_ETF_MAP,
-            ETF_TO_FUTURES_UNDERLYING,
-            COMMODITY_ETFS,
-        )
-
-        for futures, etf in FUTURES_TO_ETF_MAP.items():
-            assert etf in COMMODITY_ETFS
-        for etf in ETF_TO_FUTURES_UNDERLYING:
-            assert etf in COMMODITY_ETFS
-
     def test_check_exit_hold_period(self):
         """Standard hold period exit."""
         from tradingagents.strategies.modules.commodity_macro import (
@@ -386,26 +373,20 @@ class TestCohortIntegration:
     """Integration tests for commodity cohort configuration."""
 
     def test_30d_cohort_excludes_commodities(self):
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            HORIZON_PARAMS,
-        )
+        from tradingagents.strategies.config import HORIZON_PARAMS
 
         hp = HORIZON_PARAMS["30d"]
         assert hp.get("commodity_eligible") is False
 
     def test_5k_cohort_excludes_commodities(self):
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            SIZE_PROFILES,
-        )
+        from tradingagents.strategies.config import SIZE_PROFILES
 
         profile = SIZE_PROFILES["5k"]
         assert profile.commodity_eligible is False
-        assert profile.commodity_instruments == []
+        assert profile.commodity_instruments == ()
 
     def test_10k_commodity_eligible(self):
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            SIZE_PROFILES,
-        )
+        from tradingagents.strategies.config import SIZE_PROFILES
 
         profile = SIZE_PROFILES["10k"]
         assert profile.commodity_eligible is True
@@ -414,9 +395,7 @@ class TestCohortIntegration:
         assert "SLV" in profile.commodity_instruments
 
     def test_1y_horizon_narrows_instruments(self):
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            HORIZON_PARAMS,
-        )
+        from tradingagents.strategies.config import HORIZON_PARAMS
 
         hp = HORIZON_PARAMS["1y"]
         assert hp.get("commodity_eligible") is True

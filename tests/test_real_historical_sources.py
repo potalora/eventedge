@@ -121,7 +121,6 @@ def test_manifest_cannot_relabel_normalized_observations_as_raw_wire(tmp_path):
 
 def test_verified_original_bytes_are_pinned_before_native_envelope_read(tmp_path, monkeypatch):
     from historical import replay
-    from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
     manifest = json.loads(MANIFEST.read_text())
     original = (PUBLIC / 'noaa-usw00014933-2020-10-original.dly').read_bytes()
     external = tmp_path / 'mutable-external-original'
@@ -133,12 +132,12 @@ def test_verified_original_bytes_are_pinned_before_native_envelope_read(tmp_path
         # Controlled IO mutation, not a fabricated accepted source baseline.
         external.write_bytes(b'changed after verified read')
         return original, external
-    def inspect_native_read(self, path, identity):
+    def inspect_native_read(path, identity):
         observed.append(Path(path).read_bytes())
         assert Path(path) != external
         raise AcceptanceError('controlled_stop_before_parsing_fixed_width_as_envelope')
     monkeypatch.setattr(replay, '_read_fixture', replaced_after_hash)
-    monkeypatch.setattr(SourceInputStore, '_read', inspect_native_read)
+    monkeypatch.setattr(replay, '_read_verified_envelope', inspect_native_read)
     replay._private_cases(manifest, tmp_path, set())
     assert observed == [original] * len(manifest['private_captures'])
 
@@ -154,8 +153,8 @@ def test_candidate_contract_digest_includes_session_and_event_identity():
 
 
 def test_healthy_native_projection_cannot_silently_drop_real_inputs(monkeypatch):
-    from tradingagents.strategies.orchestration import research_resilience
-    monkeypatch.setattr(research_resilience, 'project_sources', lambda *args, **kwargs: ({}, {}))
+    from historical import replay
+    monkeypatch.setattr(replay, '_normalized', lambda *args, **kwargs: {'observed_source_error': False, 'projected': False})
     report = run_acceptance(MANIFEST, PUBLIC)
     assert report['public_scope_passed'] is False
 
@@ -168,8 +167,8 @@ def test_native_crop_consumer_cannot_replace_real_conditions_with_empty_results(
 
 
 def test_cftc_available_at_consumer_cannot_silently_erase_retained_timestamp(monkeypatch):
-    from tradingagents.strategies.orchestration import multi_strategy_engine
-    monkeypatch.setattr(multi_strategy_engine, '_metadata_timestamp', lambda *args, **kwargs: None)
+    from tradingagents.strategies.orchestration import daily_pipeline
+    monkeypatch.setattr(daily_pipeline, '_metadata_timestamp', lambda *args, **kwargs: None)
     report = run_acceptance(MANIFEST, PUBLIC)
     assert report['public_scope_passed'] is False
 
@@ -234,80 +233,6 @@ signal.setitimer(signal.ITIMER_REAL, 0)
     result = subprocess.run([sys.executable, '-B', '-c', code, str(changed), str(public)],
                             cwd=ROOT, capture_output=True, timeout=15)
     assert result.returncode == 0, result.stderr
-
-
-def _award_contract_control(monkeypatch, *, legacy):
-    """Synthetic boundary control; never represented as provider evidence."""
-    import hashlib
-    from historical import replay
-    from tradingagents.strategies.data_sources import award_attribution_policy as policy
-    from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
-    def scope(version):
-        body = {'crosswalk_version': version, 'counts': {'unresolved': 1}, 'awards': []}
-        body['scope_sha256'] = hashlib.sha256(json.dumps(body, sort_keys=True,
-            separators=(',', ':')).encode()).hexdigest()
-        return body
-    retained = scope('reviewed_2026-10-10' if legacy else 'reviewed_2026-10-22')
-    current = scope('reviewed_2026-10-22')
-    coverage = {'attribution_scope': retained}
-    payload = {'coverage': coverage, 'data': {'coverage': coverage, 'contracts': []}}
-    expected = {'classification': 'obsolete_proof_rejection' if legacy else 'current_positive',
-        'crosswalk_version': retained['crosswalk_version'],
-        'retained_scope_sha256': retained['scope_sha256'], 'counts': retained['counts']}
-    if legacy:
-        expected.update(current_crosswalk_version='reviewed_2026-10-22',
-                        current_scope_sha256=current['scope_sha256'])
-        def reject(*args, **kwargs):
-            raise SourceFetchError('USASpending verified-target scope evidence invalid',
-                                   reason_code='invalid_response')
-        monkeypatch.setattr(policy, 'validate_attribution_scope', reject)
-    else:
-        monkeypatch.setattr(policy, 'validate_attribution_scope', lambda *a, **kw: retained)
-    monkeypatch.setattr(policy, 'build_attribution_scope', lambda *a, **kw: current)
-    return replay, policy, payload, expected
-
-
-def test_obsolete_award_proof_is_rejected_explicitly_without_rewriting_original(monkeypatch):
-    import copy
-    replay, _, payload, expected = _award_contract_control(monkeypatch, legacy=True)
-    original = copy.deepcopy(payload)
-    result = replay._award_contract(payload, '2026-10-15', expected, set())
-    assert result['classification'] == 'obsolete_proof_rejection'
-    assert result['current_proof_valid'] is False
-    assert payload == original
-
-
-@pytest.mark.parametrize('change', ['unexpected_error', 'changed_original', 'changed_rebuild', 'accepted_old'])
-def test_obsolete_award_expectation_cannot_mask_other_failures(monkeypatch, change):
-    from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
-    replay, policy, payload, expected = _award_contract_control(monkeypatch, legacy=True)
-    if change == 'unexpected_error':
-        def reject(*a, **kw):
-            raise SourceFetchError('different invalid evidence', reason_code='invalid_response')
-        monkeypatch.setattr(policy, 'validate_attribution_scope', reject)
-    elif change == 'changed_original':
-        payload['coverage']['attribution_scope']['counts'] = {'unresolved': 2}
-    elif change == 'changed_rebuild':
-        monkeypatch.setattr(policy, 'build_attribution_scope', lambda *a, **kw: {})
-    else:
-        monkeypatch.setattr(policy, 'validate_attribution_scope', lambda *a, **kw: payload['coverage']['attribution_scope'])
-    with pytest.raises((AcceptanceError, SourceFetchError)):
-        replay._award_contract(payload, '2026-10-15', expected, set())
-
-
-@pytest.mark.parametrize('corruption', ['validation_error', 'altered_scope'])
-def test_current_award_positive_requires_strict_validator_success(monkeypatch, corruption):
-    from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
-    replay, policy, payload, expected = _award_contract_control(monkeypatch, legacy=False)
-    assert replay._award_contract(payload, '2026-10-26', expected, set())['current_proof_valid'] is True
-    if corruption == 'altered_scope':
-        payload['coverage']['attribution_scope']['counts'] = {'unresolved': 2}
-    else:
-        def reject(*a, **kw):
-            raise SourceFetchError('USASpending verified-target scope evidence invalid', reason_code='invalid_response')
-        monkeypatch.setattr(policy, 'validate_attribution_scope', reject)
-    with pytest.raises((SourceFetchError, AcceptanceError)):
-        replay._award_contract(payload, '2026-10-26', expected, set())
 
 
 def test_manifest_cannot_remove_or_relabel_current_positive_case(tmp_path):

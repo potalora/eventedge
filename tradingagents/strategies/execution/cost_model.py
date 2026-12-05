@@ -59,11 +59,18 @@ class PaperCostModel:
         "existing_short_missing_borrow_rate": "0.30",
     }
 
-    def __init__(self, config: Mapping[str, object] | None = None) -> None:
-        values = config or {}
-        nested = values.get("paper_ledger")
-        if isinstance(nested, Mapping):
-            values = nested
+    def __init__(self, config: Mapping[str, object] | object | None = None) -> None:
+        if config is None:
+            values: Mapping[str, object] = {}
+        elif isinstance(config, Mapping):
+            nested = config.get("paper_ledger")
+            values = nested if isinstance(nested, Mapping) else config
+        elif hasattr(config, "paper_ledger") and hasattr(config.paper_ledger, "to_dict"):
+            values = config.paper_ledger.to_dict()
+        elif hasattr(config, "to_dict"):
+            values = config.to_dict()
+        else:
+            raise TypeError(f"unsupported PaperCostModel config: {type(config).__name__}")
         self.slippage_bps = self._configured_decimal(
             values, "slippage_bps", self.DEFAULTS["slippage_bps"]
         )

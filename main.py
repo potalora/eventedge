@@ -1,7 +1,7 @@
-"""Compatibility entrypoint for the supported EventEdge generation CLI."""
+"""Compatibility entrypoint for the EventEdge CLI."""
 
-from scripts.run_generations import main
+from tradingagents.cli import main
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

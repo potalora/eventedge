@@ -1,6 +1,7 @@
 """USDA provider rows must retain their meaning in the analysis prompt."""
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
+import httpx
 import pytest
 
 from tradingagents.strategies.data_sources.usda_source import USDASource
@@ -24,10 +25,8 @@ def test_source_invalid_latest_prompt_does_not_impute_zero_or_old_decline(latest
             records.append({"week_ending": week, "state_alpha": "IA", "unit_desc": "PCT GOOD", "Value": good})
     if latest == "conflict":
         records.extend([dict(records[-1], unit_desc="PCT GOOD", Value=value) for value in ["10", "20"]])
-    response = MagicMock(status_code=200)
-    response.json.return_value = {"data": records}
     source = USDASource(api_key="test-only")
-    with patch("requests.get", return_value=response):
+    with patch("tradingagents.strategies.http_client.httpx_request", return_value=httpx.Response(200, json={"data": records})):
         with pytest.raises(SourceFetchError) as failure:
             source.fetch_crop_progress("CORN", 2026, "IA")
     assert failure.value.reason_code == "invalid_response"

@@ -42,21 +42,8 @@ class CoverageRecords(list):
         self.coverage = coverage
 
 
-class CoverageMapping(dict):
-    """Mapping-compatible collection; persist coverage separately before freezing."""
-    def __init__(self, records=(), *, coverage: dict[str, Any]):
-        super().__init__(records)
-        self.coverage = coverage
-
-
 def collection_envelope(records, key='data') -> dict[str, Any]:
     out = {key: records}
     if hasattr(records, 'coverage'):
         out['coverage'] = records.coverage
     return out
-
-
-def bounded_coverage(*, returned: int, limit: int, total=None, has_next=None, **scope) -> dict:
-    # A first page is never evidence of exhaustive event-window coverage.
-    return {'mode':'bounded_sample', 'complete':False, 'returned':returned, 'limit':limit,
-            'provider_total':total, 'has_next':has_next, **scope}

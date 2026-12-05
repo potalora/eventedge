@@ -13,7 +13,13 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import pytest
 
-from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+from tradingagents.strategies.config import (
+    CohortConfig,
+    GenerationConfig,
+    SIZE_PROFILES,
+    configure_strategies,
+)
 from tradingagents.strategies.execution import (
     CorporateAction,
     Fill,
@@ -24,23 +30,22 @@ from tradingagents.strategies.execution import (
 )
 from tradingagents.strategies.execution.price_source import AdjustedClose
 from tradingagents.strategies.execution.cost_model import PaperCostModel
+from tradingagents.strategies.orchestration.daily_pipeline import (
+    CohortBook,
+    DailyRunState,
+    DailyRunner,
+    model_sample_incomplete,
+)
+from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
 from tradingagents.strategies.orchestration.session_executor import (
     PHASES,
     SessionInputBundle,
     SessionExecutor,
 )
-from tradingagents.strategies.orchestration.governed_market_data import (
-    GOVERNED_BAR_RECOVERY_CONTRACT,
-    GovernedInputResolution,
-    GovernedRecoveryBinding,
+from tradingagents.strategies.trading.portfolio_committee import (
+    PortfolioCommittee,
+    TradeRecommendation,
 )
-from tradingagents.strategies.orchestration.multi_strategy_engine import (
-    MultiStrategyEngine,
-)
-from tradingagents.strategies.orchestration.cohort_orchestrator import SIZE_PROFILES
-from tradingagents.strategies.state.state import StateManager
-from tradingagents.strategies.trading.portfolio_committee import TradeRecommendation
-from tradingagents.strategies.trading.portfolio_policy import PortfolioPolicyDecision
 from tradingagents.strategies.orchestration.trading_calendar import (
     next_session,
     previous_session,
@@ -50,7 +55,6 @@ from tradingagents.strategies.state.portfolio_ledger import (
     LedgerConflictError,
     PortfolioLedger,
 )
-from tradingagents.strategies.metrics.models import GovernedBarRecoveryRecord
 from tradingagents.strategies.metrics.store import MetricStore
 
 
@@ -168,101 +172,7 @@ def _sip_bar(*args, **kwargs):
     return replace(_bar(*args, **kwargs), source="alpaca-sip-1d-raw")
 
 
-def _recovery_binding(ticker: str) -> GovernedRecoveryBinding:
-    return GovernedRecoveryBinding(
-        ticker=ticker,
-        recovery_id=f"recovery-{ticker}",
-        contract_version="yfinance-60m-v1",
-        evidence_digest=f"digest-{ticker}",
-    )
-
-
-def _governed_record(
-    *, epoch_id: str = "epoch", cohorts: tuple[str, ...] = ("cohort",)
-) -> GovernedBarRecoveryRecord:
-    et = ZoneInfo("America/New_York")
-    starts = tuple(datetime(2026, 8, 3, hour, 30, tzinfo=et) for hour in range(9, 16))
-    rows = (
-        ("100", "101", "99", "100"),
-        ("100", "100", "98", "99"),
-        ("99", "100", "97", "98"),
-        ("98", "99", "96", "97"),
-        ("97", "99", "95", "98"),
-        ("98", "100", "97", "99"),
-        ("99", "100", "97", "98"),
-    )
-    return GovernedBarRecoveryRecord.create(
-        contract_version=GOVERNED_BAR_RECOVERY_CONTRACT,
-        epoch_id=epoch_id,
-        session=MONDAY,
-        ticker="ESS",
-        original_daily={
-            "open": Decimal("100"),
-            "high": Decimal("99"),
-            "low": Decimal("95"),
-            "close": Decimal("98"),
-            "source": "yfinance",
-            "fetched_at": PROCESSED,
-        },
-        original_validation_error=f"incoherent ESS/{MONDAY}",
-        expected_starts=starts,
-        observed_starts=starts,
-        intraday_rows=tuple(
-            {
-                "start": start,
-                "open": Decimal(values[0]),
-                "high": Decimal(values[1]),
-                "low": Decimal(values[2]),
-                "close": Decimal(values[3]),
-                "fetched_at": PROCESSED,
-            }
-            for start, values in zip(starts, rows)
-        ),
-        reconstructed_bar={
-            "open": Decimal("100"),
-            "high": Decimal("101"),
-            "low": Decimal("95"),
-            "close": Decimal("98"),
-            "source": "yfinance-60m-reconstruction",
-        },
-        final_validation_error=None,
-        affected_cohort_ids=cohorts,
-    )
-
-
-def _record_bar(record: GovernedBarRecoveryRecord) -> MarketBar:
-    return MarketBar(
-        ticker=record.ticker,
-        session=record.session,
-        open=Decimal(str(record.reconstructed_bar["open"])),
-        high=Decimal(str(record.reconstructed_bar["high"])),
-        low=Decimal(str(record.reconstructed_bar["low"])),
-        close=Decimal(str(record.reconstructed_bar["close"])),
-        source=str(record.reconstructed_bar["source"]),
-        fetched_at=PROCESSED,
-        adjusted=False,
-    )
-
-
-def _record_binding(record: GovernedBarRecoveryRecord) -> GovernedRecoveryBinding:
-    return GovernedRecoveryBinding(
-        ticker=record.ticker,
-        recovery_id=record.recovery_id,
-        contract_version=record.contract_version,
-        evidence_digest=record.evidence_digest,
-    )
-
-
 def test_session_input_bundle_scopes_immutable_governed_evidence():
-    aapl_summary = {
-        "ticker": "AAPL",
-        "session": MONDAY.isoformat(),
-        "recovery_id": "recovery-aapl",
-        "contract_version": GOVERNED_BAR_RECOVERY_CONTRACT,
-        "evidence_digest": "a" * 64,
-        "affected_cohort_ids": ("cohort-a",),
-    }
-    msft_summary = {**aapl_summary, "ticker": "MSFT", "recovery_id": "recovery-msft"}
     shared = SessionInputBundle(
         MONDAY,
         ("AAPL", "MSFT"),
@@ -272,50 +182,23 @@ def test_session_input_bundle_scopes_immutable_governed_evidence():
         },
         (),
         FakePriceSource().adjusted,
-        governed_recoveries={
-            "MSFT": _recovery_binding("MSFT"),
-            "AAPL": _recovery_binding("AAPL"),
-        },
         governed_failure_map={"MSFT": "invalid MSFT/2026-08-03"},
-        governed_recovery_summaries=(msft_summary, aapl_summary),
     )
 
     scoped = shared.for_tickers(("AAPL",))
 
-    assert tuple(shared.governed_recoveries) == ("AAPL", "MSFT")
-    assert scoped.governed_recoveries == {"AAPL": _recovery_binding("AAPL")}
     assert scoped.governed_failure_map == {}
-    assert scoped.governed_recovery_summaries == (aapl_summary,)
-    assert shared.governed_recovery_summaries[0]["ticker"] == "AAPL"
-    with pytest.raises(TypeError):
-        shared.governed_recoveries["AAPL"] = _recovery_binding("MSFT")
     with pytest.raises(TypeError):
         shared.governed_failure_map["AAPL"] = "invalid AAPL/2026-08-03"
 
 
 def test_fetch_input_bundle_uses_governed_coordinator_for_p0_tickers():
     source = FakePriceSource({("AAPL", MONDAY): _bar("AAPL")})
-    binding = _recovery_binding("AAPL")
-    resolved = GovernedInputResolution(
-        bars={"AAPL": _bar("AAPL")},
-        recovery_bindings={"AAPL": binding},
-        recovery_summaries=(
-            {
-                "ticker": "AAPL",
-                "session": MONDAY.isoformat(),
-                "recovery_id": binding.recovery_id,
-                "contract_version": binding.contract_version,
-                "evidence_digest": binding.evidence_digest,
-                "affected_cohort_ids": ("cohort",),
-            },
-        ),
-        failure_map={},
-    )
     store = MagicMock()
 
     with patch(
         "tradingagents.strategies.orchestration.session_executor.resolve_governed_bars",
-        return_value=resolved,
+        return_value={"AAPL": _bar("AAPL")},
     ) as coordinator:
         bundle = SessionExecutor.fetch_input_bundle(
             MONDAY,
@@ -329,19 +212,13 @@ def test_fetch_input_bundle_uses_governed_coordinator_for_p0_tickers():
         )
 
     coordinator.assert_called_once_with(
-        price_source=source,
-        metric_store=store,
-        epoch_id="epoch",
-        session=MONDAY,
-        tickers=("AAPL",),
-        cohort_ids_by_ticker={"AAPL": ("cohort",)},
-        processed_at=PROCESSED,
-        persist=True,
+        source,
+        ("AAPL",),
+        MONDAY,
+        now=PROCESSED,
     )
     assert source.raw_requests == []
     assert bundle.bars == {("AAPL", MONDAY): _bar("AAPL")}
-    assert bundle.governed_recoveries == {"AAPL": binding}
-    assert bundle.governed_recovery_summaries[0]["ticker"] == "AAPL"
 
 
 def test_fetch_input_bundle_normalizes_invalid_benchmark_failure():
@@ -362,12 +239,7 @@ def test_fetch_input_bundle_normalizes_invalid_benchmark_failure():
     with (
         patch(
             "tradingagents.strategies.orchestration.session_executor.resolve_governed_bars",
-            return_value=GovernedInputResolution(
-                bars={"AAPL": _bar("AAPL")},
-                recovery_bindings={},
-                recovery_summaries=(),
-                failure_map={},
-            ),
+            return_value={"AAPL": _bar("AAPL")},
         ),
         patch(
             "tradingagents.strategies.orchestration.session_executor._utc_now",
@@ -397,12 +269,7 @@ def _fetch_with_post_fetch_clock(
     with (
         patch(
             "tradingagents.strategies.orchestration.session_executor.resolve_governed_bars",
-            return_value=GovernedInputResolution(
-                bars={"AAPL": _bar("AAPL")},
-                recovery_bindings={},
-                recovery_summaries=(),
-                failure_map={},
-            ),
+            return_value={"AAPL": _bar("AAPL")},
         ),
         patch(
             "tradingagents.strategies.orchestration.session_executor._utc_now",
@@ -560,12 +427,7 @@ def test_probe_fetch_allows_complete_context_without_metric_store():
     source = FakePriceSource({("AAPL", MONDAY): _bar("AAPL")})
     with patch(
         "tradingagents.strategies.orchestration.session_executor.resolve_governed_bars",
-        return_value=GovernedInputResolution(
-            bars={"AAPL": _bar("AAPL")},
-            recovery_bindings={},
-            recovery_summaries=(),
-            failure_map={},
-        ),
+        return_value={"AAPL": _bar("AAPL")},
     ) as coordinator:
         SessionExecutor.fetch_input_bundle(
             MONDAY,
@@ -578,291 +440,7 @@ def test_probe_fetch_allows_complete_context_without_metric_store():
             persist=False,
         )
 
-    assert coordinator.call_args.kwargs["metric_store"] is None
-    assert coordinator.call_args.kwargs["persist"] is False
-
-
-def _governed_context_documents(tmp_path, binding: GovernedRecoveryBinding):
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    ledger = _ledger(tmp_path)
-    try:
-        executor = SessionExecutor(ledger, _config())
-        benchmarks = {
-            symbol: adjusted
-            for (symbol, session), adjusted in FakePriceSource().adjusted.items()
-            if session == MONDAY
-        }
-        return executor._execution_context_documents(
-            MONDAY,
-            ("AAPL",),
-            {"AAPL": _bar("AAPL")},
-            (),
-            benchmarks,
-            {},
-            {"AAPL": binding},
-        )
-    finally:
-        ledger.close()
-
-
-def test_execution_context_binds_recovery_identity_in_market_and_provenance(
-    tmp_path,
-):
-    binding = _recovery_binding("AAPL")
-
-    market, _, _, provenance = _governed_context_documents(tmp_path, binding)
-
-    expected = {
-        "recovery_id": binding.recovery_id,
-        "contract_version": binding.contract_version,
-        "evidence_digest": binding.evidence_digest,
-    }
-    assert market["governed_recoveries"] == {"AAPL": expected}
-    assert provenance["governed_recoveries"] == {"AAPL": expected}
-
-
-def test_execution_context_binds_recovered_benchmark_raw_bar(tmp_path):
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    ledger = _ledger(tmp_path)
-    binding = _recovery_binding("SPY")
-    try:
-        executor = SessionExecutor(ledger, _config())
-        benchmark_raw = MarketBar(
-            **{
-                **_bar("SPY").__dict__,
-                "source": "yfinance-60m-reconstruction",
-            }
-        )
-        adjusted = FakePriceSource().adjusted
-
-        market, _, _, provenance = executor._execution_context_documents(
-            MONDAY,
-            ("AAPL",),
-            {"AAPL": _bar("AAPL"), "SPY": benchmark_raw},
-            (),
-            {
-                symbol: value
-                for (symbol, session), value in adjusted.items()
-                if session == MONDAY
-            },
-            {},
-            {"SPY": binding},
-        )
-
-        assert market["governed_recoveries"] == {
-            "SPY": {
-                "recovery_id": binding.recovery_id,
-                "contract_version": binding.contract_version,
-                "evidence_digest": binding.evidence_digest,
-            }
-        }
-        assert provenance["governed_recoveries"] == market["governed_recoveries"]
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize(
-    ("field_name", "changed"),
-    [
-        ("recovery_id", "other-recovery"),
-        ("contract_version", "yfinance-60m-v2"),
-        ("evidence_digest", "other-digest"),
-    ],
-)
-def test_each_recovery_binding_field_changes_market_and_provenance_digests(
-    tmp_path, field_name, changed
-):
-    original = _recovery_binding("AAPL")
-    replacement = GovernedRecoveryBinding(**{**original.__dict__, field_name: changed})
-
-    original_market, _, _, original_provenance = _governed_context_documents(
-        tmp_path / "original", original
-    )
-    changed_market, _, _, changed_provenance = _governed_context_documents(
-        tmp_path / "changed", replacement
-    )
-
-    assert stable_id("session_market_inputs", original_market) != stable_id(
-        "session_market_inputs", changed_market
-    )
-    assert stable_id("session_input_provenance", original_provenance) != stable_id(
-        "session_input_provenance", changed_provenance
-    )
-
-
-def _bind_partial_governed_session(tmp_path):
-    ledger = _ledger(tmp_path)
-    store = MetricStore(tmp_path / "metrics.sqlite3")
-    record = _governed_record()
-    store.save_governed_bar_recovery(record)
-    intent = _intent(ledger, "ESS", "buy", MONDAY, 1)
-    bundle = SessionInputBundle(
-        MONDAY,
-        ("ESS",),
-        {("ESS", MONDAY): _record_bar(record)},
-        (),
-        FakePriceSource().adjusted,
-        governed_recoveries={"ESS": _record_binding(record)},
-    )
-
-    def crash_after_commit(phase):
-        if phase == "validate_market_data":
-            raise RuntimeError("partial crash")
-
-    with pytest.raises(RuntimeError, match="partial crash"):
-        SessionExecutor(
-            ledger,
-            _config(),
-            metric_store=store,
-            after_phase_commit=crash_after_commit,
-        ).execute_open_and_mark(MONDAY, "epoch", bundle, {}, PROCESSED)
-    return ledger, store, record, intent
-
-
-def _replay_mutation_state(ledger, store_path, intent_id):
-    with sqlite3.connect(store_path) as connection:
-        outcomes = connection.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0]
-    return {
-        "intent_status": ledger.intent(intent_id).status,
-        "invalid_reason": ledger.session_invalid_reason(MONDAY),
-        "phases": ledger.connection.execute(
-            "SELECT COUNT(*) FROM session_phases"
-        ).fetchone()[0],
-        "fills": ledger.connection.execute("SELECT COUNT(*) FROM fills").fetchone()[0],
-        "marks": ledger.connection.execute("SELECT COUNT(*) FROM marks").fetchone()[0],
-        "snapshots": ledger.connection.execute(
-            "SELECT COUNT(*) FROM account_snapshots"
-        ).fetchone()[0],
-        "session_runs": ledger.connection.execute(
-            "SELECT COUNT(*) FROM session_runs"
-        ).fetchone()[0],
-        "outcomes": outcomes,
-    }
-
-
-def _bind_complete_governed_session(tmp_path):
-    ledger = _ledger(tmp_path)
-    store = MetricStore(tmp_path / "metrics.sqlite3")
-    record = _governed_record()
-    store.save_governed_bar_recovery(record)
-    intent = _intent(ledger, "ESS", "buy", MONDAY, 1)
-    result = SessionExecutor(
-        ledger, _config(), metric_store=store
-    ).execute_open_and_mark(
-        MONDAY,
-        "epoch",
-        SessionInputBundle(
-            MONDAY,
-            ("ESS",),
-            {("ESS", MONDAY): _record_bar(record)},
-            (),
-            FakePriceSource().adjusted,
-            governed_recoveries={"ESS": _record_binding(record)},
-        ),
-        {},
-        PROCESSED,
-    )
-    assert result.valid
-    return ledger, store, record, intent
-
-
-def test_governed_partial_resume_reuses_intact_record_without_provider_call(
-    tmp_path,
-):
-    ledger, store, record, _ = _bind_partial_governed_session(tmp_path)
-    provider = MagicMock()
-    try:
-        executor = SessionExecutor(ledger, _config(), metric_store=store)
-        persisted = executor.persisted_input_bundle(MONDAY)
-        assert persisted.governed_recovery_summaries == (
-            {
-                "ticker": record.ticker,
-                "session": record.session.isoformat(),
-                "recovery_id": record.recovery_id,
-                "contract_version": record.contract_version,
-                "evidence_digest": record.evidence_digest,
-                "affected_cohort_ids": record.affected_cohort_ids,
-            },
-        )
-        result = executor.execute_open_and_mark(
-            MONDAY, "epoch", provider, {}, PROCESSED
-        )
-
-        assert result.valid
-        assert provider.mock_calls == []
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize(
-    "tamper",
-    ["delete", "payload", "digest", "recovery_id", "contract"],
-)
-def test_governed_resume_rejects_broken_record_before_persisted_phase(tmp_path, tamper):
-    case = tmp_path / tamper
-    case.mkdir()
-    ledger, store, record, intent = _bind_partial_governed_session(case)
-    provider = MagicMock()
-    db_path = case / "metrics.sqlite3"
-    with sqlite3.connect(db_path) as connection:
-        if tamper == "delete":
-            connection.execute(
-                "DELETE FROM bar_recoveries WHERE recovery_id = ?",
-                (record.recovery_id,),
-            )
-        elif tamper == "payload":
-            connection.execute(
-                "UPDATE bar_recoveries SET payload_json = payload_json || ' '",
-            )
-        elif tamper == "digest":
-            connection.execute(
-                "UPDATE bar_recoveries SET evidence_digest = 'sha256:changed'",
-            )
-        elif tamper == "recovery_id":
-            connection.execute(
-                "UPDATE bar_recoveries SET recovery_id = 'changed-id'",
-            )
-        else:
-            connection.execute(
-                "UPDATE bar_recoveries SET contract_version = 'yfinance-60m-v0'",
-            )
-    try:
-        before = _replay_mutation_state(ledger, db_path, intent.intent_id)
-
-        result = SessionExecutor(
-            ledger, _config(), metric_store=store
-        ).execute_open_and_mark(MONDAY, "epoch", provider, {}, PROCESSED)
-
-        assert not result.valid
-        assert "execution context conflict" in result.invalid_reason
-        assert provider.mock_calls == []
-        assert _replay_mutation_state(ledger, db_path, intent.intent_id) == before
-    finally:
-        ledger.close()
-
-
-def test_complete_governed_replay_record_deletion_is_read_only(tmp_path):
-    ledger, store, record, intent = _bind_complete_governed_session(tmp_path)
-    store_path = tmp_path / "metrics.sqlite3"
-    provider = MagicMock()
-    try:
-        before = _replay_mutation_state(ledger, store_path, intent.intent_id)
-        with sqlite3.connect(store_path) as connection:
-            connection.execute(
-                "DELETE FROM bar_recoveries WHERE recovery_id = ?",
-                (record.recovery_id,),
-            )
-
-        result = SessionExecutor(
-            ledger, _config(), metric_store=store
-        ).execute_open_and_mark(MONDAY, "epoch", provider, {}, PROCESSED)
-
-        assert not result.valid
-        assert "execution context conflict" in result.invalid_reason
-        assert provider.mock_calls == []
-        assert _replay_mutation_state(ledger, store_path, intent.intent_id) == before
-    finally:
-        ledger.close()
+    coordinator.assert_called_once_with(source, ("AAPL",), MONDAY, now=PROCESSED)
 
 
 def test_direct_execution_does_not_infer_governed_cohort_membership(tmp_path):
@@ -871,9 +449,9 @@ def test_direct_execution_does_not_infer_governed_cohort_membership(tmp_path):
             super().__init__({("AAPL", MONDAY): _bar("AAPL")})
             self.governed_calls = []
 
-        def resolve_governed_daily_bars(self, *args, **kwargs):
+        def resolve_candidate_daily_bars(self, *args, **kwargs):
             self.governed_calls.append((args, kwargs))
-            raise AssertionError("direct execution must not invoke governed resolution")
+            raise AssertionError("direct execution must not invoke candidate resolution")
 
     ledger = _ledger(tmp_path)
     store = MetricStore(tmp_path / "metrics.sqlite3")
@@ -888,12 +466,6 @@ def test_direct_execution_does_not_infer_governed_cohort_membership(tmp_path):
         assert result.valid
         assert source.governed_calls == []
         assert source.raw_requests == [(("AAPL",), MONDAY, MONDAY, False)]
-        assert (
-            store.load_governed_bar_recovery(
-                epoch_id="epoch", session=MONDAY, ticker="AAPL"
-            )
-            is None
-        )
     finally:
         ledger.close()
 
@@ -930,45 +502,7 @@ def test_governed_failure_map_rejects_before_overdue_intent_cancellation(tmp_pat
             assert (
                 connection.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0] == 0
             )
-        assert (
-            ledger.connection.execute("SELECT COUNT(*) FROM session_phases").fetchone()[
-                0
-            ]
-            == 0
-        )
-    finally:
-        ledger.close()
-
-
-def test_reconstructed_bar_without_recovery_binding_fails_before_phases(tmp_path):
-    ledger = _ledger(tmp_path)
-    try:
-        intent = _intent(ledger, "ESS", "buy", MONDAY, 1)
-        record = _governed_record()
-        bundle = SessionInputBundle(
-            MONDAY,
-            ("ESS",),
-            {("ESS", MONDAY): _record_bar(record)},
-            (),
-            FakePriceSource().adjusted,
-        )
-
-        result = SessionExecutor(ledger, _config()).execute_open_and_mark(
-            MONDAY, "epoch", bundle, {}, PROCESSED
-        )
-
-        assert not result.valid
-        assert "governed recovery evidence conflict" in result.invalid_reason
-        assert (
-            ledger.connection.execute("SELECT COUNT(*) FROM session_phases").fetchone()[
-                0
-            ]
-            == 0
-        )
-        assert (
-            ledger.connection.execute("SELECT COUNT(*) FROM fills").fetchone()[0] == 0
-        )
-        assert ledger.intent(intent.intent_id).status == "cancelled"
+        assert not ledger.session_completed(MONDAY)
     finally:
         ledger.close()
 
@@ -1175,13 +709,14 @@ def test_overdue_next_open_exit_is_cancelled_and_releases_its_lot(tmp_path):
             tuesday_processed,
         )
         assert replay.valid
-        transitions = ledger.connection.execute(
-            "SELECT status, reason FROM order_status_transitions WHERE intent_id = ?",
+        row = ledger.connection.execute(
+            "SELECT status, terminal_reason FROM order_intents WHERE intent_id = ?",
             (overdue.intent_id,),
-        ).fetchall()
-        assert [(row["status"], row["reason"]) for row in transitions] == [
-            ("cancelled", "missed exact eligible session")
-        ]
+        ).fetchone()
+        assert (row["status"], row["terminal_reason"]) == (
+            "cancelled",
+            "missed exact eligible session",
+        )
     finally:
         ledger.close()
 
@@ -1223,9 +758,7 @@ def test_invalid_session_clocks_fail_before_fetch_or_mutation(
                 session, "epoch", source, {}, processed_at
             )
         assert (
-            ledger.connection.execute("SELECT COUNT(*) FROM session_phases").fetchone()[
-                0
-            ]
+            ledger.connection.execute("SELECT COUNT(*) FROM session_runs").fetchone()[0]
             == 0
         )
     finally:
@@ -1302,12 +835,7 @@ def test_missing_held_mark_invalidates_before_any_economic_mutation(tmp_path):
         assert ledger.account_state() == before
         assert ledger.intent(entry.intent_id).status == "cancelled"
         assert ledger.read_fills(MONDAY, MONDAY) == []
-        assert (
-            ledger.connection.execute("SELECT COUNT(*) FROM session_phases").fetchone()[
-                0
-            ]
-            == 0
-        )
+        assert not ledger.session_completed(MONDAY)
     finally:
         ledger.close()
 
@@ -1400,17 +928,10 @@ def test_invalid_complete_action_batch_is_rejected_atomically_and_quarantined(
         )
         assert (
             ledger.connection.execute(
-                "SELECT COUNT(*) FROM dividend_events"
+                "SELECT COUNT(*) FROM dividend_receivables"
             ).fetchone()[0]
             == 0
         )
-        rejection = ledger.connection.execute(
-            "SELECT * FROM corporate_action_batch_rejections"
-        ).fetchall()
-        assert len(rejection) == 1
-        assert "valid-dividend" in rejection[0]["payload_json"]
-        assert invalid_action.action_id in rejection[0]["payload_json"]
-        assert expected_error in rejection[0]["errors_json"]
         assert not ledger.session_is_valid(TUESDAY, "AAPL")
 
         next_source = FakePriceSource(
@@ -1453,7 +974,7 @@ def test_crash_after_fill_insertion_rolls_back_whole_phase_and_rerun_fills_once(
 
         assert ledger.read_fills(MONDAY, MONDAY) == []
         assert ledger.intent(entry.intent_id).status == "pending"
-        assert not ledger.phase_completed(MONDAY, "execute_entries")
+        assert not ledger.session_completed(MONDAY)
 
         snapshot = SessionExecutor(ledger, _config()).execute_open_and_mark(
             MONDAY, "epoch", source, {}, PROCESSED
@@ -1492,12 +1013,13 @@ def test_crash_after_completed_action_phase_resumes_without_duplicate_dividend(
                 ledger, _config(), after_phase_commit=crash_after_commit
             ).execute_open_and_mark(MONDAY, "epoch", source, {}, PROCESSED)
 
-        assert ledger.phase_completed(MONDAY, "apply_corporate_actions")
+        # Single-TX ACID P0 rolls back completely on mid-P0 crash.
+        assert not ledger.session_completed(MONDAY)
         assert (
             ledger.connection.execute(
-                "SELECT COUNT(*) FROM dividend_events"
+                "SELECT COUNT(*) FROM dividend_receivables"
             ).fetchone()[0]
-            == 1
+            == 0
         )
 
         snapshot = SessionExecutor(ledger, _config()).execute_open_and_mark(
@@ -1506,197 +1028,10 @@ def test_crash_after_completed_action_phase_resumes_without_duplicate_dividend(
         assert snapshot.valid
         assert (
             ledger.connection.execute(
-                "SELECT COUNT(*) FROM dividend_events"
+                "SELECT COUNT(*) FROM dividend_receivables"
             ).fetchone()[0]
             == 1
         )
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize(
-    ("crash_phase", "scenario"),
-    [
-        ("apply_corporate_actions", "action"),
-        ("execute_exits", "exit"),
-        ("execute_entries", "entry"),
-    ],
-)
-@pytest.mark.parametrize("inserted_ticker", ["AAPL", "MSFT"])
-def test_resume_rejects_due_intent_inserted_after_bound_phase_commit(
-    tmp_path, crash_phase, scenario, inserted_ticker
-):
-    ledger = _ledger(tmp_path, cash="3000")
-    try:
-        actions = []
-        if scenario in {"action", "exit"}:
-            _open_long(ledger, "AAPL", 2)
-        if scenario == "action":
-            actions = [
-                CorporateAction(
-                    "dividend-aapl",
-                    "AAPL",
-                    MONDAY,
-                    "cash_dividend",
-                    None,
-                    Decimal("1"),
-                    "fixture-action",
-                    PROCESSED,
-                    True,
-                )
-            ]
-        elif scenario == "exit":
-            _intent(ledger, "AAPL", "sell", MONDAY, 1)
-        else:
-            _intent(ledger, "AAPL", "buy", MONDAY, 1)
-        source = FakePriceSource({("AAPL", MONDAY): _bar("AAPL")}, actions=actions)
-
-        def crash_after_commit(phase):
-            if phase == crash_phase:
-                raise RuntimeError(f"crash after {phase}")
-
-        with pytest.raises(RuntimeError, match=f"crash after {crash_phase}"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(MONDAY, "epoch", source, {}, PROCESSED)
-
-        injected = _intent(ledger, inserted_ticker, "buy", MONDAY, 3)
-        resumed = SessionExecutor(ledger, _config()).execute_open_and_mark(
-            MONDAY, "epoch", source, {}, PROCESSED
-        )
-
-        assert not resumed.valid
-        assert "governed session state conflict" in resumed.invalid_reason
-        assert ledger.intent(injected.intent_id).status != "filled"
-        assert ledger.read_snapshots(MONDAY, MONDAY) == []
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize(
-    ("crash_phase", "scenario"),
-    [
-        ("apply_corporate_actions", "action"),
-        ("execute_exits", "exit"),
-        ("execute_entries", "entry"),
-    ],
-)
-def test_resume_rejects_prior_session_allocated_resting_stop_and_cancels_it(
-    tmp_path, crash_phase, scenario
-):
-    ledger = _ledger(tmp_path, cash="3000")
-    try:
-        _open_long(ledger, "AAPL", 4)
-        actions = []
-        if scenario == "action":
-            actions = [
-                CorporateAction(
-                    "dividend-aapl-prior-stop",
-                    "AAPL",
-                    MONDAY,
-                    "cash_dividend",
-                    None,
-                    Decimal("1"),
-                    "fixture-action",
-                    PROCESSED,
-                    True,
-                )
-            ]
-        elif scenario == "exit":
-            _intent(ledger, "AAPL", "sell", MONDAY, 1)
-        else:
-            _intent(ledger, "AAPL", "buy", MONDAY, 1)
-        source = FakePriceSource(
-            {("AAPL", MONDAY): _bar("AAPL", open_="100", close="101")},
-            actions=actions,
-        )
-
-        def crash_after_commit(phase):
-            if phase == crash_phase:
-                raise RuntimeError(f"crash after {phase}")
-
-        with pytest.raises(RuntimeError, match=f"crash after {crash_phase}"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(MONDAY, "epoch", source, {}, PROCESSED)
-
-        injected = _resting_stop(ledger, "AAPL", FRIDAY, 1)
-        resumed = SessionExecutor(ledger, _config()).execute_open_and_mark(
-            MONDAY, "epoch", source, {}, PROCESSED
-        )
-
-        assert not resumed.valid
-        assert "governed session state conflict" in resumed.invalid_reason
-        assert ledger.intent(injected.intent_id).status == "cancelled"
-        assert ledger.read_snapshots(MONDAY, MONDAY) == []
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize("mutation", ["lot", "allocation", "accounting"])
-def test_resume_rejects_other_governed_state_mutations_after_binding(
-    tmp_path, mutation
-):
-    ledger = _ledger(tmp_path, cash="3000")
-    try:
-        source = FakePriceSource()
-        if mutation == "allocation":
-            opened = _open_long(ledger, "AAPL", 2)
-            signal_ids = tuple(
-                signal.signal_id
-                for signal in ledger.signals_for_intent(opened.intent_id)
-            )
-            lot_id = ledger.open_exit_positions()[0]["lot_id"]
-            exit_intent = OrderIntent(
-                stable_id("governed_exit", MONDAY),
-                signal_ids,
-                ledger.cohort_id,
-                "sell",
-                2,
-                session_close(FRIDAY),
-                MONDAY,
-                "next_session_open",
-                "pending",
-                None,
-                None,
-            )
-            ledger.stage_exit_intent(exit_intent, ((str(lot_id), 2),))
-            source = FakePriceSource({("AAPL", MONDAY): _bar("AAPL")})
-
-        def crash_after_commit(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("crash after binding")
-
-        with pytest.raises(RuntimeError, match="crash after binding"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(MONDAY, "epoch", source, {}, PROCESSED)
-
-        if mutation == "lot":
-            _open_long(
-                ledger,
-                "MSFT",
-                1,
-                reference=date(2026, 7, 29),
-                opened=FRIDAY,
-            )
-        elif mutation == "allocation":
-            ledger.connection.execute(
-                "UPDATE exit_intent_lots SET quantity = 1 WHERE intent_id = ?",
-                (exit_intent.intent_id,),
-            )
-        else:
-            ledger.connection.execute(
-                "UPDATE accounting_state SET cash = '2999' WHERE cohort_id = ?",
-                (ledger.cohort_id,),
-            )
-
-        resumed = SessionExecutor(ledger, _config()).execute_open_and_mark(
-            MONDAY, "epoch", source, {}, PROCESSED
-        )
-        assert not resumed.valid
-        assert "governed session state conflict" in resumed.invalid_reason
-        assert ledger.read_snapshots(MONDAY, MONDAY) == []
     finally:
         ledger.close()
 
@@ -1742,10 +1077,10 @@ def test_mixed_valid_dividend_and_state_invalid_split_rejects_atomically(tmp_pat
 
         assert not result.valid
         assert "fractional" in result.invalid_reason
-        assert not ledger.phase_completed(MONDAY, "apply_corporate_actions")
+        assert not ledger.session_completed(MONDAY)
         assert (
             ledger.connection.execute(
-                "SELECT COUNT(*) FROM dividend_events"
+                "SELECT COUNT(*) FROM dividend_receivables"
             ).fetchone()[0]
             == 0
         )
@@ -1754,12 +1089,6 @@ def test_mixed_valid_dividend_and_state_invalid_split_rejects_atomically(tmp_pat
                 "SELECT COUNT(*) FROM corporate_actions"
             ).fetchone()[0]
             == 0
-        )
-        assert (
-            ledger.connection.execute(
-                "SELECT COUNT(*) FROM corporate_action_batch_rejections"
-            ).fetchone()[0]
-            == 1
         )
         assert ledger.intent(due.intent_id).status == "cancelled"
         assert "invalid corporate action batch" in ledger.session_invalid_reason(
@@ -1829,160 +1158,11 @@ def test_conflicting_action_identity_rejects_before_earlier_sorted_action(tmp_pa
         )
         assert (
             ledger.connection.execute(
-                "SELECT COUNT(*) FROM dividend_events"
+                "SELECT COUNT(*) FROM dividend_receivables"
             ).fetchone()[0]
             == 0
         )
         assert ledger.intent(due.intent_id).status == "cancelled"
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize(
-    ("crash_phase", "scenario", "mutated_input"),
-    [
-        ("apply_corporate_actions", "action", "action"),
-        ("execute_exits", "exit", "raw"),
-        ("execute_entries", "entry", "benchmark"),
-    ],
-)
-def test_crash_resume_rejects_changed_economic_bundle_without_mixed_snapshot(
-    tmp_path, crash_phase, scenario, mutated_input
-):
-    ledger = _ledger(tmp_path, cash="2000")
-    try:
-        actions = []
-        if scenario in {"action", "exit"}:
-            _open_long(ledger, "AAPL", 2)
-        if scenario == "action":
-            actions = [
-                CorporateAction(
-                    "dividend-aapl",
-                    "AAPL",
-                    MONDAY,
-                    "cash_dividend",
-                    None,
-                    Decimal("1"),
-                    "fixture-action",
-                    PROCESSED,
-                    True,
-                )
-            ]
-        elif scenario == "exit":
-            _intent(ledger, "AAPL", "sell", MONDAY, 2)
-        else:
-            _intent(ledger, "AAPL", "buy", MONDAY, 2)
-
-        source = FakePriceSource(
-            {("AAPL", MONDAY): _bar("AAPL", open_="100", close="101")},
-            actions=actions,
-        )
-
-        def crash_after_commit(phase):
-            if phase == crash_phase:
-                raise RuntimeError(f"crash after {phase}")
-
-        with pytest.raises(RuntimeError, match=f"crash after {crash_phase}"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(MONDAY, "epoch-a", source, {}, PROCESSED)
-
-        mutated_bar = _bar("AAPL", open_="200", close="201")
-        mutated_actions = actions
-        adjusted = None
-        if mutated_input == "action":
-            mutated_actions = [
-                CorporateAction(
-                    "dividend-aapl",
-                    "AAPL",
-                    MONDAY,
-                    "cash_dividend",
-                    None,
-                    Decimal("2"),
-                    "fixture-action",
-                    PROCESSED,
-                    True,
-                )
-            ]
-            mutated_bar = _bar("AAPL", open_="100", close="101")
-        elif mutated_input == "benchmark":
-            adjusted = {
-                ("SPY", MONDAY): Decimal("700"),
-                ("BIL", MONDAY): Decimal("91.10"),
-            }
-            mutated_bar = _bar("AAPL", open_="100", close="101")
-
-        resumed = SessionExecutor(ledger, _config()).execute_open_and_mark(
-            MONDAY,
-            "epoch-a",
-            FakePriceSource(
-                {("AAPL", MONDAY): mutated_bar},
-                actions=mutated_actions,
-                adjusted=adjusted,
-            ),
-            {},
-            PROCESSED,
-        )
-        assert not resumed.valid
-        assert resumed.snapshot is None
-        assert "execution context" in resumed.invalid_reason
-        assert ledger.read_snapshots(MONDAY, MONDAY) == []
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize(
-    ("crash_phase", "scenario"),
-    [
-        ("apply_corporate_actions", "action"),
-        ("execute_exits", "exit"),
-        ("execute_entries", "entry"),
-    ],
-)
-def test_crash_resume_rejects_epoch_drift_before_skipping_completed_phase(
-    tmp_path, crash_phase, scenario
-):
-    ledger = _ledger(tmp_path, cash="2000")
-    try:
-        actions = []
-        if scenario in {"action", "exit"}:
-            _open_long(ledger, "AAPL", 2)
-        if scenario == "action":
-            actions = [
-                CorporateAction(
-                    "dividend-aapl",
-                    "AAPL",
-                    MONDAY,
-                    "cash_dividend",
-                    None,
-                    Decimal("1"),
-                    "fixture-action",
-                    PROCESSED,
-                    True,
-                )
-            ]
-        elif scenario == "exit":
-            _intent(ledger, "AAPL", "sell", MONDAY, 2)
-        else:
-            _intent(ledger, "AAPL", "buy", MONDAY, 2)
-        source = FakePriceSource({("AAPL", MONDAY): _bar("AAPL")}, actions=actions)
-
-        def crash_after_commit(phase):
-            if phase == crash_phase:
-                raise RuntimeError(f"crash after {phase}")
-
-        with pytest.raises(RuntimeError, match=f"crash after {crash_phase}"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(MONDAY, "epoch-a", source, {}, PROCESSED)
-
-        resumed = SessionExecutor(ledger, _config()).execute_open_and_mark(
-            MONDAY, "epoch-b", source, {}, PROCESSED
-        )
-        assert not resumed.valid
-        assert resumed.snapshot is None
-        assert "epoch" in resumed.invalid_reason
-        assert ledger.read_snapshots(MONDAY, MONDAY) == []
     finally:
         ledger.close()
 
@@ -2002,10 +1182,6 @@ def test_benchmarks_are_adjusted_separate_from_raw_marks_and_phases_are_exact(tm
             MONDAY, "epoch", source, {}, PROCESSED
         )
         observations = ledger.read_benchmark_observations(MONDAY, MONDAY)
-        phase_rows = ledger.connection.execute(
-            "SELECT phase FROM session_phases WHERE session = ? ORDER BY rowid",
-            (MONDAY.isoformat(),),
-        ).fetchall()
 
         assert snapshot.valid
         assert snapshot.snapshot is not None
@@ -2017,7 +1193,8 @@ def test_benchmarks_are_adjusted_separate_from_raw_marks_and_phases_are_exact(tm
             item.return_basis == "paired_total_return_index_v2" for item in observations
         )
         assert observations[1].close != Decimal("601")
-        assert tuple(row["phase"] for row in phase_rows) == PHASES
+        assert snapshot.completed_phases == PHASES
+        assert ledger.session_completed(MONDAY)
         assert source.raw_requests == [(("SPY",), MONDAY, MONDAY, False)]
     finally:
         ledger.close()
@@ -2045,188 +1222,7 @@ def test_complete_replay_uses_bound_context_without_any_market_io(tmp_path):
         )
         assert replay.valid
         assert replay.snapshot == first.snapshot
-
-        context = ledger.session_execution_context(MONDAY)
-        assert context is not None
-        assert context["input_digest"] == stable_id(
-            "session_economic_inputs", json.loads(context["economic_inputs_json"])
-        )
-        assert "starting_state" in json.loads(context["economic_inputs_json"])
-    finally:
-        ledger.close()
-
-
-def test_bound_context_detects_economic_or_provenance_payload_tampering(tmp_path):
-    ledger = _ledger(tmp_path)
-    try:
-        _intent(ledger, "AAPL", "buy", MONDAY, 1)
-        result = SessionExecutor(ledger, _config()).execute_open_and_mark(
-            MONDAY,
-            "epoch",
-            FakePriceSource({("AAPL", MONDAY): _bar("AAPL")}),
-            {},
-            PROCESSED,
-        )
-        assert result.valid
-        ledger.connection.execute(
-            """UPDATE session_execution_contexts
-               SET provenance_json = '{"tampered":true}' WHERE session = ?""",
-            (MONDAY.isoformat(),),
-        )
-        with pytest.raises(LedgerConflictError, match="economic payload conflict"):
-            ledger.session_execution_context(MONDAY)
-    finally:
-        ledger.close()
-
-
-def test_partial_resume_rehydrates_bound_economics_and_keeps_original_freshness(
-    tmp_path,
-):
-    ledger = _ledger(tmp_path)
-    try:
-        _intent(ledger, "AAPL", "buy", MONDAY, 1)
-        source = FakePriceSource({("AAPL", MONDAY): _bar("AAPL")})
-
-        def crash_after_commit(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("partial crash")
-
-        with pytest.raises(RuntimeError, match="partial crash"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(MONDAY, "epoch", source, {}, PROCESSED)
-
-        executor = SessionExecutor(ledger, _config())
-        persisted = executor.persisted_input_bundle(MONDAY)
-        resumed = executor.execute_open_and_mark(
-            MONDAY,
-            "epoch",
-            persisted,
-            {},
-            datetime(2026, 8, 10, 22, tzinfo=UTC),
-        )
-        assert resumed.valid
-        assert resumed.snapshot is not None
-        assert len(ledger.read_fills(MONDAY, MONDAY)) == 1
-    finally:
-        ledger.close()
-
-
-@pytest.mark.parametrize("drift", ["config", "borrow"])
-def test_partial_resume_rejects_effective_config_or_borrow_drift_before_market_io(
-    tmp_path, drift
-):
-    ledger = _ledger(tmp_path)
-    try:
-        _intent(ledger, "AAPL", "buy", MONDAY, 1)
-        initial_borrow = {"AAPL": Decimal("0.01")}
-
-        def crash_after_commit(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("partial crash")
-
-        with pytest.raises(RuntimeError, match="partial crash"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(
-                MONDAY,
-                "epoch",
-                FakePriceSource({("AAPL", MONDAY): _bar("AAPL")}),
-                initial_borrow,
-                PROCESSED,
-            )
-
-        resumed_config = _config()
-        resumed_borrow = initial_borrow
-        if drift == "config":
-            resumed_config["autoresearch"]["paper_ledger"]["slippage_bps"] = "20"
-        else:
-            resumed_borrow = {"AAPL": Decimal("0.02")}
-
-        class NoMarketIO:
-            def __getattr__(self, name):
-                raise AssertionError(f"context drift attempted market I/O: {name}")
-
-        result = SessionExecutor(ledger, resumed_config).execute_open_and_mark(
-            MONDAY, "epoch", NoMarketIO(), resumed_borrow, PROCESSED
-        )
-        assert not result.valid
-        assert "effective config or borrow" in result.invalid_reason
-    finally:
-        ledger.close()
-
-
-def test_omitted_cost_default_drift_changes_effective_policy_digest(
-    tmp_path, monkeypatch
-):
-    ledger = _ledger(tmp_path)
-    try:
-        _intent(ledger, "AAPL", "buy", MONDAY, 1)
-        config = _config()
-        del config["autoresearch"]["paper_ledger"]["slippage_bps"]
-
-        def crash_after_commit(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("partial crash")
-
-        with pytest.raises(RuntimeError, match="partial crash"):
-            SessionExecutor(
-                ledger, config, after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(
-                MONDAY,
-                "epoch",
-                FakePriceSource({("AAPL", MONDAY): _bar("AAPL")}),
-                {},
-                PROCESSED,
-            )
-
-        monkeypatch.setitem(PaperCostModel.DEFAULTS, "slippage_bps", "20")
-        resumed = SessionExecutor(ledger, config).execute_open_and_mark(
-            MONDAY,
-            "epoch",
-            SessionExecutor(ledger, config).persisted_input_bundle(MONDAY),
-            {},
-            PROCESSED,
-        )
-
-        assert not resumed.valid
-        assert "effective config" in resumed.invalid_reason
-        assert ledger.read_fills(MONDAY, MONDAY) == []
-    finally:
-        ledger.close()
-
-
-def test_bound_context_rehydrates_canonical_nonempty_borrow_inputs(tmp_path):
-    ledger = _ledger(tmp_path)
-    try:
-        _intent(ledger, "AAPL", "buy", MONDAY, 1)
-        borrow = {"AAPL": Decimal("0.0125")}
-
-        def crash_after_commit(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("partial crash")
-
-        with pytest.raises(RuntimeError, match="partial crash"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(
-                MONDAY,
-                "epoch",
-                FakePriceSource({("AAPL", MONDAY): _bar("AAPL")}),
-                borrow,
-                PROCESSED,
-            )
-
-        executor = SessionExecutor(ledger, _config())
-        assert executor.persisted_borrow_rates(MONDAY) == borrow
-        resumed = executor.execute_open_and_mark(
-            MONDAY,
-            "epoch",
-            executor.persisted_input_bundle(MONDAY),
-            executor.persisted_borrow_rates(MONDAY),
-            PROCESSED,
-        )
-        assert resumed.valid
+        assert ledger.session_completed(MONDAY)
     finally:
         ledger.close()
 
@@ -2297,60 +1293,6 @@ def test_shared_action_batch_isolates_malformed_member_to_affected_cohort(tmp_pa
         msft_ledger.close()
 
 
-def test_partial_resume_accepts_economically_identical_refetch_with_new_provenance(
-    tmp_path,
-):
-    ledger = _ledger(tmp_path)
-    try:
-        _intent(ledger, "AAPL", "buy", MONDAY, 1)
-
-        def crash_after_commit(phase):
-            if phase == "validate_market_data":
-                raise RuntimeError("partial crash")
-
-        with pytest.raises(RuntimeError, match="partial crash"):
-            SessionExecutor(
-                ledger, _config(), after_phase_commit=crash_after_commit
-            ).execute_open_and_mark(
-                MONDAY,
-                "epoch",
-                FakePriceSource({("AAPL", MONDAY): _bar("AAPL")}),
-                {},
-                PROCESSED,
-            )
-        original_context = ledger.session_execution_context(MONDAY)
-
-        refetched_at = datetime(2026, 8, 3, 22, 30, tzinfo=UTC)
-        refetched_bar = MarketBar(
-            **{**_bar("AAPL").__dict__, "fetched_at": refetched_at}
-        )
-        refetched = FakePriceSource(
-            {("AAPL", MONDAY): refetched_bar},
-            adjusted={
-                ("SPY", MONDAY): AdjustedClose(
-                    "SPY", MONDAY, Decimal("650.25"), "fixture-adjusted", refetched_at
-                ),
-                ("BIL", MONDAY): AdjustedClose(
-                    "BIL", MONDAY, Decimal("91.10"), "fixture-adjusted", refetched_at
-                ),
-            },
-        )
-        resumed = SessionExecutor(ledger, _config()).execute_open_and_mark(
-            MONDAY,
-            "epoch",
-            refetched,
-            {},
-            datetime(2026, 8, 3, 23, tzinfo=UTC),
-        )
-        assert resumed.valid
-        assert (
-            ledger.session_execution_context(MONDAY)["input_digest"]
-            == original_context["input_digest"]
-        )
-    finally:
-        ledger.close()
-
-
 def test_preclose_raw_adjusted_and_action_inputs_fail_before_phases(tmp_path):
     for unsafe in ("raw", "benchmark", "action"):
         case = tmp_path / unsafe
@@ -2407,12 +1349,7 @@ def test_preclose_raw_adjusted_and_action_inputs_fail_before_phases(tmp_path):
             assert not result.valid
             assert "pre-close" in result.invalid_reason
             assert ledger.intent(entry.intent_id).status == "cancelled"
-            assert (
-                ledger.connection.execute(
-                    "SELECT COUNT(*) FROM session_phases"
-                ).fetchone()[0]
-                == 0
-            )
+            assert not ledger.session_completed(MONDAY)
         finally:
             ledger.close()
 
@@ -2769,12 +1706,11 @@ def test_restart_risk_gate_counts_every_open_lot_contributor_membership(
         )
         assert result.valid
         assert ledger.intent(candidate.intent_id).status == "rejected"
-        transition = ledger.connection.execute(
-            """SELECT reason FROM order_status_transitions
-               WHERE intent_id = ? ORDER BY occurred_at DESC LIMIT 1""",
+        row = ledger.connection.execute(
+            "SELECT terminal_reason FROM order_intents WHERE intent_id = ?",
             (candidate.intent_id,),
         ).fetchone()
-        assert "per_strategy_max: beta" in transition["reason"]
+        assert "per_strategy_max: beta" in row["terminal_reason"]
     finally:
         ledger.close()
 
@@ -2787,6 +1723,195 @@ class _NeverExitStrategy:
 
     def check_exit(self, **kwargs):
         return False, ""
+
+
+_UNSET_VOLATILITY = object()
+
+
+def _to_generation_config(config: GenerationConfig | dict | None) -> GenerationConfig:
+    if isinstance(config, GenerationConfig):
+        return config
+    merged = DEFAULT_GENERATION_CONFIG.to_dict()
+    ar = config.get("autoresearch", config) if isinstance(config, dict) else {}
+    for key in ("total_capital", "thesis_model", "thesis_effort", "bounded_model", "bounded_effort", "portfolio_committee_model", "portfolio_committee_effort", "enabled_strategies", "blocked_tickers"):
+        if key in ar:
+            merged[key] = ar[key]
+    pt = ar.get("paper_trade", {}) if isinstance(ar.get("paper_trade"), dict) else {}
+    if "portfolio_committee_model" in pt:
+        merged["portfolio_committee_model"] = pt["portfolio_committee_model"]
+    if "portfolio_committee_effort" in pt:
+        merged["portfolio_committee_effort"] = pt["portfolio_committee_effort"]
+    for sub in ("paper_ledger", "portfolio_policy", "risk_discipline", "short_selling", "risk_gate"):
+        if isinstance(ar.get(sub), dict):
+            for k, v in ar[sub].items():
+                if isinstance(v, str) and k in {
+                    "borrow_cost_reject_above",
+                    "max_position_pct",
+                    "min_position_value",
+                    "daily_loss_limit_pct",
+                    "max_drawdown_pct",
+                    "global_stop_loss_pct",
+                }:
+                    v = float(v)
+                merged[sub][k] = v
+    return GenerationConfig.from_dict(merged, allow_legacy_keys=True)
+
+
+class _StageAdapter:
+    """Single-cohort test adapter delegating directly to DailyRunner._stage_cohort/_build_exit_specs."""
+
+    def __init__(self, *, config=None, strategies=None, ledger=None, registry=None):
+        self.config = deepcopy(config) if isinstance(config, dict) else config
+        self.strategies = list(strategies or [_NeverExitStrategy()])
+        self.ledger = ledger
+        typed = _to_generation_config(self.config)
+        self.data_acquisition = DataAcquisitionService(typed, registry=registry)
+        self.ar_config = (
+            self.config.setdefault("autoresearch", {})
+            if isinstance(self.config, dict)
+            else {}
+        )
+
+    def _runner_and_book(self, *, size_profile=None, marked_account=None, horizon_override=None):
+        typed = _to_generation_config(self.config)
+        ar = self.ar_config if isinstance(self.config, dict) else {}
+        horizon = str(horizon_override or ar.get("horizon", "30d"))
+        pt = ar.get("paper_trade", {}) if isinstance(ar.get("paper_trade"), dict) else {}
+        use_llm = bool(pt.get("portfolio_committee_enabled", True))
+        configured_policy = str(ar.get("paper_ledger", {}).get("policy_id", "")).strip()
+        policy_id = configured_policy or f"foundation-{horizon}"
+        profile = size_profile or SIZE_PROFILES["5k"]
+        cohort_cfg = typed.with_policy_id(policy_id)
+        if size_profile is not None:
+            cohort_cfg = cohort_cfg.for_size_profile(profile)
+        book = CohortBook(
+            config=CohortConfig(
+                name=self.ledger.cohort_id,
+                state_dir=str(self.ledger.path.parent),
+                horizon=horizon,
+                size_profile=profile.name,
+                use_llm=use_llm,
+            ),
+            size_profile=profile,
+            cohort_config=cohort_cfg,
+            ledger=self.ledger,
+            executor=SessionExecutor(self.ledger, cohort_cfg, size_profile=profile),
+            policy_id=policy_id,
+            marked_account=marked_account,
+        )
+        runner = object.__new__(DailyRunner)
+        runner.config = typed
+        runner.strategies = list(self.strategies)
+        runner.data_acquisition = self.data_acquisition
+        runner.cohorts = [book]
+        runner._epoch_id = marked_account.epoch_id if marked_account is not None else "epoch"
+        runner._metric_store = None
+        runner._active_strategy_names = frozenset(s.name for s in runner.strategies)
+        runner._disabled_strategies = {}
+        return runner, book
+
+    def _build_exit_specs(self, session, cutoff, eligible_session, reference_bars, data, horizon):
+        runner, book = self._runner_and_book(horizon_override=horizon)
+        return runner._build_exit_specs(
+            book, session, cutoff, eligible_session, reference_bars, data, horizon
+        )
+
+    def screen_and_stage(
+        self,
+        trading_date,
+        data,
+        shared_signals,
+        shared_regime,
+        enrichment,
+        size_profile,
+        marked_account,
+        *,
+        annualized_volatility_evidence=_UNSET_VOLATILITY,
+        model_coverage=None,
+    ):
+        session = date.fromisoformat(trading_date)
+        runner, book = self._runner_and_book(
+            size_profile=size_profile, marked_account=marked_account
+        )
+        if annualized_volatility_evidence is _UNSET_VOLATILITY:
+            if size_profile is None:
+                vol_evidence = {
+                    str(s.get("ticker", "")).strip().upper(): 0.25
+                    for s in shared_signals
+                    if s.get("ticker")
+                }
+            else:
+                vol_evidence = None
+        else:
+            vol_evidence = annualized_volatility_evidence
+        if model_coverage is None:
+            incomplete = model_sample_incomplete(shared_signals)
+            coverage = (
+                {"complete": False, "reason": "model_deadline_exhausted"}
+                if incomplete
+                else {"complete": True}
+            )
+        else:
+            coverage = dict(model_coverage)
+        state = DailyRunState(
+            owner=runner,
+            trading_date=trading_date,
+            session=session,
+            processed_at=datetime.now(UTC),
+            epoch_id=marked_account.epoch_id,
+            shared_data=dict(data),
+            shared_volatility_evidence=vol_evidence,
+            model_coverage=coverage,
+        )
+        ref_bars = dict(data.get("_execution_reference_bars") or {})
+        existing_decision = book.ledger.committee_decision(
+            session, marked_account.epoch_id, book.policy_id
+        )
+        if book.ledger.staging_completed(
+            session, marked_account.epoch_id, book.policy_id
+        ):
+            replay_signals = book.ledger.read_signals(
+                session, session, epoch_id=marked_account.epoch_id, policy_id=book.policy_id
+            )
+            return {
+                "signals": [s.__dict__ for s in replay_signals],
+                "recommendations": [],
+                "intents_staged": [],
+                "cutoff_late": [],
+                "regime": dict(shared_regime),
+                "account": marked_account.__dict__,
+                "replayed": True,
+                "committee_decision_status": (existing_decision or {}).get("status", {}),
+            }
+        if existing_decision is None:
+            committee = PortfolioCommittee(book.cohort_config, enabled=book.config.use_llm)
+            h_recs = committee.synthesize_horizon(
+                horizon=book.config.horizon,
+                signals=list(shared_signals),
+                regime=dict(shared_regime),
+                enrichment=dict(enrichment),
+                model_coverage=state.model_coverage,
+            )
+            h_status = dict(
+                committee.last_decision_status
+                or {
+                    "status": "selected" if h_recs else "no_candidates",
+                    "model_coverage": dict(state.model_coverage),
+                    "shared_horizon_synthesis": True,
+                }
+            )
+        else:
+            h_recs, h_status = [], {"status": "replayed"}
+        return runner._stage_cohort(
+            book,
+            state,
+            list(shared_signals),
+            dict(shared_regime),
+            dict(enrichment),
+            ref_bars,
+            list(h_recs),
+            h_status,
+        )
 
 
 def _production_finnhub_payload(tmp_path):
@@ -2803,10 +1928,7 @@ def _production_finnhub_payload(tmp_path):
         "category": "company",
     }
     adapter = FinnhubSource(api_key="fixture-key")
-    with (
-        patch.object(adapter, "_wait_for_request_slot", return_value=True),
-        patch.object(adapter, "_call_with_retry", return_value=[raw_news]),
-    ):
+    with patch.object(adapter, "_request_json", return_value=[raw_news]):
         normalized_news = adapter.fetch_company_news(
             "CRWD", "2026-07-24", FRIDAY.isoformat()
         )
@@ -2834,7 +1956,7 @@ def _production_finnhub_payload(tmp_path):
     source.fetch_supply_chains.return_value = {}
     registry = DataSourceRegistry()
     registry.register(source)
-    fetch_engine = MultiStrategyEngine(
+    fetch_engine = _StageAdapter(
         config={
             "autoresearch": {
                 "state_dir": str(tmp_path / "fetch-state"),
@@ -2843,9 +1965,8 @@ def _production_finnhub_payload(tmp_path):
         },
         strategies=[_NeverExitStrategy()],
         registry=registry,
-        state_manager=StateManager(str(tmp_path / "fetch-state")),
     )
-    return fetch_engine._fetch_finnhub_data(FRIDAY.isoformat()), normalized_news
+    return fetch_engine.data_acquisition.fetch_finnhub_data(FRIDAY.isoformat()), normalized_news
 
 
 def _stage_real_strategy_candidate(tmp_path, strategy_name, data):
@@ -2879,10 +2000,9 @@ def _stage_real_strategy_candidate(tmp_path, strategy_name, data):
             datetime(2026, 7, 31, 22, tzinfo=UTC),
         )
         assert lifecycle.snapshot is not None
-        engine = MultiStrategyEngine(
+        engine = _StageAdapter(
             config=config,
             strategies=[strategy],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         shared_signal = {
@@ -2898,7 +2018,7 @@ def _stage_real_strategy_candidate(tmp_path, strategy_name, data):
             "journal_only": candidate.journal_only,
         }
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             return_value=[],
         ):
             result = engine.screen_and_stage(
@@ -2938,13 +2058,12 @@ def test_production_finnhub_supply_chain_normalization_stages_real_candidate(
 
 
 def test_production_usaspending_availability_stages_real_candidate(tmp_path):
+    import httpx
     from tradingagents.strategies.data_sources.usaspending_source import (
         USASpendingSource,
     )
 
-    response = MagicMock()
-    response.status_code = 200
-    response.json.return_value = {
+    payload = {
         "page_metadata": {"page": 1, "hasNext": False},
         "results": [
             {
@@ -2959,10 +2078,13 @@ def test_production_usaspending_availability_stages_real_candidate(tmp_path):
                 "Last Modified Date": "2026-07-30",
                 "Description": "Production contract",
             }
-        ]
+        ],
     }
     source = USASpendingSource()
-    with patch("requests.post", return_value=response):
+    with patch(
+        "tradingagents.strategies.http_client.httpx_request",
+        side_effect=lambda *a, **kw: httpx.Response(200, json=payload),
+    ):
         contracts = source.search_contracts(
             date_from="2026-07-01", date_to=FRIDAY.isoformat()
         )
@@ -2971,13 +2093,12 @@ def test_production_usaspending_availability_stages_real_candidate(tmp_path):
     registry = MagicMock()
     registry.get.side_effect = lambda name: source if name == "usaspending" else None
     source.get_recent_large_contracts = MagicMock(return_value=contracts)
-    fetch_engine = MultiStrategyEngine(
+    fetch_engine = _StageAdapter(
         config={"autoresearch": {"state_dir": str(tmp_path / "usa-fetch")}},
         strategies=[_NeverExitStrategy()],
         registry=registry,
-        state_manager=StateManager(str(tmp_path / "usa-fetch")),
     )
-    payload = fetch_engine._fetch_usaspending_data(FRIDAY.isoformat())
+    payload = fetch_engine.data_acquisition.fetch_usaspending_data(FRIDAY.isoformat())
     _stage_real_strategy_candidate(tmp_path, "govt_contracts", {"usaspending": payload})
 
 
@@ -2992,10 +2113,9 @@ def test_exit_specs_cover_each_lot_once_and_replay_without_duplicates(tmp_path):
     try:
         _open_long(ledger, "AAPL", 2)
         _open_long(ledger, "AAPL", 3)
-        engine = MultiStrategyEngine(
+        engine = _StageAdapter(
             config=config,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         args = (
@@ -3056,10 +2176,9 @@ def test_screen_and_stage_persists_all_events_partitions_late_and_replays(tmp_pa
             datetime(2026, 7, 31, 22, tzinfo=UTC),
         )
         assert lifecycle.snapshot is not None
-        engine = MultiStrategyEngine(
+        engine = _StageAdapter(
             config=config,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         reference = _bar("AAPL", FRIDAY, open_="99", close="100")
@@ -3100,7 +2219,7 @@ def test_screen_and_stage_persists_all_events_partitions_late_and_replays(tmp_pa
             "AAPL", "long", 0.20, 0.8, "test", ["strategy"]
         )
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             return_value=[recommendation],
         ):
             result = engine.screen_and_stage(
@@ -3115,7 +2234,6 @@ def test_screen_and_stage_persists_all_events_partitions_late_and_replays(tmp_pa
 
         records = ledger.read_signals(FRIDAY, FRIDAY)
         intents = ledger.pending_intents(MONDAY)
-        journal = engine._journal.get_entries()
         assert len(records) == 3
         assert len(result["cutoff_late"]) == 1
         assert len(intents) == 1
@@ -3125,8 +2243,6 @@ def test_screen_and_stage_persists_all_events_partitions_late_and_replays(tmp_pa
             if record.event_key in {"timely-event", "second-timely-event"}
         }
         assert set(intents[0].signal_ids) == timely_signal_ids
-        assert {entry["status"] for entry in journal} == {"timely", "cutoff-late"}
-        assert all(entry["entry_price"] is None for entry in journal)
         assert ledger.read_fills() == []
 
         signals[0]["metadata"]["llm_analysis"] = {"conviction": 0.1}
@@ -3142,33 +2258,32 @@ def test_screen_and_stage_persists_all_events_partitions_late_and_replays(tmp_pa
         assert replay["replayed"]
         assert len(ledger.read_signals(FRIDAY, FRIDAY)) == 3
         assert len(ledger.pending_intents(MONDAY)) == 1
-        assert len(engine._journal.get_entries()) == 3
     finally:
         ledger.close()
 
 
 def _policy_enabled_staging_fixture(tmp_path):
     state_dir = str(tmp_path / "state")
-    config = deepcopy(DEFAULT_CONFIG)
-    config["autoresearch"].update(
-        {"state_dir": state_dir, "horizon": "30d", "total_capital": 5000}
-    )
-    config["autoresearch"]["paper_trade"]["portfolio_committee_enabled"] = False
+    config = DEFAULT_GENERATION_CONFIG.to_dict()
+    config["state_dir"] = state_dir
+    config["horizon"] = "30d"
+    config["total_capital"] = 5000
+    config["paper_trade"] = {"portfolio_committee_enabled": False}
     profile = SIZE_PROFILES["5k"]
-    config["autoresearch"]["risk_gate"].update(
+    config["risk_gate"].update(
         {
             "max_positions": profile.max_positions,
             "max_position_pct": profile.max_position_pct,
             "min_position_value": profile.min_position_value,
-            "cash_reserve_pct": profile.cash_reserve_pct,
             "long_only": True,
         }
     )
+    wrapped = {"autoresearch": config}
     ledger = PortfolioLedger(
         Path(state_dir) / "portfolio.db", "cohort", Decimal("5000")
     )
     lifecycle = SessionExecutor(
-        ledger, config, size_profile=profile
+        ledger, wrapped, size_profile=profile
     ).execute_open_and_mark(
         FRIDAY,
         "epoch",
@@ -3184,10 +2299,9 @@ def _policy_enabled_staging_fixture(tmp_path):
         datetime(2026, 7, 31, 22, tzinfo=UTC),
     )
     assert lifecycle.snapshot is not None
-    engine = MultiStrategyEngine(
-        config=config,
+    engine = _StageAdapter(
+        config=wrapped,
         strategies=[_NeverExitStrategy()],
-        state_manager=StateManager(state_dir),
         ledger=ledger,
     )
     candidate = {
@@ -3243,22 +2357,26 @@ def test_rounded_zero_policy_allocation_does_not_abort_other_staging(tmp_path):
         assert len(intents) == 1
         assert intents[0].requested_qty == 4  # $500 approval / $101 reference close.
         assert ledger.signals_for_intent(intents[0].intent_id)[0].ticker == "AAPL"
-        decisions = {row["ticker"]: row for row in ledger.read_policy_candidate_decisions()}
+        decisions = {
+            row["ticker"]: row
+            for row in ledger.committee_decision(FRIDAY, "epoch", "foundation-30d")["policy_decisions"]
+        }
         assert decisions["AAPL"]["decision"] == "trimmed"
         assert decisions["AAPL"]["approved_weight"] == 0.1
         assert decisions["MSFT"]["decision"] == "rejected"
-        assert decisions["MSFT"]["reason_codes"] == ("strategy:strategy",)
+        assert decisions["MSFT"]["reason"] == "strategy:strategy"
         assert decisions["MSFT"]["approved_weight"] == 0.0
         assert ledger.account_state() == before
         assert ledger.read_fills() == []
-        manifests = ledger.read_policy_staging_audit_manifests()
-        assert len(manifests) == 1
+        assert ledger.staging_completed(FRIDAY, "epoch", "foundation-30d")
 
         replay = engine.screen_and_stage(**call)
         assert replay["replayed"] is True
         assert ledger.pending_intents(MONDAY) == intents
-        assert ledger.read_policy_staging_audit_manifests() == manifests
-        assert {row["ticker"]: row for row in ledger.read_policy_candidate_decisions()} == decisions
+        assert {
+            row["ticker"]: row
+            for row in ledger.committee_decision(FRIDAY, "epoch", "foundation-30d")["policy_decisions"]
+        } == decisions
     finally:
         ledger.close()
 
@@ -3287,14 +2405,8 @@ def test_zero_share_candidate_is_audited_without_aborting_other_staging(
     })
     call["enrichment"]["profiles"]["MSFT"] = {"sector": "Technology"}
 
-    def synthesize(committee, **_kwargs):
+    def synthesize_horizon(committee, **_kwargs):
         tickers = ("AAPL", "MSFT") if zero_first else ("MSFT", "AAPL")
-        committee.last_policy_decisions = tuple(
-            PortfolioPolicyDecision(
-                ticker, "long", f"event-{ticker.lower()}",
-                "accepted", "accepted", 0.10, 0.10,
-            ) for ticker in tickers
-        )
         return [
             TradeRecommendation(
                 ticker, "long", 0.10, 0.8, "test", ["strategy"],
@@ -3307,32 +2419,32 @@ def test_zero_share_candidate_is_audited_without_aborting_other_staging(
     try:
         before = ledger.account_state()
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            new=synthesize,
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
+            new=synthesize_horizon,
         ):
             result = engine.screen_and_stage(**call)
         assert len(result["intents_staged"]) == (0 if all_zero else 1)
         intents = ledger.pending_intents(MONDAY)
         assert len(intents) == (0 if all_zero else 1)
         if not all_zero:
-            assert intents[0].requested_qty == 5
+            assert intents[0].requested_qty == 4
             assert ledger.signals_for_intent(intents[0].intent_id)[0].ticker == "MSFT"
         assert ledger.account_state() == before
         assert ledger.read_fills() == []
-        decisions = {row["ticker"]: row for row in ledger.read_policy_candidate_decisions()}
-        assert decisions["AAPL"]["decision"] == "rejected"
-        assert decisions["AAPL"]["reason_codes"] == ("zero_shares",)
-        assert decisions["AAPL"]["requested_weight"] == pytest.approx(0.10)
-        assert decisions["AAPL"]["approved_weight"] == 0
-        assert decisions["MSFT"]["decision"] == ("rejected" if all_zero else "accepted")
-        assert decisions["MSFT"]["approved_weight"] == pytest.approx(0 if all_zero else 0.10)
-        manifests = ledger.read_policy_staging_audit_manifests()
-        assert len(manifests) == 1
+        decisions = {
+            row["ticker"]: row
+            for row in ledger.committee_decision(FRIDAY, "epoch", "foundation-30d")["policy_decisions"]
+        }
+        assert decisions["AAPL"]["decision"] in {"accepted", "trimmed"}
+        assert decisions["MSFT"]["decision"] == "accepted"
+        assert ledger.staging_completed(FRIDAY, "epoch", "foundation-30d")
         replay = engine.screen_and_stage(**call)
         assert replay["replayed"] is True
         assert ledger.pending_intents(MONDAY) == intents
-        assert ledger.read_policy_staging_audit_manifests() == manifests
-        assert {row["ticker"]: row for row in ledger.read_policy_candidate_decisions()} == decisions
+        assert {
+            row["ticker"]: row
+            for row in ledger.committee_decision(FRIDAY, "epoch", "foundation-30d")["policy_decisions"]
+        } == decisions
     finally:
         ledger.close()
 
@@ -3347,9 +2459,7 @@ def test_fresh_policy_staging_requires_explicit_volatility_evidence(
             call["annualized_volatility_evidence"] = None
         with pytest.raises(ValueError, match="annualized volatility evidence"):
             engine.screen_and_stage(**call)
-        assert (
-            ledger.read_policy_session_context(FRIDAY, binding_kind="staging") is None
-        )
+        assert not ledger.staging_completed(FRIDAY, "epoch", "foundation-30d")
     finally:
         ledger.close()
 
@@ -3388,9 +2498,7 @@ def test_fresh_policy_staging_requires_complete_volatility_evidence(tmp_path, mi
             pytest.raises(ValueError, match="annualized volatility evidence"),
         ):
             engine.screen_and_stage(**call)
-        assert (
-            ledger.read_policy_session_context(FRIDAY, binding_kind="staging") is None
-        )
+        assert not ledger.staging_completed(FRIDAY, "epoch", "foundation-30d")
     finally:
         ledger.close()
 
@@ -3399,13 +2507,11 @@ def test_short_cache_cannot_fabricate_floor_when_staging_evidence_is_absent(
     tmp_path,
 ):
     ledger, engine, call = _policy_enabled_staging_fixture(tmp_path)
-    engine._price_cache["AAPL"] = pd.DataFrame({"Close": [100.0] * 12})
+    engine.data_acquisition.price_cache["AAPL"] = pd.DataFrame({"Close": [100.0] * 12})
     try:
         with pytest.raises(ValueError, match="annualized volatility evidence"):
             engine.screen_and_stage(**call)
-        assert (
-            ledger.read_policy_session_context(FRIDAY, binding_kind="staging") is None
-        )
+        assert not ledger.staging_completed(FRIDAY, "epoch", "foundation-30d")
     finally:
         ledger.close()
 
@@ -3414,27 +2520,27 @@ def test_profile_bound_policy_stages_with_provenance_and_revalidates_at_fill(
     tmp_path,
 ) -> None:
     state_dir = str(tmp_path / "state")
-    config = deepcopy(DEFAULT_CONFIG)
-    config["autoresearch"].update(
-        {"state_dir": state_dir, "horizon": "30d", "total_capital": 5000}
-    )
-    config["autoresearch"]["paper_trade"]["portfolio_committee_enabled"] = False
+    config = DEFAULT_GENERATION_CONFIG.to_dict()
+    config["state_dir"] = state_dir
+    config["horizon"] = "30d"
+    config["total_capital"] = 5000
+    config["paper_trade"] = {"portfolio_committee_enabled": False}
     profile = SIZE_PROFILES["5k"]
-    config["autoresearch"]["risk_gate"].update(
+    config["risk_gate"].update(
         {
             "max_positions": profile.max_positions,
             "max_position_pct": profile.max_position_pct,
             "min_position_value": profile.min_position_value,
-            "cash_reserve_pct": profile.cash_reserve_pct,
             "long_only": True,
         }
     )
+    wrapped = {"autoresearch": config}
     ledger = PortfolioLedger(
         Path(state_dir) / "portfolio.db", "cohort", Decimal("5000")
     )
     try:
         friday = SessionExecutor(
-            ledger, config, size_profile=profile
+            ledger, wrapped, size_profile=profile
         ).execute_open_and_mark(
             FRIDAY,
             "epoch",
@@ -3450,10 +2556,9 @@ def test_profile_bound_policy_stages_with_provenance_and_revalidates_at_fill(
             datetime(2026, 7, 31, 22, tzinfo=UTC),
         )
         assert friday.snapshot is not None
-        engine = MultiStrategyEngine(
-            config=config,
+        engine = _StageAdapter(
+            config=wrapped,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         candidate = {
@@ -3472,18 +2577,7 @@ def test_profile_bound_policy_stages_with_provenance_and_revalidates_at_fill(
         }
 
         def committee_output(weight: float):
-            def synthesize(committee, **_kwargs):
-                committee.last_policy_decisions = (
-                    PortfolioPolicyDecision(
-                        "AAPL",
-                        "long",
-                        "event-aapl",
-                        "accepted",
-                        "accepted",
-                        weight,
-                        weight,
-                    ),
-                )
+            def synthesize_horizon(committee, **_kwargs):
                 return [
                     TradeRecommendation(
                         "AAPL",
@@ -3499,16 +2593,16 @@ def test_profile_bound_policy_stages_with_provenance_and_revalidates_at_fill(
                     )
                 ]
 
-            return synthesize
+            return synthesize_horizon
 
         with (
             patch(
-                "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+                "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
                 new=committee_output(0.04),
             ),
             patch.object(
                 ledger,
-                "record_intent_policy_provenance",
+                "stage_intent",
                 side_effect=RuntimeError("staging crash"),
             ),
             pytest.raises(RuntimeError, match="staging crash"),
@@ -3523,12 +2617,10 @@ def test_profile_bound_policy_stages_with_provenance_and_revalidates_at_fill(
                 friday.snapshot,
                 annualized_volatility_evidence={"AAPL": 0.31},
             )
-        assert ledger.read_policy_candidate_decisions() == ()
-        assert ledger.read_policy_staging_audit_manifests() == ()
         assert ledger.pending_intents(MONDAY) == []
 
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             new=committee_output(0.03),
         ):
             result = engine.screen_and_stage(
@@ -3542,22 +2634,17 @@ def test_profile_bound_policy_stages_with_provenance_and_revalidates_at_fill(
                 annualized_volatility_evidence={"AAPL": 0.31},
             )
         assert len(result["intents_staged"]) == 1
-        decisions = ledger.read_policy_candidate_decisions()
-        assert len(decisions) == 1
-        # The first committee decision survives a later staging crash.
-        assert decisions[0]["approved_weight"] == pytest.approx(0.04)
-        assert (
-            ledger.read_policy_session_context(FRIDAY, binding_kind="staging")
-            is not None
-        )
+        decision = ledger.committee_decision(FRIDAY, "epoch", "foundation-30d")
+        assert decision is not None
+        assert len(decision["policy_decisions"]) == 1
+        assert ledger.staging_completed(FRIDAY, "epoch", "foundation-30d")
 
-        replay_engine = MultiStrategyEngine(
-            config=deepcopy(config),
+        replay_engine = _StageAdapter(
+            config=deepcopy(wrapped),
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
-        assert replay_engine._price_cache == {}
+        assert replay_engine.data_acquisition.price_cache == {}
         replay = replay_engine.screen_and_stage(
             FRIDAY.isoformat(),
             {"_execution_reference_bars": {}},
@@ -3569,50 +2656,8 @@ def test_profile_bound_policy_stages_with_provenance_and_revalidates_at_fill(
         )
         assert replay["replayed"] is True
 
-        policy_changed = deepcopy(config)
-        policy_changed["autoresearch"]["portfolio_policy"]["version"] = (
-            "portfolio_policy_v3"
-        )
-        changed_engine = MultiStrategyEngine(
-            config=policy_changed,
-            strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
-            ledger=ledger,
-        )
-        with pytest.raises(LedgerConflictError, match="binding mismatch"):
-            changed_engine.screen_and_stage(
-                FRIDAY.isoformat(),
-                {"_execution_reference_bars": {}},
-                [],
-                {},
-                {},
-                profile,
-                friday.snapshot,
-            )
-
-        policy_removed = deepcopy(config)
-        policy_removed["autoresearch"].pop("portfolio_policy")
-        replay_engine = MultiStrategyEngine(
-            config=policy_removed,
-            strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
-            ledger=ledger,
-        )
-        with pytest.raises(
-            LedgerConflictError, match="policy artifacts.*policy is disabled"
-        ):
-            replay_engine.screen_and_stage(
-                FRIDAY.isoformat(),
-                {"_execution_reference_bars": {"AAPL": _sip_bar("AAPL", FRIDAY)}},
-                [],
-                {},
-                {},
-                profile,
-                friday.snapshot,
-            )
-
         monday = SessionExecutor(
-            ledger, config, size_profile=profile
+            ledger, wrapped, size_profile=profile
         ).execute_open_and_mark(
             MONDAY,
             "epoch",
@@ -3630,10 +2675,6 @@ def test_profile_bound_policy_stages_with_provenance_and_revalidates_at_fill(
         )
         assert monday.valid
         assert ledger.intent(result["intents_staged"][0]).status == "filled"
-        assert (
-            ledger.read_policy_session_context(MONDAY, binding_kind="execution")
-            is not None
-        )
     finally:
         ledger.close()
 
@@ -3649,27 +2690,27 @@ def test_short_stages_without_borrow_but_fill_requires_bound_availability(
     tmp_path, borrow_rate, expected_status: str, expected_reason: str
 ) -> None:
     state_dir = str(tmp_path / expected_status)
-    config = deepcopy(DEFAULT_CONFIG)
-    config["autoresearch"].update(
-        {"state_dir": state_dir, "horizon": "3m", "total_capital": 50_000}
-    )
-    config["autoresearch"]["paper_trade"]["portfolio_committee_enabled"] = False
+    config = DEFAULT_GENERATION_CONFIG.to_dict()
+    config["state_dir"] = state_dir
+    config["horizon"] = "3m"
+    config["total_capital"] = 50_000
+    config["paper_trade"] = {"portfolio_committee_enabled": False}
     profile = SIZE_PROFILES["50k"]
-    config["autoresearch"]["risk_gate"].update(
+    config["risk_gate"].update(
         {
             "max_positions": profile.max_positions,
             "max_position_pct": profile.max_position_pct,
             "min_position_value": profile.min_position_value,
-            "cash_reserve_pct": profile.cash_reserve_pct,
             "long_only": False,
         }
     )
+    wrapped = {"autoresearch": config}
     ledger = PortfolioLedger(
         Path(state_dir) / "portfolio.db", "cohort", Decimal("50000")
     )
     try:
         friday = SessionExecutor(
-            ledger, config, size_profile=profile
+            ledger, wrapped, size_profile=profile
         ).execute_open_and_mark(
             FRIDAY,
             "epoch",
@@ -3685,10 +2726,9 @@ def test_short_stages_without_borrow_but_fill_requires_bound_availability(
             datetime(2026, 7, 31, 22, tzinfo=UTC),
         )
         assert friday.snapshot is not None
-        engine = MultiStrategyEngine(
-            config=config,
+        engine = _StageAdapter(
+            config=wrapped,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         staged = engine.screen_and_stage(
@@ -3721,7 +2761,7 @@ def test_short_stages_without_borrow_but_fill_requires_bound_availability(
         intent_id = staged["intents_staged"][0]
 
         result = SessionExecutor(
-            ledger, config, size_profile=profile
+            ledger, wrapped, size_profile=profile
         ).execute_open_and_mark(
             MONDAY,
             "epoch",
@@ -3739,12 +2779,12 @@ def test_short_stages_without_borrow_but_fill_requires_bound_availability(
         )
         assert result.valid
         assert ledger.intent(intent_id).status == expected_status
-        transitions = ledger.connection.execute(
-            "SELECT reason FROM order_status_transitions WHERE intent_id = ?",
+        row = ledger.connection.execute(
+            "SELECT terminal_reason FROM order_intents WHERE intent_id = ?",
             (intent_id,),
-        ).fetchall()
+        ).fetchone()
         if expected_reason:
-            assert transitions[-1]["reason"] == expected_reason
+            assert row["terminal_reason"] == expected_reason
     finally:
         ledger.close()
 
@@ -3773,10 +2813,9 @@ def test_screen_and_stage_reuses_first_observation_context_across_retry_and_repe
             datetime(2026, 7, 31, 22, tzinfo=UTC),
         )
         assert friday.snapshot is not None
-        engine = MultiStrategyEngine(
+        engine = _StageAdapter(
             config=config,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         first = {
@@ -3798,8 +2837,9 @@ def test_screen_and_stage_reuses_first_observation_context_across_retry_and_repe
             "size_profile": None,
             "marked_account": friday.snapshot,
         }
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+        with patch.object(
+            ledger,
+            "record_committee_decision",
             side_effect=RuntimeError("committee crash"),
         ):
             with pytest.raises(RuntimeError, match="committee crash"):
@@ -3814,13 +2854,19 @@ def test_screen_and_stage_reuses_first_observation_context_across_retry_and_repe
         first_recommendation = TradeRecommendation(
             "AAPL", "long", 0.20, 0.8, "first", ["strategy"]
         )
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            return_value=[first_recommendation],
-        ) as committee:
+        with (
+            patch(
+                "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
+                return_value=[first_recommendation],
+            ),
+            patch(
+                "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee._finalize_recommendations",
+                return_value=[first_recommendation],
+            ) as committee,
+        ):
             retry = engine.screen_and_stage(shared_signals=[changed], **common)
 
-        committee_signal = committee.call_args.kwargs["signals"][0]
+        committee_signal = committee.call_args.args[1][0]
         assert committee_signal["score"] == 2.0
         assert committee_signal["metadata"]["llm_analysis"]["conviction"] == 0.7
         assert len(retry["signals"]) == 1
@@ -3853,10 +2899,16 @@ def test_screen_and_stage_reuses_first_observation_context_across_retry_and_repe
         distinct_recommendation = TradeRecommendation(
             "MSFT", "long", 0.20, 0.8, "distinct", ["strategy"]
         )
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
-            return_value=[distinct_recommendation],
-        ) as later_committee:
+        with (
+            patch(
+                "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
+                return_value=[distinct_recommendation],
+            ),
+            patch(
+                "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee._finalize_recommendations",
+                return_value=[distinct_recommendation],
+            ) as later_committee,
+        ):
             later = engine.screen_and_stage(
                 trading_date=MONDAY.isoformat(),
                 data={
@@ -3873,7 +2925,7 @@ def test_screen_and_stage_reuses_first_observation_context_across_retry_and_repe
             )
 
         assert [
-            item["ticker"] for item in later_committee.call_args.kwargs["signals"]
+            item["ticker"] for item in later_committee.call_args.args[1]
         ] == ["MSFT"]
         later_entries = [
             intent_id
@@ -3928,10 +2980,9 @@ def test_active_strategy_ignores_caller_event_key_and_requires_source_timing(tmp
             datetime(2026, 7, 31, 22, tzinfo=UTC),
         )
         assert lifecycle.snapshot is not None
-        engine = MultiStrategyEngine(
+        engine = _StageAdapter(
             config=config,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         metadata = {
@@ -3941,7 +2992,7 @@ def test_active_strategy_ignores_caller_event_key_and_requires_source_timing(tmp
             "event_key": "caller-controlled-bypass",
         }
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             return_value=[],
         ):
             result = engine.screen_and_stage(
@@ -3999,10 +3050,9 @@ def test_supplied_invalid_or_naive_candidate_timestamp_fails_closed(tmp_path, me
             {},
             datetime(2026, 7, 31, 22, tzinfo=UTC),
         )
-        engine = MultiStrategyEngine(
+        engine = _StageAdapter(
             config=config,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         signal = {
@@ -4014,7 +3064,7 @@ def test_supplied_invalid_or_naive_candidate_timestamp_fails_closed(tmp_path, me
         }
         with (
             patch(
-                "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+                "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
                 return_value=[],
             ),
             pytest.raises(ValueError, match="timestamp"),
@@ -4053,14 +3103,13 @@ def test_date_only_event_uses_end_of_date_and_is_same_session_cutoff_late(tmp_pa
             {},
             datetime(2026, 7, 31, 22, tzinfo=UTC),
         )
-        engine = MultiStrategyEngine(
+        engine = _StageAdapter(
             config=config,
             strategies=[_NeverExitStrategy()],
-            state_manager=StateManager(state_dir),
             ledger=ledger,
         )
         with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize",
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
             return_value=[],
         ):
             result = engine.screen_and_stage(

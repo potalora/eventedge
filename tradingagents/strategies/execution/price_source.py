@@ -94,69 +94,73 @@ class CandidateBarResolution:
     attempts: tuple[CandidateBarAttempt, ...]
     recovered_tickers: frozenset[str]
     quarantined_tickers: frozenset[str]
-    eligibility_evidence: Mapping[str, dict] | None = None
     # Positive provider-bound classification; diagnostic strings are not proof.
     local_failures: Mapping[str, str] | None = None
 
 
-@dataclass(frozen=True)
-class GovernedDailyBarAttempt:
-    """The exact initial daily evidence retained for one governed ticker."""
+class GovernedMarketDataError(RuntimeError):
+    """Fail-closed governed market-data resolution error without raw provider details."""
 
-    ticker: str
-    session: date
-    source: str
-    fetched_at: datetime
-    raw_ohlc: Mapping[str, Decimal] | None
-    validation_error: str | None
+    def __init__(self, failure_map: Mapping[str, str]) -> None:
+        bounded = {
+            str(ticker)[:256]: str(reason)[:512]
+            for ticker, reason in sorted(failure_map.items())[:2048]
+        }
+        self.failure_map: Mapping[str, str] = MappingProxyType(bounded)
+        super().__init__("governed market data resolution failed")
 
-    def __post_init__(self) -> None:
-        if self.raw_ohlc is not None:
-            object.__setattr__(
-                self, "raw_ohlc", MappingProxyType(dict(self.raw_ohlc))
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def resolve_governed_bars(
+    price_source: PriceSource,
+    tickers: Collection[str],
+    session: date,
+    now: datetime | None = None,
+    *,
+    max_age: timedelta = timedelta(hours=24),
+) -> dict[str, MarketBar]:
+    """Resolve and validate raw daily bars for governed execution/marking fail-closed."""
+    requested = sorted({str(t).strip().upper() for t in tickers if str(t).strip()})
+    if not requested:
+        return {}
+    before_fetch = _utc_now()
+    as_of = now if now is not None else before_fetch
+    if as_of.tzinfo is None or as_of.utcoffset() is None:
+        raise GovernedMarketDataError({t: f"invalid_clock {t}/{session}" for t in requested})
+    try:
+        raw_map = price_source.get_daily_bars(requested, session, session, adjusted=False)
+        after_fetch = _utc_now()
+        if now is None:
+            validation_at = max(as_of, after_fetch)
+        elif (
+            as_of <= after_fetch
+            and after_fetch - as_of <= max_age
+            and raw_map
+            and all(
+                bar.fetched_at.tzinfo is not None
+                and bar.fetched_at.utcoffset() is not None
+                and before_fetch <= bar.fetched_at <= after_fetch
+                for bar in raw_map.values()
             )
-
-
-@dataclass(frozen=True)
-class IntradayBarEvidence:
-    """Retained evidence model for historical governed recovery payloads."""
-
-    start: datetime
-    open: Decimal
-    high: Decimal
-    low: Decimal
-    close: Decimal
-    fetched_at: datetime
-
-
-@dataclass(frozen=True)
-class GovernedBarRecoveryEvidence:
-    """Bounded same-provider evidence for one governed reconstruction attempt."""
-
-    ticker: str
-    session: date
-    daily_attempt: GovernedDailyBarAttempt
-    expected_starts: tuple[datetime, ...]
-    observed_starts: tuple[datetime, ...]
-    intraday_bars: tuple[IntradayBarEvidence, ...]
-    reconstructed: MarketBar | None
-    validation_error: str | None
-
-
-@dataclass(frozen=True)
-class GovernedDailyBarResolution:
-    """Validated governed bars and normalized per-ticker failure evidence."""
-
-    bars: Mapping[str, MarketBar]
-    attempts: Mapping[str, GovernedDailyBarAttempt]
-    recoveries: Mapping[str, GovernedBarRecoveryEvidence]
-    failure_map: Mapping[str, str]
-
-    def __post_init__(self) -> None:
-        for field in ("bars", "attempts", "recoveries", "failure_map"):
-            object.__setattr__(
-                self, field, MappingProxyType(dict(getattr(self, field)))
-            )
+        ):
+            validation_at = max(as_of, after_fetch)
+        else:
+            validation_at = as_of
+        validate_required_bars(raw_map, set(requested), session, validation_at, max_age)
+        return {ticker: raw_map[(ticker, session)] for ticker in requested}
+    except GovernedMarketDataError:
+        raise
+    except SIPPriceError as exc:
+        raise GovernedMarketDataError(
+            {ticker: f"{reason.value} {ticker}/{session}" for ticker, reason in exc.failure_map.items()}
+        ) from None
+    except BarValidationError as exc:
+        raise GovernedMarketDataError({t: str(exc) for t in requested}) from None
+    except Exception:
+        raise GovernedMarketDataError({t: f"provider_error {t}/{session}" for t in requested}) from None
 
 
 class PriceSource(Protocol):
@@ -188,15 +192,6 @@ class PriceSource(Protocol):
         processed_at: datetime,
         max_age: timedelta,
     ) -> CandidateBarResolution: ...
-
-    def resolve_governed_daily_bars(
-        self,
-        tickers: Collection[str],
-        session: date,
-        *,
-        processed_at: datetime,
-        max_age: timedelta = timedelta(hours=24),
-    ) -> GovernedDailyBarResolution: ...
 
 
 def validate_required_bars(
@@ -366,14 +361,15 @@ class YahooActionsBenchmarksSource:
         frame, fetched_at = self._raw_frame(tickers, session, session, adjusted=False)
         actions: list[CorporateAction] = []
         normalized = normalize_tickers(tickers)
+        row_pos = _session_row_position(frame, session)
         _require_flat_frame_provenance(frame, normalized)
         for original, yf_ticker in zip(tickers, normalized):
             for field, action_type, target in (
                 ("Stock Splits", "split", "ratio"),
                 ("Dividends", "cash_dividend", "cash_per_share"),
             ):
-                value = _frame_value(
-                    frame, field, yf_ticker, original, pd.Timestamp(session)
+                value = _frame_value_at(
+                    frame, field, yf_ticker, original, row_pos, session
                 )
                 action_value = _optional_action_decimal(value, original, session, field)
                 if action_value is None:
@@ -408,14 +404,21 @@ class YahooActionsBenchmarksSource:
 
     @staticmethod
     def _payment_terms_get(url: str, **options) -> dict:
-        from tradingagents.strategies.runtime_deadline import bounded_transport
+        from tradingagents.strategies.http_client import stream_bounded_bytes
 
-        result = bounded_transport(
-            {"kind": "http_get", "url": url, **options}, options["timeout"]
-        )
-        if result.get("error") or result.get("status_code") != 200:
+        try:
+            status_code, _, body = stream_bounded_bytes(
+                url,
+                params=options.get("params"),
+                headers=options.get("headers"),
+                timeout=options["timeout"],
+                max_bytes=4 * 1024 * 1024,
+            )
+        except Exception:
             return {}
-        return json.loads(result["body"])
+        if status_code != 200 or not body:
+            return {}
+        return json.loads(body)
 
     def enrich_dividend_payment_terms(
         self, actions: list[CorporateAction] | tuple[CorporateAction, ...]
@@ -459,7 +462,7 @@ class YahooActionsBenchmarksSource:
                         "APCA-API-KEY-ID": key,
                         "APCA-API-SECRET-KEY": secret,
                     },
-                    timeout=min(5.0, deadline - time.monotonic()),
+                    timeout=max(0.05, min(5.0, deadline - time.monotonic())),
                 )
                 if not isinstance(payload, dict) or not isinstance(
                     payload.get("corporate_actions"), dict
@@ -589,11 +592,6 @@ class YahooActionsBenchmarksSource:
         return fetched_at.astimezone(timezone.utc)
 
 
-# Backwards-compatible alias while callers drop YFinancePriceSource references;
-# carries ONLY corporate actions, dividend payment terms, and adjusted benchmarks.
-YFinancePriceSource = YahooActionsBenchmarksSource
-
-
 class SIPPriceError(BarValidationError):
     """Typed, credential-free primary price failure with no alternative source."""
 
@@ -638,7 +636,6 @@ class AlpacaSIPPriceSource:
 
     pricing_version = SIP_PRICING_VERSION
     yahoo_dependencies = ("corporate_actions", "total_return_adjusted_benchmarks")
-    _CACHE_LIMIT = 2048
 
     def __init__(
         self,
@@ -647,14 +644,11 @@ class AlpacaSIPPriceSource:
         actions_source: YahooActionsBenchmarksSource | PriceSource | None = None,
         research_source: YahooActionsBenchmarksSource | PriceSource | None = None,
         now: Callable[[], datetime] | None = None,
-        capture_eligibility: bool = False,
     ) -> None:
         self._sip_source = sip_source or AlpacaHistoricalSIPSource()
         self._now = now or (lambda: datetime.now(timezone.utc))
         delegate = actions_source if actions_source is not None else research_source
         self._research_source = delegate or YahooActionsBenchmarksSource(now=self._now)
-        self._bars: OrderedDict[tuple[str, date], AlpacaDailyBarResult] = OrderedDict()
-        self._capture_eligibility = capture_eligibility
 
     @property
     def _actions_source(self) -> YahooActionsBenchmarksSource | PriceSource:
@@ -680,19 +674,15 @@ class AlpacaSIPPriceSource:
         if processed_at.tzinfo is None or processed_at.utcoffset() is None:
             raise BarValidationError("processed_at must be timezone-aware")
         key = (ticker, session)
-        result = self._bars.get(key)
-        if result is not None and (
-            result.bar is None or fetched_at - result.bar.fetched_at > max_age
-        ):
-            del self._bars[key]
-            result = None
-        if result is None:
-            if supplied_result is not None:
-                result = supplied_result
-            else:
+        if supplied_result is not None:
+            result = supplied_result
+        else:
+            try:
                 result = self._sip_source.fetch_daily_bar(
                     ticker, session, now=fetched_at
                 )
+            except (TimeoutError, ConnectionError):
+                return None, AlpacaBarFailure.TRANSPORT_ERROR, fetched_at
         if not isinstance(result, AlpacaDailyBarResult):
             return None, AlpacaBarFailure.INVALID_RESPONSE, fetched_at
         if result.failure is not None:
@@ -734,11 +724,38 @@ class AlpacaSIPPriceSource:
             AttributeError,
         ):
             return None, AlpacaBarFailure.INVALID_RESPONSE, fetched_at
-        self._bars[key] = result
-        self._bars.move_to_end(key)
-        if len(self._bars) > self._CACHE_LIMIT:
-            self._bars.popitem(last=False)
         return bar, None, bar.fetched_at
+
+    def _fetch_sip_batch(
+        self,
+        chunk: list[str],
+        session: date,
+        batch_fetch: Callable,
+    ) -> tuple[dict[str, AlpacaDailyBarResult], datetime]:
+        acquired_at = self._now()
+        if acquired_at.tzinfo is None or acquired_at.utcoffset() is None:
+            raise BarValidationError("now must return a timezone-aware datetime")
+        try:
+            batch_results = batch_fetch(chunk, session, now=acquired_at)
+        except (TimeoutError, ConnectionError):
+            batch_results = {
+                ticker: AlpacaDailyBarResult(
+                    None,
+                    AlpacaBarFailure.TRANSPORT_ERROR,
+                    reason_code="transport_error",
+                )
+                for ticker in chunk
+            }
+        if not isinstance(batch_results, dict) or set(batch_results) != set(chunk):
+            batch_results = {
+                ticker: AlpacaDailyBarResult(
+                    None,
+                    AlpacaBarFailure.INVALID_RESPONSE,
+                    reason_code="invalid_response",
+                )
+                for ticker in chunk
+            }
+        return batch_results, acquired_at
 
     @_sip_acquisition
     def get_daily_bars(
@@ -754,18 +771,37 @@ class AlpacaSIPPriceSource:
         if not is_session(start_session) or not is_session(end_session_inclusive):
             raise BarValidationError("daily range endpoints must be XNYS sessions")
         bars: dict[tuple[str, date], MarketBar] = {}
+        symbols = list(dict.fromkeys(tickers))
+        batch_fetch = getattr(self._sip_source, "fetch_daily_bars", None)
+        use_batch = len(symbols) > 1 and callable(batch_fetch)
         session = start_session
         while session <= end_session_inclusive:
             failures: dict[str, AlpacaBarFailure] = {}
-            for ticker in dict.fromkeys(tickers):
-                bar, failure, _ = self._fetch(
-                    ticker, session, self._now(), timedelta(hours=24)
-                )
-                if failure is not None:
-                    failures[ticker] = failure
-                else:
-                    assert bar is not None
-                    bars[(ticker, session)] = bar
+            for offset in range(0, len(symbols), MAX_BATCH_SYMBOLS):
+                chunk = symbols[offset : offset + MAX_BATCH_SYMBOLS]
+                batch_results = None
+                acquired_at = None
+                if use_batch:
+                    assert callable(batch_fetch)
+                    batch_results, acquired_at = self._fetch_sip_batch(
+                        chunk, session, batch_fetch
+                    )
+                for ticker in chunk:
+                    supplied = batch_results.get(ticker) if batch_results is not None else None
+                    fetch_at = acquired_at if acquired_at is not None else self._now()
+                    bar, failure, _ = self._fetch(
+                        ticker,
+                        session,
+                        fetch_at,
+                        timedelta(hours=24),
+                        supplied_result=supplied,
+                        acquired_at=fetch_at,
+                    )
+                    if failure is not None:
+                        failures[ticker] = failure
+                    else:
+                        assert bar is not None
+                        bars[(ticker, session)] = bar
             if failures:
                 raise SIPPriceError(failures, session)
             if session == end_session_inclusive:
@@ -784,79 +820,43 @@ class AlpacaSIPPriceSource:
         bars: dict[tuple[str, date], MarketBar] = {}
         attempts: list[CandidateBarAttempt] = []
         failures: set[str] = set()
-        eligibility_evidence: dict[str, dict] = {}
         local_failures: dict[str, str] = {}
         symbols = list(dict.fromkeys(tickers))
         batch_fetch = getattr(self._sip_source, "fetch_daily_bars", None)
-        # Keep scalar public/provider implementations compatible. Native batches
-        # use only the documented exact-symbol endpoint, with no fallback.
-        use_batch = (
-            len(symbols) > 1 or self._capture_eligibility
-        ) and callable(batch_fetch)
+        use_batch = len(symbols) > 1 and callable(batch_fetch)
         for offset in range(0, len(symbols), MAX_BATCH_SYMBOLS):
             chunk = symbols[offset : offset + MAX_BATCH_SYMBOLS]
             batch_results = None
             acquired_at = None
             if use_batch:
-                acquired_at = self._now()
-                if acquired_at.tzinfo is None or acquired_at.utcoffset() is None:
-                    raise BarValidationError("now must return a timezone-aware datetime")
-                pending = [
-                    ticker
-                    for ticker in chunk
-                    if (
-                        (cached := self._bars.get((ticker, session))) is None
-                        or cached.bar is None
-                        or acquired_at - cached.bar.fetched_at > max_age
-                    )
-                ]
-                if pending:
+                assert callable(batch_fetch)
+                batch_results, acquired_at = self._fetch_sip_batch(
+                    chunk, session, batch_fetch
+                )
+            for ticker in chunk:
+                fetch_at = acquired_at
+                result = batch_results.get(ticker) if batch_results is not None else None
+                if result is None and not use_batch:
+                    fetch_at = self._now()
+                    if fetch_at.tzinfo is None or fetch_at.utcoffset() is None:
+                        raise BarValidationError("now must return a timezone-aware datetime")
                     try:
-                        batch_results = batch_fetch(
-                            pending,
-                            session,
-                            now=acquired_at,
-                            **(
-                                {"capture_eligibility": True}
-                                if self._capture_eligibility
-                                else {}
-                            ),
+                        result = self._sip_source.fetch_daily_bar(
+                            ticker, session, now=fetch_at
                         )
                     except (TimeoutError, ConnectionError):
-                        batch_results = {
-                            ticker: AlpacaDailyBarResult(
-                                None,
-                                AlpacaBarFailure.TRANSPORT_ERROR,
-                                reason_code="transport_error",
-                            )
-                            for ticker in pending
-                        }
-                    if not isinstance(batch_results, dict) or set(
-                        batch_results
-                    ) != set(pending):
-                        batch_results = {
-                            ticker: AlpacaDailyBarResult(
-                                None,
-                                AlpacaBarFailure.INVALID_RESPONSE,
-                                reason_code="invalid_response",
-                            )
-                            for ticker in pending
-                        }
-            for ticker in chunk:
-                result = (
-                    batch_results.get(ticker) if batch_results is not None else None
-                )
-                if result is None and not use_batch and (ticker, session) not in self._bars:
-                    result = self._sip_source.fetch_daily_bar(ticker, session, now=self._now())
+                        result = AlpacaDailyBarResult(
+                            None,
+                            AlpacaBarFailure.TRANSPORT_ERROR,
+                            reason_code="transport_error",
+                        )
                 if (
                     batch_results is not None
                     and ticker in batch_results
                     and not isinstance(result, AlpacaDailyBarResult)
                 ):
                     result = AlpacaDailyBarResult(
-                        None,
-                        AlpacaBarFailure.INVALID_RESPONSE,
-                        reason_code="invalid_response",
+                        None, AlpacaBarFailure.INVALID_RESPONSE, reason_code="invalid_response"
                     )
                 bar, failure, fetched_at = self._fetch(
                     ticker,
@@ -864,19 +864,10 @@ class AlpacaSIPPriceSource:
                     processed_at,
                     max_age,
                     supplied_result=result,
-                    acquired_at=acquired_at,
+                    acquired_at=fetch_at,
                 )
-                if (
-                    self._capture_eligibility
-                    and result is not None
-                    and result.eligibility_evidence is not None
-                ):
-                    eligibility_evidence[ticker] = result.eligibility_evidence
                 error = f"{failure.value} {ticker}/{session}" if failure else None
                 if failure and result is not None and result.reason_code is not None:
-                    # New fixed diagnostics fit the historical evidence schema.
-                    # Do not remap old strings: immutable replay derives their
-                    # original coarse issue category from that exact prefix.
                     prefix = failure.value
                     if result.reason_code == "missing_data":
                         prefix = "missing"
@@ -888,10 +879,7 @@ class AlpacaSIPPriceSource:
                         prefix = "provider_error"
                     elif failure == AlpacaBarFailure.SESSION_NOT_READY:
                         prefix = "pre-close"
-                    details = (
-                        f"failure={failure.value};reason={result.reason_code};"
-                        f"attempts={result.attempts}"
-                    )
+                    details = f"failure={failure.value};reason={result.reason_code};attempts={result.attempts}"
                     if result.http_status is not None:
                         details += f";http_status={result.http_status}"
                     error = f"{prefix} {ticker}/{session} [{details}]"
@@ -913,61 +901,22 @@ class AlpacaSIPPriceSource:
                     bars[(ticker, session)] = bar
                 else:
                     failures.add(ticker)
-                    # Diagnostic text is not symbol-local provider evidence.
-                    if (isinstance(result, AlpacaDailyBarResult)
-                            and result.failure == AlpacaBarFailure.INVALID_RESPONSE
-                            and result.reason_code == "missing_data"
-                            and result.response_symbol == ticker
-                            and result.row_count == 0
-                            and result.pagination_complete is True
-                            and result.request_start == datetime.combine(session, datetime.min.time(), _ET)):
+                    if (
+                        isinstance(result, AlpacaDailyBarResult)
+                        and result.failure == AlpacaBarFailure.INVALID_RESPONSE
+                        and result.reason_code == "missing_data"
+                        and result.response_symbol == ticker
+                        and result.row_count == 0
+                        and result.pagination_complete is True
+                        and result.request_start == datetime.combine(session, datetime.min.time(), _ET)
+                    ):
                         local_failures[ticker] = "missing_data"
         return CandidateBarResolution(
             bars,
             tuple(attempts),
             frozenset(),
             frozenset(failures),
-            eligibility_evidence if self._capture_eligibility else None,
             local_failures,
-        )
-
-    def resolve_governed_daily_bars(
-        self,
-        tickers: Collection[str],
-        session: date,
-        *,
-        processed_at: datetime,
-        max_age: timedelta = timedelta(hours=24),
-    ) -> GovernedDailyBarResolution:
-        candidate = self.resolve_candidate_daily_bars(
-            list(tickers), session, processed_at, max_age
-        )
-        attempts = {
-            item.ticker: GovernedDailyBarAttempt(
-                item.ticker,
-                session,
-                item.source,
-                item.fetched_at,
-                dict(
-                    zip(
-                        ("open", "high", "low", "close"),
-                        (item.open, item.high, item.low, item.close),
-                    )
-                )
-                if item.validation_error is None
-                else None,
-                item.validation_error,
-            )
-            for item in candidate.attempts
-        }
-        return GovernedDailyBarResolution(
-            {ticker: bar for (ticker, _), bar in candidate.bars.items()},
-            attempts,
-            {},
-            {
-                ticker: f"invalid {ticker}/{session}"
-                for ticker in candidate.quarantined_tickers
-            },
         )
 
     def get_corporate_actions(
@@ -997,26 +946,78 @@ def build_price_source(config: Mapping[str, object] | object) -> PriceSource:
     """Build the current raw SIP policy; alternate raw providers fail visibly."""
     if hasattr(config, "paper_ledger") and not isinstance(config, Mapping):
         version = getattr(config.paper_ledger, "pricing_version", SIP_PRICING_VERSION)
-        capture_eligibility = False
     elif isinstance(config, Mapping):
         ar = config.get("autoresearch", {})
         ar_map = ar if isinstance(ar, Mapping) else {}
         pl = ar_map.get("paper_ledger", {})
         pl_map = pl if isinstance(pl, Mapping) else {}
         version = pl_map.get("pricing_version", SIP_PRICING_VERSION)
-        capture_eligibility = (
-            ar_map.get("new_entry_eligibility_policy")
-            == "reference_session_activity_v1"
-        )
     else:
         raise TypeError("config must be a mapping or GenerationConfig")
     if version == SIP_PRICING_VERSION:
-        return AlpacaSIPPriceSource(capture_eligibility=capture_eligibility)
+        return AlpacaSIPPriceSource()
     raise ValueError("unsupported pricing_version")
 
 
 def _session_date(value: object) -> date:
     return pd.Timestamp(value).date()
+
+
+def _session_row_position(frame: pd.DataFrame, session: date) -> int:
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
+        raise CorporateActionValidationError(f"missing action evidence for {session}")
+    matches: list[int] = []
+    for pos, ts in enumerate(frame.index):
+        if pd.isna(ts):
+            raise CorporateActionValidationError(f"invalid action index for {session}")
+        try:
+            row_date = _session_date(ts)
+        except (TypeError, ValueError) as exc:
+            raise CorporateActionValidationError(
+                f"invalid action index for {session}"
+            ) from exc
+        if row_date == session:
+            matches.append(pos)
+    if not matches:
+        raise CorporateActionValidationError(f"missing action evidence for {session}")
+    if len(matches) > 1:
+        raise CorporateActionValidationError(
+            f"ambiguous duplicate action rows for {session}"
+        )
+    return matches[0]
+
+
+def _frame_value_at(
+    frame: pd.DataFrame,
+    field: str,
+    yf_ticker: str,
+    original_ticker: str,
+    row_pos: int,
+    session: date,
+) -> object:
+    if isinstance(frame.columns, pd.MultiIndex):
+        for ticker in (yf_ticker, original_ticker):
+            key = (field, ticker)
+            col_positions = [
+                pos for pos, col_key in enumerate(frame.columns) if col_key == key
+            ]
+            if len(col_positions) > 1:
+                raise CorporateActionValidationError(
+                    f"ambiguous duplicate action column {original_ticker}/{session} {field}"
+                )
+            if col_positions:
+                return frame.iloc[row_pos, col_positions[0]]
+        return None
+    col_positions = [
+        pos for pos, col_key in enumerate(frame.columns) if col_key == field
+    ]
+    if len(col_positions) > 1:
+        raise CorporateActionValidationError(
+            f"ambiguous duplicate action column {original_ticker}/{session} {field}"
+        )
+    if col_positions:
+        return frame.iloc[row_pos, col_positions[0]]
+    return None
 
 
 def _frame_value(
@@ -1026,6 +1027,8 @@ def _frame_value(
     original_ticker: str,
     index: object,
 ) -> object:
+    if index not in frame.index:
+        return None
     if isinstance(frame.columns, pd.MultiIndex):
         for ticker in (yf_ticker, original_ticker):
             key = (field, ticker)

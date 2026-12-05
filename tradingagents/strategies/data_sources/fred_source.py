@@ -5,6 +5,7 @@ state-level data, etc. Free API key from fred.stlouisfed.org.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -15,10 +16,14 @@ import pandas as pd
 
 from .fetch_errors import SourceFetchError, source_fetch_error, source_text, source_date, source_number
 
-from .request_policy import provider_request, provider_timeout
-from tradingagents.strategies.runtime_deadline import bounded_transport
+from .request_policy import provider_request, provider_timeout, read_bounded_response
 
 logger = logging.getLogger(__name__)
+
+FRED_GROUPS = {
+    "credit_spreads": ["BAMLH0A0HYM2", "BAMLC0A4CBBB"],
+    "economic_indicators": ["UNRATE", "CPIAUCSL", "PAYEMS", "ICSA", "FEDFUNDS", "VIXCLS", "T10Y2Y"],
+}
 
 # Common FRED series used by strategies
 SERIES_MAP = {
@@ -71,24 +76,6 @@ class FREDSource:
         return True
 
     @staticmethod
-    def _transport_get(url, **options):
-        """Requests inactivity timeout plus a reaped hard wall-clock worker."""
-        import requests
-        timeout = options["timeout"]
-        try:
-            result = bounded_transport({"kind": "http_get", "url": url,
-                                        "params": options.get("params", {}), "timeout": timeout}, timeout)
-        except TimeoutError:
-            raise SourceFetchError("FRED transport deadline exhausted", reason_code="timeout") from None
-        if result.get("error"):
-            raise SourceFetchError("FRED transport failed", reason_code=result["error"])
-        response = requests.Response()
-        response.status_code = result["status_code"]
-        response.headers.update(result["headers"])
-        response._content = result["body"].encode()
-        return response
-
-    @staticmethod
     def _calendar_date(value):
         """FRED observation and real-time parameters are calendar days."""
         try:
@@ -97,27 +84,32 @@ class FREDSource:
             return False
 
     @staticmethod
-    def _validate_observation_response(response):
+    def _validate_observation_payload(status_code: int, headers: Any, body: bytes) -> dict[str, Any]:
         """Recognize the provider's branded maintenance page before success.
 
         Only this small, explicit HTML signature is transient. Arbitrary HTML,
         malformed JSON and missing observations remain invalid responses.
         Provider bodies and credential-bearing request URLs never enter errors.
         """
-        content_type = response.headers.get('Content-Type', '').split(';', 1)[0].strip().lower()
-        body = response.content
-        if content_type == 'text/html' and len(body) <= 128 * 1024:
-            html = body.decode('utf-8', errors='replace')
-            if (re.search(r'<title>\s*Site Maintenance\s*\|\s*St\.\s*Louis Fed\s*<', html, re.I)
-                    and re.search(r'we[\x27\u2019]ll\s+be\s+back\s+soon', html, re.I)):
-                raise SourceFetchError('FRED provider maintenance', reason_code='provider_maintenance',
-                                       http_status=response.status_code)
+        content_type = headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if content_type == "text/html" and len(body) <= 128 * 1024:
+            html = body.decode("utf-8", errors="replace")
+            if (
+                re.search(r"<title>\s*Site Maintenance\s*\|\s*St\.\s*Louis Fed\s*<", html, re.I)
+                and re.search(r"we[\x27\u2019]ll\s+be\s+back\s+soon", html, re.I)
+            ):
+                raise SourceFetchError(
+                    "FRED provider maintenance",
+                    reason_code="provider_maintenance",
+                    http_status=status_code,
+                )
         try:
-            payload = response.json()
+            payload = json.loads(body)
         except ValueError:
-            raise SourceFetchError('FRED observations invalid', reason_code='invalid_response') from None
-        if not isinstance(payload, dict) or not isinstance(payload.get('observations'), list):
-            raise SourceFetchError('FRED observations invalid', reason_code='invalid_response')
+            raise SourceFetchError("FRED observations invalid", reason_code="invalid_response") from None
+        if not isinstance(payload, dict) or not isinstance(payload.get("observations"), list):
+            raise SourceFetchError("FRED observations invalid", reason_code="invalid_response")
+        return payload
 
     def _get_observation_records(self, series_id, **params):
         """Exhaust declared pages under the existing shared provider deadline.
@@ -127,13 +119,35 @@ class FREDSource:
         """
         records, offset, total, seen = [], 0, None, set()
         for _ in range(1000):
-            response = provider_request("fred", "get", self._base_url, operation=series_id,
-                transport=self._transport_get,
-                response_validator=self._validate_observation_response,
-                params={"api_key": self._api_key, "series_id": series_id, "file_type": "json",
-                        **params, "offset": offset, "limit": 100000},
-                timeout=provider_timeout("fred"))
-            payload = response.json()
+            page_payload: list[dict[str, Any]] = []
+
+            def _validate(response) -> None:
+                body = read_bounded_response(response, provider="fred", max_bytes=16 * 1024 * 1024)
+                page_payload[:] = [
+                    self._validate_observation_payload(response.status_code, response.headers, body)
+                ]
+
+            response = provider_request(
+                "fred",
+                "GET",
+                self._base_url,
+                operation=series_id,
+                response_validator=_validate,
+                params={
+                    "api_key": self._api_key,
+                    "series_id": series_id,
+                    "file_type": "json",
+                    **params,
+                    "offset": offset,
+                    "limit": 100000,
+                },
+                timeout=provider_timeout("fred"),
+                stream=True,
+            )
+            try:
+                payload = page_payload[0]
+            finally:
+                response.close()
             if not isinstance(payload, dict) or not isinstance(payload.get("observations"), list):
                 raise SourceFetchError("FRED observations invalid", reason_code="invalid_response")
             observations = payload["observations"]
@@ -198,37 +212,6 @@ class FREDSource:
                          index=pd.DatetimeIndex(dates), dtype=float)
         data.attrs.update(observation_records=records, **self._capture_metadata())
         return data
-
-    def fetch_observation_history(self, series_id: str, start: str, end: str, *, as_of: str) -> dict:
-        """Plain initial/revised observations through a bound historical vintage.
-
-        `realtime_start` is the provider's original known-since date, not the
-        economic observation month or a fabricated release time. `available_at`
-        remains this acquisition's clock: fresh history cannot backdate a trade.
-        Callers can retain this envelope directly in the immutable source bundle.
-        This endpoint does not cache current
-        vintages, since a date-granularity vintage can update within the day.
-        """
-        if (not all(self._calendar_date(value) for value in (start, end, as_of))
-                or start > end or end > as_of):
-            raise SourceFetchError("FRED date range invalid", reason_code="invalid_response")
-        try:
-            records = self._get_observation_records(series_id,
-                observation_start=start, observation_end=end,
-                realtime_start="1776-07-04", realtime_end=as_of, output_type=1)
-            if any(not start <= row["observation_date"] <= end
-                   or row["realtime_start"] > as_of or row["realtime_end"] > as_of for row in records):
-                raise SourceFetchError("FRED history bounds invalid", reason_code="invalid_response")
-            return {"series_id": series_id, "source_url": self._base_url,
-                    "observation_start": start, "observation_end": end,
-                    "vintage_date": as_of, "realtime_start": "1776-07-04", "realtime_end": as_of,
-                    "observations": records, **self._capture_metadata(),
-                    "coverage": {"complete": True, "observation_count": len(records)}}
-        except Exception as exc:
-            classified = source_fetch_error("FRED history fetch failed", exc)
-            raise SourceFetchError("FRED history fetch failed", reason_code=classified.reason_code,
-                http_status=classified.http_status, failed_operations={series_id: classified.reason_code},
-                failed_http_statuses={series_id: classified.http_status}, attempts=classified.attempts) from None
 
     def fetch_series(
         self, series_id: str, start: str, end: str, *, as_of: str | None = None

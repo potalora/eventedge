@@ -2,10 +2,11 @@
 from datetime import datetime, timezone
 import json
 
+import httpx
 import pandas as pd
 import pytest
-import requests
 
+from tradingagents.strategies import http_client
 from tradingagents.strategies.data_sources.fred_source import FREDSource
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 
@@ -16,14 +17,11 @@ def row(period, value, first="2026-09-18", last="9999-12-31"):
 
 def install_pages(monkeypatch, pages):
     calls = []
-    def transport(url, **options):
+    def transport(method, url, **options):
         calls.append(dict(options["params"]))
         payload = pages[len(calls) - 1]
-        response = requests.Response()
-        response.status_code = 200
-        response._content = json.dumps(payload).encode()
-        return response
-    monkeypatch.setattr(FREDSource, "_transport_get", staticmethod(transport))
+        return httpx.Response(200, json=payload)
+    monkeypatch.setattr(http_client, "httpx_request", transport)
     return calls
 
 
@@ -69,75 +67,20 @@ def test_snapshot_retains_plain_records_and_forward_capture_clock(monkeypatch):
     assert result.attrs["availability_basis"] == "forward_acquisition_time"
 
 
-def test_history_preserves_initial_and_revised_values_as_distinct_dated_records(monkeypatch):
-    calls = install_pages(monkeypatch, [{"count": 2, "offset": 0, "limit": 100000,
-        "observations": [row("2026-07-01", "4.5", "2026-08-21", "2026-09-17"),
-                         row("2026-07-01", "4.4", "2026-09-18", "2026-10-11")]}])
-    result = FREDSource("offline").fetch_observation_history("TXUR", "2026-07-01", "2026-08-01", as_of="2026-10-11")
-    assert calls[0]["realtime_start"] == "1776-07-04"
-    assert calls[0]["realtime_end"] == "2026-10-11"
-    assert result["vintage_date"] == "2026-10-11"
-    assert result["series_id"] == "TXUR"
-    assert [r["value"] for r in result["observations"]] == [4.5, 4.4]
-    assert [r["realtime_start"] for r in result["observations"]] == ["2026-08-21", "2026-09-18"]
-    assert result["available_at"] == result["acquired_at"]
-    assert result["coverage"] == {"complete": True, "observation_count": 2}
-    json.dumps(result, allow_nan=False)
-
-
-@pytest.mark.parametrize("broken", [
-    row("2026-07-01", "4.5", "not-a-date"),
-    row("2026-07-01", "4.5", "2026-09-18", "2026-08-20"),
-    row("2026-07-01", "Infinity"),
-    {"date": "2026-07-01", "value": "4.5"},
-])
-def test_history_requires_valid_original_realtime_bounds_and_finite_values(monkeypatch, broken):
-    install_pages(monkeypatch, [{"count": 1, "offset": 0, "limit": 100000, "observations": [broken]}])
-    with pytest.raises(SourceFetchError, match="invalid_response"):
-        FREDSource("offline").fetch_observation_history("TXUR", "2026-07-01", "2026-08-01", as_of="2026-10-11")
-
-
-def test_history_missing_marker_is_plain_none_and_query_dates_are_exact(monkeypatch):
-    calls = install_pages(monkeypatch, [{"count": 1, "offset": 0, "limit": 100000,
-        "observations": [row("2026-07-01", ".", "2026-08-21", "2026-10-11")]}])
-    source = FREDSource("offline")
-    result = source.fetch_observation_history("TXUR", "2026-07-01", "2026-08-01", as_of="2026-10-11")
-    assert result["observations"][0]["value"] is None
-    with pytest.raises(SourceFetchError, match="invalid_response"):
-        source.fetch_observation_history("TXUR", "2026-07-01T00:00:00", "2026-08-01", as_of="2026-10-11")
-    assert len(calls) == 1
-
-
-def test_history_is_not_cached_and_clocks_survive_frozen_codec(monkeypatch):
-    from tradingagents.strategies.orchestration.source_inputs import SourceInputStore
-    pages = [{"count": 1, "offset": 0, "limit": 100000,
-        "observations": [row("2026-07-01", "4.5", "2026-08-21", "2026-10-11")]}] * 2
-    calls = install_pages(monkeypatch, pages)
-    source = FREDSource("offline")
-    first = source.fetch_observation_history("TXUR", "2026-07-01", "2026-08-01", as_of="2026-10-11")
-    second = source.fetch_observation_history("TXUR", "2026-07-01", "2026-08-01", as_of="2026-10-11")
-    assert len(calls) == 2
-    assert first["observations"] == second["observations"]
-    assert SourceInputStore.decode(SourceInputStore.encode(first)) == first
-    assert not source._cache
-
-
 def test_later_page_deadline_failure_cannot_cache_a_successful_prefix(monkeypatch):
-    import tradingagents.strategies.data_sources.fred_source as fred
+    from tradingagents.strategies.data_sources.request_policy import provider_budget
     calls = []
-    def request(*args, **kwargs):
+    def transport(method, url, **kwargs):
         calls.append(kwargs["params"]["offset"])
         if len(calls) == 2:
-            raise SourceFetchError("provider deadline exhausted", reason_code="timeout")
-        response = requests.Response()
-        response.status_code = 200
-        response._content = json.dumps({"count": 2, "offset": 0, "limit": 1,
-            "observations": [row("2026-07-01", "4.5")]}).encode()
-        return response
-    monkeypatch.setattr(fred, "provider_request", request)
+            raise httpx.ReadTimeout("provider deadline exhausted")
+        return httpx.Response(200, json={"count": 2, "offset": 0, "limit": 1,
+            "observations": [row("2026-07-01", "4.5")]})
+    monkeypatch.setattr(http_client, "httpx_request", transport)
     source = FREDSource("offline")
-    with pytest.raises(SourceFetchError, match="timeout") as caught:
-        source.fetch_series("TXUR", "2026-07-01", "2026-10-11")
+    with provider_budget("fred", 60, clock=lambda: 0, sleep=lambda _: None, limits=(), max_attempts=1):
+        with pytest.raises(SourceFetchError, match="timeout") as caught:
+            source.fetch_series("TXUR", "2026-07-01", "2026-10-11")
     assert caught.value.failed_operations == {"TXUR": "timeout"}
     assert calls == [0, 1]
     assert not source._cache
@@ -162,14 +105,13 @@ MAINTENANCE_HTML = b"""<!doctype html><html><head>
 def install_responses(monkeypatch, bodies):
     from tradingagents.strategies.data_sources.request_policy import provider_budget
     calls = []
-    def transport(url, **options):
-        response = requests.Response()
-        response.status_code = 200
-        response.headers['Content-Type'] = 'text/html' if bodies[len(calls)].startswith(b'<') else 'application/json'
-        response._content = bodies[len(calls)]
+    def transport(method, url, **options):
+        body = bodies[len(calls)]
+        content_type = 'text/html' if body.startswith(b'<') else 'application/json'
+        response = httpx.Response(200, content=body, headers={'Content-Type': content_type})
         calls.append(response)
         return response
-    monkeypatch.setattr(FREDSource, '_transport_get', staticmethod(transport))
+    monkeypatch.setattr(http_client, 'httpx_request', transport)
     return calls, provider_budget('fred', 60, clock=lambda: 0, sleep=lambda _: None,
                                   random_fn=lambda: 0, limits=())
 
@@ -208,14 +150,6 @@ def test_unrecognized_html_or_invalid_json_is_terminal_not_maintenance(monkeypat
         FREDSource('offline').fetch_series('UNRATE', '2026-07-01', '2026-10-11')
     assert caught.value.reason_code == 'invalid_response'
     assert len(calls) == 1 and diagnostics[0]['reason_code'] == 'invalid_response'
-
-
-def test_history_preserves_maintenance_retry_evidence(monkeypatch):
-    _, budget = install_responses(monkeypatch, [MAINTENANCE_HTML] * 3)
-    with budget, pytest.raises(SourceFetchError) as caught:
-        FREDSource('offline').fetch_observation_history('TXUR', '2026-07-01', '2026-08-01', as_of='2026-10-11')
-    assert (caught.value.reason_code, caught.value.attempts) == ('provider_maintenance', 3)
-    assert caught.value.failed_http_statuses == {'TXUR': 200}
 
 
 def test_batch_keeps_independent_maintenance_operation_evidence(monkeypatch):

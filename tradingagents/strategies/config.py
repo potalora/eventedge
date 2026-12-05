@@ -1,13 +1,7 @@
-"""Strict typed configuration contract for EventEdge gen_003+.
-
-Replaces the legacy 54-key untyped ``DEFAULT_CONFIG`` and ad-hoc ``*_policy``
-string switches with frozen, validated dataclasses. Unknown keys and invalid
-values are rejected fail-closed at load time.
-"""
-
+"""Typed, fail-closed generation configuration, size profiles, and horizon contracts."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
@@ -16,11 +10,14 @@ import os
 from pathlib import Path
 import re
 import stat
-from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
-from tradingagents.strategies.orchestration._io import load_json_strict
-
+from tradingagents.strategies.llm_utils import is_gemini_model
+from tradingagents.strategies.orchestration._io import (
+    COHORT_HORIZONS,
+    COHORT_SIZES,
+    load_json_strict,
+)
 
 ACTIVE_STRATEGIES: tuple[str, ...] = (
     "earnings_call",
@@ -30,18 +27,33 @@ ACTIVE_STRATEGIES: tuple[str, ...] = (
     "commodity_macro",
 )
 VALID_STRATEGIES: frozenset[str] = frozenset(ACTIVE_STRATEGIES)
-VALID_BILLING_MODES: frozenset[str] = frozenset({"chatgpt_plan", "api"})
-VALID_EFFORT_LEVELS: frozenset[str] = frozenset(
-    {"none", "low", "medium", "high", "xhigh", "max"}
-)
+VALID_EFFORT_LEVELS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh", "max"})
 VALID_EXECUTION_MODES: frozenset[str] = frozenset({"paper"})
-MAX_CONFIG_BYTES: int = 1024 * 1024
+LEGACY_READONLY_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "chatgpt_plan_auth_path",
+        "llm_billing_mode",
+        "proposals_per_strategy",
+        "disabled_strategies",
+    }
+)
+RETIRED_CONFIG_KEYS: frozenset[str] = LEGACY_READONLY_CONFIG_KEYS
+_LEGACY_PORTFOLIO_POLICY_KEYS: frozenset[str] = frozenset({"options_overlays_enabled"})
+_LEGACY_SHORT_SELLING_KEYS: frozenset[str] = frozenset(
+    {"borrow_cost_tiers", "hard_to_borrow_si_pct"}
+)
+MAX_CONFIG_BYTES: int = 64 * 1024
+FROZEN_CONFIG_NAME = "generation-config.json"
 
 _TICKER_RE = re.compile(r"^[A-Z0-9][A-Z0-9._-]{0,15}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-_SECRET_VALUE_RE = re.compile(
-    r"^(?:sk-|Bearer\s)|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+_GEMINI_MODEL_RE = re.compile(r"^gemini-[A-Za-z0-9._-]+$")
+_SECRET_KEY_RE = re.compile(
+    r"api.?key|token|password|secret|credential|authorization|cookie|private.?key",
     re.IGNORECASE,
+)
+_SECRET_VALUE_RE = re.compile(
+    r"^(?:sk-|Bearer\s)|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", re.IGNORECASE
 )
 
 
@@ -49,121 +61,254 @@ class ConfigValidationError(ValueError):
     """Raised when a GenerationConfig payload violates schema or domain rules."""
 
 
-def _reject_unknown_keys(
-    data: Mapping[str, Any],
-    allowed: frozenset[str],
-    section: str,
-) -> None:
-    if not isinstance(data, Mapping):
-        raise ConfigValidationError(f"{section} must be a mapping")
-    unknown = sorted(set(data.keys()) - allowed)
-    if unknown:
-        raise ConfigValidationError(
-            f"unknown key(s) in {section}: {', '.join(unknown)}"
+@dataclass(frozen=True)
+class PortfolioSizeProfile:
+    """Position-sizing and concentration parameters for a portfolio tier."""
+
+    name: str  # "5k", "10k", "50k", "100k"
+    total_capital: float
+    max_position_pct: float
+    min_position_value: float
+    max_positions: int
+    sector_concentration_cap: float
+    cash_reserve_pct: float
+
+    # Short selling eligibility
+    short_eligible: bool = False
+    max_short_exposure_pct: float = 0.0
+    max_single_short_pct: float = 0.05
+    margin_cash_buffer_pct: float = 0.0
+    max_correlated_shorts: int = 0
+
+    # Commodity eligibility
+    commodity_eligible: bool = False
+    max_commodity_allocation_pct: float = 0.0
+    commodity_instruments: tuple[str, ...] = ()
+
+    # Portfolio-policy limits
+    max_strategy_exposure_pct: float = 1.0
+    max_event_cluster_exposure_pct: float = 1.0
+    max_position_risk_contribution_pct: float = 1.0
+
+
+SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
+    "5k": PortfolioSizeProfile(
+        name="5k",
+        total_capital=5_000.0,
+        max_position_pct=0.25,
+        min_position_value=100.0,
+        max_positions=5,
+        sector_concentration_cap=0.50,
+        cash_reserve_pct=0.10,
+        max_strategy_exposure_pct=0.50,
+        max_event_cluster_exposure_pct=0.25,
+        max_position_risk_contribution_pct=0.40,
+    ),
+    "10k": PortfolioSizeProfile(
+        name="10k",
+        total_capital=10_000.0,
+        max_position_pct=0.20,
+        min_position_value=250.0,
+        max_positions=8,
+        sector_concentration_cap=0.40,
+        cash_reserve_pct=0.10,
+        max_strategy_exposure_pct=0.40,
+        max_event_cluster_exposure_pct=0.20,
+        max_position_risk_contribution_pct=0.35,
+        commodity_eligible=True,
+        max_commodity_allocation_pct=0.10,
+        commodity_instruments=("GLD", "SLV", "PDBC"),
+    ),
+    "50k": PortfolioSizeProfile(
+        name="50k",
+        total_capital=50_000.0,
+        max_position_pct=0.10,
+        min_position_value=1_000.0,
+        max_positions=15,
+        sector_concentration_cap=0.30,
+        cash_reserve_pct=0.15,
+        max_strategy_exposure_pct=0.25,
+        max_event_cluster_exposure_pct=0.15,
+        max_position_risk_contribution_pct=0.30,
+        short_eligible=True,
+        max_short_exposure_pct=0.15,
+        max_single_short_pct=0.05,
+        margin_cash_buffer_pct=0.20,
+        max_correlated_shorts=2,
+        commodity_eligible=True,
+        max_commodity_allocation_pct=0.10,
+        commodity_instruments=("GLD", "SLV", "PDBC", "COPX", "XLE", "USO", "UNG"),
+    ),
+    "100k": PortfolioSizeProfile(
+        name="100k",
+        total_capital=100_000.0,
+        max_position_pct=0.08,
+        min_position_value=2_000.0,
+        max_positions=20,
+        sector_concentration_cap=0.25,
+        cash_reserve_pct=0.15,
+        max_strategy_exposure_pct=0.20,
+        max_event_cluster_exposure_pct=0.10,
+        max_position_risk_contribution_pct=0.25,
+        short_eligible=True,
+        max_short_exposure_pct=0.20,
+        max_single_short_pct=0.05,
+        margin_cash_buffer_pct=0.15,
+        max_correlated_shorts=4,
+        commodity_eligible=True,
+        max_commodity_allocation_pct=0.10,
+        commodity_instruments=("GLD", "SLV", "PDBC", "COPX", "XLE", "USO", "UNG"),
+    ),
+}
+
+HORIZON_PARAMS: dict[str, dict[str, Any]] = {
+    "30d": {
+        "hold_days_default": 25,
+        "hold_days_range": (20, 45),
+        "signal_decay_window": (5, 10),
+        "commodity_eligible": False,
+    },
+    "3m": {
+        "hold_days_default": 90,
+        "hold_days_range": (60, 120),
+        "signal_decay_window": (15, 30),
+        "commodity_eligible": True,
+        "commodity_signal_decay_window": (7, 21),
+    },
+    "6m": {
+        "hold_days_default": 180,
+        "hold_days_range": (120, 210),
+        "signal_decay_window": (30, 60),
+        "commodity_eligible": True,
+        "commodity_signal_decay_window": (14, 45),
+    },
+    "1y": {
+        "hold_days_default": 300,
+        "hold_days_range": (250, 365),
+        "signal_decay_window": (60, 120),
+        "commodity_eligible": True,
+        "commodity_signal_decay_window": (30, 90),
+        "commodity_instruments_override": ["GLD", "SLV"],
+    },
+}
+
+
+@dataclass
+class CohortConfig:
+    """Configuration for a single cohort."""
+
+    name: str  # "horizon_30d_size_5k"
+    state_dir: str
+    horizon: str  # "30d", "3m", "6m", "1y"
+    size_profile: str  # "5k", "10k", "50k", "100k"
+    use_llm: bool = True
+
+
+def build_default_cohorts(
+    state_dir: str | Path = "data/state",
+    *,
+    use_llm: bool = True,
+) -> list[CohortConfig]:
+    """Build the 16-cohort horizon x size matrix."""
+    base = str(state_dir)
+    return [
+        CohortConfig(
+            name=f"horizon_{h}_size_{s}",
+            state_dir=f"{base}/horizon_{h}_size_{s}",
+            horizon=h,
+            size_profile=s,
+            use_llm=use_llm,
         )
+        for h in COHORT_HORIZONS
+        for s in COHORT_SIZES
+    ]
 
 
-def _req_str(value: Any, name: str, *, allow_empty: bool = False) -> str:
-    if type(value) is not str:
-        raise ConfigValidationError(f"{name} must be str, got {type(value).__name__}")
-    if not allow_empty and not value.strip():
-        raise ConfigValidationError(f"{name} must be non-empty")
-    if _SECRET_VALUE_RE.search(value):
+def _validate_secret_free(value: Any, depth: int = 0) -> None:
+    if depth > 32:
+        raise ConfigValidationError("config nesting depth exceeded")
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            if isinstance(k, str) and _SECRET_KEY_RE.search(k) and v not in (None, ""):
+                raise ConfigValidationError(f"config must not contain secret key: {k!r}")
+            _validate_secret_free(v, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_secret_free(item, depth + 1)
+    elif isinstance(value, str) and _SECRET_VALUE_RE.search(value):
+        raise ConfigValidationError("config must not contain secret material")
+
+
+def _check_str(
+    val: Any,
+    name: str,
+    *,
+    allowed: frozenset[str] | None = None,
+    gemini: bool = False,
+) -> str:
+    if type(val) is not str or not val.strip():
+        raise ConfigValidationError(f"{name} must be a non-empty string")
+    if _SECRET_VALUE_RE.search(val):
         raise ConfigValidationError(f"{name} must not contain secret material")
-    return value
+    if allowed is not None and val not in allowed:
+        raise ConfigValidationError(f"{name} must be one of {sorted(allowed)}, got {val!r}")
+    if gemini and (not is_gemini_model(val) or _GEMINI_MODEL_RE.fullmatch(val) is None):
+        raise ConfigValidationError(f"{name} must be a valid Gemini model, got {val!r}")
+    return val
 
 
-def _req_optional_str(value: Any, name: str) -> str | None:
-    if value is None:
-        return None
-    return _req_str(value, name)
-
-
-def _req_bool(value: Any, name: str) -> bool:
-    if type(value) is not bool:
-        raise ConfigValidationError(f"{name} must be bool, got {type(value).__name__}")
-    return value
-
-
-def _req_int(
-    value: Any,
+def _check_num(
+    val: Any,
     name: str,
     *,
-    min_value: int | None = None,
-    max_value: int | None = None,
-) -> int:
-    if type(value) is not int:
-        raise ConfigValidationError(f"{name} must be int, got {type(value).__name__}")
-    if min_value is not None and value < min_value:
-        raise ConfigValidationError(f"{name} must be >= {min_value}, got {value}")
-    if max_value is not None and value > max_value:
-        raise ConfigValidationError(f"{name} must be <= {max_value}, got {value}")
-    return value
-
-
-def _req_float(
-    value: Any,
-    name: str,
-    *,
-    min_value: float | None = None,
-    max_value: float | None = None,
-    strict_min: bool = False,
-) -> float:
-    if type(value) not in (int, float):
-        raise ConfigValidationError(f"{name} must be numeric, got {type(value).__name__}")
-    num = float(value)
-    if not math.isfinite(num):
-        raise ConfigValidationError(f"{name} must be finite")
-    if min_value is not None:
-        if strict_min and num <= min_value:
-            raise ConfigValidationError(f"{name} must be > {min_value}, got {num}")
-        if not strict_min and num < min_value:
-            raise ConfigValidationError(f"{name} must be >= {min_value}, got {num}")
-    if max_value is not None and num > max_value:
-        raise ConfigValidationError(f"{name} must be <= {max_value}, got {num}")
+    is_int: bool = False,
+    lo: float | None = None,
+    hi: float | None = None,
+    strict_lo: bool = False,
+) -> Any:
+    if is_int:
+        if type(val) is not int:
+            raise ConfigValidationError(f"{name} must be int, got {type(val).__name__}")
+        num: int | float = val
+    else:
+        if type(val) not in (int, float) or not math.isfinite(float(val)):
+            raise ConfigValidationError(f"{name} must be a finite number")
+        num = float(val)
+    if lo is not None and (num <= lo if strict_lo else num < lo):
+        raise ConfigValidationError(f"{name} out of lower bound: {num}")
+    if hi is not None and num > hi:
+        raise ConfigValidationError(f"{name} out of upper bound: {num}")
     return num
 
 
-def _req_decimal_str(
-    value: Any,
-    name: str,
-    *,
-    min_value: Decimal | None = None,
-) -> str:
-    text = _req_str(value, name)
+def _check_dec(val: Any, name: str, *, lo: Decimal = Decimal("0")) -> str:
+    text = _check_str(val, name)
     if text != text.strip():
         raise ConfigValidationError(f"{name} must not have surrounding whitespace")
     try:
         dec = Decimal(text)
     except (InvalidOperation, ValueError) as exc:
         raise ConfigValidationError(f"{name} must be a valid decimal string: {text!r}") from exc
-    if not dec.is_finite():
-        raise ConfigValidationError(f"{name} must be a finite decimal")
-    if min_value is not None and dec < min_value:
-        raise ConfigValidationError(f"{name} must be >= {min_value}, got {text!r}")
+    if not dec.is_finite() or dec < lo:
+        raise ConfigValidationError(f"{name} must be a finite decimal >= {lo}, got {text!r}")
     return text
 
 
-def _req_unique_str_tuple(
-    value: Any,
+def _check_tuple(
+    val: Any,
     name: str,
     *,
     allow_empty: bool = False,
-    allowed_values: frozenset[str] | None = None,
+    allowed: frozenset[str] | None = None,
     pattern: re.Pattern[str] | None = None,
 ) -> tuple[str, ...]:
-    if not isinstance(value, (list, tuple)):
+    if not isinstance(val, (list, tuple)):
         raise ConfigValidationError(f"{name} must be a list of strings")
-    items: list[str] = []
-    seen: set[str] = set()
-    for idx, raw in enumerate(value):
-        item = _req_str(raw, f"{name}[{idx}]")
-        if allowed_values is not None and item not in allowed_values:
-            raise ConfigValidationError(
-                f"{name}[{idx}] has invalid value {item!r}; allowed: {sorted(allowed_values)}"
-            )
+    items, seen = [], set()
+    for idx, raw in enumerate(val):
+        item = _check_str(raw, f"{name}[{idx}]", allowed=allowed)
         if pattern is not None and pattern.fullmatch(item) is None:
-            raise ConfigValidationError(f"{name}[{idx}] has invalid format: {item!r}")
+            raise ConfigValidationError(f"{name}[{idx}] invalid format: {item!r}")
         if item in seen:
             raise ConfigValidationError(f"{name} contains duplicate entry: {item!r}")
         seen.add(item)
@@ -173,10 +318,88 @@ def _req_unique_str_tuple(
     return tuple(items)
 
 
+def _validate_section(obj: Any, section: str, rules: Mapping[str, tuple]) -> None:
+    """Generic dataclass field validator enforcing types, bounds, decimals, and enums."""
+    for name, rule in rules.items():
+        val = getattr(obj, name)
+        kind = rule[0]
+        fq = f"{section}.{name}" if section else name
+        if kind == "str":
+            _check_str(val, fq, allowed=rule[1] if len(rule) > 1 else None)
+        elif kind == "opt_str":
+            if val is not None:
+                _check_str(val, fq)
+        elif kind == "gemini":
+            _check_str(val, fq, gemini=True)
+        elif kind == "bool":
+            if type(val) is not bool:
+                raise ConfigValidationError(f"{fq} must be bool, got {type(val).__name__}")
+        elif kind == "int":
+            _check_num(val, fq, is_int=True, lo=rule[1], hi=rule[2])
+        elif kind == "float":
+            strict = rule[3] if len(rule) > 3 else False
+            object.__setattr__(
+                obj, name, _check_num(val, fq, lo=rule[1], hi=rule[2], strict_lo=strict)
+            )
+        elif kind == "dec":
+            _check_dec(val, fq, lo=Decimal(rule[1]))
+        elif kind == "tuple":
+            object.__setattr__(
+                obj,
+                name,
+                _check_tuple(val, fq, allow_empty=rule[1], allowed=rule[2], pattern=rule[3]),
+            )
+        elif kind == "sub":
+            if not isinstance(val, rule[1]):
+                raise ConfigValidationError(f"{fq} must be {rule[1].__name__}")
+
+
+def _from_mapping(
+    cls: type,
+    data: Mapping[str, Any],
+    section: str,
+    *,
+    sub_types: Mapping[str, type] = (),
+    ignore_keys: frozenset[str] = frozenset(),
+    allow_legacy_keys: bool = False,
+) -> Any:
+    if not isinstance(data, Mapping):
+        raise ConfigValidationError(f"{section} must be a mapping")
+    allowed = frozenset(f.name for f in fields(cls))
+    unknown = sorted(set(data.keys()) - allowed - ignore_keys)
+    if unknown:
+        raise ConfigValidationError(f"unknown key(s) in {section}: {', '.join(unknown)}")
+    kwargs: dict[str, Any] = {k: v for k, v in data.items() if k in allowed}
+    for key, sub_cls in dict(sub_types).items():
+        if key in kwargs and not isinstance(kwargs[key], sub_cls):
+            if not isinstance(kwargs[key], Mapping):
+                raise ConfigValidationError(f"{key} must be a mapping")
+            if allow_legacy_keys and key in {"portfolio_policy", "short_selling"}:
+                kwargs[key] = sub_cls.from_dict(
+                    kwargs[key], allow_legacy_keys=allow_legacy_keys
+                )
+            else:
+                kwargs[key] = sub_cls.from_dict(kwargs[key])
+    return cls(**kwargs)
+
+
+def _to_plain(obj: Any) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for f in fields(obj):
+        val = getattr(obj, f.name)
+        if hasattr(val, "to_dict"):
+            out[f.name] = val.to_dict()
+        elif isinstance(val, tuple):
+            out[f.name] = list(val)
+        elif isinstance(val, Mapping):
+            out[f.name] = dict(val)
+        else:
+            out[f.name] = val
+    return out
+
+
 @dataclass(frozen=True)
 class PaperLedgerConfig:
-    """Versioned paper-ledger execution and accounting contract."""
-
     calendar: str = "XNYS"
     pricing_version: str = "raw-alpaca-sip-v1"
     cost_model_version: str = "equity-10bps-act365-v2"
@@ -192,306 +415,120 @@ class PaperLedgerConfig:
     bar_max_age_hours: int = 24
     policy_id: str | None = None
 
-    _ALLOWED_KEYS = frozenset(
-        {
-            "calendar",
-            "pricing_version",
-            "cost_model_version",
-            "execution_clock_version",
-            "benchmark_symbols",
-            "slippage_bps",
-            "commission_per_fill",
-            "other_fee_per_fill",
-            "margin_requirement",
-            "existing_short_missing_borrow_rate",
-            "idle_cash_yield_rate",
-            "margin_financing_rate",
-            "bar_max_age_hours",
-            "policy_id",
-        }
-    )
-
     def __post_init__(self) -> None:
-        calendar = _req_str(self.calendar, "paper_ledger.calendar")
-        if calendar != "XNYS":
-            raise ConfigValidationError(
-                f"paper_ledger.calendar must be 'XNYS', got {calendar!r}"
-            )
-        _req_str(self.pricing_version, "paper_ledger.pricing_version")
-        _req_str(self.cost_model_version, "paper_ledger.cost_model_version")
-        _req_str(self.execution_clock_version, "paper_ledger.execution_clock_version")
-        benchmarks = _req_unique_str_tuple(
-            self.benchmark_symbols,
-            "paper_ledger.benchmark_symbols",
-            allow_empty=False,
-            pattern=_TICKER_RE,
+        _validate_section(
+            self,
+            "paper_ledger",
+            {
+                "calendar": ("str", frozenset({"XNYS"})),
+                "pricing_version": ("str",),
+                "cost_model_version": ("str",),
+                "execution_clock_version": ("str",),
+                "benchmark_symbols": ("tuple", False, None, _TICKER_RE),
+                "slippage_bps": ("dec", "0"),
+                "commission_per_fill": ("dec", "0"),
+                "other_fee_per_fill": ("dec", "0"),
+                "margin_requirement": ("dec", "1"),
+                "existing_short_missing_borrow_rate": ("dec", "0"),
+                "idle_cash_yield_rate": ("dec", "0"),
+                "margin_financing_rate": ("dec", "0"),
+                "bar_max_age_hours": ("int", 1, 168),
+                "policy_id": ("opt_str",),
+            },
         )
-        object.__setattr__(self, "benchmark_symbols", benchmarks)
-        _req_decimal_str(self.slippage_bps, "paper_ledger.slippage_bps", min_value=Decimal("0"))
-        _req_decimal_str(
-            self.commission_per_fill,
-            "paper_ledger.commission_per_fill",
-            min_value=Decimal("0"),
-        )
-        _req_decimal_str(
-            self.other_fee_per_fill,
-            "paper_ledger.other_fee_per_fill",
-            min_value=Decimal("0"),
-        )
-        _req_decimal_str(
-            self.margin_requirement,
-            "paper_ledger.margin_requirement",
-            min_value=Decimal("1"),
-        )
-        _req_decimal_str(
-            self.existing_short_missing_borrow_rate,
-            "paper_ledger.existing_short_missing_borrow_rate",
-            min_value=Decimal("0"),
-        )
-        _req_decimal_str(
-            self.idle_cash_yield_rate,
-            "paper_ledger.idle_cash_yield_rate",
-            min_value=Decimal("0"),
-        )
-        _req_decimal_str(
-            self.margin_financing_rate,
-            "paper_ledger.margin_financing_rate",
-            min_value=Decimal("0"),
-        )
-        _req_int(
-            self.bar_max_age_hours,
-            "paper_ledger.bar_max_age_hours",
-            min_value=1,
-            max_value=168,
-        )
-        _req_optional_str(self.policy_id, "paper_ledger.policy_id")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PaperLedgerConfig:
-        _reject_unknown_keys(data, cls._ALLOWED_KEYS, "paper_ledger")
-        kwargs = dict(data)
-        if "benchmark_symbols" in kwargs and isinstance(kwargs["benchmark_symbols"], list):
-            kwargs["benchmark_symbols"] = tuple(kwargs["benchmark_symbols"])
-        return cls(**kwargs)
+        return _from_mapping(cls, data, "paper_ledger")
 
     def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "calendar": self.calendar,
-            "pricing_version": self.pricing_version,
-            "cost_model_version": self.cost_model_version,
-            "execution_clock_version": self.execution_clock_version,
-            "benchmark_symbols": list(self.benchmark_symbols),
-            "slippage_bps": self.slippage_bps,
-            "commission_per_fill": self.commission_per_fill,
-            "other_fee_per_fill": self.other_fee_per_fill,
-            "margin_requirement": self.margin_requirement,
-            "existing_short_missing_borrow_rate": self.existing_short_missing_borrow_rate,
-            "idle_cash_yield_rate": self.idle_cash_yield_rate,
-            "margin_financing_rate": self.margin_financing_rate,
-            "bar_max_age_hours": self.bar_max_age_hours,
-        }
-        if self.policy_id is not None:
-            payload["policy_id"] = self.policy_id
+        payload = _to_plain(self)
+        if payload.get("policy_id") is None:
+            payload.pop("policy_id", None)
         return payload
 
 
 @dataclass(frozen=True)
 class PortfolioPolicyConfig:
-    """Portfolio construction & risk-budgeting policy contract."""
-
     version: str = "portfolio_policy_v2"
     annualized_volatility_floor: float = 0.15
     volatility_lookback_sessions: int = 60
-    options_overlays_enabled: bool = False
     max_open_chase_pct: float = 0.05
 
-    _ALLOWED_KEYS = frozenset(
-        {
-            "version",
-            "annualized_volatility_floor",
-            "volatility_lookback_sessions",
-            "options_overlays_enabled",
-            "max_open_chase_pct",
-        }
-    )
-
     def __post_init__(self) -> None:
-        version = _req_str(self.version, "portfolio_policy.version")
-        if version not in {"portfolio_policy_v2"}:
-            raise ConfigValidationError(
-                f"portfolio_policy.version must be 'portfolio_policy_v2', got {version!r}"
-            )
-        vol_floor = _req_float(
-            self.annualized_volatility_floor,
-            "portfolio_policy.annualized_volatility_floor",
-            min_value=0.0,
-            max_value=2.0,
-            strict_min=True,
+        _validate_section(
+            self,
+            "portfolio_policy",
+            {
+                "version": ("str", frozenset({"portfolio_policy_v2"})),
+                "annualized_volatility_floor": ("float", 0.0, 2.0, True),
+                "volatility_lookback_sessions": ("int", 5, 252),
+                "max_open_chase_pct": ("float", 0.0, 0.50, True),
+            },
         )
-        object.__setattr__(self, "annualized_volatility_floor", vol_floor)
-        _req_int(
-            self.volatility_lookback_sessions,
-            "portfolio_policy.volatility_lookback_sessions",
-            min_value=5,
-            max_value=252,
-        )
-        _req_bool(
-            self.options_overlays_enabled,
-            "portfolio_policy.options_overlays_enabled",
-        )
-        chase = _req_float(
-            self.max_open_chase_pct,
-            "portfolio_policy.max_open_chase_pct",
-            min_value=0.0,
-            max_value=0.50,
-            strict_min=True,
-        )
-        object.__setattr__(self, "max_open_chase_pct", chase)
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> PortfolioPolicyConfig:
-        _reject_unknown_keys(data, cls._ALLOWED_KEYS, "portfolio_policy")
-        return cls(**dict(data))
+    def from_dict(
+        cls, data: Mapping[str, Any], *, allow_legacy_keys: bool = False
+    ) -> PortfolioPolicyConfig:
+        ignore = _LEGACY_PORTFOLIO_POLICY_KEYS if allow_legacy_keys else frozenset()
+        return _from_mapping(cls, data, "portfolio_policy", ignore_keys=ignore)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "version": self.version,
-            "annualized_volatility_floor": self.annualized_volatility_floor,
-            "volatility_lookback_sessions": self.volatility_lookback_sessions,
-            "options_overlays_enabled": self.options_overlays_enabled,
-            "max_open_chase_pct": self.max_open_chase_pct,
-        }
+        return _to_plain(self)
 
 
 @dataclass(frozen=True)
 class RiskDisciplineConfig:
-    """Explicit generation risk-discipline thresholds."""
-
     reentry_cooldown_days: int = 7
     regime_vix_stressed: float = 25.0
     short_conviction_threshold: float = 0.60
 
-    _ALLOWED_KEYS = frozenset(
-        {
-            "reentry_cooldown_days",
-            "regime_vix_stressed",
-            "short_conviction_threshold",
-        }
-    )
-
     def __post_init__(self) -> None:
-        _req_int(
-            self.reentry_cooldown_days,
-            "risk_discipline.reentry_cooldown_days",
-            min_value=0,
-            max_value=90,
+        _validate_section(
+            self,
+            "risk_discipline",
+            {
+                "reentry_cooldown_days": ("int", 0, 90),
+                "regime_vix_stressed": ("float", 5.0, 100.0),
+                "short_conviction_threshold": ("float", 0.0, 1.0),
+            },
         )
-        vix = _req_float(
-            self.regime_vix_stressed,
-            "risk_discipline.regime_vix_stressed",
-            min_value=5.0,
-            max_value=100.0,
-        )
-        object.__setattr__(self, "regime_vix_stressed", vix)
-        conv = _req_float(
-            self.short_conviction_threshold,
-            "risk_discipline.short_conviction_threshold",
-            min_value=0.0,
-            max_value=1.0,
-        )
-        object.__setattr__(self, "short_conviction_threshold", conv)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RiskDisciplineConfig:
-        _reject_unknown_keys(data, cls._ALLOWED_KEYS, "risk_discipline")
-        return cls(**dict(data))
+        return _from_mapping(cls, data, "risk_discipline")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "reentry_cooldown_days": self.reentry_cooldown_days,
-            "regime_vix_stressed": self.regime_vix_stressed,
-            "short_conviction_threshold": self.short_conviction_threshold,
-        }
-
-
-def _default_borrow_tiers() -> Mapping[str, float]:
-    return MappingProxyType({"5": 0.005, "15": 0.02, "30": 0.05})
+        return _to_plain(self)
 
 
 @dataclass(frozen=True)
 class ShortSellingConfig:
-    """Short-selling borrow cost tiers and hard-to-borrow gates."""
-
     borrow_cost_reject_above: float = 0.05
-    borrow_cost_tiers: Mapping[str, float] = field(default_factory=_default_borrow_tiers)
-    hard_to_borrow_si_pct: int = 30
-
-    _ALLOWED_KEYS = frozenset(
-        {
-            "borrow_cost_reject_above",
-            "borrow_cost_tiers",
-            "hard_to_borrow_si_pct",
-        }
-    )
 
     def __post_init__(self) -> None:
-        reject = _req_float(
-            self.borrow_cost_reject_above,
-            "short_selling.borrow_cost_reject_above",
-            min_value=0.0,
-            max_value=1.0,
-        )
-        object.__setattr__(self, "borrow_cost_reject_above", reject)
-        if not isinstance(self.borrow_cost_tiers, Mapping) or not self.borrow_cost_tiers:
-            raise ConfigValidationError(
-                "short_selling.borrow_cost_tiers must be a non-empty mapping"
-            )
-        parsed: list[tuple[int, str, float]] = []
-        for raw_key, raw_val in self.borrow_cost_tiers.items():
-            if type(raw_key) is not str or not re.fullmatch(r"[1-9][0-9]{0,2}", raw_key):
-                raise ConfigValidationError(
-                    f"short_selling.borrow_cost_tiers key must be a positive integer string, got {raw_key!r}"
-                )
-            rate = _req_float(
-                raw_val,
-                f"short_selling.borrow_cost_tiers[{raw_key!r}]",
-                min_value=0.0,
-                max_value=1.0,
-            )
-            parsed.append((int(raw_key), raw_key, rate))
-        parsed.sort(key=lambda item: item[0])
-        # Rates must be non-decreasing across ascending SI% thresholds.
-        for prev, curr in zip(parsed, parsed[1:]):
-            if curr[2] < prev[2]:
-                raise ConfigValidationError(
-                    "short_selling.borrow_cost_tiers rates must be non-decreasing with threshold"
-                )
-        frozen_tiers = MappingProxyType({k: v for _, k, v in parsed})
-        object.__setattr__(self, "borrow_cost_tiers", frozen_tiers)
-        _req_int(
-            self.hard_to_borrow_si_pct,
-            "short_selling.hard_to_borrow_si_pct",
-            min_value=1,
-            max_value=100,
+        _validate_section(
+            self,
+            "short_selling",
+            {
+                "borrow_cost_reject_above": ("float", 0.0, 1.0),
+            },
         )
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ShortSellingConfig:
-        _reject_unknown_keys(data, cls._ALLOWED_KEYS, "short_selling")
-        return cls(**dict(data))
+    def from_dict(
+        cls, data: Mapping[str, Any], *, allow_legacy_keys: bool = False
+    ) -> ShortSellingConfig:
+        ignore = _LEGACY_SHORT_SELLING_KEYS if allow_legacy_keys else frozenset()
+        return _from_mapping(cls, data, "short_selling", ignore_keys=ignore)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "borrow_cost_reject_above": self.borrow_cost_reject_above,
-            "borrow_cost_tiers": dict(self.borrow_cost_tiers),
-            "hard_to_borrow_si_pct": self.hard_to_borrow_si_pct,
-        }
+        return _to_plain(self)
 
 
 @dataclass(frozen=True)
 class RiskGateSettings:
-    """Default hard portfolio risk-gate bounds (overridden per size profile)."""
-
     max_positions: int = 8
     max_position_pct: float = 0.15
     min_position_value: float = 100.0
@@ -501,100 +538,32 @@ class RiskGateSettings:
     global_stop_loss_pct: float = 0.08
     long_only: bool = True
 
-    _ALLOWED_KEYS = frozenset(
-        {
-            "max_positions",
-            "max_position_pct",
-            "min_position_value",
-            "daily_loss_limit_pct",
-            "max_drawdown_pct",
-            "per_strategy_max",
-            "global_stop_loss_pct",
-            "long_only",
-        }
-    )
-
     def __post_init__(self) -> None:
-        _req_int(self.max_positions, "risk_gate.max_positions", min_value=1, max_value=100)
-        object.__setattr__(
+        _validate_section(
             self,
-            "max_position_pct",
-            _req_float(
-                self.max_position_pct,
-                "risk_gate.max_position_pct",
-                min_value=0.0,
-                max_value=1.0,
-                strict_min=True,
-            ),
+            "risk_gate",
+            {
+                "max_positions": ("int", 1, 100),
+                "max_position_pct": ("float", 0.0, 1.0, True),
+                "min_position_value": ("float", 0.0, None, True),
+                "daily_loss_limit_pct": ("float", 0.0, 1.0, True),
+                "max_drawdown_pct": ("float", 0.0, 1.0, True),
+                "per_strategy_max": ("int", 1, 50),
+                "global_stop_loss_pct": ("float", 0.0, 1.0, True),
+                "long_only": ("bool",),
+            },
         )
-        object.__setattr__(
-            self,
-            "min_position_value",
-            _req_float(
-                self.min_position_value,
-                "risk_gate.min_position_value",
-                min_value=0.0,
-                strict_min=True,
-            ),
-        )
-        object.__setattr__(
-            self,
-            "daily_loss_limit_pct",
-            _req_float(
-                self.daily_loss_limit_pct,
-                "risk_gate.daily_loss_limit_pct",
-                min_value=0.0,
-                max_value=1.0,
-                strict_min=True,
-            ),
-        )
-        object.__setattr__(
-            self,
-            "max_drawdown_pct",
-            _req_float(
-                self.max_drawdown_pct,
-                "risk_gate.max_drawdown_pct",
-                min_value=0.0,
-                max_value=1.0,
-                strict_min=True,
-            ),
-        )
-        _req_int(self.per_strategy_max, "risk_gate.per_strategy_max", min_value=1, max_value=50)
-        object.__setattr__(
-            self,
-            "global_stop_loss_pct",
-            _req_float(
-                self.global_stop_loss_pct,
-                "risk_gate.global_stop_loss_pct",
-                min_value=0.0,
-                max_value=1.0,
-                strict_min=True,
-            ),
-        )
-        _req_bool(self.long_only, "risk_gate.long_only")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RiskGateSettings:
-        _reject_unknown_keys(data, cls._ALLOWED_KEYS, "risk_gate")
-        return cls(**dict(data))
+        return _from_mapping(cls, data, "risk_gate")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "max_positions": self.max_positions,
-            "max_position_pct": self.max_position_pct,
-            "min_position_value": self.min_position_value,
-            "daily_loss_limit_pct": self.daily_loss_limit_pct,
-            "max_drawdown_pct": self.max_drawdown_pct,
-            "per_strategy_max": self.per_strategy_max,
-            "global_stop_loss_pct": self.global_stop_loss_pct,
-            "long_only": self.long_only,
-        }
+        return _to_plain(self)
 
 
 @dataclass(frozen=True)
 class FinnhubEndpointConfig:
-    """Bounded per-endpoint retry and timeout budget for Finnhub requests."""
-
     connect_timeout_s: float = 5.0
     read_timeout_s: float = 15.0
     max_attempts: int = 3
@@ -602,162 +571,85 @@ class FinnhubEndpointConfig:
     max_backoff_s: float = 6.0
     jitter_s: float = 0.5
 
-    _ALLOWED_KEYS = frozenset(
-        {
-            "connect_timeout_s",
-            "read_timeout_s",
-            "max_attempts",
-            "base_backoff_s",
-            "max_backoff_s",
-            "jitter_s",
-        }
-    )
-
     def __post_init__(self) -> None:
-        object.__setattr__(
+        _validate_section(
             self,
-            "connect_timeout_s",
-            _req_float(self.connect_timeout_s, "finnhub.connect_timeout_s", min_value=0.1, max_value=60.0),
+            "finnhub",
+            {
+                "connect_timeout_s": ("float", 0.1, 60.0),
+                "read_timeout_s": ("float", 0.5, 120.0),
+                "max_attempts": ("int", 1, 10),
+                "base_backoff_s": ("float", 0.0, 30.0),
+                "max_backoff_s": ("float", 0.0, 60.0),
+                "jitter_s": ("float", 0.0, 10.0),
+            },
         )
-        object.__setattr__(
-            self,
-            "read_timeout_s",
-            _req_float(self.read_timeout_s, "finnhub.read_timeout_s", min_value=0.5, max_value=120.0),
-        )
-        _req_int(self.max_attempts, "finnhub.max_attempts", min_value=1, max_value=10)
-        base = _req_float(self.base_backoff_s, "finnhub.base_backoff_s", min_value=0.0, max_value=30.0)
-        high = _req_float(self.max_backoff_s, "finnhub.max_backoff_s", min_value=0.0, max_value=60.0)
-        if high < base:
+        if self.max_backoff_s < self.base_backoff_s:
             raise ConfigValidationError("finnhub.max_backoff_s must be >= base_backoff_s")
-        object.__setattr__(self, "base_backoff_s", base)
-        object.__setattr__(self, "max_backoff_s", high)
-        object.__setattr__(
-            self,
-            "jitter_s",
-            _req_float(self.jitter_s, "finnhub.jitter_s", min_value=0.0, max_value=10.0),
-        )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FinnhubEndpointConfig:
-        _reject_unknown_keys(data, cls._ALLOWED_KEYS, "finnhub_endpoint")
-        return cls(**dict(data))
+        return _from_mapping(cls, data, "finnhub_endpoint")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "connect_timeout_s": self.connect_timeout_s,
-            "read_timeout_s": self.read_timeout_s,
-            "max_attempts": self.max_attempts,
-            "base_backoff_s": self.base_backoff_s,
-            "max_backoff_s": self.max_backoff_s,
-            "jitter_s": self.jitter_s,
-        }
+        return _to_plain(self)
 
 
 @dataclass(frozen=True)
 class FinnhubReliabilityConfig:
-    """Endpoint-scoped Finnhub scheduling budget and rate limits."""
-
     rate_delay_s: float = 1.1
     workflow_budget_s: float = 240.0
     earnings_calendar: FinnhubEndpointConfig = field(
-        default_factory=lambda: FinnhubEndpointConfig(
-            connect_timeout_s=5.0,
-            read_timeout_s=30.0,
-            max_attempts=3,
-            base_backoff_s=2.0,
-            max_backoff_s=6.0,
-            jitter_s=0.5,
-        )
+        default_factory=lambda: FinnhubEndpointConfig(read_timeout_s=30.0)
     )
     company_peers: FinnhubEndpointConfig = field(
-        default_factory=lambda: FinnhubEndpointConfig(
-            connect_timeout_s=5.0,
-            read_timeout_s=15.0,
-            max_attempts=2,
-            base_backoff_s=2.0,
-            max_backoff_s=4.0,
-            jitter_s=0.5,
-        )
+        default_factory=lambda: FinnhubEndpointConfig(max_attempts=2, max_backoff_s=4.0)
     )
-    company_news: FinnhubEndpointConfig = field(
-        default_factory=lambda: FinnhubEndpointConfig(
-            connect_timeout_s=5.0,
-            read_timeout_s=15.0,
-            max_attempts=3,
-            base_backoff_s=2.0,
-            max_backoff_s=6.0,
-            jitter_s=0.5,
-        )
-    )
-
-    _ALLOWED_KEYS = frozenset(
-        {
-            "rate_delay_s",
-            "workflow_budget_s",
-            "earnings_calendar",
-            "company_peers",
-            "company_news",
-        }
-    )
+    company_news: FinnhubEndpointConfig = field(default_factory=FinnhubEndpointConfig)
 
     def __post_init__(self) -> None:
-        object.__setattr__(
+        _validate_section(
             self,
-            "rate_delay_s",
-            _req_float(self.rate_delay_s, "finnhub_reliability.rate_delay_s", min_value=0.0, max_value=10.0),
+            "finnhub_reliability",
+            {
+                "rate_delay_s": ("float", 0.0, 10.0),
+                "workflow_budget_s": ("float", 10.0, 270.0),
+                "earnings_calendar": ("sub", FinnhubEndpointConfig),
+                "company_peers": ("sub", FinnhubEndpointConfig),
+                "company_news": ("sub", FinnhubEndpointConfig),
+            },
         )
-        object.__setattr__(
-            self,
-            "workflow_budget_s",
-            _req_float(
-                self.workflow_budget_s,
-                "finnhub_reliability.workflow_budget_s",
-                min_value=10.0,
-                max_value=270.0,
-            ),
-        )
-        for endpoint in ("earnings_calendar", "company_peers", "company_news"):
-            val = getattr(self, endpoint)
-            if not isinstance(val, FinnhubEndpointConfig):
-                raise ConfigValidationError(
-                    f"finnhub_reliability.{endpoint} must be FinnhubEndpointConfig"
-                )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> FinnhubReliabilityConfig:
-        _reject_unknown_keys(data, cls._ALLOWED_KEYS, "finnhub_reliability")
-        kwargs = dict(data)
-        for endpoint in ("earnings_calendar", "company_peers", "company_news"):
-            if endpoint in kwargs and isinstance(kwargs[endpoint], Mapping):
-                kwargs[endpoint] = FinnhubEndpointConfig.from_dict(kwargs[endpoint])
-        return cls(**kwargs)
+        return _from_mapping(
+            cls,
+            data,
+            "finnhub_reliability",
+            sub_types={
+                "earnings_calendar": FinnhubEndpointConfig,
+                "company_peers": FinnhubEndpointConfig,
+                "company_news": FinnhubEndpointConfig,
+            },
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "rate_delay_s": self.rate_delay_s,
-            "workflow_budget_s": self.workflow_budget_s,
-            "earnings_calendar": self.earnings_calendar.to_dict(),
-            "company_peers": self.company_peers.to_dict(),
-            "company_news": self.company_news.to_dict(),
-        }
+        return _to_plain(self)
 
 
 @dataclass(frozen=True)
 class GenerationConfig:
-    """Single canonical, strictly validated generation configuration contract."""
+    """Canonical typed Gemini-only generation configuration contract."""
 
     enabled_strategies: tuple[str, ...] = ACTIVE_STRATEGIES
-    llm_billing_mode: str = "api"
     thesis_model: str = "gemini-4-neon"
     thesis_effort: str = "high"
     portfolio_committee_model: str = "gemini-4-neon"
     portfolio_committee_effort: str = "high"
     bounded_model: str = "gemini-4-hydrogen"
     bounded_effort: str = "high"
-    chatgpt_plan_auth_path: str | None = None
     blocked_tickers: tuple[str, ...] = ("GOOGL", "GOOG")
     candidate_analysis_workers: int = 32
-    proposals_per_strategy: int = 3
     total_capital: float = 5000.0
     execution_mode: str = "paper"
     paper_ledger: PaperLedgerConfig = field(default_factory=PaperLedgerConfig)
@@ -765,198 +657,91 @@ class GenerationConfig:
     risk_discipline: RiskDisciplineConfig = field(default_factory=RiskDisciplineConfig)
     short_selling: ShortSellingConfig = field(default_factory=ShortSellingConfig)
     risk_gate: RiskGateSettings = field(default_factory=RiskGateSettings)
-    finnhub_reliability: FinnhubReliabilityConfig = field(default_factory=FinnhubReliabilityConfig)
-
-    _ALLOWED_KEYS = frozenset(
-        {
-            "enabled_strategies",
-            "llm_billing_mode",
-            "thesis_model",
-            "thesis_effort",
-            "portfolio_committee_model",
-            "portfolio_committee_effort",
-            "bounded_model",
-            "bounded_effort",
-            "chatgpt_plan_auth_path",
-            "blocked_tickers",
-            "candidate_analysis_workers",
-            "proposals_per_strategy",
-            "total_capital",
-            "execution_mode",
-            "paper_ledger",
-            "portfolio_policy",
-            "risk_discipline",
-            "short_selling",
-            "risk_gate",
-            "finnhub_reliability",
-        }
+    finnhub_reliability: FinnhubReliabilityConfig = field(
+        default_factory=FinnhubReliabilityConfig
     )
 
     def __post_init__(self) -> None:
-        strategies = _req_unique_str_tuple(
-            self.enabled_strategies,
-            "enabled_strategies",
-            allow_empty=False,
-            allowed_values=VALID_STRATEGIES,
-        )
-        object.__setattr__(self, "enabled_strategies", strategies)
-
-        billing = _req_str(self.llm_billing_mode, "llm_billing_mode")
-        if billing not in VALID_BILLING_MODES:
-            raise ConfigValidationError(
-                f"llm_billing_mode must be one of {sorted(VALID_BILLING_MODES)}, got {billing!r}"
-            )
-        _req_str(self.thesis_model, "thesis_model")
-        if _req_str(self.thesis_effort, "thesis_effort") not in VALID_EFFORT_LEVELS:
-            raise ConfigValidationError(f"invalid thesis_effort: {self.thesis_effort!r}")
-        _req_str(self.portfolio_committee_model, "portfolio_committee_model")
-        if (
-            _req_str(self.portfolio_committee_effort, "portfolio_committee_effort")
-            not in VALID_EFFORT_LEVELS
-        ):
-            raise ConfigValidationError(
-                f"invalid portfolio_committee_effort: {self.portfolio_committee_effort!r}"
-            )
-        _req_str(self.bounded_model, "bounded_model")
-        if _req_str(self.bounded_effort, "bounded_effort") not in VALID_EFFORT_LEVELS:
-            raise ConfigValidationError(f"invalid bounded_effort: {self.bounded_effort!r}")
-
-        auth_path = _req_optional_str(self.chatgpt_plan_auth_path, "chatgpt_plan_auth_path")
-        if billing == "chatgpt_plan" and auth_path is None:
-            raise ConfigValidationError(
-                "chatgpt_plan_auth_path is required when llm_billing_mode='chatgpt_plan'"
-            )
-        if auth_path is not None and not Path(auth_path).is_absolute():
-            raise ConfigValidationError(
-                f"chatgpt_plan_auth_path must be an absolute path, got {auth_path!r}"
-            )
-
-        blocked = _req_unique_str_tuple(
-            self.blocked_tickers,
-            "blocked_tickers",
-            allow_empty=True,
-            pattern=_TICKER_RE,
-        )
-        object.__setattr__(self, "blocked_tickers", blocked)
-
-        _req_int(
-            self.candidate_analysis_workers,
-            "candidate_analysis_workers",
-            min_value=1,
-            max_value=64,
-        )
-        _req_int(
-            self.proposals_per_strategy,
-            "proposals_per_strategy",
-            min_value=1,
-            max_value=20,
-        )
-        object.__setattr__(
+        _validate_section(
             self,
-            "total_capital",
-            _req_float(self.total_capital, "total_capital", min_value=100.0, max_value=10_000_000.0),
+            "",
+            {
+                "enabled_strategies": ("tuple", False, VALID_STRATEGIES, None),
+                "thesis_model": ("gemini",),
+                "thesis_effort": ("str", VALID_EFFORT_LEVELS),
+                "portfolio_committee_model": ("gemini",),
+                "portfolio_committee_effort": ("str", VALID_EFFORT_LEVELS),
+                "bounded_model": ("gemini",),
+                "bounded_effort": ("str", VALID_EFFORT_LEVELS),
+                "blocked_tickers": ("tuple", True, None, _TICKER_RE),
+                "candidate_analysis_workers": ("int", 1, 64),
+                "total_capital": ("float", 100.0, 10_000_000.0),
+                "execution_mode": ("str", VALID_EXECUTION_MODES),
+                "paper_ledger": ("sub", PaperLedgerConfig),
+                "portfolio_policy": ("sub", PortfolioPolicyConfig),
+                "risk_discipline": ("sub", RiskDisciplineConfig),
+                "short_selling": ("sub", ShortSellingConfig),
+                "risk_gate": ("sub", RiskGateSettings),
+                "finnhub_reliability": ("sub", FinnhubReliabilityConfig),
+            },
         )
-        exec_mode = _req_str(self.execution_mode, "execution_mode")
-        if exec_mode not in VALID_EXECUTION_MODES:
-            raise ConfigValidationError(
-                f"execution_mode must be paper-only ({sorted(VALID_EXECUTION_MODES)}), got {exec_mode!r}"
-            )
-
-        if not isinstance(self.paper_ledger, PaperLedgerConfig):
-            raise ConfigValidationError("paper_ledger must be PaperLedgerConfig")
-        if not isinstance(self.portfolio_policy, PortfolioPolicyConfig):
-            raise ConfigValidationError("portfolio_policy must be PortfolioPolicyConfig")
-        if not isinstance(self.risk_discipline, RiskDisciplineConfig):
-            raise ConfigValidationError("risk_discipline must be RiskDisciplineConfig")
-        if not isinstance(self.short_selling, ShortSellingConfig):
-            raise ConfigValidationError("short_selling must be ShortSellingConfig")
-        if not isinstance(self.risk_gate, RiskGateSettings):
-            raise ConfigValidationError("risk_gate must be RiskGateSettings")
-        if not isinstance(self.finnhub_reliability, FinnhubReliabilityConfig):
-            raise ConfigValidationError("finnhub_reliability must be FinnhubReliabilityConfig")
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> GenerationConfig:
-        """Construct and strictly validate a GenerationConfig from a mapping."""
-        _reject_unknown_keys(data, cls._ALLOWED_KEYS, "GenerationConfig")
-        kwargs: dict[str, Any] = dict(data)
-        if "enabled_strategies" in kwargs and isinstance(kwargs["enabled_strategies"], list):
-            kwargs["enabled_strategies"] = tuple(kwargs["enabled_strategies"])
-        if "blocked_tickers" in kwargs and isinstance(kwargs["blocked_tickers"], list):
-            kwargs["blocked_tickers"] = tuple(kwargs["blocked_tickers"])
-        sub_configs: dict[str, type[Any]] = {
-            "paper_ledger": PaperLedgerConfig,
-            "portfolio_policy": PortfolioPolicyConfig,
-            "risk_discipline": RiskDisciplineConfig,
-            "short_selling": ShortSellingConfig,
-            "risk_gate": RiskGateSettings,
-            "finnhub_reliability": FinnhubReliabilityConfig,
-        }
-        for key, sub_cls in sub_configs.items():
-            if key in kwargs:
-                raw_sub = kwargs[key]
-                if isinstance(raw_sub, sub_cls):
-                    continue
-                if not isinstance(raw_sub, Mapping):
-                    raise ConfigValidationError(f"{key} must be a mapping")
-                kwargs[key] = sub_cls.from_dict(raw_sub)
-        return cls(**kwargs)
+    def from_dict(
+        cls, data: Mapping[str, Any], *, allow_legacy_keys: bool = False
+    ) -> GenerationConfig:
+        """Construct and strictly validate a GenerationConfig from a mapping.
+
+        ``allow_legacy_keys=True`` is reserved for read-only historical inspection
+        of ``gen_001..gen_007`` frozen configs carrying retired fields.
+        """
+        ignore = LEGACY_READONLY_CONFIG_KEYS if allow_legacy_keys else frozenset()
+        return _from_mapping(
+            cls,
+            data,
+            "GenerationConfig",
+            sub_types={
+                "paper_ledger": PaperLedgerConfig,
+                "portfolio_policy": PortfolioPolicyConfig,
+                "risk_discipline": RiskDisciplineConfig,
+                "short_selling": ShortSellingConfig,
+                "risk_gate": RiskGateSettings,
+                "finnhub_reliability": FinnhubReliabilityConfig,
+            },
+            ignore_keys=ignore,
+            allow_legacy_keys=allow_legacy_keys,
+        )
+
+    def with_policy_id(self, policy_id: str) -> GenerationConfig:
+        return replace(
+            self,
+            paper_ledger=replace(self.paper_ledger, policy_id=policy_id),
+        )
+
+    def bind_config_file_sha(self, file_sha256: str) -> GenerationConfig:
+        """Bind a frozen config file's SHA-256 into ``paper_ledger.policy_id``."""
+        configured = self.paper_ledger.policy_id
+        bound = ((configured + "-") if configured else "") + f"generation-config-{file_sha256}"
+        return self.with_policy_id(bound)
+
+    def for_size_profile(self, profile: PortfolioSizeProfile) -> GenerationConfig:
+        """Return a typed config specialized to one cohort's size profile."""
+        return replace(
+            self,
+            total_capital=profile.total_capital,
+            risk_gate=replace(
+                self.risk_gate,
+                max_positions=profile.max_positions,
+                max_position_pct=profile.max_position_pct,
+                min_position_value=profile.min_position_value,
+                long_only=not profile.short_eligible,
+            ),
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        """Return canonical plain-Python dictionary lossless under from_dict()."""
-        return {
-            "enabled_strategies": list(self.enabled_strategies),
-            "llm_billing_mode": self.llm_billing_mode,
-            "thesis_model": self.thesis_model,
-            "thesis_effort": self.thesis_effort,
-            "portfolio_committee_model": self.portfolio_committee_model,
-            "portfolio_committee_effort": self.portfolio_committee_effort,
-            "bounded_model": self.bounded_model,
-            "bounded_effort": self.bounded_effort,
-            "chatgpt_plan_auth_path": self.chatgpt_plan_auth_path,
-            "blocked_tickers": list(self.blocked_tickers),
-            "candidate_analysis_workers": self.candidate_analysis_workers,
-            "proposals_per_strategy": self.proposals_per_strategy,
-            "total_capital": self.total_capital,
-            "execution_mode": self.execution_mode,
-            "paper_ledger": self.paper_ledger.to_dict(),
-            "portfolio_policy": self.portfolio_policy.to_dict(),
-            "risk_discipline": self.risk_discipline.to_dict(),
-            "short_selling": self.short_selling.to_dict(),
-            "risk_gate": self.risk_gate.to_dict(),
-            "finnhub_reliability": self.finnhub_reliability.to_dict(),
-        }
-
-    def to_runtime_dict(self) -> dict[str, Any]:
-        """Compatibility wrapper projecting GenerationConfig into DEFAULT_CONFIG layout."""
-        data = self.to_dict()
-        autoresearch = {
-            **data,
-            "state_dir": "data/state",
-            "autoresearch_model": self.bounded_model,
-            "llm_effort": self.bounded_effort,
-            "llm_temperature": 0.0,
-            **(
-                {"award_attribution_policy": "verified_listed_targets_v1"}
-                if "govt_contracts" in self.enabled_strategies
-                else {}
-            ),
-            "paper_trade": {
-                "portfolio_committee_enabled": True,
-                "portfolio_committee_model": self.portfolio_committee_model,
-                "portfolio_committee_effort": self.portfolio_committee_effort,
-            },
-        }
-        return {
-            "execution": {
-                "mode": self.execution_mode,
-                "execution_enabled": False,
-            },
-            "autoresearch": autoresearch,
-        }
+        return _to_plain(self)
 
     def canonical_json(self) -> str:
-        """Deterministic compact JSON representation used for hashing."""
         return json.dumps(
             self.to_dict(),
             sort_keys=True,
@@ -966,86 +751,116 @@ class GenerationConfig:
         )
 
     def sha256(self) -> str:
-        """SHA-256 hex digest of canonical_json()."""
         return hashlib.sha256(self.canonical_json().encode("utf-8")).hexdigest()
 
     def __deepcopy__(self, memo: dict[int, Any]) -> GenerationConfig:
-        """Frozen config contains immutable MappingProxyType fields; reuse self."""
         return self
 
 
-def load_generation_config(
+def read_generation_config_bytes(
     path: str | Path,
     *,
     expected_sha256: str | None = None,
     expected_file_sha256: str | None = None,
-) -> GenerationConfig:
-    """Load and validate a GenerationConfig JSON file with symlink & digest checks."""
+    allow_legacy_keys: bool = False,
+) -> tuple[bytes, GenerationConfig, str]:
+    """Read and validate a regular config file, returning (raw_bytes, config, file_sha256)."""
     target = Path(path)
     if target.is_symlink():
         raise ConfigValidationError(f"symlinks are not permitted in config path: {path}")
-
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    if hasattr(os, "O_NONBLOCK"):
-        flags |= os.O_NONBLOCK
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(str(target), flags)
     except OSError as exc:
         raise ConfigValidationError(f"unable to open config file {path}: {exc}") from exc
-
     with os.fdopen(fd, "rb") as handle:
         info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode):
-            raise ConfigValidationError(f"config path is not a regular file: {path}")
-        if not 0 < info.st_size <= MAX_CONFIG_BYTES:
-            raise ConfigValidationError(
-                f"config file size out of bounds (1..{MAX_CONFIG_BYTES}): {info.st_size}"
-            )
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_CONFIG_BYTES:
+            raise ConfigValidationError(f"config file invalid or out of bounds: {path}")
         raw = handle.read(MAX_CONFIG_BYTES + 1)
     if not 0 < len(raw) <= MAX_CONFIG_BYTES:
         raise ConfigValidationError(f"config file size out of bounds: {len(raw)}")
-
+    file_sha = hashlib.sha256(raw).hexdigest()
     if expected_file_sha256 is not None:
         if type(expected_file_sha256) is not str or not _SHA256_RE.fullmatch(expected_file_sha256):
             raise ConfigValidationError("expected_file_sha256 must be a 64-char lowercase hex digest")
-        actual_file_sha = hashlib.sha256(raw).hexdigest()
-        if actual_file_sha != expected_file_sha256:
+        if file_sha != expected_file_sha256:
             raise ConfigValidationError(
-                f"config file sha256 mismatch: expected {expected_file_sha256}, got {actual_file_sha}"
+                f"config file sha256 mismatch: expected {expected_file_sha256}, got {file_sha}"
             )
-
     try:
         parsed = load_json_strict(raw.decode("utf-8"), max_bytes=MAX_CONFIG_BYTES)
     except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
         raise ConfigValidationError(f"invalid config JSON in {path}: {exc}") from exc
-
     if not isinstance(parsed, dict):
         raise ConfigValidationError("config root must be a JSON object")
-
-    config = GenerationConfig.from_dict(parsed)
-
+    _validate_secret_free(
+        {k: v for k, v in parsed.items() if not (allow_legacy_keys and k in LEGACY_READONLY_CONFIG_KEYS)}
+    )
+    config = GenerationConfig.from_dict(parsed, allow_legacy_keys=allow_legacy_keys)
     if expected_sha256 is not None:
         if type(expected_sha256) is not str or not _SHA256_RE.fullmatch(expected_sha256):
             raise ConfigValidationError("expected_sha256 must be a 64-char lowercase hex digest")
-        actual_sha = config.sha256()
-        if actual_sha != expected_sha256:
+        if config.sha256() != expected_sha256:
             raise ConfigValidationError(
-                f"config canonical sha256 mismatch: expected {expected_sha256}, got {actual_sha}"
+                f"config canonical sha256 mismatch: expected {expected_sha256}, got {config.sha256()}"
             )
+    return raw, config, file_sha
 
-    return config
+
+def missing_gemini_credentials(
+    config_payload: GenerationConfig | Mapping[str, Any] | None,
+    environ: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when Gemini API credentials are missing from the environment."""
+    if config_payload is None:
+        return False
+    env = os.environ if environ is None else environ
+    has_key = bool(
+        str(env.get("GEMINI_API_KEY", "") or "").strip()
+        or str(env.get("GOOGLE_API_KEY", "") or "").strip()
+    )
+    return not has_key
+
+
+def configure_strategies(
+    strategies: Sequence[Any],
+    config: GenerationConfig | Mapping[str, Any],
+) -> list[Any]:
+    """Filter strategies to those enabled by ``GenerationConfig``."""
+    if isinstance(config, GenerationConfig):
+        allowed: set[str] | None = set(config.enabled_strategies)
+    else:
+        enabled = config.get("enabled_strategies")
+        allowed = (
+            {str(s) for s in enabled}
+            if isinstance(enabled, (list, tuple, set, frozenset)) and enabled
+            else None
+        )
+    return [
+        s
+        for s in strategies
+        if allowed is None
+        or getattr(s, "name", None) in allowed
+        or getattr(s, "name", None) is None
+    ]
 
 
 __all__ = [
     "ACTIVE_STRATEGIES",
     "VALID_STRATEGIES",
-    "VALID_BILLING_MODES",
     "VALID_EFFORT_LEVELS",
     "VALID_EXECUTION_MODES",
+    "LEGACY_READONLY_CONFIG_KEYS",
+    "RETIRED_CONFIG_KEYS",
     "MAX_CONFIG_BYTES",
+    "FROZEN_CONFIG_NAME",
     "ConfigValidationError",
+    "PortfolioSizeProfile",
+    "SIZE_PROFILES",
+    "HORIZON_PARAMS",
+    "CohortConfig",
+    "build_default_cohorts",
     "PaperLedgerConfig",
     "PortfolioPolicyConfig",
     "RiskDisciplineConfig",
@@ -1054,5 +869,7 @@ __all__ = [
     "FinnhubEndpointConfig",
     "FinnhubReliabilityConfig",
     "GenerationConfig",
-    "load_generation_config",
+    "read_generation_config_bytes",
+    "missing_gemini_credentials",
+    "configure_strategies",
 ]

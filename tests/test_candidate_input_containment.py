@@ -8,11 +8,21 @@ from types import SimpleNamespace
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.execution.models import MarketBar
 from tradingagents.strategies.execution.price_source import CandidateBarAttempt, CandidateBarResolution
+from tradingagents.strategies.orchestration.daily_pipeline import (
+    DailyRunner,
+    _issue_reference,
+    count_degraded_cohorts,
+    count_failed_cohorts,
+)
 
 import pytest
 
 from test_shared_policy_volatility_evidence import (
-    SESSION, _history, _invalid_pending_history, _run_staging_matrix,
+    SESSION,
+    _history,
+    _invalid_pending_history,
+    _observed_intent_volatility,
+    _run_staging_matrix,
 )
 
 
@@ -52,14 +62,13 @@ def test_isolated_disposable_history_miss_does_not_hold_16_books(tmp_path, monke
         assert issues[0].reason_code != "insufficient_history"
         assert [call[0] for call in calls] == [("UI",)]
         assert len(results) == len(staged) == 16
-        assert all(not row["error"] and row["execution_valid"] and row["staging_valid"]
-                   and row["degraded"] and row["candidate_input_issues"] == [issues[0].reference()]
+        assert all(not row["error"] and row["execution_valid"] and not row["staging_valid"]
+                   and row["degraded"] and row["candidate_input_issues"] == [_issue_reference(issues[0], sorted(results))]
                    for row in results.values())
         assert all(row == {"signals": ("NCL",), "reference_bars": ("NCL",)} for row in staged.values())
         for cohort in orchestrator.cohorts:
-            ledger = cohort["ledger"]
-            context = ledger.read_policy_session_context(SESSION)
-            assert set(context["context"]["annualized_volatility"]) == {"OPEN", "PENDING", "NCL"}
+            ledger = cohort.ledger
+            assert set(_observed_intent_volatility(cohort)) == {"OPEN", "PENDING", "NCL"}
             assert not any(signal.ticker == "UI" for signal in ledger.read_signals(SESSION, SESSION, epoch_id=orchestrator._epoch_id))
             assert ledger._connection.execute(
                 "SELECT COUNT(*) FROM order_intents i JOIN intent_signals l ON l.intent_id=i.intent_id "
@@ -69,29 +78,35 @@ def test_isolated_disposable_history_miss_does_not_hold_16_books(tmp_path, monke
         before = list(calls)
         replay = orchestrator.run_daily(SESSION.isoformat())
         assert calls == before
-        assert all(not row["error"] and row["staging_valid"] for row in replay.values())
+        assert all(not row["error"] and row["degraded"] and not row["staging_valid"] for row in replay.values())
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 @pytest.mark.parametrize("leak", ["signal", "governed_scope", "provider_wide"])
 def test_unproven_exclusion_fails_before_any_book_is_staged(tmp_path, monkeypatch, leak):
-    from tradingagents.strategies.orchestration import daily_pipeline
-    original = daily_pipeline._finish_volatility_validation
-    def damage_exclusion(state):
+    original = DailyRunner._run_candidate_volatility_validation
+    def damage_exclusion(self, state):
+        early = original(self, state)
+        if early is not None:
+            return early
         if leak == "signal":
             # Simulate a regression in filtering, not a provider miss.
-            state.volatility_quarantines.clear()
-            original(state)
-            state.volatility_quarantines.add("UI")
+            state.horizon_signals["3m"][0].append(
+                {
+                    "ticker": "UI",
+                    "direction": "long",
+                    "score": 2.0,
+                    "strategy": "fixture_strategy",
+                    "metadata": {"event_key": "event-ui", "observed_at": "2026-07-31T19:30:00+00:00"},
+                }
+            )
+        elif leak == "provider_wide":
+            state.shared_data["yfinance"]["error"] = "provider-wide outage"
         else:
-            original(state)
-            if leak == "provider_wide":
-                state.shared_data["yfinance"]["error"] = "provider-wide outage"
-            else:
-                state.cohort_scopes["protected"] = ("UI",)
-    monkeypatch.setattr(daily_pipeline, "_finish_volatility_validation", damage_exclusion)
+            state.cohort_scopes["protected"] = ("UI",)
+        return None
+    monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", damage_exclusion)
     staged = {}
     orchestrator, results, _ = _run_staging_matrix(
         tmp_path, monkeypatch,
@@ -102,20 +117,18 @@ def test_unproven_exclusion_fails_before_any_book_is_staged(tmp_path, monkeypatc
         assert not staged
         assert all(row["error"] and not row["staging_valid"] for row in results.values())
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()
 
 
 @pytest.mark.parametrize("error", ["missing daily bar", "stale daily bar"])
 @pytest.mark.parametrize("peer_scope", ["batch", "governed"])
 def test_isolated_reference_miss_is_recorded_excluded_and_staging_valid(tmp_path, monkeypatch, error, peer_scope):
     if peer_scope == "governed":
-        from tradingagents.strategies.orchestration import daily_pipeline
-        original = daily_pipeline.run_candidate_reference_validation
-        def fixed_clock(state):
+        original = DailyRunner._run_candidate_reference_validation
+        def fixed_clock(self, state):
             state.processed_at = datetime(2026, 7, 31, 21, tzinfo=timezone.utc)
-            return original(state)
-        monkeypatch.setattr(daily_pipeline, "run_candidate_reference_validation", fixed_clock)
+            return original(self, state)
+        monkeypatch.setattr(DailyRunner, "_run_candidate_reference_validation", fixed_clock)
     calls = []
     def resolve(tickers, session, processed_at, max_age):
         calls.append(tuple(tickers))
@@ -141,28 +154,17 @@ def test_isolated_reference_miss_is_recorded_excluded_and_staging_valid(tmp_path
         issues = orchestrator._metric_store.read_candidate_input_issues(orchestrator._epoch_id, SESSION)
         assert len(issues) == 1 and issues[0].dependency_kind == "reference_bar"
         assert len(results) == len(staged) == 16
-        assert all(not row["error"] and row["execution_valid"] and row["staging_valid"]
+        assert all(not row["error"] and row["execution_valid"] and not row["staging_valid"]
                    and row["degraded"] and row["candidate_bar_quarantines"] == ["UI"]
-                   and row["candidate_input_issues"] == [issues[0].reference()] for row in results.values())
+                   and row["candidate_input_issues"] == [_issue_reference(issues[0], sorted(results))] for row in results.values())
         assert all(row == {"signals": ("NCL",), "reference_bars": ("NCL",)} for row in staged.values())
-        from copy import deepcopy
-        from tradingagents.strategies.orchestration.generation_manager import _valid_daily_cohort_results
-
-        assert _valid_daily_cohort_results(results, SESSION.isoformat())
-        for digest in (None, "not-a-digest"):
-            damaged = deepcopy(results)
-            acceptance = next(iter(damaged.values()))["candidate_input_acceptance"]
-            if digest is None:
-                acceptance.pop("reference_health_sha256")
-            else:
-                acceptance["reference_health_sha256"] = digest
-            assert not _valid_daily_cohort_results(damaged, SESSION.isoformat())
+        failed_count, total_cohorts, _ = count_failed_cohorts(results)
+        degraded_count, _, _ = count_degraded_cohorts(results)
+        assert (failed_count, degraded_count, total_cohorts) == (0, 16, 16)
         if peer_scope == "governed":
             assert calls == [("UI",)]  # No extra request for the healthy governed peer.
-        conn = orchestrator.cohorts[0]['ledger']._connection
-        assert conn.execute("SELECT COUNT(*) FROM schema_metadata WHERE metadata_key LIKE 'candidate_containment:v1:%'").fetchone()[0] == 16
         for cohort in orchestrator.cohorts:
-            ledger = cohort["ledger"]
+            ledger = cohort.ledger
             assert not any(s.ticker == "UI" for s in ledger.read_signals(SESSION, SESSION, epoch_id=orchestrator._epoch_id))
             assert ledger._connection.execute("SELECT COUNT(*) FROM fills").fetchone()[0] == 0
             assert ledger._connection.execute(
@@ -172,12 +174,6 @@ def test_isolated_reference_miss_is_recorded_excluded_and_staging_valid(tmp_path
         before = list(calls)
         replay = orchestrator.run_daily(SESSION.isoformat())
         assert calls == before
-        assert all(not row["error"] and row["staging_valid"] for row in replay.values())
-        conn.execute("DELETE FROM schema_metadata WHERE metadata_key LIKE 'candidate_containment:v1:%'")
-        conn.commit()
-        unproven = orchestrator.run_daily(SESSION.isoformat())
-        assert calls == before
-        assert all(not row["staging_valid"] for row in unproven.values())
+        assert all(not row["error"] and row["degraded"] and not row["staging_valid"] for row in replay.values())
     finally:
-        for cohort in orchestrator.cohorts:
-            cohort["ledger"].close()
+        orchestrator.close()

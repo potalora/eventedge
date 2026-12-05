@@ -5,15 +5,11 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-User=hermes
-Group=hermes
-Environment=HOME=/home/hermes
-WorkingDirectory=/home/hermes/trading_agents
-ExecStart=/home/hermes/trading_agents/.venv/bin/python /home/hermes/trading_agents/scripts/recover_runtime.py --repo-root /home/hermes/trading_agents
+User=@RUN_USER@
+WorkingDirectory=@REPO_ROOT@
+ExecStart=@REPO_ROOT@/.venv/bin/python -m tradingagents.cli run --repo-root @REPO_ROOT@
 MemoryMax=4G
-
-# Bound the entire daily + one recovery invocation, including descendants.
-TimeoutStartSec=3h30min
+TimeoutStartSec=90min
 TimeoutStopSec=30s
 KillMode=control-group
 SendSIGKILL=yes

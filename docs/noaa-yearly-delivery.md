@@ -54,7 +54,7 @@ closed or reaped on every exit.
 Run the compact public-record replay without network or credentials:
 
 ```bash
-python scripts/verify_noaa_yearly_source.py --report /tmp/noaa-public.json
+python scripts/run_historical_source_acceptance.py --report /tmp/eventedge-public-historical-acceptance.json
 python -m pytest -q tests/test_noaa_yearly_source.py tests/test_noaa_yearly_registry.py \
   tests/test_noaa_yearly_budget.py tests/test_noaa_yearly_acceptance.py
 ```
@@ -63,29 +63,6 @@ The fixture manifest pins original selected lines and documents deterministic
 gzip recompression. Independent `.dly` records check integer values and flags;
 actual cross-year missingness is retained. Controlled corruption tests are
 labeled separately from observed provider data.
-
-For full retained-file acceptance, provide the exact originals named below in
-an explicit directory outside Git. Their hashes and original acquisition times
-are pinned in `tests/fixtures/noaa_ghcnd_yearly/provenance.json`:
-
-```text
-stations.txt
-inventory.txt
-2026.csv.gz
-```
-
-```bash
-python scripts/verify_noaa_yearly_source.py --full-corpus /explicit/noaa-originals \
-  --report /tmp/noaa-full.json
-```
-
-Missing or changed originals fail; the command never substitutes the small
-fixture. It runs the selected registry adapter against the complete raw files,
-replacing only HTTP delivery, with sockets, SDK network, and subprocess fallback
-denied. Reports bind source-code identity, dependencies, original files, replay
-clock, coverage, transport consumption/closure, and external-IO counters.
-The full replay targets the recorded September 17–October 16 observation window;
-it does not claim that those current-vintage bytes were available historically.
 
 This gate establishes raw-file source behavior. It does not certify model output,
 paper-book continuity, financial correctness, or production activation. Keep the

@@ -82,11 +82,6 @@ class TestProtocol:
         assert "drought_monitor" in strategy.data_sources
         assert "openbb" not in strategy.data_sources
 
-    def test_param_space_has_new_params(self, strategy):
-        space = strategy.get_param_space()
-        assert "drought_min_score" in space
-        assert "crop_decline_threshold" in space
-
     def test_default_params_has_new_params(self, strategy):
         defaults = strategy.get_default_params()
         assert "drought_min_score" in defaults
@@ -366,9 +361,9 @@ class TestLLMAnalyzerIntegration:
         assert "ag_weather" in _DEFAULT_PROMPTS
 
     def test_analyze_ag_weather_returns_dict(self):
-        from tradingagents.strategies.learning.llm_analyzer import LLMAnalyzer
+        from tradingagents.strategies.learning.llm_analyzer import AnalysisResult, LLMAnalyzer
         analyzer = LLMAnalyzer()
-        mock_response = '{"direction": "long", "score": 0.7, "reasoning": "Drought conditions severe"}'
+        mock_response = AnalysisResult(payload={"direction": "long", "score": 0.7, "reasoning": "Drought conditions severe"})
         with patch.object(analyzer, "_call_llm", return_value=mock_response):
             result = analyzer.analyze_ag_weather(
                 ticker="DBA",
@@ -381,8 +376,8 @@ class TestLLMAnalyzerIntegration:
                 trailing_return=0.03,
                 hold_days=21,
             )
-        assert result["direction"] == "long"
-        assert result["score"] == 0.7
+        assert result.payload["direction"] == "long"
+        assert result.payload["score"] == 0.7
 
 
 # ---------------------------------------------------------------------------
@@ -416,11 +411,11 @@ class TestGen004:
         assert "pep" in AG_TICKERS_WINTER
         assert "ko" in AG_TICKERS_WINTER
 
-    def test_param_space_hold_days_floor(self):
-        """Hold days range should have 20-day floor for 30-day horizon."""
+    def test_default_hold_days_floor(self):
+        """Hold days default should be >= 20 for 30-day horizon."""
         strategy = WeatherAgStrategy()
-        space = strategy.get_param_space()
-        assert space["hold_days"][0] >= 20, "hold_days floor should be >= 20"
+        defaults = strategy.get_default_params()
+        assert defaults["hold_days"] >= 20, "hold_days default should be >= 20"
 
 
 class TestDatedRegionalCropDecline:

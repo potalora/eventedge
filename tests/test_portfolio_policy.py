@@ -3,11 +3,9 @@ import dataclasses
 import pandas as pd
 import pytest
 
-from tradingagents.default_config import DEFAULT_CONFIG
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+from tradingagents.strategies.config import SIZE_PROFILES
 from tradingagents.strategies.modules.base import Candidate
-from tradingagents.strategies.orchestration.cohort_orchestrator import (
-    SIZE_PROFILES,
-)
 from tradingagents.strategies.trading.portfolio_policy import (
     PortfolioPolicy,
     PortfolioPolicyConfig,
@@ -22,7 +20,7 @@ from tradingagents.strategies.trading.portfolio_committee import TradeRecommenda
 def _policy_config(size: str = "100k") -> PortfolioPolicyConfig:
     return PortfolioPolicyConfig.from_size_profile(
         SIZE_PROFILES[size],
-        DEFAULT_CONFIG["autoresearch"]["portfolio_policy"],
+        DEFAULT_GENERATION_CONFIG.portfolio_policy,
     )
 
 
@@ -61,10 +59,10 @@ def test_candidate_and_recommendation_preserve_policy_attribution() -> None:
 
 def test_size_profile_policy_limits_match_approved_table() -> None:
     expected = {
-        "5k": (0.50, 0.25, 0.40, 4),
-        "10k": (0.40, 0.20, 0.35, 4),
-        "50k": (0.25, 0.15, 0.30, 4),
-        "100k": (0.20, 0.10, 0.25, 4),
+        "5k": (0.50, 0.25, 0.40),
+        "10k": (0.40, 0.20, 0.35),
+        "50k": (0.25, 0.15, 0.30),
+        "100k": (0.20, 0.10, 0.25),
     }
 
     for size, limits in expected.items():
@@ -73,19 +71,18 @@ def test_size_profile_policy_limits_match_approved_table() -> None:
             profile.max_strategy_exposure_pct,
             profile.max_event_cluster_exposure_pct,
             profile.max_position_risk_contribution_pct,
-            profile.risk_contribution_min_positions,
         ) == limits
 
 
-def test_policy_config_is_versioned_and_options_are_inactive() -> None:
-    policy = DEFAULT_CONFIG["autoresearch"]["portfolio_policy"]
+def test_policy_config_is_versioned_and_has_no_legacy_options_flag() -> None:
+    policy = DEFAULT_GENERATION_CONFIG.portfolio_policy
 
-    assert policy["version"] == "portfolio_policy_v2"
-    assert policy["volatility_lookback_sessions"] == 60
-    assert policy["annualized_volatility_floor"] == 0.15
-    assert policy["max_open_chase_pct"] == 0.05
-    assert "congressional_exposure_by_size" not in policy
-    assert policy["options_overlays_enabled"] is False
+    assert policy.version == "portfolio_policy_v2"
+    assert policy.volatility_lookback_sessions == 60
+    assert policy.annualized_volatility_floor == 0.15
+    assert policy.max_open_chase_pct == 0.05
+    assert not hasattr(policy, "congressional_exposure_by_size")
+    assert not hasattr(policy, "options_overlays_enabled")
 
 
 def test_annualized_volatility_uses_60_sessions_and_floor() -> None:
@@ -227,30 +224,16 @@ def test_policy_config_requires_size_profile_factory() -> None:
         PortfolioPolicyConfig()
 
 
-def test_policy_config_rejects_direct_full_value_construction() -> None:
+def test_policy_config_is_frozen_and_preserves_profile_limits() -> None:
     valid_config = _policy_config()
 
-    with pytest.raises(
-        TypeError,
-        match=r"PortfolioPolicyConfig\.from_size_profile",
-    ):
-        PortfolioPolicyConfig(**dataclasses.asdict(valid_config))
-
-
-def test_policy_config_rejects_altered_real_factory_config() -> None:
-    altered_values = dataclasses.asdict(_policy_config("100k"))
-    altered_values["max_strategy_exposure_pct"] = 1.0
-
-    with pytest.raises(
-        TypeError,
-        match=r"PortfolioPolicyConfig\.from_size_profile",
-    ):
-        PortfolioPolicyConfig(**altered_values)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        valid_config.max_strategy_exposure_pct = 1.0  # type: ignore[misc]
 
 
 @pytest.mark.parametrize("size", ["5k", "10k", "50k", "100k"])
 def test_policy_config_factory_uses_every_profile_limit(size: str) -> None:
-    settings = DEFAULT_CONFIG["autoresearch"]["portfolio_policy"]
+    settings = DEFAULT_GENERATION_CONFIG.portfolio_policy
     profile = SIZE_PROFILES[size]
 
     config = PortfolioPolicyConfig.from_size_profile(profile, settings)
@@ -266,10 +249,10 @@ def test_policy_config_factory_uses_every_profile_limit(size: str) -> None:
     )
     assert config.max_correlated_shorts == profile.max_correlated_shorts
     assert config.short_eligible is profile.short_eligible
-    assert config.max_open_chase_pct == pytest.approx(settings["max_open_chase_pct"])
+    assert config.max_open_chase_pct == pytest.approx(settings.max_open_chase_pct)
     assert not hasattr(config, "congressional_exposure_pct")
     assert not hasattr(config, "risk_contribution_min_positions")
-    assert config.version == settings["version"]
+    assert config.version == settings.version
 
 
 def _position(
@@ -800,11 +783,14 @@ def test_policy_reserves_pending_short_margin_and_cash_buffer() -> None:
         "AAPL", 0.04, direction="short", sector="Consumer"
     )
 
+    # Reg-T 150% margin deposit = 0.5x notional:
+    # free_cash = 23_500 - 5_000 (margin_used) - 2_000 (0.5 * 4_000 pending short) = 16_500
+    # headroom above 15_000 buffer = 1_500 -> max short notional = 1_500 / 0.5 = 3_000 (0.03)
     accepted = PortfolioPolicy().apply(
         [_recommendation("MSFT", 0.05, direction="short")],
         _context(
             pending=(pending,),
-            cash=27_000.0,
+            cash=23_500.0,
             sectors={"MSFT": "Technology"},
             borrow_available={"MSFT": True},
             margin_used=5_000.0,

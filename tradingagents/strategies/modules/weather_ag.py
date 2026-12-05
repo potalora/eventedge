@@ -15,6 +15,7 @@ Signal logic:
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 import pandas as pd
@@ -58,25 +59,8 @@ class WeatherAgStrategy:
     track = "paper_trade"
     data_sources = ["yfinance", "noaa", "usda", "drought_monitor"]
 
-    def get_param_space(self, horizon: str = "30d") -> dict[str, tuple]:
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            HORIZON_PARAMS,
-        )
-
-        hp = HORIZON_PARAMS.get(horizon, HORIZON_PARAMS["30d"])
-        return {
-            "lookback_days": (10, 60),
-            "hold_days": hp["hold_days_range"],
-            "heat_stress_threshold": (2, 15),
-            "precip_deficit_threshold": (-50, -10),
-            "drought_min_score": (0.3, 2.0),
-            "crop_decline_threshold": (1, 5),
-        }
-
     def get_default_params(self, horizon: str = "30d") -> dict[str, Any]:
-        from tradingagents.strategies.orchestration.cohort_orchestrator import (
-            HORIZON_PARAMS,
-        )
+        from tradingagents.strategies.config import HORIZON_PARAMS
 
         hp = HORIZON_PARAMS.get(horizon, HORIZON_PARAMS["30d"])
         return {
@@ -203,22 +187,37 @@ class WeatherAgStrategy:
 
         # Momentum gate: any ag ticker trailing return > 2%
         ag_returns: list[tuple[str, str, float, str]] = []
-        for name, ticker in eligible_tickers.items():
-            df = prices.get(ticker)
-            if df is None or df.empty:
-                continue
-            df = df.loc[:date]
-            if len(df) < lookback:
-                continue
-            close = df["Close"]
-            trailing_return = (close.iloc[-1] / close.iloc[-lookback]) - 1.0
-            observation = df.index[-1]
-            window_end = (
-                observation.date().isoformat()
-                if hasattr(observation, "date")
-                else str(observation)
-            )
-            ag_returns.append((name, ticker, trailing_return, window_end))
+        if lookback >= 1:
+            for name, ticker in eligible_tickers.items():
+                df = prices.get(ticker)
+                if df is None or df.empty or "Close" not in df.columns:
+                    continue
+                df = df.loc[:date]
+                if len(df) < lookback:
+                    continue
+                close = df["Close"]
+                try:
+                    latest_close = float(close.iloc[-1])
+                    prior_close = float(close.iloc[-lookback])
+                except (TypeError, ValueError):
+                    continue
+                if (
+                    not math.isfinite(latest_close)
+                    or not math.isfinite(prior_close)
+                    or latest_close <= 0.0
+                    or prior_close <= 0.0
+                ):
+                    continue
+                trailing_return = (latest_close / prior_close) - 1.0
+                if not math.isfinite(trailing_return):
+                    continue
+                observation = df.index[-1]
+                window_end = (
+                    observation.date().isoformat()
+                    if hasattr(observation, "date")
+                    else str(observation)
+                )
+                ag_returns.append((name, ticker, trailing_return, window_end))
 
         if not gate_triggered or not ag_returns:
             return []
@@ -309,43 +308,6 @@ class WeatherAgStrategy:
         if holding_days >= hold_days:
             return True, "hold_period"
         return False, ""
-
-    def build_propose_prompt(self, context: dict) -> str:
-        current = context.get("current_params", self.get_default_params())
-        results = context.get("recent_results", [])
-
-        results_text = ""
-        if results:
-            for r in results[-5:]:
-                results_text += (
-                    f"  params={r.get('params', {})}, "
-                    f"sharpe={r.get('sharpe', 0):.2f}, "
-                    f"return={r.get('total_return', 0):.2%}, "
-                    f"trades={r.get('num_trades', 0)}\n"
-                )
-
-        return f"""You are optimizing a Weather/Agriculture strategy that trades ag
-ETFs and agribusiness stocks based on NOAA weather anomalies, USDA crop
-condition declines, and US Drought Monitor data.
-
-Investment horizon: 30 days. Every signal must answer "why will this move
-price within 30 days?" Crop/weather impacts take 3-4 weeks to flow into
-commodity prices and earnings expectations.
-
-Current parameters: {current}
-
-Parameter ranges:
-- lookback_days: 10-60 (momentum window)
-- hold_days: 20-45 (holding period, target ~25-30 days)
-- heat_stress_threshold: 2-15 (min heat days to trigger)
-- precip_deficit_threshold: -50 to -10 (% below normal precipitation)
-- drought_min_score: 0.3-2.0 (min composite drought score to trigger)
-- crop_decline_threshold: 1-5 (min weekly Good+Excellent decline in pp)
-
-Recent results:
-{results_text or "  No results yet."}
-
-Suggest 3 new parameter combinations. Return JSON array of 3 param dicts."""
 
     @staticmethod
     def _check_crop_decline(usda_data: dict) -> float:

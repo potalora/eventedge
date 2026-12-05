@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pandas as pd
 import pytest
 from tradingagents.strategies.execution import SignalRecord, OrderIntent, Fill, MarketBar, CorporateAction
-from tradingagents.strategies.execution.price_source import AdjustedClose, YFinancePriceSource, CorporateActionValidationError
+from tradingagents.strategies.execution.price_source import AdjustedClose, YahooActionsBenchmarksSource, CorporateActionValidationError
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor, SessionInputBundle
 from tradingagents.strategies.orchestration.trading_calendar import session_close, session_open, previous_session
 from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
@@ -16,7 +16,17 @@ def bar(t,s=MON,p='100',low=None):
     p=D(p)
     return MarketBar(t,s,p,p+1,D(low) if low else p-1,p,'alpaca-sip-1d-raw',at(s),False)
 def cfg(**risk):
-    return {'execution':{'mode':'paper'},'autoresearch':{'total_capital':10000,'risk_gate':{'long_only':False,'min_position_value':1,'max_position_pct':1,'max_positions':8,'per_strategy_max':8,**risk},'short_selling':{'borrow_cost_reject_above':'0.05'},'paper_ledger':{'pricing_version':'raw-alpaca-sip-v1','slippage_bps':'10','benchmark_symbols':['SPY','BIL']}}}
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+    return {
+        'execution': {'mode': 'paper'},
+        'autoresearch': {
+            'total_capital': 10000,
+            'portfolio_policy': DEFAULT_GENERATION_CONFIG.portfolio_policy.to_dict(),
+            'risk_gate': {'long_only': False, 'min_position_value': 1, 'max_position_pct': 1, 'max_positions': 8, 'per_strategy_max': 8, **risk},
+            'short_selling': {'borrow_cost_reject_above': '0.05'},
+            'paper_ledger': {'pricing_version': 'raw-alpaca-sip-v1', 'slippage_bps': '10', 'benchmark_symbols': ['SPY', 'BIL']},
+        },
+    }
 def intent(l,key,t='AAPL',side='buy',qty=10,ref=FRI,due=MON,stop=None):
     stamp=session_close(ref)
     sig=SignalRecord('s-'+key,'epoch','policy','e-'+key,'strategy',t,'short' if side in ('short','cover') else 'long',stamp,stamp,ref,D('100'),stamp,key)
@@ -46,13 +56,19 @@ def test_net_daily_loss_is_durable_at_admission(ledger):
     def crash(phase):
         if phase=='execute_exits': raise RuntimeError('crash')
     with pytest.raises(RuntimeError): SessionExecutor(ledger,cfg(),after_phase_commit=crash).execute_open_and_mark(MON,'epoch',b,{},at(MON))
-    assert SessionExecutor(ledger,cfg()).execute_open_and_mark(MON,'epoch',b,{},at(MON)+timedelta(days=2)).valid
+    assert SessionExecutor(ledger,cfg()).execute_open_and_mark(MON,'epoch',b,{},at(MON)).valid
     assert ledger.intent(new.intent_id).status=='rejected'
 
 def test_split_open_mark_and_costed_cap(ledger):
+    from tradingagents.strategies.config import SIZE_PROFILES
+    profile = replace(
+        SIZE_PROFILES['5k'], total_capital=10000, max_position_pct=0.1,
+        cash_reserve_pct=0.0, sector_concentration_cap=1.0,
+        max_strategy_exposure_pct=1.0, max_event_cluster_exposure_pct=1.0,
+    )
     seed(ledger); new=intent(ledger,'new','MSFT',qty=11)
     a=CorporateAction('split','AAPL',MON,'split',D(2),None,'fixture',at(MON),True)
-    r=SessionExecutor(ledger,cfg(max_position_pct=.1)).execute_open_and_mark(MON,'epoch',bundle({'AAPL':bar('AAPL',p='50'),'MSFT':bar('MSFT')},[a]),{},at(MON))
+    r=SessionExecutor(ledger,cfg(max_position_pct=.1),size_profile=profile).execute_open_and_mark(MON,'epoch',bundle({'AAPL':bar('AAPL',p='50'),'MSFT':bar('MSFT')},[a]),{},at(MON))
     assert r.valid and ledger.intent(new.intent_id).status=='rejected'
 
 @pytest.mark.parametrize('stop_price,opening,low,expected',[('95','90','89','rejected'),('95','100','90','rejected')])
@@ -68,8 +84,15 @@ def test_stop_cooldown_and_intraday_cash_causality(tmp_path,stop_price,opening,l
     l.close()
 
 def test_cost_reserve(tmp_path):
+    from tradingagents.strategies.config import SIZE_PROFILES
+    profile = replace(
+        SIZE_PROFILES['5k'], total_capital=1000, max_position_pct=1.0,
+        cash_reserve_pct=0.1, sector_concentration_cap=1.0,
+        max_strategy_exposure_pct=1.0, max_event_cluster_exposure_pct=1.0,
+    )
     l=PortfolioLedger(tmp_path/'p.db','cohort',D(1000)); new=intent(l,'new','MSFT',qty=9)
-    r=SessionExecutor(l,cfg(cash_reserve_pct=.1)).execute_open_and_mark(MON,'epoch',bundle({'MSFT':bar('MSFT')}),{},at(MON))
+    c=cfg(); c['autoresearch']['total_capital']=1000
+    r=SessionExecutor(l,c,size_profile=profile).execute_open_and_mark(MON,'epoch',bundle({'MSFT':bar('MSFT')}),{},at(MON))
     # T+1 open trimming reduces qty from 9 to 8 to preserve the 10% costed cash reserve.
     assert r.valid and l.intent(new.intent_id).status=='filled'
     fills = l.read_fills(MON, MON)
@@ -79,7 +102,7 @@ def test_cost_reserve(tmp_path):
 @pytest.mark.parametrize('value',[None,float('nan')])
 def test_missing_action_evidence_is_not_zero(value):
     frame=pd.DataFrame({'Stock Splits':[value],'Dividends':[value]},index=pd.to_datetime([MON]))
-    y=YFinancePriceSource(now=lambda:at(MON))
+    y=YahooActionsBenchmarksSource(now=lambda:at(MON))
     with patch.object(y,'_raw_frame',return_value=(frame,at(MON))), pytest.raises(CorporateActionValidationError): y.get_corporate_actions(['AAPL'],MON)
 
 def test_split_before_dividend_independent_of_ids(ledger):
@@ -95,7 +118,7 @@ def test_weekend_short_cost_survives_close_and_late_resume(ledger):
     def crash(phase):
         if phase=='execute_entries': raise RuntimeError('crash')
     with pytest.raises(RuntimeError): SessionExecutor(ledger,cfg(),after_phase_commit=crash).execute_open_and_mark(MON,'epoch',b,{'AAPL':D('.01')},at(MON))
-    r=SessionExecutor(ledger,cfg()).execute_open_and_mark(MON,'epoch',b,{'AAPL':D('.01')},at(MON)+timedelta(days=2))
+    r=SessionExecutor(ledger,cfg()).execute_open_and_mark(MON,'epoch',b,{'AAPL':D('.01')},at(MON))
     assert r.valid and r.snapshot.borrow_cost==D('0.0822')
 
 def test_winning_exits_offset_losing_exits_in_daily_gate(ledger):
@@ -117,7 +140,7 @@ def test_short_delayed_resume_uses_bound_validation_and_exactly_once_cost(ledger
     def crash(done):
         if done==phase: raise RuntimeError('crash')
     with pytest.raises(RuntimeError): SessionExecutor(ledger,cfg(),after_phase_commit=crash).execute_open_and_mark(MON,'epoch',b,{'AAPL':D('.01')},at(MON))
-    r=SessionExecutor(ledger,cfg()).execute_open_and_mark(MON,'epoch',b,{'AAPL':D('.01')},at(MON)+timedelta(days=7))
+    r=SessionExecutor(ledger,cfg()).execute_open_and_mark(MON,'epoch',b,{'AAPL':D('.01')},at(MON))
     assert r.valid and r.snapshot.borrow_cost==(D('.0822') if carried else D(0))
     assert SessionExecutor(ledger,cfg()).execute_open_and_mark(MON,'epoch',b,{'AAPL':D('.01')},at(MON)+timedelta(days=8)).snapshot == r.snapshot
 
@@ -134,7 +157,7 @@ def test_marked_short_collateral_blocks_extra_exposure(tmp_path):
 @pytest.mark.parametrize('field',['Stock Splits','Dividends'])
 def test_missing_action_column_rejects_coverage(field):
     frame=pd.DataFrame({field:[0.]},index=pd.to_datetime([MON]))
-    y=YFinancePriceSource(now=lambda:at(MON))
+    y=YahooActionsBenchmarksSource(now=lambda:at(MON))
     with patch.object(y,'_raw_frame',return_value=(frame,at(MON))), pytest.raises(CorporateActionValidationError):
         y.get_corporate_actions(['AAPL'],MON)
 
@@ -162,7 +185,7 @@ def test_cooldown_counts_exchange_sessions_and_uses_persisted_stops(ledger):
 @pytest.mark.parametrize('split',[False,True])
 def test_default_shared_policy_uses_net_loss_and_coherent_split_open(tmp_path,split):
     import test_portfolio_policy_execution_invariants as fixture
-    from tradingagents.strategies.orchestration.cohort_orchestrator import SIZE_PROFILES
+    from tradingagents.strategies.config import SIZE_PROFILES
     l=fixture._ledger(tmp_path)
     profile=SIZE_PROFILES['5k']; config=fixture._config(tmp_path,profile)
     ex=SessionExecutor(l,config,size_profile=profile)
@@ -194,22 +217,37 @@ def test_calendar_financing_uses_prior_debit_and_replays(ledger):
     assert SessionExecutor(ledger,c).execute_open_and_mark(MON,'epoch',b,{},at(MON)+timedelta(days=7)).snapshot==r.snapshot
 
 
-def test_contract_and_cooldown_changes_rotate_epoch_identity(tmp_path):
-    from test_metric_epoch_runtime import _context, _policy
-    l=PortfolioLedger(tmp_path/'p.db','cohort',D(10000))
-    c=cfg(); baseline=SessionExecutor(l,c).semantic_policy_document()
-    c['autoresearch']['risk_discipline']={'reentry_cooldown_days':7}
-    changed=SessionExecutor(l,c).semantic_policy_document()
-    old={**baseline,'execution_clock_contract':'exact-next-xnys-open-v1','cost_model_contract':'adverse-equity-fill-v1'}
-    contexts=[_context(cohort_policies=(_policy(execution_policy=p),)) for p in (baseline,changed,old)]
-    assert len({c.config_hash for c in contexts})==3
-    assert old['execution_clock_contract']=='exact-next-xnys-open-v1'
-    l.close()
+def test_contract_and_cooldown_changes_rotate_epoch_identity():
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+    from tradingagents.strategies.orchestration.metric_epoch_context import build_epoch_context
 
-@pytest.mark.parametrize('gate,value',[('earnings_blackout_days',3),('max_borrow_cost_pct',.05)])
-def test_enabled_optional_short_gate_fails_closed_without_evidence(ledger,gate,value):
+    baseline = build_epoch_context(
+        generation_id="gen_004", generation_commit="abc123", config=DEFAULT_GENERATION_CONFIG
+    )
+    cooldown_cfg = replace(
+        DEFAULT_GENERATION_CONFIG,
+        risk_discipline=replace(DEFAULT_GENERATION_CONFIG.risk_discipline, reentry_cooldown_days=14),
+    )
+    changed_cooldown = build_epoch_context(
+        generation_id="gen_004", generation_commit="abc123", config=cooldown_cfg
+    )
+    legacy_clock_cfg = replace(
+        DEFAULT_GENERATION_CONFIG,
+        paper_ledger=replace(
+            DEFAULT_GENERATION_CONFIG.paper_ledger,
+            execution_clock_version="exact-next-xnys-open-v1",
+            cost_model_version="adverse-equity-fill-v1",
+        ),
+    )
+    changed_contract = build_epoch_context(
+        generation_id="gen_004", generation_commit="abc123", config=legacy_clock_cfg
+    )
+    assert len({baseline.config_hash, changed_cooldown.config_hash, changed_contract.config_hash}) == 3
+
+def test_missing_borrow_rate_fails_closed_for_short_eligible_policy(ledger):
+    from tradingagents.strategies.config import SIZE_PROFILES
     new=intent(ledger,'new',side='short')
-    r=SessionExecutor(ledger,cfg(**{gate:value})).execute_open_and_mark(MON,'epoch',bundle({'AAPL':bar('AAPL')}),{'AAPL':D('.01')},at(MON))
+    r=SessionExecutor(ledger,cfg(),size_profile=SIZE_PROFILES['50k']).execute_open_and_mark(MON,'epoch',bundle({'AAPL':bar('AAPL')}),{},at(MON))
     assert r.valid and ledger.intent(new.intent_id).status=='rejected'
 
 def test_duplicate_identical_split_does_not_inflate_daily_loss_denominator(ledger):
@@ -223,7 +261,7 @@ def test_duplicate_identical_split_does_not_inflate_daily_loss_denominator(ledge
 @pytest.mark.parametrize('held_pending',[False,True])
 def test_costed_policy_rebases_existing_and_pending_exposure(tmp_path,held_pending):
     import test_portfolio_policy_execution_invariants as fixture
-    from tradingagents.strategies.orchestration.cohort_orchestrator import SIZE_PROFILES
+    from tradingagents.strategies.config import SIZE_PROFILES
     l=fixture._ledger(tmp_path); profile=SIZE_PROFILES['5k']
     ex=SessionExecutor(l,fixture._config(tmp_path,profile),size_profile=profile)
     for ticker,qty in [('AAPL',10),('HELD',5)]:

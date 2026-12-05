@@ -52,10 +52,6 @@ def signal_id(
     )
 
 
-def execution_id(cohort_id: str, signal_id_value: str, fill_id: str) -> str:
-    return _stable_id("execution", cohort_id, signal_id_value, fill_id)
-
-
 def deduplicate_signals(
     records: Iterable[SignalMetricRecord],
 ) -> DeduplicationResult:

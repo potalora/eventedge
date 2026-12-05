@@ -6,61 +6,19 @@ deployment authorization. This PR does not deploy it or activate schedules.
 
 ## Supported scope
 
-The six supported strategies are commodity macro, earnings calls, government
-contracts, focused litigation, supply chains and weather/agriculture. Existing
-market-data, financial, risk, time and accepted-state integrity checks remain.
-Thesis and portfolio committee requests use Sol 6.1 at high effort through the
-existing ChatGPT-plan transport.
+The five active strategies are `earnings_call`, `supply_chain`, `govt_contracts`,
+`weather_ag`, and `commodity_macro`. Existing market-data, financial, risk, time,
+and accepted-state integrity checks remain.
 
 The reviewed GOOGL/GOOG compliance blocklist is explicit in the profile. The
-worker rejects a conflicting environment/CLI blocklist or EDGAR contact header;
-historical runs are not reinterpreted using current environment values. Release
-preparation must freeze the intended contact identity before computing the
-generation profile hash. Credentials still use the existing launcher boundary.
-
-The profile explicitly excludes bulk-filing strategies (insider activity, filing
-analysis and quantum readiness), regulatory document research, congressional
-display-only data and the unsupported state-event proxy. Bounded document
-research and decision shadow are off. Commodity macro omits its optional
-regulatory-news boost; its CFTC/FRED rule and Finnhub catalyst remain. The filing
-exclusion does not remove issuer identity checks used by focused litigation.
+worker rejects a conflicting environment/CLI blocklist; historical runs are not
+reinterpreted using current environment values. Credentials still use the existing
+launcher boundary.
 
 These declarations bind the frozen profile and health evidence. Unknown disable
 reasons, missing health rows, model holds or incomplete staging cannot qualify as
 successful supported work. `workflow_complete` describes the supported workflow;
-`research_coverage_complete` remains false for the declared exclusions.
-
-The v2 profile also retires optional commodity futures-curve enrichment because
-the adapter has no supported maturity-identified curve evidence. This is an
-explicit acquisition exclusion for a new generation. It leaves commodity
-signals and the supported profile, short-interest and factor enrichment intact.
-No provider failure is relabeled as a retirement. Missing supported enrichment,
-model holds and failures still prevent clean continuity.
-
-The retirement binds the frozen configuration, metric epoch, source identity,
-public configuration and exclusion digest. Immutable decision inputs retain its
-exact scope, including sessions with no affected symbols. Canonical reports
-reconstruct the projection from those inputs and compare all sixteen committee
-records and staging clocks before accepting `supported_enrichment_complete`.
-Full research coverage remains false. The retained v1 profile and historical
-inputs keep their original curve behavior and failure classifications.
-
-The v3 profile adds `congress_audit_continuity_policy=recent_snapshot_warning_v1`.
-Congress remains display/audit only, with trading signals and model context off.
-A publisher snapshot within the existing 48-hour freshness limit can qualify for
-paper continuity when the only audit discrepancy is missing House filings. The
-reader reconstructs the raw snapshot, verifies its integrity and acquisition,
-and requires the exact retained reconciliation diagnostic. Additional publisher
-filings, stale evidence, transport failures and malformed data remain blocking.
-Freshness is evaluated at the frozen source acquisition time so replay is stable.
-
-This allowance changes only continuity eligibility. Reports retain the missing
-filing count, raw unresolved diagnostic, incomplete source coverage and degraded
-overall outcome, and explicitly show a Congress audit warning. A qualifying
-readiness result with that warning does not claim complete audit coverage.
-All financial, model, supported-source and staging requirements still apply.
-The policy binds the profile, metric epoch, source configuration and exclusion
-scope; v1/v2 generations keep their original continuity requirements.
+`research_coverage_complete` remains false for declared exclusions.
 
 ## Source and restart boundaries
 

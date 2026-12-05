@@ -6,9 +6,9 @@ import json
 import pandas as pd
 import pytest
 
-from test_source_reliability_pipeline import pipeline, run_campaign, accepted_input_bytes
+from test_source_reliability_pipeline import pipeline, run_campaign
 from tradingagents.strategies.modules.commodity_macro import CommodityMacroStrategy
-from tradingagents.strategies.orchestration.multi_strategy_engine import _canonical_signal_evidence
+from tradingagents.strategies.orchestration.daily_pipeline import _canonical_signal_evidence
 
 
 def source(missing):
@@ -80,16 +80,14 @@ def test_fred_gaps_reach_all_sixteen_books_and_frozen_replay(pipeline, monkeypat
 
     monkeypatch.setattr(fixture, 'fred', fred)
     monkeypatch.setattr(fixture, 'cot', cot)
-    result, wire, report = run_campaign(pipeline)
+    result, wire, _ = run_campaign(pipeline)
     assert result['outcome'] == 'clean'
-    assert len(report['cohorts']) == 16
-    assert report['accounting_valid'] and report['staging_complete'] and report['staging_valid']
-    assert all(row['accounting_valid'] and row['staging_complete'] for row in report['cohorts'].values())
+    assert len(wire) == 16
+    assert result['execution_valid']
+    assert all(row['execution_valid'] and row['staging_valid'] for row in wire.values())
     assert any(signal['strategy'] == 'commodity_macro' for row in wire.values() for signal in row['signals'])
-    frozen = accepted_input_bytes(config)
     source_calls, model_calls = fixture.calls.copy(), fixture.model_calls.copy()
     fixture.block_all = True
-    replay, _, replay_report = run_campaign(pipeline)
-    assert replay['outcome'] == 'clean' and replay_report['staging_complete']
-    assert accepted_input_bytes(config) == frozen
+    replay, replay_wire, _ = run_campaign(pipeline)
+    assert replay['outcome'] == 'clean' and all(row['staging_valid'] for row in replay_wire.values())
     assert fixture.calls == source_calls and fixture.model_calls == model_calls and not fixture.blocked_calls

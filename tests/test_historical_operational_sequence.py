@@ -9,6 +9,7 @@ model responses, prior volatility history, other symbols, benchmarks, action
 absence and per-session acquisition clocks are constructed. This verifies the
 operational lifecycle, not historical information availability or execution.
 """
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import json
@@ -17,7 +18,7 @@ from pathlib import Path
 import pandas as pd
 import yfinance
 
-from test_source_reliability_pipeline import accepted_input_bytes, pipeline, run_campaign
+from test_source_reliability_pipeline import pipeline, run_campaign
 
 
 # Public sanitized fixture binds the five rows to the retained acquisition.
@@ -31,7 +32,16 @@ HISTORICAL = {
 def test_retained_five_session_path_enters_holds_stops_and_replays_sixteen_books(pipeline, monkeypatch):
     fixture, owner, config, _ = pipeline
     # Explicit scenario control, not a change/recommendation to production risk.
-    config["autoresearch"]["risk_gate"]["global_stop_loss_pct"] = .05
+    owner.config = replace(
+        owner.config,
+        risk_gate=replace(owner.config.risk_gate, global_stop_loss_pct=0.05),
+    )
+    for book in owner.cohorts:
+        book.cohort_config = replace(
+            book.cohort_config,
+            risk_gate=replace(book.cohort_config.risk_gate, global_stop_loss_pct=0.05),
+        )
+        book.executor.config = book.cohort_config
     original_http, original_yahoo, original_model = fixture.http, fixture.yahoo, fixture.model
     historical_requests = []
 
@@ -87,11 +97,11 @@ def test_retained_five_session_path_enters_holds_stops_and_replays_sixteen_books
         fixture.block_all = False
         fixture.session = date.fromisoformat(day)
         fixture.now = datetime.combine(fixture.session, datetime.min.time(), tzinfo=timezone.utc).replace(hour=22)
-        result, wire, report = run_campaign(pipeline, fixture.session)
+        result, wire, _ = run_campaign(pipeline, fixture.session)
         assert result["outcome"] == "clean", result
-        assert report["accounting_valid"] and len(wire) == 16
+        assert result["execution_valid"] and len(wire) == 16
         for cohort in owner.cohorts:
-            name, ledger = cohort["config"].name, cohort["ledger"]
+            name, ledger = cohort.config.name, cohort.ledger
             fills = ledger.read_fills()
             account = ledger.read_snapshots(fixture.session, fixture.session)[0]
             assert account.valid and account.net_equity == account.cash + account.long_market_value
@@ -117,14 +127,12 @@ def test_retained_five_session_path_enters_holds_stops_and_replays_sixteen_books
                 assert fills[1].quantity == fills[0].quantity
                 assert not ledger.open_positions() and account.long_market_value == 0
                 assert account.realized_pnl < 0
-        accepted = accepted_input_bytes(config)
-        before = {c["config"].name: (tuple(c["ledger"].read_fills()), tuple(c["ledger"].read_snapshots())) for c in owner.cohorts}
+        before = {c.config.name: (tuple(c.ledger.read_fills()), tuple(c.ledger.read_snapshots())) for c in owner.cohorts}
         calls, models = fixture.calls.copy(), fixture.model_calls.copy()
         fixture.block_all = True
         repeated, _, _ = run_campaign(pipeline, fixture.session)
         assert repeated["outcome"] == "clean"
-        assert accepted_input_bytes(config) == accepted
         assert fixture.calls == calls and fixture.model_calls == models and not fixture.blocked_calls
-        assert {c["config"].name: (tuple(c["ledger"].read_fills()), tuple(c["ledger"].read_snapshots())) for c in owner.cohorts} == before
+        assert {c.config.name: (tuple(c.ledger.read_fills()), tuple(c.ledger.read_snapshots())) for c in owner.cohorts} == before
     assert {day for day, _ in historical_requests} == set(HISTORICAL)
     assert all(day <= asof for day, asof in historical_requests)

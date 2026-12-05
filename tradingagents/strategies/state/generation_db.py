@@ -1,30 +1,83 @@
-"""Unified single-SQLite-per-generation database schema and accessor.
+"""Unified single-SQLite-per-generation database schema (v3) and accessor.
 
-Replaces the 17-database-per-generation layout (16 per-cohort ``portfolio.db``
-files + 1 ``metrics_v2.sqlite3``) with a single WAL-mode ``generation.sqlite3``
-separating shared once-per-session tables from cohort-scoped tables indexed by
-``cohort_id``.
+Stores all shared once-per-session tables and cohort-scoped tables in a single
+WAL-mode ``generation.sqlite3`` (28 tables + 1 read-only ``accounting_state``
+VIEW). Read-only mode remains backward-compatible with historical v2
+(``gen_001..gen_007``) generation databases.
 """
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from datetime import datetime, timezone
+from contextlib import closing, contextmanager
+from datetime import date, datetime, timezone
 import hashlib
+import itertools
 import json
+import logging
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Any, Iterator, Mapping
 
-from tradingagents.strategies.orchestration._io import open_sqlite, snapshot_sqlite
+from tradingagents.strategies.execution.ids import sha256_canonical
+from tradingagents.strategies.orchestration._io import (
+    connect_sqlite,
+    open_sqlite,
+    snapshot_sqlite,
+)
+
+logger = logging.getLogger(__name__)
 
 
 GENERATION_DB_FILENAME: str = "generation.sqlite3"
-SCHEMA_VERSION: int = 2
-SCHEMA_NAME: str = "eventedge_generation_db_v2"
+SCHEMA_VERSION: int = 3
+SCHEMA_NAME: str = "eventedge_generation_db_v3"
+SUPPORTED_READONLY_SCHEMA_VERSIONS: frozenset[int] = frozenset({2, 3})
 DEFAULT_BUSY_TIMEOUT_MS: int = 10000
 
 SHARED_TABLES: frozenset[str] = frozenset(
+    {
+        "schema_metadata",
+        "metric_epochs",
+        "signals",
+        "signal_candidate_contexts",
+        "marks",
+        "corporate_actions",
+        "benchmark_observations",
+        "strategy_health",
+        "regime_snapshots",
+        "outcomes",
+        "candidate_input_issues",
+    }
+)
+
+COHORT_TABLES: frozenset[str] = frozenset(
+    {
+        "session_runs",
+        "committee_decisions",
+        "order_intents",
+        "intent_signals",
+        "fills",
+        "lots",
+        "lot_closures",
+        "cash_events",
+        "borrow_accruals",
+        "financing_accruals",
+        "dividend_receivables",
+        "account_snapshots",
+        "staging_runs",
+        "exit_intent_lots",
+        "lot_action_applications",
+        "intent_action_adjustments",
+        "ticker_quarantines",
+    }
+)
+
+V3_TABLES: frozenset[str] = SHARED_TABLES | COHORT_TABLES
+V3_VIEWS: frozenset[str] = frozenset({"accounting_state"})
+ALL_TABLES: frozenset[str] = V3_TABLES
+
+V2_TABLES: frozenset[str] = frozenset(
     {
         "schema_metadata",
         "metric_epochs",
@@ -37,18 +90,9 @@ SHARED_TABLES: frozenset[str] = frozenset(
         "strategy_health",
         "regime_snapshots",
         "outcomes",
-        "bar_recoveries",
         "candidate_input_issues",
-        "session_shared_seals",
-    }
-)
-
-COHORT_TABLES: frozenset[str] = frozenset(
-    {
         "accounting_state",
         "session_runs",
-        "session_phases",
-        "session_execution_contexts",
         "committee_decisions",
         "order_intents",
         "intent_signals",
@@ -65,13 +109,10 @@ COHORT_TABLES: frozenset[str] = frozenset(
     }
 )
 
-ALL_TABLES: frozenset[str] = SHARED_TABLES | COHORT_TABLES
-
-# Canonical DDL: shared tables first, then cohort-scoped tables in FK order,
-# followed by explicit covering/lookup indexes.
+# Canonical v3 DDL: 11 shared tables + 17 cohort/ledger tables + 1 VIEW + indexes.
 DDL_STATEMENTS: tuple[str, ...] = (
     # ------------------------------------------------------------------
-    # Shared tables (14) — written once per session across all cohorts
+    # Shared tables (11) — written once per session across all cohorts
     # ------------------------------------------------------------------
     """CREATE TABLE IF NOT EXISTS schema_metadata (
         metadata_key TEXT PRIMARY KEY,
@@ -128,20 +169,10 @@ DDL_STATEMENTS: tuple[str, ...] = (
         ratio TEXT,
         cash_per_share TEXT,
         payment_date TEXT,
+        payment_observed_at TEXT,
         source TEXT NOT NULL,
         fetched_at TEXT NOT NULL,
         verified INTEGER NOT NULL CHECK(verified IN (0, 1))
-    )""",
-    """CREATE TABLE IF NOT EXISTS dividend_events (
-        dividend_event_id TEXT PRIMARY KEY,
-        action_id TEXT UNIQUE REFERENCES corporate_actions(action_id),
-        ticker TEXT NOT NULL,
-        ex_session TEXT NOT NULL,
-        payment_date TEXT,
-        cash_per_share TEXT NOT NULL,
-        source TEXT NOT NULL,
-        observed_at TEXT NOT NULL,
-        payload_json TEXT NOT NULL DEFAULT '{}'
     )""",
     """CREATE TABLE IF NOT EXISTS benchmark_observations (
         observation_id TEXT PRIMARY KEY,
@@ -184,18 +215,6 @@ DDL_STATEMENTS: tuple[str, ...] = (
         horizon_sessions INTEGER NOT NULL,
         payload_json TEXT NOT NULL
     )""",
-    """CREATE TABLE IF NOT EXISTS bar_recoveries (
-        recovery_id TEXT PRIMARY KEY,
-        recovery_kind TEXT NOT NULL CHECK(recovery_kind IN ('candidate', 'governed')),
-        contract_version TEXT NOT NULL,
-        evidence_digest TEXT NOT NULL,
-        epoch_id TEXT NOT NULL,
-        session TEXT NOT NULL,
-        ticker TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        UNIQUE(recovery_kind, epoch_id, session, ticker)
-    )""",
     """CREATE TABLE IF NOT EXISTS candidate_input_issues (
         issue_id TEXT PRIMARY KEY,
         epoch_id TEXT NOT NULL,
@@ -206,34 +225,9 @@ DDL_STATEMENTS: tuple[str, ...] = (
         created_at TEXT NOT NULL,
         UNIQUE(epoch_id, session, dependency_kind, ticker)
     )""",
-    """CREATE TABLE IF NOT EXISTS session_shared_seals (
-        session TEXT PRIMARY KEY,
-        epoch_id TEXT NOT NULL,
-        generation_id TEXT NOT NULL,
-        config_sha256 TEXT NOT NULL,
-        source_digest TEXT NOT NULL,
-        regime_digest TEXT NOT NULL,
-        signals_digest TEXT NOT NULL,
-        marks_digest TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        payload_sha256 TEXT NOT NULL,
-        sealed_at TEXT NOT NULL
-    )""",
     # ------------------------------------------------------------------
-    # Cohort-scoped tables (17) — partitioned & indexed by cohort_id
+    # Cohort-scoped & ledger-engine tables (17)
     # ------------------------------------------------------------------
-    """CREATE TABLE IF NOT EXISTS accounting_state (
-        cohort_id TEXT PRIMARY KEY,
-        cash TEXT NOT NULL,
-        realized_pnl TEXT NOT NULL,
-        slippage_cost TEXT NOT NULL,
-        commission_cost TEXT NOT NULL,
-        other_fees TEXT NOT NULL,
-        borrow_cost TEXT NOT NULL,
-        financing_cost TEXT NOT NULL,
-        dividend_cash TEXT NOT NULL,
-        high_water_mark TEXT NOT NULL
-    )""",
     """CREATE TABLE IF NOT EXISTS session_runs (
         session_run_id TEXT PRIMARY KEY,
         cohort_id TEXT NOT NULL,
@@ -242,35 +236,6 @@ DDL_STATEMENTS: tuple[str, ...] = (
         invalid_reason TEXT NOT NULL DEFAULT '',
         started_at TEXT,
         completed_at TEXT,
-        UNIQUE(cohort_id, session)
-    )""",
-    """CREATE TABLE IF NOT EXISTS session_phases (
-        session_phase_id TEXT PRIMARY KEY,
-        cohort_id TEXT NOT NULL,
-        session TEXT NOT NULL,
-        phase TEXT NOT NULL,
-        started_at TEXT,
-        completed_at TEXT,
-        pre_state_digest TEXT,
-        post_state_digest TEXT,
-        UNIQUE(cohort_id, session, phase)
-    )""",
-    """CREATE TABLE IF NOT EXISTS session_execution_contexts (
-        execution_context_id TEXT PRIMARY KEY,
-        cohort_id TEXT NOT NULL,
-        session TEXT NOT NULL,
-        epoch_id TEXT NOT NULL,
-        input_digest TEXT NOT NULL,
-        market_digest TEXT NOT NULL,
-        config_digest TEXT NOT NULL,
-        borrow_digest TEXT NOT NULL,
-        required_tickers_json TEXT NOT NULL,
-        economic_inputs_json TEXT NOT NULL,
-        provenance_json TEXT NOT NULL,
-        provenance_digest TEXT NOT NULL,
-        bound_at TEXT NOT NULL,
-        starting_state_digest TEXT NOT NULL DEFAULT '',
-        borrow_inputs_json TEXT NOT NULL DEFAULT '{}',
         UNIQUE(cohort_id, session)
     )""",
     """CREATE TABLE IF NOT EXISTS committee_decisions (
@@ -291,9 +256,12 @@ DDL_STATEMENTS: tuple[str, ...] = (
         created_at TEXT NOT NULL,
         eligible_session TEXT NOT NULL,
         price_rule TEXT NOT NULL,
-        status TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('pending','filled','rejected','cancelled','expired')),
         stop_price TEXT,
-        external_order_id TEXT
+        external_order_id TEXT,
+        terminal_at TEXT,
+        terminal_reason TEXT NOT NULL DEFAULT '',
+        meta_json TEXT NOT NULL DEFAULT '{}'
     )""",
     """CREATE TABLE IF NOT EXISTS intent_signals (
         cohort_id TEXT NOT NULL,
@@ -368,14 +336,14 @@ DDL_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS dividend_receivables (
         receivable_id TEXT PRIMARY KEY,
         cohort_id TEXT NOT NULL,
-        event_id TEXT NOT NULL REFERENCES dividend_events(dividend_event_id),
+        action_id TEXT NOT NULL REFERENCES corporate_actions(action_id),
         lot_id TEXT REFERENCES lots(lot_id),
         session TEXT NOT NULL,
         direction TEXT NOT NULL,
         amount TEXT NOT NULL,
         payment_date TEXT,
         settled_session TEXT,
-        UNIQUE(cohort_id, event_id, lot_id)
+        UNIQUE(cohort_id, action_id, lot_id)
     )""",
     """CREATE TABLE IF NOT EXISTS account_snapshots (
         snapshot_id TEXT PRIMARY KEY,
@@ -403,6 +371,7 @@ DDL_STATEMENTS: tuple[str, ...] = (
         high_water_mark TEXT NOT NULL,
         valid INTEGER NOT NULL CHECK(valid IN (0, 1)),
         invalid_reason TEXT NOT NULL DEFAULT '',
+        dividend_receivable TEXT NOT NULL DEFAULT '0',
         UNIQUE(cohort_id, session)
     )""",
     """CREATE TABLE IF NOT EXISTS staging_runs (
@@ -415,17 +384,49 @@ DDL_STATEMENTS: tuple[str, ...] = (
         post_state_digest TEXT NOT NULL,
         UNIQUE(cohort_id, session, epoch_id, policy_id)
     )""",
-    """CREATE TABLE IF NOT EXISTS policy_audit_records (
-        cohort_id TEXT NOT NULL,
-        record_type TEXT NOT NULL,
-        record_id TEXT NOT NULL,
-        session TEXT NOT NULL,
-        epoch_id TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        payload_sha256 TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY(cohort_id, record_type, record_id)
+    """CREATE TABLE IF NOT EXISTS exit_intent_lots (
+        intent_id TEXT NOT NULL REFERENCES order_intents(intent_id),
+        lot_id TEXT NOT NULL REFERENCES lots(lot_id),
+        quantity INTEGER NOT NULL,
+        PRIMARY KEY(intent_id, lot_id),
+        UNIQUE(lot_id, intent_id)
     )""",
+    """CREATE TABLE IF NOT EXISTS lot_action_applications (
+        application_id TEXT PRIMARY KEY,
+        action_id TEXT NOT NULL REFERENCES corporate_actions(action_id),
+        lot_id TEXT NOT NULL REFERENCES lots(lot_id),
+        applied_at TEXT NOT NULL,
+        detail TEXT NOT NULL,
+        UNIQUE(action_id, lot_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS intent_action_adjustments (
+        adjustment_id TEXT PRIMARY KEY,
+        action_id TEXT NOT NULL REFERENCES corporate_actions(action_id),
+        intent_id TEXT NOT NULL REFERENCES order_intents(intent_id),
+        adjustment_sequence INTEGER NOT NULL,
+        original_qty INTEGER NOT NULL,
+        adjusted_qty INTEGER NOT NULL,
+        original_stop_price TEXT,
+        adjusted_stop_price TEXT,
+        applied_at TEXT NOT NULL,
+        UNIQUE(action_id, intent_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS ticker_quarantines (
+        quarantine_id TEXT PRIMARY KEY,
+        cohort_id TEXT NOT NULL,
+        ticker TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        quarantined_at TEXT NOT NULL,
+        UNIQUE(cohort_id, ticker, reason)
+    )""",
+    # ------------------------------------------------------------------
+    # Read-only compatibility VIEW for cohort discovery (exact Decimal
+    # totals are computed in Python by PortfolioLedger._accounting_summary)
+    # ------------------------------------------------------------------
+    """CREATE VIEW IF NOT EXISTS accounting_state AS
+        SELECT DISTINCT cohort_id
+        FROM cash_events
+        WHERE event_type = 'opening'""",
     # ------------------------------------------------------------------
     # Indexes — shared tables
     # ------------------------------------------------------------------
@@ -435,27 +436,19 @@ DDL_STATEMENTS: tuple[str, ...] = (
         ON signals(epoch_id, policy_id, reference_session)""",
     """CREATE INDEX IF NOT EXISTS ix_corporate_actions_ticker_session
         ON corporate_actions(ticker, session)""",
-    """CREATE INDEX IF NOT EXISTS ix_dividend_events_ticker_ex
-        ON dividend_events(ticker, ex_session)""",
     """CREATE INDEX IF NOT EXISTS ix_strategy_health_epoch_session
         ON strategy_health(epoch_id, session, strategy)""",
     """CREATE INDEX IF NOT EXISTS ix_regime_snapshots_epoch
         ON regime_snapshots(epoch_id, session)""",
     """CREATE INDEX IF NOT EXISTS ix_outcomes_epoch_strategy
         ON outcomes(epoch_id, strategy, entry_session)""",
-    """CREATE INDEX IF NOT EXISTS ix_bar_recoveries_epoch_session
-        ON bar_recoveries(epoch_id, session)""",
     """CREATE INDEX IF NOT EXISTS ix_candidate_input_issues_epoch_session
         ON candidate_input_issues(epoch_id, session)""",
     # ------------------------------------------------------------------
-    # Indexes — cohort-scoped tables (every table indexed by cohort_id)
+    # Indexes — cohort-scoped tables
     # ------------------------------------------------------------------
     """CREATE INDEX IF NOT EXISTS ix_session_runs_cohort_session
         ON session_runs(cohort_id, session)""",
-    """CREATE INDEX IF NOT EXISTS ix_session_phases_cohort_session
-        ON session_phases(cohort_id, session, phase)""",
-    """CREATE INDEX IF NOT EXISTS ix_session_exec_ctx_cohort_session
-        ON session_execution_contexts(cohort_id, session)""",
     """CREATE INDEX IF NOT EXISTS ix_committee_decisions_cohort_session
         ON committee_decisions(cohort_id, session)""",
     """CREATE INDEX IF NOT EXISTS ix_order_intents_cohort_pending
@@ -482,8 +475,6 @@ DDL_STATEMENTS: tuple[str, ...] = (
         ON account_snapshots(cohort_id, session)""",
     """CREATE INDEX IF NOT EXISTS ix_staging_runs_cohort_session
         ON staging_runs(cohort_id, session)""",
-    """CREATE INDEX IF NOT EXISTS ix_policy_audit_cohort_type_session
-        ON policy_audit_records(cohort_id, record_type, session, epoch_id)""",
 )
 
 
@@ -491,26 +482,31 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _canonical_json_and_sha256(payload: Mapping[str, Any]) -> tuple[str, str]:
-    if not isinstance(payload, Mapping):
-        raise TypeError("payload must be a mapping")
-    encoded = json.dumps(
-        dict(payload),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    )
-    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
-    return encoded, digest
+_SAVEPOINT_COUNTER = itertools.count(1)
+
+
+def effective_immutable(path: Path, requested_immutable: bool) -> bool:
+    """Only honor SQLite immutable=1 when requested and no active WAL/SHM sidecar exists."""
+    if not requested_immutable:
+        return False
+    wal_path = Path(f"{path}-wal")
+    shm_path = Path(f"{path}-shm")
+    try:
+        if wal_path.exists() and wal_path.stat().st_size > 0:
+            return False
+        if shm_path.exists():
+            return False
+    except OSError:
+        return False
+    return True
 
 
 class GenerationDB:
     """Unified single-SQLite-per-generation database handle.
 
-    Every connection is opened through ``orchestration._io.open_sqlite`` with
-    ``contextlib.closing()``, WAL mode, ``PRAGMA busy_timeout=10000``,
-    ``PRAGMA foreign_keys=ON``, and ``PRAGMA synchronous=FULL``.
+    Every connection is opened through ``orchestration._io`` with WAL mode,
+    ``PRAGMA busy_timeout=10000``, ``PRAGMA foreign_keys=ON``, and
+    ``PRAGMA synchronous=FULL``.
     """
 
     def __init__(
@@ -520,16 +516,30 @@ class GenerationDB:
         readonly: bool = False,
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         immutable: bool = False,
+        shared_connection: bool = False,
     ) -> None:
         self.path = Path(path)
         self.readonly = bool(readonly)
         self.busy_timeout_ms = busy_timeout_ms
         self.immutable = bool(immutable)
+        self._shared_connection: sqlite3.Connection | None = None
+        self._shared_conn_thread_id: int | None = None
         if self.readonly:
+            if shared_connection:
+                raise ValueError("shared_connection=True requires readonly=False")
             if not self.path.is_file():
                 raise FileNotFoundError(self.path)
-            present = self.table_names()
-            missing = ALL_TABLES - present
+            version = self.schema_version()
+            if version not in SUPPORTED_READONLY_SCHEMA_VERSIONS:
+                raise ValueError(
+                    f"unsupported generation database schema_version: {version}"
+                )
+            present_tables = self.table_names()
+            present_relations = present_tables | self.view_names()
+            expected_tables = V2_TABLES if version == 2 else V3_TABLES
+            missing = (expected_tables - {"accounting_state"}) - present_tables
+            if "accounting_state" not in present_relations:
+                missing = missing | {"accounting_state"}
             if missing:
                 raise ValueError(
                     f"generation database schema incomplete; missing tables: {sorted(missing)}"
@@ -537,7 +547,42 @@ class GenerationDB:
         else:
             if self.immutable:
                 raise ValueError("immutable=True requires readonly=True")
-            self.initialize()
+            if shared_connection:
+                self._shared_connection = connect_sqlite(
+                    self.path,
+                    readonly=False,
+                    busy_timeout_ms=self.busy_timeout_ms,
+                    isolation_level=None,
+                )
+                self._shared_conn_thread_id = threading.get_ident()
+            try:
+                self.initialize()
+            except BaseException:
+                self.close()
+                raise
+
+    @property
+    def shared_connection(self) -> sqlite3.Connection | None:
+        if (
+            self._shared_connection is not None
+            and threading.get_ident() == self._shared_conn_thread_id
+        ):
+            return self._shared_connection
+        return None
+
+    def close(self) -> None:
+        conn = self._shared_connection
+        self._shared_connection = None
+        self._shared_conn_thread_id = None
+        if conn is not None:
+            with closing(conn):
+                pass
+
+    def __enter__(self) -> GenerationDB:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
 
     @classmethod
     def for_state_dir(
@@ -547,6 +592,7 @@ class GenerationDB:
         readonly: bool = False,
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         immutable: bool = False,
+        shared_connection: bool = False,
     ) -> GenerationDB:
         """Open ``<state_dir>/generation.sqlite3``."""
         return cls(
@@ -554,6 +600,7 @@ class GenerationDB:
             readonly=readonly,
             busy_timeout_ms=busy_timeout_ms,
             immutable=immutable,
+            shared_connection=shared_connection,
         )
 
     @classmethod
@@ -564,7 +611,7 @@ class GenerationDB:
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         immutable: bool = False,
     ) -> GenerationDB:
-        """Open an existing generation database in strict read-only mode."""
+        """Open an existing v2 or v3 generation database in strict read-only mode."""
         return cls(
             path,
             readonly=True,
@@ -577,16 +624,29 @@ class GenerationDB:
         self,
         *,
         readonly: bool | None = None,
+        immutable: bool | None = None,
     ) -> Iterator[sqlite3.Connection]:
         """Yield a managed SQLite connection with closing() enforced."""
         use_ro = self.readonly if readonly is None else bool(readonly)
         if self.readonly and not use_ro:
             raise PermissionError("GenerationDB was opened readonly")
+        shared = self.shared_connection
+        if shared is not None and not self.readonly and not use_ro:
+            yield shared
+            return
+        req_immutable = (
+            self.immutable
+            if immutable is None
+            else (bool(immutable) or self.immutable)
+        )
+        use_immutable = (
+            effective_immutable(self.path, req_immutable) if use_ro else False
+        )
         with open_sqlite(
             self.path,
             readonly=use_ro,
             busy_timeout_ms=self.busy_timeout_ms,
-            immutable=self.immutable if use_ro else False,
+            immutable=use_immutable,
         ) as conn:
             yield conn
 
@@ -595,6 +655,33 @@ class GenerationDB:
         """Yield a read-write SQLite connection wrapped in an explicit transaction."""
         if self.readonly:
             raise PermissionError("cannot start write transaction on readonly GenerationDB")
+        shared = self.shared_connection
+        if shared is not None:
+            if shared.in_transaction:
+                sp_name = f"sp_{next(_SAVEPOINT_COUNTER)}"
+                shared.execute(f"SAVEPOINT {sp_name}")
+                try:
+                    yield shared
+                except BaseException:
+                    if shared.in_transaction:
+                        shared.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                        shared.execute(f"RELEASE SAVEPOINT {sp_name}")
+                    raise
+                else:
+                    if shared.in_transaction:
+                        shared.execute(f"RELEASE SAVEPOINT {sp_name}")
+                return
+            shared.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            try:
+                yield shared
+            except BaseException:
+                if shared.in_transaction:
+                    shared.execute("ROLLBACK")
+                raise
+            else:
+                if shared.in_transaction:
+                    shared.execute("COMMIT")
+            return
         with open_sqlite(
             self.path,
             readonly=False,
@@ -613,11 +700,24 @@ class GenerationDB:
                     conn.execute("COMMIT")
 
     def initialize(self) -> None:
-        """Idempotently create all 31 tables, indexes, and schema_metadata rows."""
+        """Idempotently create all 28 v3 tables, 1 view, indexes, and schema_metadata."""
         if self.readonly:
             raise PermissionError("cannot initialize readonly GenerationDB")
         created_at = _utc_now_iso()
         with self.transaction(immediate=True) as conn:
+            meta_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_metadata'"
+            ).fetchone()
+            if meta_exists is not None:
+                row = conn.execute(
+                    "SELECT metadata_value FROM schema_metadata WHERE metadata_key = 'schema_version'"
+                ).fetchone()
+                if row is not None and int(row["metadata_value"]) != SCHEMA_VERSION:
+                    raise ValueError(
+                        f"cannot open schema v{row['metadata_value']} generation database "
+                        f"for write (expected schema v{SCHEMA_VERSION}); "
+                        "use open_readonly() for historical generations"
+                    )
             for statement in DDL_STATEMENTS:
                 conn.execute(statement)
             conn.execute(
@@ -636,6 +736,11 @@ class GenerationDB:
     def schema_version(self) -> int:
         """Return integer schema_version stored in schema_metadata."""
         with self.connect(readonly=True) as conn:
+            meta_exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_metadata'"
+            ).fetchone()
+            if meta_exists is None:
+                raise ValueError("schema_metadata table missing")
             row = conn.execute(
                 "SELECT metadata_value FROM schema_metadata WHERE metadata_key = 'schema_version'"
             ).fetchone()
@@ -648,6 +753,14 @@ class GenerationDB:
         with self.connect(readonly=True) as conn:
             rows = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+            return frozenset(row["name"] for row in rows)
+
+    def view_names(self) -> frozenset[str]:
+        """Return all user view names present in the database."""
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'view' AND name NOT LIKE 'sqlite_%'"
             ).fetchall()
             return frozenset(row["name"] for row in rows)
 
@@ -669,240 +782,150 @@ class GenerationDB:
             fk_rows = conn.execute("PRAGMA foreign_key_check").fetchall()
             return len(fk_rows) == 0
 
-    def write_policy_audit_record(
+    def save_regime_snapshot(
         self,
+        regime: Mapping[str, Any],
         *,
-        cohort_id: str,
-        record_type: str,
-        record_id: str,
-        session: str,
-        epoch_id: str,
-        payload: Mapping[str, Any],
-        created_at: str | None = None,
-        conn: sqlite3.Connection | None = None,
-    ) -> str:
-        """Write an idempotent digest-verified policy audit envelope.
-
-        Returns ``payload_sha256``. Rewriting the same ``(cohort_id, record_type,
-        record_id)`` with identical ``session``, ``epoch_id``, and digest is a
-        no-op; conflicting content raises ``ValueError``.
-        """
-        payload_json, payload_sha256 = _canonical_json_and_sha256(payload)
-        timestamp = created_at or _utc_now_iso()
-
-        def _apply(active_conn: sqlite3.Connection) -> str:
-            existing = active_conn.execute(
-                """SELECT session, epoch_id, payload_json, payload_sha256
-                   FROM policy_audit_records
-                   WHERE cohort_id = ? AND record_type = ? AND record_id = ?""",
-                (cohort_id, record_type, record_id),
-            ).fetchone()
-            if existing is not None:
-                if (
-                    existing["session"] == session
-                    and existing["epoch_id"] == epoch_id
-                    and existing["payload_sha256"] == payload_sha256
-                    and existing["payload_json"] == payload_json
-                ):
-                    return payload_sha256
-                raise ValueError(
-                    f"policy_audit_records conflict for ({cohort_id!r}, {record_type!r}, {record_id!r})"
-                )
-            active_conn.execute(
-                """INSERT INTO policy_audit_records (
-                       cohort_id, record_type, record_id, session, epoch_id,
-                       payload_json, payload_sha256, created_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    cohort_id,
-                    record_type,
-                    record_id,
-                    session,
-                    epoch_id,
-                    payload_json,
-                    payload_sha256,
-                    timestamp,
-                ),
-            )
-            return payload_sha256
-
-        if conn is not None:
-            return _apply(conn)
-        with self.transaction(immediate=True) as tx_conn:
-            return _apply(tx_conn)
-
-    def read_policy_audit_records(
-        self,
-        *,
-        cohort_id: str,
-        record_type: str | None = None,
-        session: str | None = None,
+        session: date | None = None,
         epoch_id: str | None = None,
-        conn: sqlite3.Connection | None = None,
-    ) -> list[dict[str, Any]]:
-        """Read and digest-verify policy audit records for one cohort."""
-        clauses = ["cohort_id = ?"]
-        params: list[Any] = [cohort_id]
-        if record_type is not None:
-            clauses.append("record_type = ?")
-            params.append(record_type)
-        if session is not None:
-            clauses.append("session = ?")
-            params.append(session)
-        if epoch_id is not None:
-            clauses.append("epoch_id = ?")
-            params.append(epoch_id)
-        sql = (
-            "SELECT cohort_id, record_type, record_id, session, epoch_id, "
-            "payload_json, payload_sha256, created_at "
-            f"FROM policy_audit_records WHERE {' AND '.join(clauses)} "
-            "ORDER BY session, record_type, record_id"
+        horizon: str | None = None,
+        execution_valid: bool | None = None,
+        staging_valid: bool | None = None,
+        candidate_bar_quarantines: tuple[str, ...] = (),
+    ) -> None:
+        """Persist one idempotent post-resolution regime observation."""
+        snapshot = dict(regime)
+        if session is not None or epoch_id is not None or horizon is not None:
+            if (
+                not isinstance(session, date)
+                or isinstance(session, datetime)
+                or not isinstance(epoch_id, str)
+                or not epoch_id.strip()
+                or not isinstance(horizon, str)
+                or not horizon.strip()
+                or not isinstance(execution_valid, bool)
+                or not isinstance(staging_valid, bool)
+            ):
+                raise ValueError("regime snapshot governance metadata is incomplete")
+            quarantines = sorted(set(candidate_bar_quarantines))
+            if any(not ticker or ticker != ticker.upper() for ticker in quarantines):
+                raise ValueError("regime snapshot candidate quarantine is invalid")
+            snapshot.update(
+                {
+                    "session": session.isoformat(),
+                    "epoch_id": epoch_id,
+                    "horizon": horizon,
+                    "screening_status": "valid" if staging_valid else "degraded",
+                    "execution_valid": execution_valid,
+                    "staging_valid": staging_valid,
+                    "candidate_bar_quarantines": quarantines,
+                }
+            )
+
+        session_str = str(
+            snapshot.get("session")
+            or datetime.now(timezone.utc).date().isoformat()
         )
+        resolved_epoch = str(snapshot.get("epoch_id") or "")
+        regime_label = str(
+            snapshot.get("overall_regime")
+            or snapshot.get("regime")
+            or snapshot.get("regime_label")
+            or snapshot.get("label")
+            or "unknown"
+        )
+        raw_vix = snapshot.get(
+            "vix_close", snapshot.get("vix_level", snapshot.get("vix"))
+        )
+        vix_close = None if raw_vix is None else str(raw_vix)
+        captured_at = str(snapshot.get("timestamp") or _utc_now_iso())
+        comparable_payload = {k: v for k, v in snapshot.items() if k != "timestamp"}
+        payload_json, payload_sha256 = sha256_canonical(comparable_payload)
 
-        def _query(active_conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            rows = active_conn.execute(sql, params).fetchall()
-            records: list[dict[str, Any]] = []
-            for row in rows:
-                actual_sha = hashlib.sha256(row["payload_json"].encode("utf-8")).hexdigest()
-                if actual_sha != row["payload_sha256"]:
-                    raise ValueError(
-                        f"policy_audit_records digest mismatch for {row['record_id']!r}"
-                    )
-                records.append(
-                    {
-                        "cohort_id": row["cohort_id"],
-                        "record_type": row["record_type"],
-                        "record_id": row["record_id"],
-                        "session": row["session"],
-                        "epoch_id": row["epoch_id"],
-                        "payload": json.loads(row["payload_json"]),
-                        "payload_sha256": row["payload_sha256"],
-                        "created_at": row["created_at"],
-                    }
-                )
-            return records
-
-        if conn is not None:
-            return _query(conn)
-        with self.connect(readonly=True) as ro_conn:
-            return _query(ro_conn)
-
-    def write_session_shared_seal(
-        self,
-        *,
-        session: str,
-        epoch_id: str,
-        generation_id: str,
-        config_sha256: str,
-        source_digest: str,
-        regime_digest: str,
-        signals_digest: str,
-        marks_digest: str,
-        payload: Mapping[str, Any],
-        sealed_at: str | None = None,
-        conn: sqlite3.Connection | None = None,
-    ) -> str:
-        """Persist the immutable shared once-per-session seal."""
-        payload_json, payload_sha256 = _canonical_json_and_sha256(payload)
-        timestamp = sealed_at or _utc_now_iso()
-
-        def _apply(active_conn: sqlite3.Connection) -> str:
-            existing = active_conn.execute(
-                """SELECT epoch_id, generation_id, config_sha256, source_digest,
-                          regime_digest, signals_digest, marks_digest,
-                          payload_json, payload_sha256
-                   FROM session_shared_seals WHERE session = ?""",
-                (session,),
+        with self.transaction(immediate=True) as conn:
+            existing = conn.execute(
+                """SELECT epoch_id, payload_json, payload_sha256
+                   FROM regime_snapshots WHERE session = ?""",
+                (session_str,),
             ).fetchone()
             if existing is not None:
+                actual_sha = hashlib.sha256(
+                    existing["payload_json"].encode("utf-8")
+                ).hexdigest()
+                if actual_sha != existing["payload_sha256"]:
+                    raise ValueError(
+                        f"regime_snapshots digest mismatch for session {session_str!r}"
+                    )
                 if (
-                    existing["epoch_id"] == epoch_id
-                    and existing["generation_id"] == generation_id
-                    and existing["config_sha256"] == config_sha256
-                    and existing["source_digest"] == source_digest
-                    and existing["regime_digest"] == regime_digest
-                    and existing["signals_digest"] == signals_digest
-                    and existing["marks_digest"] == marks_digest
-                    and existing["payload_sha256"] == payload_sha256
+                    existing["payload_sha256"] == payload_sha256
                     and existing["payload_json"] == payload_json
                 ):
-                    return payload_sha256
-                raise ValueError(f"session_shared_seals conflict for session {session!r}")
-            active_conn.execute(
-                """INSERT INTO session_shared_seals (
-                       session, epoch_id, generation_id, config_sha256,
-                       source_digest, regime_digest, signals_digest, marks_digest,
-                       payload_json, payload_sha256, sealed_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    return
+                existing_payload = json.loads(existing["payload_json"])
+                if (
+                    existing_payload.get("staging_valid") is False
+                    and staging_valid is True
+                ):
+                    raise ValueError(
+                        "degraded regime snapshot cannot be promoted to clean evidence"
+                    )
+                raise ValueError("regime snapshot replay has unequal payload")
+            conn.execute(
+                """INSERT INTO regime_snapshots (
+                       session, epoch_id, regime_label, vix_close,
+                       payload_json, payload_sha256, captured_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    session,
-                    epoch_id,
-                    generation_id,
-                    config_sha256,
-                    source_digest,
-                    regime_digest,
-                    signals_digest,
-                    marks_digest,
+                    session_str,
+                    resolved_epoch,
+                    regime_label,
+                    vix_close,
                     payload_json,
                     payload_sha256,
-                    timestamp,
+                    captured_at,
                 ),
             )
-            return payload_sha256
+        logger.info("Saved regime snapshot for session %s", session_str)
 
-        if conn is not None:
-            return _apply(conn)
-        with self.transaction(immediate=True) as tx_conn:
-            return _apply(tx_conn)
-
-    def read_session_shared_seal(
-        self,
-        session: str,
-        *,
-        conn: sqlite3.Connection | None = None,
-    ) -> dict[str, Any] | None:
-        """Read and digest-verify the shared session seal if present."""
-        sql = (
-            "SELECT session, epoch_id, generation_id, config_sha256, source_digest, "
-            "regime_digest, signals_digest, marks_digest, payload_json, "
-            "payload_sha256, sealed_at "
-            "FROM session_shared_seals WHERE session = ?"
-        )
-
-        def _query(active_conn: sqlite3.Connection) -> dict[str, Any] | None:
-            row = active_conn.execute(sql, (session,)).fetchone()
-            if row is None:
-                return None
-            actual_sha = hashlib.sha256(row["payload_json"].encode("utf-8")).hexdigest()
+    def load_regime_history(self) -> list[dict[str, Any]]:
+        """Read all regime snapshots ordered by session (strictly read-only)."""
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(
+                """SELECT session, payload_json, payload_sha256, captured_at
+                   FROM regime_snapshots ORDER BY session"""
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            actual_sha = hashlib.sha256(
+                row["payload_json"].encode("utf-8")
+            ).hexdigest()
             if actual_sha != row["payload_sha256"]:
-                raise ValueError(f"session_shared_seals digest mismatch for {session!r}")
-            return {
-                "session": row["session"],
-                "epoch_id": row["epoch_id"],
-                "generation_id": row["generation_id"],
-                "config_sha256": row["config_sha256"],
-                "source_digest": row["source_digest"],
-                "regime_digest": row["regime_digest"],
-                "signals_digest": row["signals_digest"],
-                "marks_digest": row["marks_digest"],
-                "payload": json.loads(row["payload_json"]),
-                "payload_sha256": row["payload_sha256"],
-                "sealed_at": row["sealed_at"],
-            }
+                raise ValueError(
+                    f"regime_snapshots digest mismatch for session {row['session']!r}"
+                )
+            entry = dict(json.loads(row["payload_json"]))
+            entry.setdefault("session", row["session"])
+            entry.setdefault("timestamp", row["captured_at"])
+            results.append(entry)
+        return results
 
-        if conn is not None:
-            return _query(conn)
-        with self.connect(readonly=True) as ro_conn:
-            return _query(ro_conn)
+    def load_latest_regime(self) -> dict[str, Any] | None:
+        """Load the most recent regime snapshot without any disk writes."""
+        history = self.load_regime_history()
+        return history[-1] if history else None
 
 
 __all__ = [
     "GENERATION_DB_FILENAME",
     "SCHEMA_VERSION",
     "SCHEMA_NAME",
+    "SUPPORTED_READONLY_SCHEMA_VERSIONS",
     "DEFAULT_BUSY_TIMEOUT_MS",
     "SHARED_TABLES",
     "COHORT_TABLES",
+    "V2_TABLES",
+    "V3_TABLES",
+    "V3_VIEWS",
     "ALL_TABLES",
     "DDL_STATEMENTS",
     "GenerationDB",

@@ -205,26 +205,22 @@ def test_unverified_or_conflicting_action_durably_quarantines_without_mutating_l
         )
         assert (
             ledger.connection.execute(
-                "SELECT COUNT(*) FROM session_invalidations"
-            ).fetchone()[0]
-            == 1
-        )
-        assert (
-            ledger.connection.execute(
                 "SELECT COUNT(*) FROM ticker_quarantines"
             ).fetchone()[0]
             == 1
         )
+        assert ledger.session_is_valid(SESSION) is False
 
         ledger.apply_corporate_actions(
             SESSION, [_action("conflict", "split", ratio="2")]
         )
-        ledger.apply_corporate_actions(
+        conflict_events = ledger.apply_corporate_actions(
             SESSION, [_action("conflict", "split", ratio="3")]
         )
+        assert conflict_events[0].flagged is True
         assert (
             ledger.connection.execute(
-                "SELECT COUNT(*) FROM session_invalidations"
+                "SELECT COUNT(*) FROM ticker_quarantines"
             ).fetchone()[0]
             == 2
         )
@@ -349,7 +345,7 @@ def test_same_timestamp_split_chain_replays_in_persisted_causal_order_across_res
         reopened.close()
 
 
-def test_each_conflicting_action_payload_is_persisted_as_immutable_evidence(tmp_path):
+def test_conflicting_action_payload_does_not_overwrite_recorded_action(tmp_path):
     ledger = PortfolioLedger(tmp_path / "ledger.db", COHORT, Decimal("5000"))
     try:
         _opened_long(ledger)
@@ -362,12 +358,11 @@ def test_each_conflicting_action_payload_is_persisted_as_immutable_evidence(tmp_
         ledger.apply_corporate_actions(
             SESSION, [_action("conflict", "split", ratio="4")]
         )
-        rows = ledger.connection.execute(
-            "SELECT action_id, content_hash, attempted_payload FROM corporate_action_conflicts ORDER BY content_hash"
-        ).fetchall()
-        assert len(rows) == 2
-        assert {row[0] for row in rows} == {"conflict"}
-        assert all("ratio" in row[2] for row in rows)
+        row = ledger.connection.execute(
+            "SELECT ratio FROM corporate_actions WHERE action_id = 'conflict'"
+        ).fetchone()
+        assert row is not None and row[0] == "2"
+        assert not ledger.session_is_valid(SESSION, "AAPL")
     finally:
         ledger.close()
 

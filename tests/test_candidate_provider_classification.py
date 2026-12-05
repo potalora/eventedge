@@ -20,21 +20,20 @@ def offline(monkeypatch):
 
 
 def _run_case(tmp_path, monkeypatch, *, failure=None, healthy=True, source_error=False):
-    from tradingagents.strategies.orchestration import daily_pipeline
-    original = daily_pipeline.run_candidate_volatility_validation
-    def validate(state):
+    from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
+    original = DailyRunner._run_candidate_volatility_validation
+    def validate(self, state):
         if source_error:
             state.shared_data["yfinance"]["error"] = "provider outage"
-        # The shared offline fixture owns the legacy engine mock. Bind its
-        # synthetic responses explicitly to the new strict acquisition seam.
+        original_fetch = self.data_acquisition.fetch_missing_prices
         def strict_fetch(tickers, start, end, *, strict=False):
             assert strict
             if failure is not None:
                 raise failure
-            return state.first_engine._fetch_missing_prices(tickers, start, end)
-        monkeypatch.setattr(state.first_engine.data_acquisition, "fetch_missing_prices", strict_fetch)
-        return original(state)
-    monkeypatch.setattr(daily_pipeline, "run_candidate_volatility_validation", validate)
+            return original_fetch(tickers, start, end)
+        monkeypatch.setattr(self.data_acquisition, "fetch_missing_prices", strict_fetch)
+        return original(self, state)
+    monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", validate)
     staged = {}
     histories = {"UI": _history(.031).iloc[:0]}
     if healthy:
@@ -60,8 +59,7 @@ def test_unproven_candidate_failure_holds_all_books(tmp_path, monkeypatch, failu
         assert all(row["error"] and not row["staging_valid"] for row in results.values())
         assert not owner._metric_store.read_candidate_input_issues(owner._epoch_id, SESSION)
     finally:
-        for cohort in owner.cohorts:
-            cohort["ledger"].close()
+        owner.close()
 
 
 @pytest.mark.parametrize("response", ["unavailable", "empty"])
@@ -85,10 +83,9 @@ def test_proven_local_miss_with_healthy_peer_remains_isolated(tmp_path, monkeypa
         issues = owner._metric_store.read_candidate_input_issues(owner._epoch_id, SESSION)
         assert len(issues) == 1 and issues[0].ticker == "UI"
         assert len(staged) == 16
-        assert all(not row["error"] and row["staging_valid"] for row in results.values())
+        assert all(not row["error"] and row["degraded"] and not row["staging_valid"] for row in results.values())
     finally:
-        for cohort in owner.cohorts:
-            cohort["ledger"].close()
+        owner.close()
 
 
 @pytest.mark.parametrize("response", ["empty", "transport", "defect"])
@@ -130,7 +127,7 @@ def test_strict_acquisition_preserves_failure_while_legacy_stays_best_effort(mon
 def test_invalid_cached_candidate_history_reaches_strict_yahoo_acquisition(
     tmp_path, monkeypatch, response
 ):
-    from tradingagents.strategies.orchestration import daily_pipeline
+    from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 
     full = _history(.031)
     short = full.tail(12)
@@ -142,15 +139,15 @@ def test_invalid_cached_candidate_history_reaches_strict_yahoo_acquisition(
         return {"full": full, "short": short, "unknown_empty": full.iloc[:0]}[response]
 
     monkeypatch.setattr(source, "fetch_prices", fetch_prices)
-    original = daily_pipeline.run_candidate_volatility_validation
+    original = DailyRunner._run_candidate_volatility_validation
 
-    def validate(state):
-        service = state.first_engine.data_acquisition
+    def validate(self, state):
+        service = self.data_acquisition
         monkeypatch.setattr(service, "registry", SimpleNamespace(get=lambda name: source))
         monkeypatch.setattr(service, "fetch_missing_prices", DataAcquisitionService.fetch_missing_prices.__get__(service))
-        return original(state)
+        return original(self, state)
 
-    monkeypatch.setattr(daily_pipeline, "run_candidate_volatility_validation", validate)
+    monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", validate)
     staged = {}
     owner, results, _ = _run_staging_matrix(
         tmp_path, monkeypatch, {"UI": short, "NCL": _history(.033)},
@@ -176,5 +173,4 @@ def test_invalid_cached_candidate_history_reaches_strict_yahoo_acquisition(
             assert not staged and not issues
             assert all(row["error"] and not row["staging_valid"] for row in results.values())
     finally:
-        for cohort in owner.cohorts:
-            cohort["ledger"].close()
+        owner.close()

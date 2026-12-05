@@ -16,16 +16,20 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
-import sys
-import tempfile
-import time
 from typing import Any
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
+from tradingagents.strategies.http_client import strip_url_query
+
 from .fetch_errors import SourceFetchError, source_fetch_error
-from .request_policy import provider_request, provider_subbudget, provider_timeout
+from .request_policy import (
+    provider_clock_time,
+    provider_request,
+    provider_subbudget,
+    provider_timeout,
+    read_bounded_response,
+)
 
 # Key US agricultural states (Corn Belt + Plains)
 AG_STATES = {
@@ -75,8 +79,6 @@ HEAT_STRESS_F = 95  # Corn/soy stress threshold
 FROST_THRESHOLD_F = 32  # Killing frost
 
 NCEI_ACCESS_URL = "https://www.ncei.noaa.gov/access/services/data/v1"
-CATALOG_URL = "https://www.ncei.noaa.gov/pub/data/ghcn/daily"
-YEARLY_URL = CATALOG_URL + "/by_year"
 DELIVERY_POLICY = "ghcnd_yearly_v1"
 NUMERIC_POLICY = "ghcnd_metric_exact_to_standard_v1"
 REGIONAL_BUDGET_SECONDS = 60
@@ -110,135 +112,44 @@ def _invalid(message="NOAA station response invalid"):
     return SourceFetchError(message, reason_code="invalid_response")
 
 
-class _LocalHTTPResponse:
-    """A completed body with explicit ownership of its private directory."""
-
-    def __init__(self, status_code, headers, directory, body=None):
-        self.status_code, self.headers = status_code, headers
-        self.directory, self.body = directory, body
-
-    def iter_content(self, chunk_size):
-        if self.body is not None:
-            while chunk := self.body.read(chunk_size):
-                yield chunk
-
-    def close(self):
-        try:
-            if self.body is not None:
-                self.body.close()
-        finally:
-            self.directory.cleanup()
-
-
 def _attach_diagnostics(exc: SourceFetchError, diag: dict[str, Any]) -> SourceFetchError:
     if diag:
         exc.partial_data = {**exc.partial_data, "_diagnostics": diag}
     return exc
 
 
-def _yearly_http_get(url, *, stream, allow_redirects, timeout, headers, max_bytes):
-    """Acquire in a killable worker; preserves real transport diagnostics."""
+def _yearly_http_get(url, *, stream=True, allow_redirects=False, timeout=(5, 15), headers=None):
+    """Streaming in-process httpx GET hook for NOAA station CSV downloads."""
+    from tradingagents.strategies.http_client import httpx_request, strip_url_query
+
+    if allow_redirects:
+        raise _invalid("NOAA redirects unsupported")
     provider_timeout("noaa")
-    directory = tempfile.TemporaryDirectory(prefix="eventedge-noaa-http-")
-    child, owned = None, True
+    req_headers = {"Accept-Encoding": "identity"}
+    if isinstance(headers, dict):
+        if headers.get("If-None-Match"):
+            req_headers["If-None-Match"] = str(headers["If-None-Match"])[:128]
+        if headers.get("Accept-Encoding"):
+            req_headers["Accept-Encoding"] = str(headers["Accept-Encoding"])
     try:
-        output = Path(directory.name) / "body"
-        command = [
-            sys.executable,
-            str(Path(__file__).with_name("noaa_yearly_transport.py")),
-            "--url", url,
-            "--output", str(output),
-            "--max-bytes", str(max_bytes),
-            "--connect-timeout", str(timeout[0]),
-            "--read-timeout", str(timeout[1]),
-        ]
-        if isinstance(headers, dict) and headers.get("If-None-Match"):
-            command.extend(["--if-none-match", str(headers["If-None-Match"])])
-        child_env = {"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "PYTHONIOENCODING": "utf-8"}
-        child = subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=child_env,
-            close_fds=True,
+        return httpx_request(
+            "GET",
+            url,
+            headers=req_headers,
+            timeout=timeout,
+            stream=stream,
+            allow_redirects=False,
         )
-        try:
-            metadata, stderr_bytes = child.communicate(
-                timeout=provider_timeout("noaa", maximum=REGIONAL_BUDGET_SECONDS)
-            )
-        except subprocess.TimeoutExpired:
-            child.kill()
-            child.communicate()
-            raise _attach_diagnostics(
-                SourceFetchError("NOAA network acquisition deadline exhausted", reason_code="timeout"),
-                {"error_class": "TimeoutExpired", "error_message": "NOAA transport worker timed out"},
-            ) from None
-        provider_timeout("noaa")
-        stderr_excerpt = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()[:256]
-        if child.returncode or not metadata or len(metadata) > 4096:
-            raise _attach_diagnostics(
-                _invalid("NOAA network worker metadata invalid"),
-                {
-                    "error_class": "WorkerProcessError",
-                    "error_message": stderr_excerpt or f"returncode={child.returncode}",
-                },
-            )
-        try:
-            result = json.loads(metadata)
-            if not isinstance(result, dict):
-                raise ValueError
-            reason = result.get("reason_code")
-            if reason is not None:
-                if reason not in ("timeout", "transport_error", "invalid_response", "provider_error"):
-                    raise ValueError
-                diag = {
-                    k: str(result[k])[:200]
-                    for k in ("error_class", "error_message")
-                    if isinstance(result.get(k), str) and result.get(k)
-                }
-                if stderr_excerpt and "error_message" not in diag:
-                    diag["error_message"] = stderr_excerpt
-                raise _attach_diagnostics(
-                    SourceFetchError("NOAA network acquisition failed", reason_code=reason),
-                    diag,
-                )
-            status, safe_headers = result["status_code"], result["headers"]
-            if type(status) is not int or not 100 <= status <= 599 or not isinstance(safe_headers, dict):
-                raise ValueError
-            if set(safe_headers) - {"Content-Length", "Content-Encoding", "Retry-After", "ETag"} or any(
-                not isinstance(value, str) or len(value) > 128 for value in safe_headers.values()
-            ):
-                raise ValueError
-            body = None
-            if 200 <= status < 300:
-                count, digest = result["bytes"], result["sha256"]
-                if (
-                    type(count) is not int
-                    or not 0 < count <= max_bytes
-                    or not isinstance(digest, str)
-                    or not re.fullmatch("[0-9a-f]{64}", digest)
-                ):
-                    raise ValueError
-                if output.stat().st_size != count:
-                    raise ValueError
-                body = output.open("rb")
-            response = _LocalHTTPResponse(status, safe_headers, directory, body)
-            owned = False
-            return response
-        except SourceFetchError:
-            raise
-        except (ValueError, TypeError, KeyError, OSError) as exc:
-            raise _attach_diagnostics(
-                _invalid("NOAA network worker metadata invalid"),
-                {"error_class": type(exc).__name__, "error_message": stderr_excerpt or str(exc)[:200]},
-            ) from None
-    finally:
-        if child is not None and child.poll() is None:
-            child.kill()
-            child.communicate()
-        if owned:
-            directory.cleanup()
+    except SourceFetchError as exc:
+        raise _attach_diagnostics(
+            SourceFetchError("NOAA network acquisition failed", reason_code=exc.reason_code, http_status=exc.http_status),
+            {"error_class": type(exc).__name__, "error_message": strip_url_query(str(exc))},
+        ) from None
+    except Exception as exc:
+        raise _attach_diagnostics(
+            source_fetch_error("NOAA network acquisition failed", exc),
+            {"error_class": type(exc).__name__, "error_message": strip_url_query(str(exc))},
+        ) from None
 
 
 class NOAAYearlySource:
@@ -311,7 +222,7 @@ class NOAAYearlySource:
         with provider_subbudget(
             "noaa",
             maximum_seconds=REGIONAL_BUDGET_SECONDS,
-            absolute_deadline=time.monotonic() + REGIONAL_BUDGET_SECONDS,
+            absolute_deadline=provider_clock_time("noaa") + REGIONAL_BUDGET_SECONDS,
         ):
             provider_timeout("noaa")
             yield
@@ -373,7 +284,9 @@ class NOAAYearlySource:
         except OSError:
             pass
 
-    def _download_station_csv(self, start: str, end: str, vintage: str) -> tuple[bytes, dict[str, Any]]:
+    def _download_station_csv(
+        self, start: str, end: str, vintage: str
+    ) -> tuple[bytes, dict[str, Any], tuple[str, str, bytes, str | None] | None]:
         roster_hash = hashlib.sha256(",".join(sorted(CORN_BELT_STATIONS)).encode("ascii")).hexdigest()[:12]
         cache_key = f"ghcnd_cornbelt_{start}_{end}_{roster_hash}"
         cached_raw, cached_etag = self._read_cache(cache_key, vintage)
@@ -389,7 +302,7 @@ class NOAAYearlySource:
                 "cache_hit": "daily",
             }
             self.regional_coverage.setdefault("files", []).append(evidence)
-            return cached_raw, evidence
+            return cached_raw, evidence, None
 
         provider_timeout("noaa")
         started = _now()
@@ -407,52 +320,46 @@ class NOAAYearlySource:
             return_statuses=(304,) if cached_etag else (),
             timeout=(5, 15),
             headers=req_headers,
-            max_bytes=MAX_CSV_BYTES,
         )
         try:
             resp_headers = getattr(response, "headers", {})
-            etag = resp_headers.get("ETag")
+            header_lookup = {str(k).lower(): v for k, v in resp_headers.items()}
+            etag = header_lookup.get("etag")
             if getattr(response, "status_code", None) == 304 and self._cache_dir is not None:
                 csv_path = self._cache_dir / f"{cache_key}.csv"
                 if csv_path.is_file():
                     raw = csv_path.read_bytes()
-                    self._write_cache(cache_key, vintage, raw, etag or cached_etag)
                     evidence = {
                         "kind": "station_daily_csv",
                         "bytes": len(raw),
                         "sha256": hashlib.sha256(raw).hexdigest(),
                         "acquired_at": _now(),
-                        "integrity_complete": True,
+                        "integrity_complete": False,
                         "official_url": url,
                         "cache_hit": "etag_304",
                         "acquisition_started_at": started,
                         "acquisition_completed_at": _now(),
                     }
                     self.regional_coverage.setdefault("files", []).append(evidence)
-                    return raw, evidence
+                    return raw, evidence, (cache_key, vintage, raw, etag or cached_etag)
                 raise _invalid("NOAA 304 cache miss")
 
-            length = resp_headers.get("Content-Length")
+            length = header_lookup.get("content-length")
             if length is not None:
-                if not isinstance(length, str) or not length.isdigit() or len(length) > 12:
+                if not isinstance(length, str) or not length.isascii() or not length.isdigit() or len(length) > 12:
                     raise _invalid("NOAA response length invalid")
                 if int(length) > MAX_CSV_BYTES:
                     raise _invalid("NOAA response exceeds byte limit")
-            if resp_headers.get("Content-Encoding", "identity").lower() not in ("", "identity"):
+            if str(header_lookup.get("content-encoding", "identity")).lower() not in ("", "identity"):
                 raise _invalid("NOAA response encoding unsupported")
-            buf = bytearray()
-            for chunk in response.iter_content(chunk_size=CHUNK_BYTES):
-                provider_timeout("noaa")
-                if not isinstance(chunk, bytes):
-                    raise _invalid("NOAA response bytes invalid")
-                if len(buf) + len(chunk) > MAX_CSV_BYTES:
-                    raise _invalid("NOAA response exceeds byte limit")
-                buf.extend(chunk)
-            provider_timeout("noaa")
-            raw = bytes(buf)
+            raw = read_bounded_response(
+                response,
+                provider="noaa",
+                max_bytes=MAX_CSV_BYTES,
+                chunk_size=CHUNK_BYTES,
+            )
             if not raw or (length is not None and len(raw) != int(length)):
                 raise _invalid("NOAA response incomplete")
-            self._write_cache(cache_key, vintage, raw, etag)
             evidence = {
                 "kind": "station_daily_csv",
                 "bytes": len(raw),
@@ -465,19 +372,21 @@ class NOAAYearlySource:
                 "acquisition_completed_at": _now(),
             }
             self.regional_coverage.setdefault("files", []).append(evidence)
-            return raw, evidence
+            return raw, evidence, (cache_key, vintage, raw, etag)
         except SourceFetchError:
             raise
         except Exception as exc:
             raise _attach_diagnostics(
                 source_fetch_error("NOAA station acquisition failed", exc),
-                {"error_class": type(exc).__name__, "error_message": str(exc)[:200]},
+                {"error_class": type(exc).__name__, "error_message": strip_url_query(str(exc))[:200]},
             ) from None
         finally:
             response.close()
 
-    def fetch_region_daily(self, start: str, end: str, *, vintage_as_of: str | None = None) -> dict[str, list[dict]]:
-        """Acquire Corn Belt primary-station daily CSV observations for [start, end]."""
+    def _fetch_region_daily(
+        self, start: str, end: str, *, vintage_as_of: str | None = None
+    ) -> tuple[dict[str, list[dict]], tuple[str, str, bytes, str | None] | None]:
+        """Acquire and validate Corn Belt daily CSV observations without committing disk cache."""
         vintage = current_vintage_date() if vintage_as_of is None else vintage_as_of
         self.regional_coverage = {
             "acquisition_path": "ncei_ghcnd_station_csv",
@@ -498,7 +407,7 @@ class NOAAYearlySource:
             if first > last or (last - first).days >= MAX_LOOKBACK_DAYS + MAX_OBSERVATION_LAG_DAYS:
                 raise _invalid("NOAA regional window invalid")
             with self._budget():
-                raw, evidence = self._download_station_csv(start, end, vintage)
+                raw, evidence, pending_cache = self._download_station_csv(start, end, vintage)
                 try:
                     decoded_text = raw.decode("utf-8", errors="strict")
                 except UnicodeDecodeError:
@@ -585,11 +494,18 @@ class NOAAYearlySource:
                         "trace_retained": trace_retained,
                     }
                 )
-                return regional
+                return regional, pending_cache
         except (TypeError, ValueError):
             raise self._failure(_invalid("NOAA regional window invalid")) from None
         except SourceFetchError as exc:
             raise self._failure(exc) from None
+
+    def fetch_region_daily(self, start: str, end: str, *, vintage_as_of: str | None = None) -> dict[str, list[dict]]:
+        """Acquire Corn Belt primary-station daily CSV observations for [start, end]."""
+        regional, pending_cache = self._fetch_region_daily(start, end, vintage_as_of=vintage_as_of)
+        if pending_cache is not None:
+            self._write_cache(*pending_cache)
+        return regional
 
     def fetch_ag_weather_summary(
         self,
@@ -627,8 +543,13 @@ class NOAAYearlySource:
                 }
             with self._budget():
                 fetch_start = end - timedelta(days=lookback_days - 1 + MAX_OBSERVATION_LAG_DAYS)
-                regional = self.fetch_region_daily(fetch_start.isoformat(), date, vintage_as_of=vintage)
-                return self._summary(regional, end, lookback_days, vintage)
+                regional, pending_cache = self._fetch_region_daily(
+                    fetch_start.isoformat(), date, vintage_as_of=vintage
+                )
+                summary = self._summary(regional, end, lookback_days, vintage)
+                if pending_cache is not None:
+                    self._write_cache(*pending_cache)
+                return summary
         except (TypeError, ValueError):
             raise self._failure(_invalid("NOAA observation window invalid")) from None
         except SourceFetchError as exc:

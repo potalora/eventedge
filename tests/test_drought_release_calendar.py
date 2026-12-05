@@ -8,10 +8,11 @@ Only external HTTP I/O and the acquisition clock are replaced.
 from copy import deepcopy
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from tradingagents.strategies.data_sources import drought_monitor_source as source_module
-from tradingagents.strategies.orchestration.multi_strategy_engine import MultiStrategyEngine
+from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
 
 pytestmark = pytest.mark.scheduled_acceptance
 
@@ -32,7 +33,7 @@ def weekly_source(monkeypatch):
     # select the last published weekly period, without treating missing as zero.
     rows = [dict(NATIVE_ROW, stateAbbreviation=state) for state in source_module.DEFAULT_AG_STATES]
     monkeypatch.setattr(source_module, 'provider_request',
-        lambda *args, **kwargs: SimpleNamespace(json=lambda: deepcopy(rows)))
+        lambda *args, **kwargs: httpx.Response(200, json=deepcopy(rows)))
     return source_module.DroughtMonitorSource()
 
 
@@ -46,9 +47,8 @@ def test_last_published_tuesday_is_current_on_wednesday(weekly_source, method):
     elif method == 'composite':
         assert weekly_source.fetch_composite_score(date='2026-10-14') == 0.0
     else:
-        owner = object.__new__(MultiStrategyEngine)
-        owner.registry = SimpleNamespace(get=lambda _: weekly_source)
-        result = owner._fetch_drought_data('2026-10-14', vintage_as_of='2026-10-14')
+        owner = DataAcquisitionService({}, registry=SimpleNamespace(get=lambda _: weekly_source))
+        result = owner.fetch_drought_data('2026-10-14', vintage_as_of='2026-10-14')
         assert 'error' not in result, result
         assert result['composite_score'] == 0.0
         assert set(result['states']) == set(source_module.DEFAULT_AG_STATES)
@@ -63,9 +63,8 @@ def test_engine_preserves_typed_drought_failure_for_incident_reporting(reason, s
     def unavailable(*args, **kwargs):
         raise SourceFetchError('Drought Monitor acquisition incomplete', reason_code=reason,
                                http_status=status, partial_data=partial, attempts=3)
-    owner = object.__new__(MultiStrategyEngine)
-    owner.registry = SimpleNamespace(get=lambda _: SimpleNamespace(fetch_drought_severity=unavailable))
-    result = owner._fetch_drought_data('2026-10-14')
+    owner = DataAcquisitionService({}, registry=SimpleNamespace(get=lambda _: SimpleNamespace(fetch_drought_severity=unavailable)))
+    result = owner.fetch_drought_data('2026-10-14')
     assert result['_coverage'] == {
         'status': 'partial' if partial else 'unavailable',
         'reason_code': reason, 'http_status': status, 'attempts': 3,
@@ -92,7 +91,7 @@ def test_default_window_follows_published_week_with_eastern_release_boundary(mon
     row = dict(NATIVE_ROW, mapDate=observation + 'T00:00:00')
     def transport(*args, **kwargs):
         calls.append(kwargs['params'])
-        return SimpleNamespace(json=lambda: [deepcopy(row)])
+        return httpx.Response(200, json=[deepcopy(row)])
     monkeypatch.setattr(source_module, 'provider_request', transport)
     result = source_module.DroughtMonitorSource().fetch_drought_severity(['IA'], end=session)
     assert result['IA']['observation_date'] == observation
@@ -125,7 +124,7 @@ def test_current_vintage_cannot_authorize_observations_after_reference_session(w
     monkeypatch.setattr(source_module, 'acquisition_time', lambda: '2026-10-17T22:00:00+00:00')
     future = dict(NATIVE_ROW, mapDate='2026-10-20T00:00:00')
     monkeypatch.setattr(source_module, 'provider_request',
-        lambda *args, **kwargs: SimpleNamespace(json=lambda: [future]))
+        lambda *args, **kwargs: httpx.Response(200, json=[future]))
     from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
     with pytest.raises(SourceFetchError, match='requested states unavailable'):
         weekly_source.fetch_drought_severity(['IA'], end='2026-10-16', vintage_as_of='2026-10-17')

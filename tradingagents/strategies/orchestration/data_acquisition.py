@@ -14,8 +14,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
-import hashlib
-import json
 import logging
 import math
 import os
@@ -33,7 +31,10 @@ from tradingagents.strategies.data_sources.registry import (
     build_default_registry,
 )
 from tradingagents.strategies.data_sources.request_policy import provider_budget
+from tradingagents.strategies.modules.earnings_call import earnings_priority_key
+from tradingagents.strategies.modules.supply_chain import get_supply_chain_universe
 from tradingagents.strategies.orchestration._io import SOURCE_TAXONOMY
+from tradingagents.strategies.orchestration.trading_calendar import exchange_date
 
 logger = logging.getLogger(__name__)
 
@@ -55,35 +56,6 @@ YAHOO_RESEARCH_CORE_TICKERS: tuple[str, ...] = (
     "CTVA",
     "DE",
     "FMC",
-)
-
-# Default supply-chain bellwether universe (overridable via strategy/ar params).
-DEFAULT_SUPPLY_CHAIN_TICKERS: tuple[str, ...] = (
-    "AAPL",
-    "TSLA",
-    "NVDA",
-    "AMZN",
-    "BA",
-    "CAT",
-    "DE",
-    "MSFT",
-    "AVGO",
-    "AMD",
-    "QCOM",
-    "TXN",
-    "HON",
-    "GE",
-    "UNP",
-    "FDX",
-    "UPS",
-    "GM",
-    "F",
-    "WMT",
-    "COST",
-    "TGT",
-    "JNJ",
-    "NKE",
-    "XOM",
 )
 
 # Canonical mapping from runtime data-source keys to _io.SOURCE_TAXONOMY names.
@@ -155,53 +127,6 @@ def _eps_surprise_magnitude(record: Mapping[str, Any]) -> float:
     return diff / denom
 
 
-def _liquidity_score(record: Mapping[str, Any]) -> float:
-    for key in (
-        "marketCap",
-        "market_cap",
-        "revenueActual",
-        "revenueEstimate",
-        "avgVolume",
-        "avg_volume",
-        "dollar_volume",
-    ):
-        val = _finite_float(record.get(key))
-        if val is not None and val > 0:
-            return val
-    return 0.0
-
-
-def earnings_priority_key(record: Mapping[str, Any]) -> tuple[Any, ...]:
-    """Rank Finnhub earnings candidates by EPS surprise magnitude and liquidity.
-
-    Never ranks alphabetically by symbol before surprise/liquidity so tickers
-    starting with 'A' cannot starve higher-impact names.
-    """
-    try:
-        from tradingagents.strategies.modules.earnings_call import (
-            earnings_priority_key as strategy_priority_key,
-        )
-
-        return strategy_priority_key(record)
-    except (ImportError, AttributeError):
-        pass
-
-    has_numeric = 0 if _has_valid_numeric_eps_surprise(record) else 1
-    surprise = _eps_surprise_magnitude(record)
-    liquidity = _liquidity_score(record)
-    try:
-        date_ord = -date.fromisoformat(str(record.get("date", ""))).toordinal()
-    except ValueError:
-        date_ord = 0
-    return (
-        has_numeric,
-        -round(surprise, 6),
-        -round(liquidity, 2),
-        date_ord,
-        str(record.get("symbol", "")).strip().upper(),
-    )
-
-
 def _fetch_timeout_s() -> float:
     raw = os.environ.get("AUTORESEARCH_FETCH_TIMEOUT_S", "900")
     try:
@@ -214,10 +139,12 @@ def _fetch_timeout_s() -> float:
 def _gather_with_timeout(
     tasks: dict[str, tuple[Any, tuple[Any, ...]]],
     timeout_s: float,
-    error_factory: Any,
+    error_factory: Any = None,
 ) -> dict[str, Any]:
     if not tasks:
         return {}
+    if error_factory is None:
+        error_factory = lambda _name, exc: {"error": str(exc)}
     results: dict[str, Any] = {}
     executor = ThreadPoolExecutor(max_workers=min(len(tasks), 8))
     futures = {
@@ -239,22 +166,31 @@ def _gather_with_timeout(
             )
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
-    return results
+    return {name: results[name] for name in tasks}
 
 
 def _resolve_supply_chain_universe(ar_config: Mapping[str, Any]) -> list[str]:
-    try:
-        from tradingagents.strategies.modules.supply_chain import (
-            get_supply_chain_universe,
-        )
+    return list(get_supply_chain_universe(dict(ar_config) if ar_config else None))
 
-        return list(get_supply_chain_universe(ar_config))
-    except (ImportError, AttributeError):
-        pass
-    configured = ar_config.get("supply_chain_universe")
-    if isinstance(configured, (list, tuple)) and configured:
-        return [str(s).strip().upper() for s in configured if str(s).strip()]
-    return list(DEFAULT_SUPPLY_CHAIN_TICKERS)
+
+def _extract_prices_by_ticker(
+    prices_df: pd.DataFrame, tickers: Sequence[str]
+) -> dict[str, pd.DataFrame]:
+    """Extract per-ticker OHLCV DataFrames from a single- or MultiIndex yfinance frame."""
+    prices: dict[str, pd.DataFrame] = {}
+    if prices_df.empty:
+        return prices
+    if isinstance(prices_df.columns, pd.MultiIndex):
+        for ticker in tickers:
+            try:
+                ticker_df = prices_df.xs(ticker, level=1, axis=1)
+                if not ticker_df.empty:
+                    prices[ticker] = ticker_df
+            except (KeyError, ValueError):
+                pass
+    elif len(tickers) == 1:
+        prices[tickers[0]] = prices_df
+    return prices
 
 
 def is_source_available(payload: Any) -> bool:
@@ -407,18 +343,91 @@ def evaluate_strategy_circuit_breaker(
     return decisions
 
 
+def check_sources(
+    config: Any,
+    session: date | str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Lightweight credential and Tier-2 source availability check (no DB backup, no Alpaca double-fetch)."""
+    from tradingagents.strategies.config import GenerationConfig, missing_gemini_credentials
+
+    env = os.environ if environ is None else environ
+    session_str = (
+        session.isoformat()
+        if isinstance(session, date)
+        else (str(session) if session is not None else exchange_date().isoformat())
+    )
+    if isinstance(config, GenerationConfig):
+        enabled = config.enabled_strategies
+        registry_cfg: Any = config
+    elif isinstance(config, Mapping):
+        ar_cfg = dict(config.get("autoresearch", config))
+        enabled = tuple(ar_cfg.get("enabled_strategies") or STRATEGY_REQUIRED_SOURCES.keys())
+        registry_cfg = ar_cfg
+    else:
+        enabled = tuple(STRATEGY_REQUIRED_SOURCES.keys())
+        registry_cfg = {}
+
+    required_tier2: set[str] = {"yfinance", "fred"}
+    for strat in enabled:
+        required_tier2.update(STRATEGY_REQUIRED_SOURCES.get(str(strat), ()))
+
+    credentials: dict[str, bool] = {
+        "gemini": not missing_gemini_credentials(config, environ=env),
+        "alpaca": bool(str(env.get("ALPACA_API_KEY", "")).strip() and str(env.get("ALPACA_SECRET_KEY", "")).strip()),
+        "finnhub": bool(str(env.get("FINNHUB_API_KEY", "")).strip()),
+        "fred": bool(str(env.get("FRED_API_KEY", "")).strip()),
+        "usda": bool(str(env.get("USDA_NASS_API_KEY", "")).strip()),
+    }
+    registry = build_default_registry(registry_cfg)
+    sources: dict[str, dict[str, Any]] = {}
+    missing_required: list[str] = []
+    if not credentials["gemini"]:
+        missing_required.append("gemini_credentials")
+    if not credentials["alpaca"]:
+        missing_required.append("alpaca_credentials")
+
+    for name in sorted(required_tier2):
+        src = registry.get(name)
+        available = bool(src is not None and src.is_available())
+        sources[name] = {
+            "available": available,
+            "tier": source_tier(name),
+            "requires_api_key": bool(getattr(src, "requires_api_key", False)) if src is not None else False,
+        }
+        if not available:
+            missing_required.append(f"source:{name}")
+
+    return {
+        "ok": not missing_required,
+        "session": session_str,
+        "credentials": credentials,
+        "sources": sources,
+        "missing": missing_required,
+    }
+
+
 class DataAcquisitionService:
     """Single-instance Tier-2 research data acquisition service."""
 
     def __init__(
         self,
-        config: Mapping[str, Any] | None = None,
+        config: Any = None,
         *,
         registry: DataSourceRegistry | None = None,
     ) -> None:
-        self.config: dict[str, Any] = dict(config or {})
-        self.ar_config: dict[str, Any] = dict(self.config.get("autoresearch", {}))
-        self.registry: DataSourceRegistry = registry or build_default_registry(self.ar_config)
+        self.config = config
+        if isinstance(config, Mapping):
+            self.ar_config: dict[str, Any] = dict(config.get("autoresearch", config))
+            registry_cfg: Any = self.ar_config
+        elif config is not None and hasattr(config, "to_dict"):
+            self.ar_config = config.to_dict()
+            registry_cfg = config
+        else:
+            self.ar_config = {}
+            registry_cfg = {}
+        self.registry: DataSourceRegistry = registry or build_default_registry(registry_cfg)
         self.price_cache: dict[str, pd.DataFrame] = {}
         self.last_source_status: dict[str, dict[str, Any]] = {}
 
@@ -433,30 +442,11 @@ class DataAcquisitionService:
         fetcher_overrides: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Fetch all Tier-2 research data once per session with circuit-breaker isolation."""
-        from tradingagents.strategies.orchestration.decision_clock import (
-            PROSPECTIVE,
-            mutable_vintage,
-            policy as decision_clock_policy,
-        )
-        from tradingagents.strategies.orchestration.source_inputs import (
-            SourceInputError,
-            SourceInputStore,
-            cache_identity,
-            registered_source_fingerprint,
-            source_configuration_fingerprint,
-        )
-        from tradingagents.strategies.orchestration.trading_calendar import exchange_date
-
         acquisition_start = time.monotonic()
         acquisition_cutoff = datetime.now(timezone.utc)
         if acquisition_purpose not in {"decision", "screen_diagnostic"}:
             raise ValueError("invalid source acquisition purpose")
-        decision_policy = decision_clock_policy(self.config)
-        diagnostic = acquisition_purpose == "screen_diagnostic"
-        if diagnostic:
-            vintage = exchange_date(acquisition_cutoff).isoformat()
-        else:
-            vintage = mutable_vintage(self.config, date.fromisoformat(end_date), now=acquisition_cutoff)
+        vintage = exchange_date(acquisition_cutoff).isoformat() if acquisition_purpose == "screen_diagnostic" else end_date
 
         fetch_timeout_s = max(0.0, _fetch_timeout_s())
         if acquisition_deadline is not None:
@@ -465,24 +455,11 @@ class DataAcquisitionService:
                 or not isinstance(acquisition_deadline, (int, float))
                 or not math.isfinite(acquisition_deadline)
             ):
-                raise SourceInputError("invalid source acquisition deadline")
+                raise ValueError("invalid source acquisition deadline")
         effective_deadline = min(
             acquisition_start + fetch_timeout_s,
             acquisition_deadline if acquisition_deadline is not None else float("inf"),
         )
-
-        cache_dir = self.ar_config.get("source_cache_dir") or os.environ.get(
-            "EVENTEDGE_SOURCE_CACHE_DIR"
-        )
-        cache_store: SourceInputStore | None = None
-        config_fp = ""
-        if cache_dir:
-            cache_store = SourceInputStore(
-                cache_dir, ttl_s=self.ar_config.get("source_cache_ttl_s", 300)
-            )
-            config_fp = source_configuration_fingerprint(self.config, exclude_horizon=True)
-            if diagnostic:
-                config_fp += ":screen-diagnostic-v1"
 
         overrides = dict(fetcher_overrides or {})
         available = set(self.registry.available_sources())
@@ -498,7 +475,6 @@ class DataAcquisitionService:
             return overrides.get(name, default_fn)
 
         def _acquire(name: str, fetcher: Any, args: tuple[Any, ...]) -> dict[str, Any]:
-            # Tier-1 sources must never be silently swallowed here.
             canonical = canonical_taxonomy_source(name)
             if canonical in SOURCE_TAXONOMY.accounting_sources:
                 raise ValueError(f"Tier-1 accounting source {name!r} cannot be acquired via Tier-2 service")
@@ -509,32 +485,12 @@ class DataAcquisitionService:
                 }
             diagnostics: list[dict[str, Any]] = []
             try:
-                budget_name = "alpaca" if name == "equity_universe" else name
-                with provider_budget(budget_name, deadline=effective_deadline, diagnostics=diagnostics):
-                    cache_id = None
-                    if cache_store is not None:
-                        registered = self.registry.get(name)
-                        cache_id = cache_identity(
-                            name,
-                            start_date,
-                            end_date,
-                            registered_source_fingerprint(config_fp, registered),
-                        )
-                        cached = cache_store.load_cached(
-                            cache_id, now=datetime.now(timezone.utc), cutoff=acquisition_cutoff
-                        )
-                        if cached is not None:
-                            if diagnostics and isinstance(cached, dict):
-                                cached = {**cached, "_request_diagnostics": list(diagnostics)}
-                            return cached
-                    acquired_at = datetime.now(timezone.utc)
+                with provider_budget(name, deadline=effective_deadline, diagnostics=diagnostics):
                     payload = fetcher(*args)
                     if not isinstance(payload, dict):
                         payload = {"data": payload}
                     if diagnostics:
                         payload["_request_diagnostics"] = list(diagnostics)
-                    if cache_store is not None and cache_id is not None:
-                        cache_store.save_cached(cache_id, payload, acquired_at=acquired_at)
                     return payload
             except Exception as exc:
                 safe = source_fetch_error(f"{name} acquisition failed", exc)
@@ -546,20 +502,6 @@ class DataAcquisitionService:
                 )
 
         data: dict[str, Any] = {}
-        universe_policy = self.ar_config.get("equity_universe_policy")
-        if universe_policy:
-            from tradingagents.strategies.data_sources.equity_universe import (
-                POLICY as UNIVERSE_POLICY,
-                fetch_equity_universe,
-            )
-            if universe_policy == UNIVERSE_POLICY:
-                data["equity_universe"] = _acquire(
-                    "equity_universe",
-                    _fn("equity_universe", fetch_equity_universe),
-                    (),
-                )
-            else:
-                data["equity_universe"] = {"error": "unsupported equity universe policy"}
         # Sequential yfinance batch first (shared regime + weather_ag core prices)
         if "yfinance" in requested and ("yfinance" in available or "yfinance" in overrides):
             data["yfinance"] = _acquire(
@@ -619,14 +561,6 @@ class DataAcquisitionService:
             fetched = _gather_with_timeout(api_tasks, remaining, _err)
             data.update(fetched)
 
-        if decision_clock_policy(self.config) == PROSPECTIVE and not diagnostic:
-            data["_decision_acquisition"] = {
-                "policy": PROSPECTIVE,
-                "reference_session": end_date,
-                "started_at": acquisition_cutoff.isoformat(),
-                "vintage_as_of": vintage,
-            }
-
         # Record Tier-2 circuit-breaker source health snapshot
         self.last_source_status = {}
         for src_name, payload in data.items():
@@ -677,82 +611,63 @@ class DataAcquisitionService:
                 raise
             logger.warning("Tier-2 missing-price fetch failed for %s: %s", missing, exc)
             return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
-        if not prices_df.empty and isinstance(prices_df.columns, pd.MultiIndex):
-            for ticker in missing:
-                try:
-                    tdf = prices_df.xs(ticker, level=1, axis=1)
-                    if not tdf.empty:
-                        self.price_cache[ticker] = tdf
-                except (KeyError, ValueError):
-                    pass
-        elif not prices_df.empty and len(missing) == 1:
-            self.price_cache[missing[0]] = prices_df
+        self.price_cache.update(_extract_prices_by_ticker(prices_df, missing))
         return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
 
     def fetch_yfinance_data(self, start_date: str, end_date: str) -> dict[str, Any]:
         """Fetch Yahoo research prices for the 13 live core tickers + VIX."""
         from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
-        from tradingagents.strategies.orchestration.research_resilience import (
-            _project_capabilities,
-            acquisition_group,
-            acquisition_manifest,
-            capability_configured,
-        )
-        from tradingagents.strategies.orchestration.source_inputs import source_codec_limits
 
         source = self.registry.get("yfinance")
         if not isinstance(source, YFinanceSource):
             logger.warning("yfinance research source not available")
             return {}
 
-        capability = capability_configured(self.ar_config)
-        started_at = datetime.now(timezone.utc).isoformat()
-        groups: dict[str, Any] = {}
         core_tickers = list(YAHOO_RESEARCH_CORE_TICKERS)
+        core_ticker_set = set(core_tickers)
         result: dict[str, Any] = {}
         failures: list[str] = []
         failure_details: list[tuple[str, int | None, int]] = []
 
+        prices_outage = False
+        prices_failed_tickers: list[str] = []
         logger.info("Fetching Yahoo research prices for %d live core tickers", len(core_tickers))
         try:
             prices_df = source.fetch_prices(core_tickers, start_date, end_date)
-            if capability:
-                groups["research_prices"] = acquisition_group(core_tickers)
         except Exception as exc:
             error = source_fetch_error("Yahoo research history failed", exc)
             failures.append(str(error))
             failure_details.append((error.reason_code, error.http_status, error.attempts))
-            if capability:
-                groups["research_prices"] = acquisition_group(core_tickers, error=error)
             prices_df = error.partial_data.get("prices", pd.DataFrame())
+            failed_ops = getattr(error, "failed_operations", None) or {}
+            if (
+                error.reason_code == "invalid_response"
+                and isinstance(failed_ops, Mapping)
+                and failed_ops
+                and set(failed_ops) < core_ticker_set
+                and all(reason == "invalid_response" for reason in failed_ops.values())
+            ):
+                prices_failed_tickers = sorted(str(tk) for tk in failed_ops)
+            else:
+                prices_outage = True
 
-        prices: dict[str, pd.DataFrame] = {}
-        if not prices_df.empty and isinstance(prices_df.columns, pd.MultiIndex):
-            for ticker in core_tickers:
-                try:
-                    ticker_df = prices_df.xs(ticker, level=1, axis=1)
-                    if not ticker_df.empty:
-                        prices[ticker] = ticker_df
-                except (KeyError, ValueError):
-                    pass
-        elif not prices_df.empty and len(core_tickers) == 1:
-            prices[core_tickers[0]] = prices_df
+        prices = _extract_prices_by_ticker(prices_df, core_tickers)
+        if not (set(prices) - set(prices_failed_tickers)):
+            prices_outage = True
 
         result["prices"] = prices
-        if not capability:
-            self.price_cache.update(prices)
+        result["prices_outage"] = prices_outage
+        if prices_failed_tickers:
+            result["prices_failed_tickers"] = prices_failed_tickers
+        self.price_cache.update(prices)
 
         try:
             vix_df = source.fetch_vix(start_date, end_date)
-            if capability:
-                groups["vix"] = acquisition_group(["^VIX"])
         except Exception as exc:
             error = source_fetch_error("Yahoo VIX history failed", exc)
             failures.append(str(error))
             failure_details.append((error.reason_code, error.http_status, error.attempts))
-            if capability:
-                groups["vix"] = acquisition_group(["^VIX"], error=error)
-            vix_df = error.partial_data.get("vix", pd.DataFrame()) if capability else pd.DataFrame()
+            vix_df = pd.DataFrame()
         if not vix_df.empty:
             result["vix"] = vix_df
 
@@ -762,21 +677,6 @@ class DataAcquisitionService:
                 failure_details,
                 has_partial=bool(prices or "vix" in result),
             )
-        if capability:
-            result["_capability_acquisition"] = acquisition_manifest(
-                "yfinance",
-                groups,
-                start_date,
-                end_date,
-                started_at,
-                datetime.now(timezone.utc).isoformat(),
-            )
-            accepted, _, _ = _project_capabilities(
-                result,
-                "yfinance",
-                codec_limits=source_codec_limits(self.config or {"autoresearch": self.ar_config}),
-            )
-            self.price_cache.update(accepted.get("prices", {}))
         return result
 
     def fetch_finnhub_data(
@@ -875,14 +775,16 @@ class DataAcquisitionService:
                 )
                 valid_articles = [a for a in (news or []) if isinstance(a, Mapping)]
                 valid_articles.sort(
-                    key=lambda a: str(a.get("published_at", a.get("datetime", ""))),
+                    key=lambda a: str(a.get("published_at") or a.get("datetime") or ""),
                     reverse=True,
                 )
                 selected_articles = valid_articles[:earnings_article_budget]
 
             if selected_articles:
                 news_text = "\n".join(
-                    f"[{a.get('source', 'Unknown')}]: {a.get('headline', '')} — {a.get('summary', '')}"
+                    f"[{a.get('source') or 'Unknown'}]: "
+                    f"{a.get('headline') if isinstance(a.get('headline'), str) else ''} — "
+                    f"{a.get('summary') if isinstance(a.get('summary'), str) else ''}"
                     for a in selected_articles
                 )
                 pub_times = [
@@ -984,12 +886,6 @@ class DataAcquisitionService:
     def fetch_fred_data(self, start_date: str, end_date: str) -> dict[str, Any]:
         """Fetch FRED credit spreads and economic indicators."""
         from tradingagents.strategies.data_sources.fred_source import SERIES_MAP
-        from tradingagents.strategies.orchestration.research_resilience import (
-            FRED_GROUPS,
-            acquisition_group,
-            acquisition_manifest,
-            capability_configured,
-        )
 
         source = self.registry.get("fred")
         if source is None:
@@ -997,55 +893,33 @@ class DataAcquisitionService:
         start_date = min(
             start_date, (pd.Timestamp(end_date) - pd.DateOffset(months=18)).date().isoformat()
         )
-        capability = capability_configured(self.ar_config)
-        started_at = datetime.now(timezone.utc).isoformat()
-        groups: dict[str, Any] = {}
         result: dict[str, Any] = {}
         failures: list[str] = []
         failure_details: list[tuple[str, int | None, int]] = []
 
-        for label, group_key, method_name in (
-            ("credit spreads", "credit_spreads", "fetch_credit_spreads"),
-            ("economic indicators", "economic_indicators", "fetch_economic_indicators"),
+        for label, method_name in (
+            ("credit spreads", "fetch_credit_spreads"),
+            ("economic indicators", "fetch_economic_indicators"),
         ):
             try:
                 series_map = getattr(source, method_name)(start_date, end_date)
-                if capability:
-                    groups[group_key] = acquisition_group(FRED_GROUPS[group_key])
                 if isinstance(series_map, Mapping):
                     result.update(series_map)
             except SourceFetchError as exc:
                 result.update(exc.partial_data)
                 failures.append(str(exc))
                 failure_details.append((exc.reason_code, exc.http_status, exc.attempts))
-                if capability:
-                    groups[group_key] = acquisition_group(
-                        FRED_GROUPS[group_key], error=exc, independent=True
-                    )
             except Exception as exc:
                 logger.warning("FRED %s fetch failed: %s", label, exc)
                 failures.append(f"FRED {label} [provider_error]")
                 failure_details.append(("provider_error", None, 0))
-                if capability:
-                    groups[group_key] = acquisition_group(
-                        FRED_GROUPS[group_key], error_text=failures[-1]
-                    )
 
-        if capability:
-            result["_capability_acquisition"] = acquisition_manifest(
-                "fred",
-                groups,
-                start_date,
-                end_date,
-                started_at,
-                datetime.now(timezone.utc).isoformat(),
-            )
         if failures:
             result["error"] = "; ".join(failures)
             result["_coverage"] = _tier2_aggregated_coverage(
                 failure_details,
                 has_partial=any(
-                    key not in {"_capability_acquisition", "error", "vintage", "_coverage"}
+                    key not in {"error", "vintage", "_coverage"}
                     for key in result
                 ),
             )
@@ -1078,25 +952,11 @@ class DataAcquisitionService:
                 "data": result,
                 **({"coverage": contracts.coverage} if hasattr(contracts, "coverage") else {}),
             }
-            policy = self.ar_config.get("award_attribution_policy")
-            if policy is not None:
-                from tradingagents.strategies.data_sources.award_attribution_policy import (
-                    POLICY,
-                    apply_attribution_policy,
-                )
-
-                if policy != POLICY:
-                    raise ValueError("unsupported award attribution policy")
-                scoped = apply_attribution_policy(
-                    list(contracts), getattr(contracts, "coverage", None), session=trading_date
-                )
-                payload.update(scoped)
-                result["coverage"] = scoped["coverage"]
-            elif (
+            if (
                 hasattr(contracts, "coverage")
-                and contracts.coverage.get("issuer_attribution", {}).get("complete") is False
+                and contracts.coverage.get("issuer_attribution", {}).get("lookup_failures", 0) > 0
             ):
-                payload["error"] = "USASpending issuer attribution incomplete"
+                payload["error"] = "USASpending recipient identity lookup failed"
                 payload["_coverage"] = _tier2_error_coverage(
                     status="partial" if result["contracts"] else "unavailable",
                     reason_code="provider_error",
@@ -1180,26 +1040,8 @@ class DataAcquisitionService:
                 crop_progress[commodity] = []
                 crop_coverage[commodity] = {
                     **scope,
-                    "classes": {
-                        crop_class: {
-                            "required_states": list(required),
-                            "active": False,
-                            "latest_by_state": {state: None for state in required},
-                            "missing_states": sorted(required),
-                            "stale_states": [],
-                            "missing_latest_states": [],
-                            "observation_date": None,
-                            "complete": True,
-                            "inactive_reason": "outside_declared_comparison_season",
-                        }
-                        for crop_class, required in scope["class_states"].items()
-                    },
                     "complete": True,
                     "off_season_skipped": True,
-                    "requested_states": sorted(
-                        {state for values in scope["class_states"].values() for state in values}
-                    ),
-                    "scope_mode": "declared_survey",
                     "requested_reporting_year": year,
                 }
                 continue

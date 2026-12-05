@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from html import escape
+import math
 from typing import Any, Iterable
 from tradingagents.strategies.metrics.availability import ratio_display, RATIO_REQUIREMENTS
 
@@ -25,13 +26,24 @@ INSUFFICIENT_HISTORY = RATIO_REQUIREMENTS
 
 
 def _pct(value: Any) -> str:
-    return "—" if value is None else f"{float(value):+.2%}"
+    if value is None or isinstance(value, bool):
+        return "—"
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    return f"{numeric:+.2%}" if math.isfinite(numeric) else "—"
 
 
 def _metric(value: Any, *, insufficient: bool = False) -> str:
-    if value is None:
-        return INSUFFICIENT_HISTORY if insufficient else "—"
-    return f"{float(value):.2f}"
+    fallback = INSUFFICIENT_HISTORY if insufficient else "—"
+    if value is None or isinstance(value, bool):
+        return fallback
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    return f"{numeric:.2f}" if math.isfinite(numeric) else fallback
 
 
 def _book_rows(books: dict[str, Any]) -> str:
@@ -150,9 +162,9 @@ def _render_one_generation(gen_meta: dict[str, Any], date: str) -> str:
 
 
 def render_dashboard_html(
-    gen_metadatas: Iterable[dict[str, Any]], date: str, no_prices: bool = False
+    gen_metadatas: Iterable[dict[str, Any]], date: str
 ) -> str:
-    """Render only persisted metric-v2 evidence; ``no_prices`` is retained for API compatibility."""
+    """Render only persisted metric-v2 evidence."""
     gens = list(gen_metadatas)
     body = (
         "".join(_render_one_generation(item, date) for item in gens)
@@ -162,7 +174,3 @@ def render_dashboard_html(
     return f"""<!doctype html><html><head><title>EventEdge Daily — {escape(date)}</title><style>
 body{{background:#0e1117;color:#fafafa;font:14px sans-serif;margin:auto;max-width:900px;padding:24px}} section,.gen{{background:#1a1d24;padding:16px;margin:16px 0;border-radius:8px}} table{{width:100%;border-collapse:collapse}}th,td{{padding:8px;border-bottom:1px solid #333;text-align:left}}.muted{{color:#a1a1aa}}
 </style></head><body><h1>EventEdge Daily</h1>{body}</body></html>"""
-
-
-def suppress_streamlit_warnings() -> None:
-    """Compatibility no-op; this module does not initialize Streamlit."""

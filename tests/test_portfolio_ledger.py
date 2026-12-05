@@ -29,13 +29,10 @@ REQUIRED_TABLES = {
     "schema_metadata",
     "metric_epochs",
     "session_runs",
-    "session_phases",
     "signals",
     "order_intents",
     "intent_signals",
-    "order_status_transitions",
     "fills",
-    "fill_costs",
     "lots",
     "lot_closures",
     "corporate_actions",
@@ -43,13 +40,10 @@ REQUIRED_TABLES = {
     "cash_events",
     "borrow_accruals",
     "financing_accruals",
-    "dividend_events",
     "dividend_receivables",
-    "fee_events",
     "marks",
     "account_snapshots",
     "benchmark_observations",
-    "policy_audit_records",
 }
 
 
@@ -365,7 +359,10 @@ def test_constructor_closes_connection_when_initialization_fails(monkeypatch, tm
         raise RuntimeError("initialization failure")
 
     monkeypatch.setattr(
-        ledger_connection, "_open_ledger_connection", lambda *_args, **_kwargs: connection
+        ledger_connection, "connect_sqlite", lambda *_args, **_kwargs: connection
+    )
+    monkeypatch.setattr(
+        ledger_connection, "_read_schema_version", lambda *_args, **_kwargs: 3
     )
     monkeypatch.setattr(PortfolioLedger, "_initialize_cohort", fail_initialize)
 
@@ -566,18 +563,11 @@ def test_fill_replay_after_restart_is_a_true_noop_and_divergence_conflicts(tmp_p
             ).fetchone()[0]
             for table in (
                 "fills",
-                "fill_costs",
                 "lots",
                 "cash_events",
-                "order_status_transitions",
             )
         }
-        first_summary = tuple(
-            ledger.connection.execute(
-                """SELECT cash, realized_pnl, slippage_cost, commission_cost,
-                   other_fees, high_water_mark FROM accounting_state"""
-            ).fetchone()
-        )
+        first_summary = ledger._accounting_summary()
     finally:
         ledger.close()
 
@@ -590,15 +580,7 @@ def test_fill_replay_after_restart_is_a_true_noop_and_divergence_conflicts(tmp_p
             ).fetchone()[0]
             for table in first_counts
         } == first_counts
-        assert (
-            tuple(
-                reopened.connection.execute(
-                    """SELECT cash, realized_pnl, slippage_cost, commission_cost,
-                   other_fees, high_water_mark FROM accounting_state"""
-                ).fetchone()
-            )
-            == first_summary
-        )
+        assert reopened._accounting_summary() == first_summary
         with pytest.raises(LedgerConflictError, match="fills identity fill-1"):
             reopened.apply_fill(
                 intent, Fill(**{**fill.__dict__, "fill_price": Decimal("100.11")})
@@ -763,10 +745,7 @@ def test_t_plus_1_open_trimming_allowed_for_next_open_entries_only(tmp_path):
         ledger.close()
 
 
-def test_state_manager_regime_in_generation_db_and_zero_write_on_read(tmp_path):
-    from tradingagents.strategies.state.equity_snapshot import SNAPSHOT_FILENAME, load_snapshots
-    from tradingagents.strategies.state.state import StateManager
-
+def test_generation_db_regime_and_zero_write_on_read(tmp_path):
     db = GenerationDB.for_state_dir(tmp_path)
     ledger = PortfolioLedger(db, "horizon_30d_size_5k", Decimal("5000.00"))
     session = date(2026, 8, 3)
@@ -776,8 +755,7 @@ def test_state_manager_regime_in_generation_db_and_zero_write_on_read(tmp_path):
     finally:
         ledger.close()
 
-    sm = StateManager(tmp_path, db=db, cohort_id="horizon_30d_size_5k")
-    sm.save_regime_snapshot(
+    db.save_regime_snapshot(
         {"regime": "calm", "vix_close": 14.5},
         session=session,
         epoch_id="epoch-1",
@@ -786,7 +764,7 @@ def test_state_manager_regime_in_generation_db_and_zero_write_on_read(tmp_path):
         staging_valid=True,
     )
     # Idempotent replay succeeds
-    sm.save_regime_snapshot(
+    db.save_regime_snapshot(
         {"regime": "calm", "vix_close": 14.5},
         session=session,
         epoch_id="epoch-1",
@@ -794,16 +772,16 @@ def test_state_manager_regime_in_generation_db_and_zero_write_on_read(tmp_path):
         execution_valid=True,
         staging_valid=True,
     )
-    latest = sm.load_latest_regime()
+    latest = db.load_latest_regime()
     assert latest is not None
     assert latest["regime"] == "calm"
     assert latest["session"] == "2026-08-03"
     assert not (tmp_path / "regime_snapshots.json").exists()
 
-    # Strictly read-only loads produce zero JSON/JSONL files on disk
-    assert sm.load_paper_trades() == []
-    assert not (tmp_path / "paper_trades.json").exists()
-    snaps = load_snapshots(tmp_path, cohort_id="horizon_30d_size_5k", db=db)
-    assert len(snaps) == 1
-    assert snaps[0]["portfolio_value"] == 5000.0
-    assert not (tmp_path / SNAPSHOT_FILENAME).exists()
+    reopened = PortfolioLedger.open_existing(db.path, cohort_id="horizon_30d_size_5k")
+    try:
+        snaps = reopened.read_snapshots()
+        assert len(snaps) == 1
+        assert snaps[0].net_equity == Decimal("5000.00")
+    finally:
+        reopened.close()

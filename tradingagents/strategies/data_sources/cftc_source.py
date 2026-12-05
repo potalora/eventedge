@@ -6,7 +6,6 @@ status-aware transport and in-memory parsing. No API key or HTML scraping needed
 
 from __future__ import annotations
 
-import base64
 from datetime import date, datetime, time as daytime, timedelta
 import io
 import logging
@@ -17,10 +16,15 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-import requests
 
 from .evidence import current_session_date, require_current_vintage, acquisition_time
-from .request_policy import provider_request, provider_budget, current_provider_deadline, provider_timeout
+from .request_policy import (
+    current_provider_deadline,
+    provider_budget,
+    provider_request,
+    provider_timeout,
+    read_bounded_response,
+)
 from .fetch_errors import SourceFetchError, source_date, source_number, source_text
 
 logger = logging.getLogger(__name__)
@@ -57,53 +61,32 @@ def _zip_freshness_scope(as_of: str, assessed_at: str) -> dict[str, Any]:
     }
 
 
-def _archive_get(url: str, **options) -> requests.Response:
-    """One killable HTTP operation; the shared request policy owns retries."""
-    from tradingagents.strategies.runtime_deadline import bounded_transport
-
-    result = bounded_transport({'kind': 'http_get_bytes', 'url': url,
-        'timeout': options['timeout'], 'max_bytes': MAX_ARCHIVE_BYTES}, options['timeout'])
-    error = result.get('error')
-    if error == 'timeout':
-        raise requests.Timeout()
-    if error == 'transport_error':
-        raise requests.ConnectionError()
-    if error or type(result.get('status_code')) is not int:
-        raise SourceFetchError('CFTC archive transport invalid', reason_code='invalid_response')
-    response = requests.Response()
-    response.status_code = result['status_code']
-    response.headers.update(result.get('headers', {}))
-    try:
-        response._content = base64.b64decode(result['body_base64'], validate=True)
-        response._content_consumed = True
-        if len(response.content) > MAX_ARCHIVE_BYTES:
-            raise ValueError('oversized archive')
-    except (KeyError, TypeError, ValueError):
-        raise SourceFetchError('CFTC archive transport invalid', reason_code='invalid_response') from None
-    return response
-
-
 def _annual_report(year: int, prefix: str, member: str) -> pd.DataFrame:
-    response = provider_request('cftc', 'GET',
-        f'https://cftc.gov/files/dea/history/{prefix}{year}.zip',
-        operation='cot_report', transport=_archive_get)
+    response = provider_request(
+        "cftc",
+        "GET",
+        f"https://cftc.gov/files/dea/history/{prefix}{year}.zip",
+        operation="cot_report",
+        stream=True,
+    )
     try:
-        provider_timeout('cftc')
-        with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        raw = read_bounded_response(response, provider="cftc", max_bytes=MAX_ARCHIVE_BYTES)
+        provider_timeout("cftc")
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             entries = [entry for entry in archive.infolist() if entry.filename == member]
             if len(entries) != 1 or entries[0].file_size > MAX_REPORT_BYTES:
-                raise ValueError('invalid annual archive member')
+                raise ValueError("invalid annual archive member")
             with archive.open(entries[0]) as report:
                 body = report.read(MAX_REPORT_BYTES + 1)
             if len(body) > MAX_REPORT_BYTES:
-                raise ValueError('oversized annual report')
+                raise ValueError("oversized annual report")
         frame = pd.read_csv(io.BytesIO(body), low_memory=False)
-        provider_timeout('cftc')
+        provider_timeout("cftc")
         return frame
     except SourceFetchError:
         raise
     except (zipfile.BadZipFile, zlib.error, KeyError, ValueError, OSError, RuntimeError, UnicodeError):
-        raise SourceFetchError('CFTC annual archive invalid', reason_code='invalid_response') from None
+        raise SourceFetchError("CFTC annual archive invalid", reason_code="invalid_response") from None
     finally:
         response.close()
 
@@ -180,19 +163,40 @@ class CFTCSource:
         if archive_spec is None:
             raise ValueError(f"Unknown report type: {report_type}")
 
-        from datetime import date, timedelta
         end = date.fromisoformat(as_of)
         # Annual archives contain observation dates. Extra weeks cover late
         # acquisition near year boundaries without inventing release Fridays.
         start = end - timedelta(weeks=lookback_weeks + 2)
+        expected_obs_year = date.fromisoformat(
+            _zip_freshness_scope(as_of, acquisition_time())["expected_observation_date"]
+        ).year
         frames = []
         for year in range(start.year, end.year + 1):
             provider_timeout('cftc')
-            frame = _annual_report(year, *archive_spec)
+            try:
+                frame = _annual_report(year, *archive_spec)
+            except SourceFetchError as exc:
+                if (
+                    exc.reason_code == "http_error"
+                    and exc.http_status == 404
+                    and year == end.year
+                    and year > start.year
+                    and expected_obs_year < end.year
+                ):
+                    logger.info(
+                        "CFTC %s archive for %d not yet published (expected obs year %d); using prior year(s)",
+                        report_type,
+                        year,
+                        expected_obs_year,
+                    )
+                    continue
+                raise
             provider_timeout('cftc')
             if not isinstance(frame, pd.DataFrame) or not {COL_MARKET, COL_DATE, COL_MM_LONG, COL_MM_SHORT}.issubset(frame.columns):
                 raise SourceFetchError("CFTC report invalid", reason_code="invalid_response")
             frames.append(frame)
+        if not frames:
+            raise SourceFetchError("CFTC annual archive unavailable", reason_code="http_error", http_status=404)
         df = pd.concat(frames, ignore_index=True)
         identity = [COL_MARKET, COL_DATE]
         conflicts = df.groupby(identity, dropna=False)[[COL_MM_LONG, COL_MM_SHORT]].nunique(dropna=False)

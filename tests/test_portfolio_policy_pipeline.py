@@ -1,14 +1,13 @@
-"""Portfolio-policy integration at the committee boundary."""
+"""Portfolio-policy integration at the committee and policy evaluation boundary."""
 
 from __future__ import annotations
 
-from copy import deepcopy
 from unittest.mock import patch
 
 import pytest
 
-from tradingagents.default_config import DEFAULT_CONFIG
-from tradingagents.strategies.orchestration.cohort_orchestrator import SIZE_PROFILES
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+from tradingagents.strategies.config import SIZE_PROFILES
 from tradingagents.strategies.trading.portfolio_committee import (
     PortfolioCommittee,
     TradeRecommendation,
@@ -18,10 +17,6 @@ from tradingagents.strategies.trading.portfolio_policy import (
     PortfolioPolicyConfig,
     PortfolioRiskContext,
 )
-from tradingagents.strategies.modules.base import OptionSpec
-
-
-_ORIGINAL_POLICY_APPLY = PortfolioPolicy.apply
 
 
 def _empty_context() -> PortfolioRiskContext:
@@ -39,7 +34,7 @@ def _empty_context() -> PortfolioRiskContext:
         consumed_event_keys=frozenset(),
         config=PortfolioPolicyConfig.from_size_profile(
             SIZE_PROFILES["100k"],
-            DEFAULT_CONFIG["autoresearch"]["portfolio_policy"],
+            DEFAULT_GENERATION_CONFIG.portfolio_policy,
         ),
     )
 
@@ -75,82 +70,41 @@ def _oversized(**changes: object) -> TradeRecommendation:
     return TradeRecommendation(**values)
 
 
-def _apply_policy_once(
-    policy: PortfolioPolicy,
-    recommendations: list[TradeRecommendation],
-    context: PortfolioRiskContext,
-) -> list[TradeRecommendation]:
-    return _ORIGINAL_POLICY_APPLY(policy, recommendations, context)
+def test_horizon_result_passes_through_finalize_and_portfolio_policy() -> None:
+    committee = PortfolioCommittee(DEFAULT_GENERATION_CONFIG, enabled=True)
+    with patch.object(committee, "_llm_synthesize", return_value=[_oversized()]):
+        horizon_recs = committee.synthesize_horizon("30d", [_signal()])
+    finalized = committee._finalize_recommendations(horizon_recs, [_signal()])
+    result, decisions = PortfolioPolicy().evaluate(finalized, _empty_context())
+
+    assert len(decisions) == 1
+    assert result[0].position_size_pct == 0.072
 
 
-def test_llm_result_passes_through_portfolio_policy_once() -> None:
-    committee = PortfolioCommittee(DEFAULT_CONFIG, size_profile=SIZE_PROFILES["100k"])
-    with (
-        patch.object(committee, "_llm_synthesize", return_value=[_oversized()]),
-        patch.object(
-            PortfolioPolicy,
-            "apply",
-            autospec=True,
-            side_effect=_apply_policy_once,
-        ) as apply,
-    ):
-        result = committee.synthesize([_signal()], risk_context=_empty_context())
+def test_rule_based_horizon_result_passes_through_portfolio_policy() -> None:
+    committee = PortfolioCommittee(DEFAULT_GENERATION_CONFIG, enabled=False)
+    with patch.object(committee, "_rule_based_synthesize", return_value=[_oversized()]):
+        horizon_recs = committee.synthesize_horizon("30d", [_signal()])
+    finalized = committee._finalize_recommendations(horizon_recs, [_signal()])
+    result, decisions = PortfolioPolicy().evaluate(finalized, _empty_context())
 
-    assert apply.call_count == 1
-    assert result[0].position_size_pct == 0.08
-
-
-def test_fallback_result_passes_through_portfolio_policy_once() -> None:
-    config = deepcopy(DEFAULT_CONFIG)
-    config["autoresearch"]["paper_trade"]["portfolio_committee_enabled"] = False
-    committee = PortfolioCommittee(config, size_profile=SIZE_PROFILES["100k"])
-    with (
-        patch.object(committee, "_rule_based_synthesize", return_value=[_oversized()]),
-        patch.object(
-            PortfolioPolicy,
-            "apply",
-            autospec=True,
-            side_effect=_apply_policy_once,
-        ) as apply,
-    ):
-        result = committee.synthesize([_signal()], risk_context=_empty_context())
-
-    assert apply.call_count == 1
-    assert result[0].position_size_pct == 0.08
-
-
-def test_policy_sidecar_missing_fails_closed_without_second_evaluation() -> None:
-    committee = PortfolioCommittee(DEFAULT_CONFIG, size_profile=SIZE_PROFILES["100k"])
-    with (
-        patch.object(committee, "_llm_synthesize", return_value=[_oversized()]),
-        patch.object(PortfolioPolicy, "apply", return_value=[]) as apply,
-        pytest.raises(RuntimeError, match="decision sidecar"),
-    ):
-        committee.synthesize([_signal()], risk_context=_empty_context())
-
-    assert apply.call_count == 1
+    assert len(decisions) == 1
+    assert result[0].position_size_pct == 0.072
 
 
 def test_duplicate_recommendation_choice_is_permutation_invariant() -> None:
-    config = deepcopy(DEFAULT_CONFIG)
-    config["autoresearch"].pop("portfolio_policy")
-    committee = PortfolioCommittee(config, size_profile=SIZE_PROFILES["100k"])
-    equity = _oversized(
+    committee = PortfolioCommittee(DEFAULT_GENERATION_CONFIG, enabled=True)
+    neutral = _oversized(
         position_size_pct=0.05,
         regime_alignment="neutral",
-        vehicle="equity",
     )
-    call = _oversized(
+    aligned = _oversized(
         position_size_pct=0.05,
         regime_alignment="aligned",
-        vehicle="option",
-        option_spec=OptionSpec("call_spread", 45, 0.05, 0.02),
     )
 
-    with patch.object(committee, "_llm_synthesize", return_value=[equity, call]):
-        forward = committee.synthesize([_signal()])
-    with patch.object(committee, "_llm_synthesize", return_value=[call, equity]):
-        reverse = committee.synthesize([_signal()])
+    forward = committee._finalize_recommendations([neutral, aligned], [_signal()])
+    reverse = committee._finalize_recommendations([aligned, neutral], [_signal()])
 
     assert forward == reverse
 
@@ -159,7 +113,7 @@ def test_duplicate_recommendation_choice_is_permutation_invariant() -> None:
 def test_policy_candidate_identity_is_unique_per_ticker_direction_across_events(
     reverse: bool,
 ) -> None:
-    committee = PortfolioCommittee(DEFAULT_CONFIG, size_profile=SIZE_PROFILES["100k"])
+    committee = PortfolioCommittee(DEFAULT_GENERATION_CONFIG, enabled=True)
     signals = [
         _signal(),
         {
@@ -176,24 +130,23 @@ def test_policy_candidate_identity_is_unique_per_ticker_direction_across_events(
     if reverse:
         signals.reverse()
         recommendations.reverse()
-    with patch.object(committee, "_llm_synthesize", return_value=recommendations):
-        result = committee.synthesize(signals, risk_context=_empty_context())
+    finalized = committee._finalize_recommendations(recommendations, signals)
+    result, decisions = PortfolioPolicy().evaluate(finalized, _empty_context())
 
-    # Staging can key the sizing outcome by this pair: attribution combines the
-    # events, and deduplication precedes policy evaluation and its audit sidecar.
     assert len(result) == 1
-    assert len(committee.last_policy_decisions) == 1
+    assert len(decisions) == 1
     recommendation = result[0]
-    decision = committee.last_policy_decisions[0]
+    decision = decisions[0]
     assert (decision.ticker, decision.direction) == ("MSFT", "long")
     assert decision.event_key == recommendation.event_key == "event-msft-filing"
-    assert decision.requested_weight == 0.05
+    assert decision.requested_weight == 0.072
+    assert decision.approved_weight == 0.072
     assert recommendation.contributing_strategies == ["earnings_call", "filing_analysis"]
     assert recommendation.source_event_keys == ("native-disclosure-1", "native-filing-2")
 
 
 def test_post_pass_derives_attribution_from_matching_input_signals() -> None:
-    committee = PortfolioCommittee(DEFAULT_CONFIG, size_profile=SIZE_PROFILES["100k"])
+    committee = PortfolioCommittee(DEFAULT_GENERATION_CONFIG, enabled=True)
     second = {
         **_signal(),
         "strategy": "filing_analysis",
@@ -203,10 +156,8 @@ def test_post_pass_derives_attribution_from_matching_input_signals() -> None:
         "risk_tags": ("event:msft-filing",),
     }
     unrelated = {**_signal(), "ticker": "AAPL", "event_key": "event-aapl"}
-    with patch.object(committee, "_llm_synthesize", return_value=[_oversized()]):
-        result = committee.synthesize(
-            [_signal(), second, unrelated], risk_context=_empty_context()
-        )
+    finalized = committee._finalize_recommendations([_oversized()], [_signal(), second, unrelated])
+    result, _ = PortfolioPolicy().evaluate(finalized, _empty_context())
 
     assert len(result) == 1
     recommendation = result[0]
@@ -226,19 +177,3 @@ def test_post_pass_derives_attribution_from_matching_input_signals() -> None:
         "filing_analysis",
     ]
     assert recommendation.journal_only is False
-
-
-def test_policy_enabled_committee_fails_closed_without_risk_context() -> None:
-    committee = PortfolioCommittee(DEFAULT_CONFIG, size_profile=SIZE_PROFILES["100k"])
-
-    with pytest.raises(ValueError, match="risk_context"):
-        committee.synthesize([_signal()])
-
-
-def test_legacy_committee_without_policy_block_remains_context_optional() -> None:
-    committee = PortfolioCommittee(
-        {"autoresearch": {"paper_trade": {"portfolio_committee_enabled": False}}},
-        size_profile=SIZE_PROFILES["100k"],
-    )
-
-    assert committee.synthesize([_signal()])
