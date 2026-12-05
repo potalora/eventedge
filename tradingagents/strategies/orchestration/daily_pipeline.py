@@ -132,8 +132,133 @@ _MUTABLE_EVIDENCE_KEYS = frozenset(
         "model_provenance",
         "llm_conviction",
         "needs_llm_analysis",
+        "raw_direction",
+        "pull_llm_conviction",
+        "pull_score",
+        "pull_direction",
+        "pull_evidence_applied",
     }
 )
+
+
+def _commodity_signal_eligible(
+    strategy: str, ticker: str, profile: PortfolioSizeProfile
+) -> bool:
+    """Enforce ``PortfolioSizeProfile`` commodity eligibility and instrument allowlist."""
+    if strategy != "commodity_macro":
+        return True
+    if not profile.commodity_eligible:
+        return False
+    allowed = {
+        str(sym).strip().upper()
+        for sym in profile.commodity_instruments
+        if str(sym).strip()
+    }
+    if not allowed:
+        return False
+    return ticker.strip().upper() in allowed
+
+
+def _rec_allowed_for_commodity_profile(
+    rec: TradeRecommendation, profile: PortfolioSizeProfile
+) -> bool:
+    """Drop single-strategy commodity recommendations disallowed by ``profile``."""
+    strategies = set(rec.contributing_strategies) | set(rec.strategy_tags)
+    if "commodity_macro" not in strategies or len(strategies) > 1:
+        return True
+    return _commodity_signal_eligible("commodity_macro", rec.ticker, profile)
+
+
+def _committee_cache_key(
+    cfg: CohortConfig,
+) -> tuple[str, bool, str, str, tuple[str, ...] | None]:
+    """Build deterministic synthesis cache key (matrix collapses to 1 key/horizon)."""
+    allowed = (
+        tuple(sorted(cfg.allowed_strategies))
+        if cfg.allowed_strategies is not None
+        else None
+    )
+    return (
+        cfg.horizon,
+        bool(cfg.use_llm),
+        cfg.committee_mode,
+        cfg.search_mode,
+        allowed,
+    )
+
+
+def _finite_unit_score(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return max(0.0, min(1.0, num))
+
+
+def _project_signal_for_view(
+    signal: Mapping[str, Any],
+    *,
+    use_llm: bool,
+    search_mode: str,
+    strip_llm_signal: bool = False,
+) -> tuple[dict[str, Any], bool]:
+    """Return ``(signal_view, pull_evidence_applied)`` without mutating shared signals.
+
+    - ``strip_llm_signal=True`` (``use_llm=False`` in ``formula`` mode or ``isolated``
+      layout) restores pre-LLM ``raw_direction`` + ``raw_signal_score`` and strips
+      ``llm_conviction`` / ``metadata["llm_analysis"]``.
+    - ``use_llm=True, search_mode="pull"`` reads candidate-level pull overrides
+      (``pull_llm_conviction`` / ``pull_score`` / ``pull_direction``) when attached by
+      the pull-enrichment hook, tagging ``metadata["pull_evidence_applied"]`` explicitly.
+    - Otherwise returns ``signal`` untouched.
+    """
+    if not strip_llm_signal and search_mode == "push":
+        return (signal if isinstance(signal, dict) else dict(signal)), False
+
+    projected = dict(signal)
+    raw_meta = signal.get("metadata")
+    meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+    projected["metadata"] = meta
+
+    if strip_llm_signal or not use_llm:
+        if strip_llm_signal:
+            raw_dir = meta.get("raw_direction")
+            if raw_dir in {"long", "short", "neutral"}:
+                projected["direction"] = raw_dir
+            raw_score = signal.get("raw_signal_score")
+            if raw_score is not None and not isinstance(raw_score, bool):
+                try:
+                    score_val = float(raw_score)
+                    if math.isfinite(score_val):
+                        projected["score"] = score_val
+                except (TypeError, ValueError):
+                    pass
+            projected["llm_conviction"] = None
+            meta.pop("llm_analysis", None)
+        if search_mode == "pull":
+            meta["pull_evidence_applied"] = False
+        return projected, False
+
+    pull_applied = False
+    pull_conv = _finite_unit_score(meta.get("pull_llm_conviction"))
+    pull_score = _finite_unit_score(meta.get("pull_score"))
+    effective_score = pull_conv if pull_conv is not None else pull_score
+    if effective_score is not None:
+        projected["llm_conviction"] = effective_score
+        projected["score"] = effective_score
+        if effective_score == 0.0:
+            projected["raw_signal_score"] = 0.0
+        pull_applied = True
+    pull_dir = meta.get("pull_direction")
+    if pull_dir in {"long", "short", "neutral"}:
+        projected["direction"] = pull_dir
+        pull_applied = True
+    meta["pull_evidence_applied"] = pull_applied
+    return projected, pull_applied
 _EVENT_DATETIME_KEYS = ("event_at", "published_at", "observed_at")
 _EVENT_DATE_ONLY_KEYS = (
     "posted_date",
@@ -1498,6 +1623,8 @@ class DailyRunner:
                 return self._enrich_with_llm(candidates, strategy_name, regime_context)
 
         enriched = list(candidates)
+        for c in enriched:
+            c.metadata.setdefault("raw_direction", c.direction)
         required = [c for c in enriched if c.metadata.get("needs_llm_analysis")]
         try:
             outcomes = analyze_candidates(
@@ -1667,6 +1794,7 @@ class DailyRunner:
             if not c.ticker:
                 raise ValueError("unresolved_issuer")
 
+            c.metadata.setdefault("raw_direction", c.direction)
             c.direction = llm_result["direction"]
             c.score = score
             if hasattr(c, "set_llm_conviction"):
@@ -2534,6 +2662,7 @@ class DailyRunner:
             book.size_profile,
             book.cohort_config.portfolio_policy,
             margin_requirement=float(book.executor.cost_model.margin_requirement),
+            force_long_only=book.cohort_config.risk_gate.long_only,
         )
         if state.shared_volatility_evidence is None:
             raise ValueError("fresh policy staging requires explicit annualized volatility evidence")
@@ -2736,14 +2865,41 @@ class DailyRunner:
             )
 
         consumed = risk_context.consumed_event_keys
-        timely = [
-            (signal, record)
-            for signal, record in timely
-            if not signal.get("journal_only", False)
-            and record.direction in {"long", "short"}
-            and record.event_key not in consumed
-            and (record.direction != "short" or book.size_profile.short_eligible)
-        ]
+        allowed_set = (
+            frozenset(book.config.allowed_strategies)
+            if book.config.allowed_strategies is not None
+            else None
+        )
+        short_allowed = bool(
+            book.size_profile.short_eligible
+            and not book.cohort_config.risk_gate.long_only
+        )
+        strip_llm_signal = (not book.config.use_llm) and (
+            book.config.committee_mode == "formula"
+            or getattr(self.config, "cohort_layout", "matrix") == "isolated"
+        )
+        projected_timely: list[tuple[dict[str, Any], SignalRecord]] = []
+        for signal, record in timely:
+            if allowed_set is not None and record.strategy not in allowed_set:
+                continue
+            view_signal, _ = _project_signal_for_view(
+                signal,
+                use_llm=book.config.use_llm,
+                search_mode=book.config.search_mode,
+                strip_llm_signal=strip_llm_signal,
+            )
+            view_direction = str(view_signal.get("direction", "")).strip()
+            if (
+                not view_signal.get("journal_only", False)
+                and view_direction in {"long", "short"}
+                and record.event_key not in consumed
+                and (view_direction != "short" or short_allowed)
+                and _commodity_signal_eligible(
+                    record.strategy, record.ticker, book.size_profile
+                )
+            ):
+                projected_timely.append((view_signal, record))
+        timely = projected_timely
         committee_signals = [signal for signal, _ in timely]
         incomplete_model_phase = model_sample_incomplete(shared_signals) or (
             state.model_coverage.get("complete") is False
@@ -2756,12 +2912,15 @@ class DailyRunner:
         if frozen_decision is None:
             committee = PortfolioCommittee(
                 book.cohort_config,
-                enabled=book.config.use_llm,
+                enabled=bool(
+                    book.config.use_llm and book.config.committee_mode == "committee"
+                ),
             )
             raw_recs = [
                 deepcopy(rec)
                 for rec in horizon_recommendations
-                if rec.direction != "short" or book.size_profile.short_eligible
+                if (rec.direction != "short" or short_allowed)
+                and _rec_allowed_for_commodity_profile(rec, book.size_profile)
             ]
             eligible_recs = (
                 committee._finalize_recommendations(raw_recs, committee_signals)
@@ -2790,10 +2949,10 @@ class DailyRunner:
             decision_status["selected_signal_ids"] = sorted(
                 {
                     record.signal_id
-                    for _, record in timely
+                    for view_signal, record in timely
                     for rec in recommendations
                     if record.ticker == rec.ticker
-                    and record.direction == rec.direction
+                    and str(view_signal.get("direction", "")) == rec.direction
                     and record.strategy in rec.contributing_strategies
                 }
             )
@@ -2820,9 +2979,9 @@ class DailyRunner:
                 sorted(
                     (
                         record
-                        for _, record in timely
+                        for view_signal, record in timely
                         if record.ticker == rec.ticker
-                        and record.direction == rec.direction
+                        and str(view_signal.get("direction", "")) == rec.direction
                         and record.strategy in contributors
                     ),
                     key=lambda r: r.signal_id,
@@ -2971,20 +3130,17 @@ class DailyRunner:
         reference_bars = {**state.governed_reference_bars, **state.candidate_reference_bars}
         cutoff = session_close(state.session)
 
-        # 1 committee synthesis call per horizon (4/day, not 16/day).
+        # Key committee synthesis by (horizon, use_llm, committee_mode, search_mode, allowed_strategies).
+        # Default matrix layout collapses to 1 key per horizon (unchanged 4 calls/day).
         # Exclude post-cutoff (16:00 ET) late signals before synthesis to prevent causal lookahead;
         # full h_signals still reach _stage_cohort so late signals persist for T+1 pending_late_signals.
-        horizon_committee_cache: dict[str, tuple[list[TradeRecommendation], dict[str, Any]]] = {}
-        seen_horizons = sorted({b.config.horizon for b in state.valid})
-        for h in seen_horizons:
-            h_signals, h_regime, _ = state.horizon_signals[h]
-            h_books = [b for b in state.valid if b.config.horizon == h]
-            if h_books and all(
-                b.ledger.committee_decision(state.session, state.epoch_id, b.policy_id) is not None
-                for b in h_books
-            ):
-                horizon_committee_cache[h] = ([], {"status": "replayed"})
-                continue
+        horizon_committee_cache: dict[
+            tuple[str, bool, str, str, tuple[str, ...] | None],
+            tuple[list[TradeRecommendation], dict[str, Any]],
+        ] = {}
+        timely_by_horizon: dict[str, list[dict[str, Any]]] = {}
+        for h in sorted({b.config.horizon for b in state.valid}):
+            h_signals, _, _ = state.horizon_signals[h]
             timely_h_signals: list[dict[str, Any]] = []
             for sig in h_signals:
                 sig_strategy = str(sig.get("strategy", "")).strip()
@@ -2998,12 +3154,87 @@ class DailyRunner:
                 ):
                     continue
                 timely_h_signals.append(sig)
-            h_enabled = any(b.config.use_llm for b in h_books)
+            timely_by_horizon[h] = timely_h_signals
+
+        is_isolated_layout = getattr(self.config, "cohort_layout", "matrix") == "isolated"
+        books_by_horizon: dict[str, list[CohortBook]] = {}
+        for book in state.valid:
+            books_by_horizon.setdefault(book.config.horizon, []).append(book)
+
+        book_cache_keys: dict[str, tuple[str, bool, str, str, tuple[str, ...] | None]] = {}
+        books_by_cache_key: dict[
+            tuple[str, bool, str, str, tuple[str, ...] | None],
+            list[CohortBook],
+        ] = {}
+        for h, h_books in books_by_horizon.items():
+            # In default matrix layout where all books on a horizon share standard
+            # committee/push/all-strategies settings, collapse to 1 call per horizon.
+            can_collapse_matrix = not is_isolated_layout and all(
+                b.config.committee_mode == "committee"
+                and b.config.search_mode == "push"
+                and b.config.allowed_strategies is None
+                for b in h_books
+            )
+            if can_collapse_matrix:
+                shared_key: tuple[str, bool, str, str, tuple[str, ...] | None] = (
+                    h,
+                    any(b.config.use_llm for b in h_books),
+                    "committee",
+                    "push",
+                    None,
+                )
+                for b in h_books:
+                    book_cache_keys[b.config.name] = shared_key
+                books_by_cache_key[shared_key] = list(h_books)
+            else:
+                for b in h_books:
+                    key = _committee_cache_key(b.config)
+                    book_cache_keys[b.config.name] = key
+                    books_by_cache_key.setdefault(key, []).append(b)
+
+        for cache_key in sorted(
+            books_by_cache_key,
+            key=lambda k: (k[0], k[1], k[2], k[3], k[4] is not None, k[4] or ()),
+        ):
+            h, use_llm, committee_mode, search_mode, allowed_strategies = cache_key
+            key_books = books_by_cache_key[cache_key]
+            if key_books and all(
+                b.ledger.committee_decision(state.session, state.epoch_id, b.policy_id) is not None
+                for b in key_books
+            ):
+                horizon_committee_cache[cache_key] = ([], {"status": "replayed"})
+                continue
+            _, h_regime, _ = state.horizon_signals[h]
+            scoped_signals = timely_by_horizon[h]
+            if allowed_strategies is not None:
+                allowed_set = frozenset(allowed_strategies)
+                scoped_signals = [
+                    sig
+                    for sig in scoped_signals
+                    if str(sig.get("strategy", "")).strip() in allowed_set
+                ]
+            strip_llm = (not use_llm) and (
+                committee_mode == "formula" or is_isolated_layout
+            )
+            projected_signals: list[dict[str, Any]] = []
+            pull_applied_count = 0
+            for sig in scoped_signals:
+                proj, pull_applied = _project_signal_for_view(
+                    sig,
+                    use_llm=use_llm,
+                    search_mode=search_mode,
+                    strip_llm_signal=strip_llm,
+                )
+                if pull_applied:
+                    pull_applied_count += 1
+                projected_signals.append(proj)
+
+            h_enabled = bool(use_llm and committee_mode == "committee")
             h_committee = PortfolioCommittee(self.config, enabled=h_enabled)
             with model_budget(state.model_deadline):
                 h_recs = h_committee.synthesize_horizon(
                     horizon=h,
-                    signals=timely_h_signals,
+                    signals=projected_signals,
                     regime=h_regime,
                     enrichment=enrichment,
                     model_coverage=state.model_coverage,
@@ -3016,11 +3247,26 @@ class DailyRunner:
                     "shared_horizon_synthesis": True,
                 }
             )
-            horizon_committee_cache[h] = (list(h_recs), h_status)
+            if (
+                committee_mode != "committee"
+                or search_mode != "push"
+                or allowed_strategies is not None
+            ):
+                h_status["committee_mode"] = committee_mode
+                h_status["search_mode"] = search_mode
+                if allowed_strategies is not None:
+                    h_status["allowed_strategies"] = list(allowed_strategies)
+            if search_mode == "pull":
+                any_pull = pull_applied_count > 0
+                h_status["pull_evidence_applied"] = any_pull
+                h_status["pull_evidence_count"] = pull_applied_count
+                if not any_pull:
+                    h_status["pull_evidence_fallback"] = "push_scores_no_pull_metadata"
+            horizon_committee_cache[cache_key] = (list(h_recs), h_status)
 
         for book in state.valid:
             signals, regime, _ = state.horizon_signals[book.config.horizon]
-            h_recs, h_status = horizon_committee_cache[book.config.horizon]
+            h_recs, h_status = horizon_committee_cache[book_cache_keys[book.config.name]]
             try:
                 with model_budget(state.model_deadline):
                     staged = self._stage_cohort(
