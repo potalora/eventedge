@@ -670,7 +670,7 @@ class PortfolioCommittee:
                     for r in recs
                     if not (
                         r.direction == "short"
-                        and len(r.contributing_strategies) < 2
+                        and len(set(r.contributing_strategies)) < 2
                         and r.confidence < self._short_conviction_threshold
                     )
                 ]
@@ -790,24 +790,124 @@ class PortfolioCommittee:
     _PM_NUM = frozenset({"yes_mid", "yes_bid", "yes_ask", "spread"})
     _PULL_KEYS = ("call_id", "tool", "items", "summary", "bundle_sha256")
     _MAX_LINES, _MAX_ENTRY_BYTES, _MAX_BLOCK_BYTES = 25, 1024, 8 * 1024
+    _MAX_SANITIZE_DEPTH, _MAX_INT_BITS, _MAX_LABEL_JSON_BYTES = 7, 1000, 64
 
     @staticmethod
     def _dumps_strict(obj: Any) -> str:
         return json.dumps(obj, sort_keys=True, ensure_ascii=True, allow_nan=False)
 
+    @staticmethod
+    def _safe_finite_float(val: Any) -> float | None:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return None
+        try:
+            fv = float(val)
+        except (OverflowError, TypeError, ValueError):
+            return None
+        return fv if math.isfinite(fv) else None
+
+    @classmethod
+    def _safe_key(cls, val: Any) -> str:
+        if isinstance(val, str):
+            return val
+        if isinstance(val, int) and not isinstance(val, bool) and val.bit_length() > cls._MAX_INT_BITS:
+            return "[int-overflow]"
+        try:
+            return str(val)
+        except ValueError:
+            return "[unprintable]"
+
+    @classmethod
+    def _safe_str(cls, val: Any, limit: int) -> str:
+        return cls._safe_key(val).strip()[:limit]
+
+    @classmethod
+    def _truncate_str_to_json_bytes(cls, text: str, max_json_bytes: int) -> str:
+        if len(cls._dumps_strict(text).encode("utf-8")) <= max_json_bytes:
+            return text
+        lo, hi, best = 0, len(text), ""
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = text[:mid]
+            if len(cls._dumps_strict(cand).encode("utf-8")) <= max_json_bytes:
+                best, lo = cand, mid + 1
+            else:
+                hi = mid - 1
+        return best
+
+    @classmethod
+    def _format_label(cls, raw_label: Any) -> str:
+        base = cls._safe_str(raw_label, 32) or "?"
+        fitted = cls._truncate_str_to_json_bytes(base, cls._MAX_LABEL_JSON_BYTES) or "?"
+        return cls._dumps_strict(fitted)[1:-1]
+
+    @classmethod
+    def _fit_string_payload(cls, clean: dict[str, Any], budget: int) -> dict[str, Any]:
+        if len(cls._dumps_strict(clean).encode("utf-8")) <= budget:
+            return clean
+        fitted = dict(clean)
+        while len(cls._dumps_strict(fitted).encode("utf-8")) > budget:
+            str_keys = [k for k, v in fitted.items() if isinstance(v, str) and v]
+            if not str_keys:
+                fallback = {"truncated": True}
+                return fallback if len(cls._dumps_strict(fallback).encode("utf-8")) <= budget else {}
+            longest = max(str_keys, key=lambda k: len(cls._dumps_strict(fitted[k]).encode("utf-8")))
+            cur_bytes = len(cls._dumps_strict(fitted[longest]).encode("utf-8"))
+            excess = len(cls._dumps_strict(fitted).encode("utf-8")) - budget
+            shrunk = cls._truncate_str_to_json_bytes(fitted[longest], max(2, cur_bytes - excess))
+            if shrunk == fitted[longest]:
+                if len(shrunk) <= 1:
+                    fitted.pop(longest)
+                else:
+                    fitted[longest] = shrunk[:-1]
+            elif shrunk:
+                fitted[longest] = shrunk
+            else:
+                fitted.pop(longest)
+        return fitted
+
+    @classmethod
+    def _fit_pull_payload(cls, clean: dict[str, Any], budget: int) -> dict[str, Any]:
+        while isinstance(clean.get("items"), list) and clean["items"] and len(cls._dumps_strict(clean).encode("utf-8")) > budget:
+            last = clean["items"][-1]
+            if (
+                isinstance(last, dict)
+                and isinstance((out := last.get("output")), dict)
+                and isinstance(out.get("items"), list)
+                and out["items"]
+            ):
+                out["items"].pop()
+                out["truncated"] = True
+            else:
+                clean["items"].pop()
+            clean["truncated"] = True
+        if len(cls._dumps_strict(clean).encode("utf-8")) > budget:
+            slim: dict[str, Any] = {"truncated": True}
+            for k in ("call_id", "tool", "bundle_sha256"):
+                val = clean.get(k)
+                if isinstance(val, str):
+                    slim[k] = cls._truncate_str_to_json_bytes(val, 128)
+            clean = cls._fit_string_payload(slim, budget)
+        return clean
+
     @classmethod
     def _sanitize_untrusted(cls, val: Any, depth: int = 0) -> Any:
-        if depth > 4:
+        if depth > cls._MAX_SANITIZE_DEPTH:
             return "[truncated]"
-        if val is None or isinstance(val, (bool, int)):
+        if val is None or isinstance(val, bool):
             return val
+        if isinstance(val, int):
+            return int(val) if val.bit_length() <= cls._MAX_INT_BITS else "[int-overflow]"
         if isinstance(val, float):
             return round(val, 6) if math.isfinite(val) else None
         if isinstance(val, Mapping):
-            return {str(k)[:64]: cls._sanitize_untrusted(v, depth + 1) for k, v in list(val.items())[:20]}
+            return {
+                (k[:64] if isinstance(k, str) else cls._safe_str(k, 64)): cls._sanitize_untrusted(v, depth + 1)
+                for k, v in list(val.items())[:20]
+            }
         if isinstance(val, (list, tuple)):
             return [cls._sanitize_untrusted(v, depth + 1) for v in val[:10]]
-        return str(val).strip()[:200]
+        return cls._safe_str(val, 200)
 
     @classmethod
     def _pack_lines(cls, pairs: list[tuple[str, dict[str, Any]]]) -> list[str]:
@@ -815,9 +915,17 @@ class PortfolioCommittee:
         for raw_label, payload in pairs:
             if len(lines) >= cls._MAX_LINES:
                 break
-            label = cls._dumps_strict(str(raw_label).strip()[:32] or "?")[1:-1]
-            line = f"  {label}: {cls._dumps_strict(payload)}"
-            cost = len(line.encode("utf-8")) + bool(lines)
+            label = cls._format_label(raw_label)
+            prefix = f"  {label}: "
+            budget = cls._MAX_ENTRY_BYTES - len(prefix.encode("utf-8"))
+            bounded = cls._fit_string_payload(payload, budget)
+            if not bounded:
+                continue
+            line = f"{prefix}{cls._dumps_strict(bounded)}"
+            line_bytes = len(line.encode("utf-8"))
+            if line_bytes > cls._MAX_ENTRY_BYTES:
+                continue
+            cost = line_bytes + bool(lines)
             if used + cost <= cls._MAX_BLOCK_BYTES:
                 lines.append(line); used += cost
         return lines
@@ -827,58 +935,119 @@ class PortfolioCommittee:
         if not isinstance(raw_pm, Mapping) or ("by_ticker" not in raw_pm and "macro" not in raw_pm):
             return []
         by_t = raw_pm.get("by_ticker")
-        groups = sorted(((str(t), v) for t, v in by_t.items())) if isinstance(by_t, Mapping) else []
+        groups = sorted(((cls._safe_key(t), v) for t, v in by_t.items()), key=lambda kv: kv[0]) if isinstance(by_t, Mapping) else []
         if isinstance(raw_pm.get("macro"), (list, tuple)):
             groups.append(("MACRO", raw_pm["macro"]))
         pairs: list[tuple[str, dict[str, Any]]] = []
         for label, seq in groups:
+            prefix_len = len(f"  {cls._format_label(label)}: ".encode("utf-8"))
+            budget = cls._MAX_ENTRY_BYTES - prefix_len
             for item in (seq if isinstance(seq, (list, tuple)) else ()):
-                if isinstance(item, Mapping) and (clean := {
-                    k: (round(float(v), 4) if k in cls._PM_NUM else str(v) if k == "market_id" and type(v) is int else v.strip()[: 160 if k == "title" else 120])
-                    for k in cls._PM_KEYS if (v := item.get(k)) is not None and (
-                        (k in cls._PM_NUM and not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v)))
-                        or (k not in cls._PM_NUM and isinstance(v, str) and bool(v.strip())) or (k == "market_id" and type(v) is int)
-                    )
-                }):
-                    pairs.append((label, clean))
+                if not isinstance(item, Mapping):
+                    continue
+                clean: dict[str, Any] = {}
+                for k in cls._PM_KEYS:
+                    if (v := item.get(k)) is None:
+                        continue
+                    if k in cls._PM_NUM:
+                        if (fv := cls._safe_finite_float(v)) is not None:
+                            clean[k] = round(fv, 4)
+                    elif k == "market_id" and type(v) is int:
+                        if v.bit_length() <= cls._MAX_INT_BITS:
+                            clean[k] = str(v)
+                    elif isinstance(v, str) and v.strip():
+                        clean[k] = v.strip()[: 160 if k == "title" else 120]
+                if clean:
+                    fitted = cls._fit_string_payload(clean, budget)
+                    if fitted:
+                        pairs.append((label, fitted))
         return cls._pack_lines(pairs)
 
     @classmethod
-    def _has_nonempty_evidence(cls, value: Any) -> bool:
-        def _filled(v: Any) -> bool:
-            if v is None: return False
-            if isinstance(v, str): return bool(v.strip())
-            if isinstance(v, Mapping): return any(_filled(x) for x in v.values())
-            if isinstance(v, (list, tuple)): return any(_filled(x) for x in v)
-            return not isinstance(v, float) or math.isfinite(v)
+    def _has_filled_value(cls, root: Any, *, max_depth: int = 32, max_nodes: int = 4096) -> bool:
+        stack: list[tuple[Any, int]] = [(root, 0)]
+        visited = 0
+        while stack and visited < max_nodes:
+            v, depth = stack.pop()
+            visited += 1
+            if v is None:
+                continue
+            if isinstance(v, str):
+                if v.strip():
+                    return True
+                continue
+            if isinstance(v, Mapping):
+                if depth < max_depth:
+                    for x in v.values():
+                        if visited + len(stack) >= max_nodes:
+                            break
+                        stack.append((x, depth + 1))
+                continue
+            if isinstance(v, (list, tuple)):
+                if depth < max_depth:
+                    for x in v:
+                        if visited + len(stack) >= max_nodes:
+                            break
+                        stack.append((x, depth + 1))
+                continue
+            if isinstance(v, float):
+                if math.isfinite(v):
+                    return True
+                continue
+            return True
+        return False
 
+    @classmethod
+    def _has_nonempty_entry(cls, value: Any) -> bool:
+        if not isinstance(value, Mapping) or "by_ticker" in value:
+            return False
+        if isinstance(value.get("summary"), str) and bool(value["summary"].strip()):
+            return True
+        items = value.get("items")
+        return isinstance(items, (list, tuple)) and cls._has_filled_value(items)
+
+    @classmethod
+    def _has_nonempty_evidence(cls, value: Any) -> bool:
         if not isinstance(value, Mapping):
             return False
-        if isinstance(value.get("by_ticker"), Mapping):
-            return any(isinstance(s, (list, tuple)) and any(cls._has_nonempty_evidence(e) for e in s) for s in value["by_ticker"].values())
-        return (isinstance(value.get("summary"), str) and bool(value["summary"].strip())) or (isinstance(value.get("items"), (list, tuple)) and any(_filled(x) for x in value["items"]))
+        by_t = value.get("by_ticker")
+        if isinstance(by_t, Mapping):
+            return any(
+                isinstance(seq, (list, tuple)) and any(cls._has_nonempty_entry(e) for e in seq)
+                for seq in by_t.values()
+            )
+        return cls._has_nonempty_entry(value)
 
     @classmethod
     def _format_pull_evidence_lines(cls, raw_pull: Any, signals: list[dict]) -> list[str]:
+        """Format untrusted pull-search evidence lines bounded by ``_MAX_ENTRY_BYTES``.
+
+        Top-level ``raw_pull`` uses the canonical ``{"by_ticker": {ticker: [entry, ...]}}``
+        container shape. Per-signal ``signal["metadata"]["pull_evidence"]`` accepts a leaf
+        evidence entry (such as ``build_pull_signal_metadata(bundle)["pull_evidence"]``) or
+        a sequence of leaf entries; nested ``{"by_ticker": ...}`` containers are skipped.
+        """
         grouped: dict[str, list[Any]] = defaultdict(list)
         if isinstance(raw_pull, Mapping) and isinstance(raw_pull.get("by_ticker"), Mapping):
             for t, entries in raw_pull["by_ticker"].items():
                 if isinstance(entries, (list, tuple)):
-                    grouped[str(t)].extend(entries)
+                    grouped[cls._safe_key(t)].extend(entries)
         for sig in signals:
             if isinstance((meta := sig.get("metadata")), Mapping) and (val := meta.get("pull_evidence")) is not None:
-                grouped[str(sig.get("ticker", "?"))].extend(val if isinstance(val, (list, tuple)) else [val])
+                grouped[cls._safe_key(sig.get("ticker", "?"))].extend(val if isinstance(val, (list, tuple)) else [val])
         pairs: list[tuple[str, dict[str, Any]]] = []
         for label in sorted(grouped):
+            prefix_len = len(f"  {cls._format_label(label)}: ".encode("utf-8"))
+            budget = cls._MAX_ENTRY_BYTES - prefix_len
             for entry in grouped[label]:
-                if not cls._has_nonempty_evidence(entry):
+                if not cls._has_nonempty_entry(entry):
                     continue
                 clean = {k: cls._sanitize_untrusted(entry[k]) for k in cls._PULL_KEYS if entry.get(k) is not None}
-                while isinstance(clean.get("items"), list) and clean["items"] and len(cls._dumps_strict(clean).encode("utf-8")) > cls._MAX_ENTRY_BYTES:
-                    clean["items"].pop(); clean["truncated"] = True
-                if len(cls._dumps_strict(clean).encode("utf-8")) > cls._MAX_ENTRY_BYTES:
-                    clean = {**{k: clean[k] for k in ("call_id", "tool", "bundle_sha256") if k in clean}, "truncated": True}
-                pairs.append((label, clean))
+                if not clean:
+                    continue
+                fitted = cls._fit_pull_payload(clean, budget)
+                if fitted:
+                    pairs.append((label, fitted))
         return cls._pack_lines(pairs)
 
     def _build_prompt(

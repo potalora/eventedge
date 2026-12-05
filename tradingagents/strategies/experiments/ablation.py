@@ -24,7 +24,7 @@ from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.config import VALID_COHORT_HORIZONS
 from tradingagents.strategies.execution.ids import sha256_canonical
 from tradingagents.strategies.experiments._common import (
-    compute_total_return, fmt_num, format_utc_iso, load_readonly_corpus,
+    AuditCorpus, compute_total_return, fmt_num, format_utc_iso, load_readonly_corpus,
     parse_utc_timestamp, require_finite_float, write_report_files, xnys_sessions_between,
 )
 from tradingagents.strategies.experiments.pull_search import (
@@ -59,6 +59,7 @@ _SHUFFLED_META_KEYS: tuple[str, ...] = (
     "trailing_return", "evidence_mode", "gate_reasons", "affected_peers",
 )
 _ACTION_SKIP_REASONS = frozenset({"unadjusted_corporate_action", "adjusted_flag_mismatch"})
+_RUNTIME_PULL_FAILURE_STATUSES = frozenset({"source_error", "timeout", "deadline_exceeded", "invalid_payload", "non_pit_endpoint_blocked"})
 LlmSelectorFn = Callable[[str, str, str, list[dict[str, Any]], dict[str, Any]], str | list[dict[str, Any]]]
 PullPlanBuilderFn = Callable[[str, list[dict[str, Any]], int], list[PullCallSpec]]
 
@@ -86,6 +87,10 @@ class ArmSessionOutcome:
 
 def _actionable(signals: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     return [s for s in signals if not s.get("journal_only") and not (s.get("metadata") or {}).get("non_actionable_reason") and s.get("direction") in {"long", "short"}]
+
+
+def _has_deadline_exhausted(signals: Sequence[Mapping[str, Any]]) -> bool:
+    return any((s.get("metadata") or {}).get("analysis_failure_reason") == "model_deadline_exhausted" for s in signals)
 
 
 def _callable_id(fn: Any) -> str:
@@ -185,7 +190,7 @@ def _strip_llm_fields(signals: Sequence[Mapping[str, Any]]) -> list[dict[str, An
 
 def _load_session_snapshots(
     db_path: Path, *, horizon: str, horizon_sessions: int, session_filter: set[str] | None,
-) -> tuple[list[SessionSnapshot], dict[str, Any], list[dict[str, Any]]]:
+) -> tuple[list[SessionSnapshot], dict[str, Any], list[dict[str, Any]], AuditCorpus]:
     cal = XNYSCalendar()
     corpus = load_readonly_corpus([db_path], calendar=cal)
     all_ms = [s for series in corpus.closes.values() for s in series]
@@ -247,12 +252,12 @@ def _load_session_snapshots(
         "unadjusted_action_skips": action_skips, "entry_open_fallback_count": open_fallbacks,
         "dataset_fingerprint": sha256_canonical([s.snapshot_sha256 for s in snapshots] or [str(db_path), len(corpus.signals)])[1],
     }
-    return snapshots, meta, disclosures
+    return snapshots, meta, disclosures, corpus
 
 
 def _default_pull_plan(session: str, signals: list[dict[str, Any]], max_calls: int) -> list[PullCallSpec]:
     _ = session
-    tickers = sorted({str(s["ticker"]) for s in signals if s.get("direction") in {"long", "short"}})
+    tickers = sorted({str(s["ticker"]) for s in _actionable(signals)})
     if not tickers:
         return []
     chosen = tickers[: max(1, max_calls - 2)]
@@ -330,7 +335,7 @@ def _run_llm_arm(
     pull_meta: dict[str, Any] | None = None, permutation: dict[str, str] | None = None,
 ) -> ArmSessionOutcome:
     pm = pull_meta or {}
-    if any((s.get("metadata") or {}).get("analysis_failure_reason") == "model_deadline_exhausted" for s in signals):
+    if _has_deadline_exhausted(signals):
         return ArmSessionOutcome(arm, snap.session, "failed", None, 0, (), permutation=permutation, reason="model_deadline_exhausted", **pm)
     if (hold := _check_research_hold(snap.regime)) is not None:
         disclosures.append({"arm": arm, "session": snap.session, "status": "research_hold", "reason": hold})
@@ -353,7 +358,7 @@ def _run_llm_arm(
         parsed = committee._parse_llm_response(raw_out if isinstance(raw_out, str) else json.dumps(raw_out, allow_nan=False))
         if parsed is None or not committee._recommendations_are_grounded(parsed, filtered):
             return ArmSessionOutcome(arm, snap.session, "failed", None, 0, (), prompt_sha=prompt_sha, permutation=permutation, reason="invalid_model_response" if parsed is None else "invalid_model_attribution", **pm)
-        parsed = [r for r in parsed if not (r.direction == "short" and len(r.contributing_strategies) < 2 and r.confidence < committee._short_conviction_threshold)]
+        parsed = [r for r in parsed if not (r.direction == "short" and len(set(r.contributing_strategies)) < 2 and r.confidence < committee._short_conviction_threshold)]
         recs = committee._finalize_recommendations(parsed, filtered)
     return _score_outcome(arm, snap.session, recs, snap.forward_returns, disclosures, prompt_sha=prompt_sha, permutation=permutation, pull_meta=pm)
 
@@ -365,23 +370,39 @@ def _run_pull_arm(
     committee: PortfolioCommittee, selector: LlmSelectorFn | None, disclosures: list[dict[str, Any]],
 ) -> ArmSessionOutcome:
     pull_sigs = [copy.deepcopy(s) for s in snap.signals]
+    if _has_deadline_exhausted(pull_sigs):
+        return ArmSessionOutcome("pull", snap.session, "failed", None, 0, (), reason="model_deadline_exhausted")
+    if (hold := _check_research_hold(snap.regime)) is not None:
+        disclosures.append({"arm": "pull", "session": snap.session, "status": "research_hold", "reason": hold})
+        return ArmSessionOutcome("pull", snap.session, "research_hold", None, 0, (), reason=hold)
     plan = plan_builder(snap.session, pull_sigs, max_calls)
     bundle = run_pull_search(plan, as_of_session=snap.session, as_of_cutoff=session_close_cutoff_utc(snap.session), now_utc=now_dt, registry=tool_registry, snapshots=pull_snapshots, cache_dir=cache_dir, max_hops=MAX_HOPS, max_calls=max_calls)
     ptrace = {"pull_bundle_sha256": bundle.bundle_sha256, "pull_executed_calls": bundle.executed_calls, "pull_cache_hits": bundle.cache_hits, "pull_dropped_future": bundle.dropped_future_items, "pull_dropped_undated": bundle.dropped_undated_items}
     uncfg = sorted({r.tool for r in bundle.receipts if r.status == "unconfigured_tool" or "no handler configured" in (r.error or "")})
-    if not dry_run and plan and bundle.executed_calls == 0 and uncfg:
-        reason = f"no handler configured for tool(s): {','.join(uncfg)}"
-        disclosures.append({"arm": "pull", "session": snap.session, "status": "unconfigured_tool", "reason": reason})
-        return ArmSessionOutcome("pull", snap.session, "unconfigured_tool", None, 0, (), reason=reason, **ptrace)
+    fail_counts = dict(sorted((st, sum(r.status == st for r in bundle.receipts)) for st in {r.status for r in bundle.receipts if r.status != "ok"}))
+    if not dry_run and plan and bundle.executed_calls == 0:
+        if uncfg and not (set(fail_counts) - {"unconfigured_tool", "invalid_ref"}):
+            reason = f"no handler configured for tool(s): {','.join(uncfg)}"
+            disclosures.append({"arm": "pull", "session": snap.session, "status": "unconfigured_tool", "reason": reason, "failure_counts": fail_counts})
+            return ArmSessionOutcome("pull", snap.session, "unconfigured_tool", None, 0, (), reason=reason, **ptrace)
+        counts_str = ",".join(f"{k}={v}" for k, v in fail_counts.items())
+        reason = f"pull_all_calls_failed: {counts_str}" if counts_str else "pull_all_calls_failed"
+        disclosures.append({"arm": "pull", "session": snap.session, "status": "pull_all_calls_failed", "reason": reason, "failure_counts": fail_counts})
+        return ArmSessionOutcome("pull", snap.session, "failed", None, 0, (), reason=reason, **ptrace)
     if not dry_run and uncfg:
         disclosures.append({"arm": "pull", "session": snap.session, "status": "partial_unconfigured_tool", "reason": f"unconfigured tool(s): {','.join(uncfg)}"})
+    runtime_fails = {k: v for k, v in fail_counts.items() if k in _RUNTIME_PULL_FAILURE_STATUSES}
+    if not dry_run and runtime_fails:
+        counts_str = ",".join(f"{k}={v}" for k, v in runtime_fails.items())
+        disclosures.append({"arm": "pull", "session": snap.session, "status": "partial_pull_call_failed", "reason": f"partial pull call failure(s): {counts_str}", "failure_counts": runtime_fails})
 
     by_t: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for rec in bundle.receipts:
         if rec.status != "ok":
             continue
         out = bundle.outputs.get(rec.call_id)
-        tkr = str((rec.resolved_args or {}).get("ticker") or "SESSION").strip().upper() or "SESSION"
+        raw_tkr = (rec.resolved_args or {}).get("ticker")
+        tkr = raw_tkr.strip().upper() if isinstance(raw_tkr, str) and raw_tkr.strip() else "SESSION"
         items = list(out["items"]) if isinstance(out, Mapping) and isinstance(out.get("items"), list) else ([dict(out)] if isinstance(out, Mapping) and out else (list(out) if isinstance(out, list) else []))
         entry: dict[str, Any] = {"call_id": rec.call_id, "tool": rec.tool, "items": items, "bundle_sha256": bundle.bundle_sha256}
         if isinstance(out, Mapping) and isinstance(out.get("summary"), str) and out["summary"].strip():
@@ -455,37 +476,46 @@ def run_paired_ablation(
         hurdles[k] = float(require_finite_float(v, f"decision_hurdles[{k!r}]"))  # type: ignore[arg-type]
 
     db_file = Path(db_path)
-    snapshots, corpus_meta, disclosures = _load_session_snapshots(db_file, horizon=horizon, horizon_sessions=h_sessions, session_filter={str(s).strip() for s in sessions} if sessions is not None else None)
+    snapshots, corpus_meta, disclosures, corpus = _load_session_snapshots(db_file, horizon=horizon, horizon_sessions=h_sessions, session_filter={str(s).strip() for s in sessions} if sessions is not None else None)
     cfg = DEFAULT_GENERATION_CONFIG if config is None else config
     rule_comm, llm_comm = PortfolioCommittee(cfg, enabled=False), PortfolioCommittee(cfg, enabled=not dry_run and llm_fn is None)
     selector = llm_fn if llm_fn is not None else (_dry_run_llm_select if dry_run else None)
     tool_reg = (
         build_local_db_tool_registry(None, include_sec=False, extra_handlers=pull_handlers) if pull_handlers is not None
-        else (build_default_tool_registry(_build_dry_run_pull_handlers()) if dry_run else build_local_db_tool_registry(db_file))
+        else (build_default_tool_registry(_build_dry_run_pull_handlers()) if dry_run else build_local_db_tool_registry(db_file, corpus=corpus))
     )
     plan_builder = pull_plan_builder or _default_pull_plan
 
     arm_outcomes: dict[str, dict[str, ArmSessionOutcome]] = {a: {} for a in selected_arms}
     for snap in snapshots:
         if "rule" in selected_arms:
-            if (hold := _check_research_hold(snap.regime)) is not None:
-                disclosures.append({"arm": "rule", "session": snap.session, "status": "research_hold", "reason": hold})
-                arm_outcomes["rule"][snap.session] = ArmSessionOutcome("rule", snap.session, "research_hold", None, 0, (), reason=hold)
+            rule_recs = rule_comm.synthesize_horizon(snap.horizon, _strip_llm_fields(snap.signals), regime=snap.regime)
+            if (rst := rule_comm.last_decision_status.get("status")) in {"failed", "research_hold"}:
+                reason = str(rule_comm.last_decision_status.get("reason") or "rule_failed")
+                if rst == "research_hold":
+                    disclosures.append({"arm": "rule", "session": snap.session, "status": "research_hold", "reason": reason})
+                arm_outcomes["rule"][snap.session] = ArmSessionOutcome("rule", snap.session, str(rst), None, 0, (), reason=reason)
             else:
-                arm_outcomes["rule"][snap.session] = _score_outcome("rule", snap.session, rule_comm.synthesize_horizon(snap.horizon, _strip_llm_fields(snap.signals), regime=snap.regime), snap.forward_returns, disclosures)
+                arm_outcomes["rule"][snap.session] = _score_outcome("rule", snap.session, rule_recs, snap.forward_returns, disclosures)
         if "push" in selected_arms:
             arm_outcomes["push"][snap.session] = _run_llm_arm("push", snap, [copy.deepcopy(s) for s in snap.signals], {}, committee=llm_comm, selector=selector, disclosures=disclosures)
         if "pull" in selected_arms:
             arm_outcomes["pull"][snap.session] = _run_pull_arm(snap, now_dt=now_dt, max_calls=max_calls, cache_dir=cache_dir, dry_run=dry_run, plan_builder=plan_builder, tool_registry=tool_reg, pull_snapshots=pull_snapshots, committee=llm_comm, selector=selector, disclosures=disclosures)
         if "placebo_shuffled" in selected_arms:
-            s_seed = int.from_bytes(hashlib.sha256(f"{seed}:{snap.session}".encode()).digest()[:8], "big")
-            shuffled, st, dmap = shuffle_session_candidates(_actionable(snap.signals), seed=s_seed)
-            if st != "ok":
-                reason = "fewer_than_2_distinct_tickers_for_derangement"
-                disclosures.append({"arm": "placebo_shuffled", "session": snap.session, "status": "insufficient_candidates", "reason": reason, "candidate_count": len(snap.signals)})
-                arm_outcomes["placebo_shuffled"][snap.session] = ArmSessionOutcome("placebo_shuffled", snap.session, "insufficient_candidates", None, 0, (), reason=reason)
+            if _has_deadline_exhausted(snap.signals):
+                arm_outcomes["placebo_shuffled"][snap.session] = ArmSessionOutcome("placebo_shuffled", snap.session, "failed", None, 0, (), reason="model_deadline_exhausted")
+            elif (hold := _check_research_hold(snap.regime)) is not None:
+                disclosures.append({"arm": "placebo_shuffled", "session": snap.session, "status": "research_hold", "reason": hold})
+                arm_outcomes["placebo_shuffled"][snap.session] = ArmSessionOutcome("placebo_shuffled", snap.session, "research_hold", None, 0, (), reason=hold)
             else:
-                arm_outcomes["placebo_shuffled"][snap.session] = _run_llm_arm("placebo_shuffled", snap, shuffled, {}, committee=llm_comm, selector=selector, disclosures=disclosures, permutation=dmap)
+                s_seed = int.from_bytes(hashlib.sha256(f"{seed}:{snap.session}".encode()).digest()[:8], "big")
+                shuffled, st, dmap = shuffle_session_candidates(_actionable(snap.signals), seed=s_seed)
+                if st != "ok":
+                    reason = "fewer_than_2_distinct_tickers_for_derangement"
+                    disclosures.append({"arm": "placebo_shuffled", "session": snap.session, "status": "insufficient_candidates", "reason": reason, "candidate_count": len(snap.signals)})
+                    arm_outcomes["placebo_shuffled"][snap.session] = ArmSessionOutcome("placebo_shuffled", snap.session, "insufficient_candidates", None, 0, (), reason=reason)
+                else:
+                    arm_outcomes["placebo_shuffled"][snap.session] = _run_llm_arm("placebo_shuffled", snap, shuffled, {}, committee=llm_comm, selector=selector, disclosures=disclosures, permutation=dmap)
 
     contrasts = {lbl: _summarize_contrast(lbl, lhs, rhs, arm_outcomes, hurdle=hurdles[lbl], n_resamples=n_resamples, alpha=alpha_f, seed=seed + i + 1) for i, (lbl, lhs, rhs) in enumerate(PAIRED_CONTRASTS)}
     valid_labels = [lbl for lbl, r in contrasts.items() if r["p_value"] is not None]

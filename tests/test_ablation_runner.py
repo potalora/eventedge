@@ -11,10 +11,14 @@ import pytest
 
 from tests.conftest import assert_worktree_import, deny_live_sockets
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+from tradingagents.strategies.experiments import ablation as ablation_mod
+from tradingagents.strategies.experiments import pull_search as pull_search_mod
 from tradingagents.strategies.experiments._common import xnys_sessions_between
 from tradingagents.strategies.experiments.ablation import (
     CANONICAL_ARMS,
     RETURN_BASIS,
+    _default_pull_plan,
     deterministic_derangement,
     format_ablation_json,
     format_ablation_markdown,
@@ -23,7 +27,7 @@ from tradingagents.strategies.experiments.ablation import (
     shuffle_session_candidates,
     write_ablation_report,
 )
-from tradingagents.strategies.experiments.pull_search import PullCallSpec
+from tradingagents.strategies.experiments.pull_search import PullCallSpec, build_pull_signal_metadata, run_pull_search
 from tradingagents.strategies.experiments.stats import benjamini_hochberg, summarize_sample
 from tradingagents.strategies.experiments.trial_ledger import read_trial_ledger
 from tradingagents.strategies.llm_utils import request_receipt
@@ -479,3 +483,225 @@ def test_rule_arm_scores_flipped_raw_direction_accurately(tmp_path: Path) -> Non
     assert arms_out["rule"]["portfolio_return"] == pytest.approx(0.20)
     assert arms_out["push"]["portfolio_return"] == pytest.approx(-0.20)
     assert rep["contrasts"]["B-A"]["mean"] == pytest.approx(-0.40)
+
+
+def test_r2_pull_metadata_depth_not_truncated_and_canonical_top_level() -> None:
+    """Bug #3: build_pull_signal_metadata per-signal items[i].output.items[j].<field> stay intact."""
+    bundle = run_pull_search(
+        [PullCallSpec("j1", "get_prior_journal", {"ticker": "NVDA"}, hop=1)],
+        as_of_session="2026-06-15",
+        now_utc="2026-06-16T00:00:00Z",
+        handlers={
+            "get_prior_journal": lambda _a, _c: {
+                "ticker": "NVDA",
+                "recorded_at": "2026-06-15T20:00:00.000000Z",
+                "items": [
+                    {
+                        "signal_id": "sig_1",
+                        "cik": "0001045810",
+                        "summary": "strong datacenter beat",
+                        "available_at": "2026-06-14T18:00:00Z",
+                    }
+                ],
+            }
+        },
+    )
+    meta = build_pull_signal_metadata(bundle)
+    sig = {"ticker": "NVDA", "direction": "long", "strategy": "earnings_call", "metadata": meta}
+    lines = PortfolioCommittee._format_pull_evidence_lines(None, [sig])
+    assert len(lines) == 1
+    payload = json.loads(lines[0].split(": ", 1)[1])
+    inner = payload["items"][0]["output"]["items"][0]
+    assert inner == {
+        "available_at": "2026-06-14T18:00:00Z",
+        "cik": "0001045810",
+        "signal_id": "sig_1",
+        "summary": "strong datacenter beat",
+    }
+    assert "[truncated]" not in lines[0]
+
+    # Top-level raw_pull strictly requires canonical {"by_ticker": {ticker: [entry, ...]}}.
+    assert PortfolioCommittee._format_pull_evidence_lines(meta["pull_evidence"], []) == []
+    wrapped = PortfolioCommittee._format_pull_evidence_lines({"by_ticker": {"NVDA": [meta["pull_evidence"]]}}, [])
+    assert wrapped == lines
+
+    # Pathological nesting still gets bounded with "[truncated]" beyond depth 7.
+    deep: Any = "leaf"
+    for _ in range(10):
+        deep = {"k": deep}
+    assert "[truncated]" in json.dumps(PortfolioCommittee._sanitize_untrusted(deep))
+
+
+def test_r2_model_deadline_exhausted_paired_arm_parity(tmp_path: Path) -> None:
+    """Bug #8: journal_only row with model_deadline_exhausted fails ALL 4 arms identically."""
+    db_path = tmp_path / "deadline.sqlite3"
+    with GenerationDB(db_path) as db, db.connect() as conn:
+        conn.execute("INSERT INTO metric_epochs (epoch_id, generation_id, schema_version, status, start_session, payload_json) VALUES ('ep1', 'g', 3, 'active', '2026-04-01', '{}')")
+        for tkr in ("AAPL", "MSFT", "NVDA"):
+            conn.execute("INSERT INTO marks (mark_id, ticker, session, open, high, low, close, source, observed_at, adjusted) VALUES (?, ?, '2026-04-01', '100', '100', '100', '100', 'test', '2026-04-01T20:00:00Z', 1)", (f"m1-{tkr}", tkr))
+            conn.execute("INSERT INTO marks (mark_id, ticker, session, open, high, low, close, source, observed_at, adjusted) VALUES (?, ?, '2026-04-02', '100', '120', '100', '120', 'test', '2026-04-02T20:00:00Z', 1)", (f"m2-{tkr}", tkr))
+        for tkr, j_only, meta in (
+            ("AAPL", False, {"raw_direction": "long"}),
+            ("MSFT", False, {"raw_direction": "long"}),
+            ("NVDA", True, {"raw_direction": "long", "analysis_failure_reason": "model_deadline_exhausted"}),
+        ):
+            ctx = {"signal": {"ticker": tkr, "strategy": "earnings_call", "direction": "long", "score": 0.9, "raw_signal_score": 0.9, "llm_conviction": 0.9, "journal_only": j_only, "metadata": meta}}
+            conn.execute("INSERT INTO signals (signal_id, epoch_id, policy_id, event_key, strategy, ticker, direction, event_at, observed_at, reference_session, reference_close, decision_at, evidence_hash) VALUES (?, 'ep1', 'p', ?, 'earnings_call', ?, 'long', '2026-04-01T15:00:00Z', '2026-04-01T15:05:00Z', '2026-04-01', '100', '2026-04-01T20:00:00Z', 'eh')", (f"s-{tkr}", f"e-{tkr}", tkr))
+            conn.execute("INSERT INTO signal_candidate_contexts (signal_id, payload_json, payload_hash, captured_at) VALUES (?, ?, 'ph', '2026-04-01T20:00:00Z')", (f"s-{tkr}", json.dumps(ctx)))
+
+    rep = run_paired_ablation(db_path, horizon="30d", horizon_sessions=1, dry_run=True, n_resamples=50)
+    arms_out = rep["sessions"]["2026-04-01"]["arms"]
+    for arm in CANONICAL_ARMS:
+        assert arms_out[arm]["status"] == "failed", arm
+        assert arms_out[arm]["portfolio_return"] is None, arm
+        assert arms_out[arm]["reason"] == "model_deadline_exhausted", arm
+        assert rep["arm_summaries"][arm]["sessions_failed"] == 1, arm
+    for label in ("B-A", "C-B", "B-D", "C-D"):
+        assert rep["contrasts"][label]["n"] == 0
+
+
+def test_r2_pull_all_calls_failed_disclosure_and_actionable_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bug #9: live Arm C discloses all-call failure as failed; _default_pull_plan skips journal_only rows."""
+    deny_live_sockets(monkeypatch)
+    # _default_pull_plan picks actionable NVDA instead of spending budget on journal_only AAA0..AAA3.
+    sigs = [
+        *[{"ticker": f"AAA{i}", "direction": "long", "journal_only": True, "metadata": {}} for i in range(4)],
+        {"ticker": "NVDA", "direction": "long", "journal_only": False, "metadata": {}},
+    ]
+    plan = _default_pull_plan("2026-06-15", sigs, 6)
+    assert plan and {c.args["ticker"] for c in plan} == {"NVDA"}
+
+    # All-journal-only session yields empty plan cleanly.
+    assert _default_pull_plan("2026-06-15", sigs[:4], 6) == []
+
+    # Live Arm C with all calls failing (SourceFetchError / timeout) fails closed with pull_all_calls_failed disclosure.
+    db_path, _ = _build_synthetic_db(tmp_path / "fail_pull.sqlite3", n_sessions=2)
+
+    def _boom(_a: dict[str, Any], _c: Any) -> dict[str, Any]:
+        raise SourceFetchError("missing EVENTEDGE_SEC_USER_AGENT", reason_code="provider_error")
+
+    def _slow(_a: dict[str, Any], _c: Any) -> dict[str, Any]:
+        raise SourceFetchError("timed out", reason_code="timeout")
+
+    rep = run_paired_ablation(
+        db_path, horizon="3m", horizon_sessions=2, arms="push,pull", dry_run=False,
+        pull_handlers={"get_prior_journal": _boom, "get_trailing_returns": _slow, "get_sec_submissions": _boom},
+        llm_fn=lambda *_a: [], n_resamples=50, now_utc="2026-06-01T00:00:00Z",
+    )
+    assert rep["arm_summaries"]["pull"]["sessions_ok"] == 0
+    assert rep["arm_summaries"]["pull"]["sessions_failed"] == 2
+    assert rep["contrasts"]["C-B"]["n"] == 0
+    fail_discs = [d for d in rep["disclosures"] if d["status"] == "pull_all_calls_failed"]
+    assert len(fail_discs) == 2
+    assert fail_discs[0]["failure_counts"]["source_error"] >= 1
+    assert fail_discs[0]["failure_counts"]["timeout"] >= 1
+    for sess in rep["sessions"]:
+        p_out = rep["sessions"][sess]["arms"]["pull"]
+        assert p_out["status"] == "failed" and p_out["portfolio_return"] is None
+        assert "pull_all_calls_failed" in (p_out["reason"] or "")
+
+
+def test_r2_duplicate_contributing_strategies_cannot_bypass_short_gate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bug #10: repeated single strategy ['earnings_call', 'earnings_call'] stays subject to short threshold."""
+    db_path = tmp_path / "dup_short.sqlite3"
+    with GenerationDB(db_path) as db, db.connect() as conn:
+        conn.execute("INSERT INTO metric_epochs (epoch_id, generation_id, schema_version, status, start_session, payload_json) VALUES ('ep1', 'g', 3, 'active', '2026-04-01', '{}')")
+        conn.execute("INSERT INTO marks (mark_id, ticker, session, open, high, low, close, source, observed_at, adjusted) VALUES ('m1', 'TSLA', '2026-04-01', '100', '100', '100', '100', 'test', '2026-04-01T20:00:00Z', 1)")
+        conn.execute("INSERT INTO marks (mark_id, ticker, session, open, high, low, close, source, observed_at, adjusted) VALUES ('m2', 'TSLA', '2026-04-02', '100', '90', '90', '90', 'test', '2026-04-02T20:00:00Z', 1)")
+        ctx = {"signal": {"ticker": "TSLA", "strategy": "earnings_call", "direction": "short", "score": 0.70, "llm_conviction": 0.70}}
+        conn.execute("INSERT INTO signals (signal_id, epoch_id, policy_id, event_key, strategy, ticker, direction, event_at, observed_at, reference_session, reference_close, decision_at, evidence_hash) VALUES ('s1', 'ep1', 'p', 'e1', 'earnings_call', 'TSLA', 'short', '2026-04-01T15:00:00Z', '2026-04-01T15:05:00Z', '2026-04-01', '100', '2026-04-01T20:00:00Z', 'eh')")
+        conn.execute("INSERT INTO signal_candidate_contexts (signal_id, payload_json, payload_hash, captured_at) VALUES ('s1', ?, 'ph', '2026-04-01T20:00:00Z')", (json.dumps(ctx),))
+
+    dup_rec = [{"ticker": "TSLA", "direction": "short", "confidence": 0.10, "rationale": "weak", "contributing_strategies": ["earnings_call", "earnings_call"], "regime_alignment": "neutral"}]
+    rep = run_paired_ablation(db_path, horizon="30d", horizon_sessions=1, arms="push", dry_run=True, n_resamples=50, llm_fn=lambda *_a: dup_rec)
+    assert rep["sessions"]["2026-04-01"]["arms"]["push"]["selected_tickers"] == ()
+
+    # Same check inside PortfolioCommittee._llm_synthesize directly.
+    comm = PortfolioCommittee(DEFAULT_GENERATION_CONFIG, enabled=True)
+    monkeypatch.setattr(comm, "_get_client", lambda: object())
+    monkeypatch.setattr(comm, "_call_llm", lambda **_kw: json.dumps(dup_rec))
+    sig = {"ticker": "TSLA", "strategy": "earnings_call", "direction": "short", "score": 0.70, "llm_conviction": 0.70}
+    assert comm.synthesize_horizon("30d", [sig], regime={"overall_regime": "normal"}) == []
+
+
+def test_r2_prompt_formatters_harden_adversarial_untrusted_inputs() -> None:
+    """Bug #12: OverflowError, 4300-digit int, mixed key sort, depth-1500, nested by_ticker, emoji byte cap."""
+    comm = PortfolioCommittee(DEFAULT_GENERATION_CONFIG, enabled=False)
+
+    # OverflowError on 10**400 yes_mid, 4300-digit ValueError on 10**5000 market_id & key, mixed-type by_ticker keys.
+    pm_lines = comm._format_prediction_markets_lines({
+        "by_ticker": {
+            1: [{"venue": "kalshi", "market_id": 10**5000, "yes_mid": 10**400, "title": "kept title"}],
+            "1": [{"venue": "kalshi", "market_id": 42, "yes_mid": 0.55}],
+            10**5000: [{"venue": "polymarket", "title": "huge key"}],
+        }
+    })
+    assert len(pm_lines) == 3
+    for ln in pm_lines:
+        assert len(ln.encode("utf-8")) <= comm._MAX_ENTRY_BYTES
+        json.loads(ln.split(": ", 1)[1])
+
+    # Emoji expansion in prediction markets strictly <= _MAX_ENTRY_BYTES (1024).
+    pm_emoji = comm._format_prediction_markets_lines({
+        "by_ticker": {"🚀" * 32: [{"venue": "kalshi", "market_id": "🚀" * 120, "title": "🚀" * 160, "yes_mid": 0.5}]}
+    })
+    assert len(pm_emoji) == 1
+    assert len(pm_emoji[0].encode("utf-8")) <= comm._MAX_ENTRY_BYTES
+    json.loads(pm_emoji[0].split(": ", 1)[1])
+
+    # Depth-1500 nested list inside pull_evidence.items does NOT raise RecursionError.
+    deep_list: Any = []
+    cur = deep_list
+    for _ in range(1500):
+        nxt: list[Any] = []
+        cur.append(nxt)
+        cur = nxt
+    assert comm._has_nonempty_evidence({"items": deep_list}) is False
+
+    # Malformed {"by_ticker": ...} inside signal["metadata"]["pull_evidence"] is rejected (never emits '  NVDA: {}').
+    bad_sig = {"ticker": "NVDA", "metadata": {"pull_evidence": {"by_ticker": {"NVDA": [{"summary": "spoof"}]}}}}
+    assert comm._format_pull_evidence_lines(None, [bad_sig]) == []
+    assert comm._format_pull_evidence_lines({"by_ticker": {"NVDA": [{"by_ticker": {"NVDA": [{"summary": "spoof"}]}}]}}, []) == []
+
+    # Huge int inside pull_evidence and emoji explosion across call_id/tool/bundle_sha256 stay <= _MAX_ENTRY_BYTES.
+    emoji_entry = {"call_id": "🚀" * 200, "tool": "🚀" * 200, "bundle_sha256": "🚀" * 200, "summary": "🚀" * 200}
+    int_entry = {"call_id": "c_int", "items": [{"huge": 10**5000}]}
+    pull_lines = comm._format_pull_evidence_lines(
+        {"by_ticker": {"🚀" * 32: [emoji_entry], 1: [int_entry], "1": [{"summary": "ok"}]}},
+        [],
+    )
+    assert len(pull_lines) == 3
+    for ln in pull_lines:
+        assert len(ln.encode("utf-8")) <= comm._MAX_ENTRY_BYTES
+        json.loads(ln.split(": ", 1)[1])
+    assert any("[int-overflow]" in ln for ln in pull_lines)
+
+
+def test_r2_live_ablation_loads_corpus_only_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Material #1: live run_paired_ablation calls load_readonly_corpus once across snapshot load + Arm C."""
+    deny_live_sockets(monkeypatch)
+    db_path, _ = _build_synthetic_db(tmp_path / "once.sqlite3", n_sessions=4)
+    load_count = 0
+    orig_ablation_load = ablation_mod.load_readonly_corpus
+    orig_pull_load = pull_search_mod.load_readonly_corpus
+
+    def _spy_ablation(*args: Any, **kwargs: Any) -> Any:
+        nonlocal load_count
+        load_count += 1
+        return orig_ablation_load(*args, **kwargs)
+
+    def _spy_pull(*args: Any, **kwargs: Any) -> Any:
+        nonlocal load_count
+        load_count += 1
+        return orig_pull_load(*args, **kwargs)
+
+    monkeypatch.setattr(ablation_mod, "load_readonly_corpus", _spy_ablation)
+    monkeypatch.setattr(pull_search_mod, "load_readonly_corpus", _spy_pull)
+
+    rep = run_paired_ablation(
+        db_path, horizon="3m", horizon_sessions=2, arms="push,pull", dry_run=False,
+        llm_fn=lambda *_a: [], n_resamples=50, now_utc="2026-06-01T00:00:00Z",
+    )
+    assert rep["arm_summaries"]["pull"]["sessions_ok"] == 4
+    assert rep["arm_summaries"]["pull"]["total_pull_calls"] > 0
+    assert load_count == 1

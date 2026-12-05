@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -15,7 +15,9 @@ import pytest
 from tests.conftest import assert_worktree_import, deny_live_sockets
 from tradingagents.strategies.data_sources import request_policy
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
-from tradingagents.strategies.experiments._common import xnys_sessions_between
+from tradingagents.strategies.execution.ids import sha256_canonical
+from tradingagents.strategies.experiments import pull_search as pull_search_mod
+from tradingagents.strategies.experiments._common import load_readonly_corpus, xnys_sessions_between
 from tradingagents.strategies.experiments.pull_search import (
     EASTERN_TZ,
     MAX_CALL_OUTPUT_BYTES,
@@ -684,3 +686,232 @@ def test_build_pull_signal_metadata_canonical_and_validation() -> None:
         build_pull_signal_metadata(bundle, pull_llm_conviction=1.5)
     with pytest.raises(ValueError):
         build_pull_signal_metadata(bundle, pull_direction="sideways")
+
+
+def test_r2_causal_filter_envelope_keys_nested_data_and_multi_date() -> None:
+    """Bug #6: published_at/timestamp in envelope, recursive nested filtering, all date keys."""
+    cutoff = session_close_cutoff_utc("2026-06-15")
+
+    # (a) published_at and timestamp checked fail-closed alongside recorded_at.
+    for extra_key in ("published_at", "timestamp"):
+        out, fut, und = filter_causal_payload(
+            {"recorded_at": "2026-06-15T12:00:00Z", extra_key: "2026-09-01T00:00:00Z", "summary": "FUTURE MERGER", "items": []},
+            tool="get_company_news", as_of_cutoff_utc=cutoff, as_of_session="2026-06-15", is_historical=True,
+        )
+        assert out == {} and fut == 1 and und == 0
+
+        out_bad, fut_bad, und_bad = filter_causal_payload(
+            {"recorded_at": "2026-06-15T12:00:00Z", extra_key: "not-a-ts", "summary": "BAD", "items": []},
+            tool="get_company_news", as_of_cutoff_utc=cutoff, as_of_session="2026-06-15", is_historical=True,
+        )
+        assert out_bad == {} and fut_bad == 0 and und_bad == 1
+
+    # (b) has_env_ts=True filters ALL nested lists/dicts recursively (not only _ENVELOPE_LIST_KEYS).
+    nested_out, fut2, und2 = filter_causal_payload(
+        {
+            "recorded_at": "2026-06-15T12:00:00Z",
+            "items": [],
+            "data": [
+                {"id": "ok", "available_at": "2026-06-15T10:00:00Z"},
+                {"id": "future", "available_at": "2026-09-01T00:00:00Z"},
+                {"id": "undated"},
+            ],
+            "nested_future": {"available_at": "2026-09-01T00:00:00Z", "secret": "LEAK"},
+            "nested_box": {"rows": [{"available_at": "2026-09-01T00:00:00Z"}]},
+        },
+        tool="get_company_news", as_of_cutoff_utc=cutoff, as_of_session="2026-06-15", is_historical=True,
+    )
+    assert [x["id"] for x in nested_out["data"]] == ["ok"]
+    assert "nested_future" not in nested_out
+    assert nested_out["nested_box"] == {"rows": []}
+    assert fut2 == 3 and und2 == 1
+
+    # Envelope with recorded_at and NO _ENVELOPE_LIST_KEYS still filters "data".
+    no_std_list, fut_ns, und_ns = filter_causal_payload(
+        {"recorded_at": "2026-06-15T12:00:00Z", "data": [{"available_at": "2026-09-01T00:00:00Z"}]},
+        tool="get_company_news", as_of_cutoff_utc=cutoff, as_of_session="2026-06-15", is_historical=True,
+    )
+    assert no_std_list["data"] == [] and fut_ns == 1 and und_ns == 0
+
+    # (c) _DATE_FALLBACK_KEYS checks ALL present date keys fail-closed (no early return on first key).
+    multi_date, fut3, und3 = filter_causal_payload(
+        {
+            "items": [
+                {"id": "bad_session", "date": "2026-06-12", "session": "2026-06-20"},
+                {"id": "bad_settle", "date": "2026-06-12", "settlement_date": "2026-06-15"},
+                {"id": "bad_parse", "date": "2026-06-12", "session": "not-a-date"},
+                {"id": "all_past", "date": "2026-06-11", "session": "2026-06-12", "settlement_date": "2026-06-12"},
+            ]
+        },
+        tool="get_company_news", as_of_cutoff_utc=cutoff, as_of_session="2026-06-15", is_historical=True,
+    )
+    assert [x["id"] for x in multi_date["items"]] == ["all_past"]
+    assert fut3 == 2 and und3 == 1
+
+
+def test_r2_cache_key_and_read_verify_as_of_cutoff(tmp_path: Path) -> None:
+    """Bug #7: intraday (15:00Z) and EOD (20:00Z) runs sharing cache_dir never cross-contaminate."""
+    cal = list(xnys_sessions_between("2026-05-01", "2026-05-20"))
+    sess = cal[5]
+    db_path = tmp_path / "gen.sqlite3"
+    with GenerationDB(db_path) as db, db.connect() as conn:
+        conn.execute("INSERT INTO metric_epochs (epoch_id, generation_id, schema_version, status, start_session, payload_json) VALUES ('ep1', 'g', 3, 'active', ?, '{}')", (cal[0],))
+        for i, s in enumerate(cal[:7]):
+            px = 100.0 + i
+            conn.execute(
+                "INSERT INTO marks (mark_id, ticker, session, open, high, low, close, source, observed_at, adjusted) VALUES (?, 'AAPL', ?, ?, ?, ?, ?, 'test', ?, 1)",
+                (f"m-{s}", s, f"{px}", f"{px}", f"{px}", f"{px}", f"{s}T20:00:00Z"),
+            )
+
+    reg = build_local_db_tool_registry(db_path, include_sec=False)
+    plan = [PullCallSpec("r1", "get_trailing_returns", {"ticker": "AAPL", "windows": [2]}, hop=1)]
+
+    # Canonical cutoff equality across timezone offsets and distinction across instants.
+    k_intra = compute_cache_key("get_trailing_returns", {"ticker": "AAPL"}, sess, f"{sess}T15:00:00Z")
+    k_intra_offset = compute_cache_key("get_trailing_returns", {"ticker": "AAPL"}, sess, f"{sess}T17:00:00+02:00")
+    k_eod = compute_cache_key("get_trailing_returns", {"ticker": "AAPL"}, sess, f"{sess}T20:00:00Z")
+    assert k_intra == k_intra_offset
+    assert k_intra != k_eod
+    assert k_eod == compute_cache_key("get_trailing_returns", {"ticker": "AAPL"}, sess)
+
+    # Intraday -> EOD
+    cache1 = tmp_path / "c1"
+    b_intra = run_pull_search(plan, as_of_session=sess, as_of_cutoff=f"{sess}T15:00:00Z", now_utc="2026-06-01T00:00:00Z", registry=reg, cache_dir=cache1)
+    b_eod = run_pull_search(plan, as_of_session=sess, as_of_cutoff=f"{sess}T20:00:00Z", now_utc="2026-06-01T00:00:00Z", registry=reg, cache_dir=cache1)
+    assert b_intra.outputs["r1"]["items"][0]["end_session"] == cal[4]
+    assert b_eod.receipts[0].cache_hit is False
+    assert b_eod.outputs["r1"]["items"][0]["end_session"] == cal[5]
+
+    # EOD -> Intraday
+    cache2 = tmp_path / "c2"
+    b_eod2 = run_pull_search(plan, as_of_session=sess, as_of_cutoff=f"{sess}T20:00:00Z", now_utc="2026-06-01T00:00:00Z", registry=reg, cache_dir=cache2)
+    b_intra2 = run_pull_search(plan, as_of_session=sess, as_of_cutoff=f"{sess}T15:00:00Z", now_utc="2026-06-01T00:00:00Z", registry=reg, cache_dir=cache2)
+    assert b_eod2.outputs["r1"]["items"][0]["end_session"] == cal[5]
+    assert b_intra2.receipts[0].cache_hit is False
+    assert b_intra2.receipts[0].dropped_future_items == 0
+    assert b_intra2.outputs["r1"]["items"][0]["end_session"] == cal[4]
+
+    # Tampered stored as_of_cutoff in cache file is rejected on read.
+    ckey = b_eod.receipts[0].cache_key
+    assert ckey is not None
+    cfile = cache1 / f"{ckey}.json"
+    tampered = json.loads(cfile.read_text(encoding="utf-8"))
+    tampered["as_of_cutoff"] = f"{sess}T15:00:00.000000Z"
+    cfile.write_text(json.dumps(tampered), encoding="utf-8")
+    b_re = run_pull_search(plan, as_of_session=sess, as_of_cutoff=f"{sess}T20:00:00Z", now_utc="2026-06-01T00:00:00Z", registry=reg, cache_dir=cache1)
+    assert b_re.receipts[0].cache_hit is False
+
+
+def test_r2_prev_deepcopy_resolved_args_cap_utf8_cache_date_args_and_validators(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bug #13: deepcopy prev:, bounded receipt.resolved_args, UTF-8 cache cap, date args, ticker=None, ASCII CIK."""
+    # (a) Hop-2 handler mutating resolved prev: arg must NOT mutate bundle.outputs["c1"] after SHA hashing.
+    def _h1(_a: dict[str, Any], _c: Any) -> dict[str, Any]:
+        return {"items": [{"val": "orig", "blob": "X" * 1000, "available_at": "2026-06-15T12:00:00Z"}]}
+
+    def _h2_mutate(args: dict[str, Any], _c: Any) -> dict[str, Any]:
+        args["ref_items"].append({"injected": True})
+        args["ref_items"][0]["val"] = "MUTATED"
+        return {"items": [{"ok": True, "available_at": "2026-06-15T12:00:00Z"}]}
+
+    b_iso = run_pull_search(
+        [
+            PullCallSpec("c1", "get_prior_journal", {"ticker": "AAPL"}, hop=1),
+            PullCallSpec("c2", "get_company_news", {"ref_items": "prev:c1.items"}, hop=2),
+        ],
+        as_of_session="2026-06-15",
+        now_utc="2026-06-16T00:00:00Z",
+        handlers={"get_prior_journal": _h1, "get_company_news": _h2_mutate},
+    )
+    assert len(b_iso.outputs["c1"]["items"]) == 1
+    assert b_iso.outputs["c1"]["items"][0]["val"] == "orig"
+    assert sha256_canonical(b_iso.outputs["c1"])[1] == b_iso.receipts[0].payload_sha256
+
+    # (b) Fan-out prev:c1 across 10 keys keeps receipt.resolved_args bounded <= max_output_bytes.
+    b_cap = run_pull_search(
+        [
+            PullCallSpec("c1", "get_prior_journal", {"ticker": "AAPL"}, hop=1),
+            PullCallSpec("c2", "get_company_news", {"ticker": "AAPL", **{f"k{i}": "prev:c1" for i in range(10)}}, hop=2),
+        ],
+        as_of_session="2026-06-15",
+        now_utc="2026-06-16T00:00:00Z",
+        max_output_bytes=128,
+        handlers={
+            "get_prior_journal": lambda _a, _c: {"items": [{"blob": "Z" * 10_000, "available_at": "2026-06-15T12:00:00Z"}]},
+            "get_company_news": lambda _a, _c: {"items": [{"ok": True, "available_at": "2026-06-15T12:00:00Z"}]},
+        },
+    )
+    r2_args = b_cap.receipts[1].resolved_args
+    assert r2_args is not None and r2_args.get("truncated") is True and r2_args.get("ticker") == "AAPL"
+    assert len(json.dumps(r2_args, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) <= 128
+
+    # (c) Multibyte UTF-8 (~1.43 MB of "é", which would expand to >4.2 MB under ensure_ascii=True) hits cache cleanly!
+    utf8_calls = 0
+    big_text = "é" * 716_000  # ~1,432,000 UTF-8 bytes (> 4.29 MB if ASCII-escaped)
+
+    def _big_utf8(_a: dict[str, Any], _c: Any) -> dict[str, Any]:
+        nonlocal utf8_calls
+        utf8_calls += 1
+        return {"recorded_at": "2026-06-15T12:00:00Z", "note": big_text}
+
+    cache_u = tmp_path / "utf8_cache"
+    u_plan = [PullCallSpec("u1", "get_company_news", {"ticker": "AAPL"}, hop=1)]
+    u1 = run_pull_search(u_plan, as_of_session="2026-06-15", now_utc="2026-06-16T00:00:00Z", cache_dir=cache_u, handlers={"get_company_news": _big_utf8})
+    u2 = run_pull_search(u_plan, as_of_session="2026-06-15", now_utc="2026-06-16T00:00:00Z", cache_dir=cache_u, handlers={"get_company_news": _big_utf8})
+    assert utf8_calls == 1 and u1.receipts[0].cache_hit is False and u2.receipts[0].cache_hit is True
+    assert u1.bundle_sha256 == u2.bundle_sha256
+
+    # (d) date/datetime args with snapshots={} do NOT raise uncaught TypeError.
+    d_bundle = run_pull_search(
+        [PullCallSpec("d1", "get_company_news", {"since": date(2026, 6, 1), "at": datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc)}, hop=1)],
+        as_of_session="2026-06-15",
+        now_utc="2026-06-16T00:00:00Z",
+        snapshots={},
+        handlers={"get_company_news": lambda _a, _c: {"items": [{"ok": True, "available_at": "2026-06-15T12:00:00Z"}]}},
+    )
+    assert d_bundle.receipts[0].status == "ok"
+
+    # (e) ticker=None / non-str / empty rejected explicitly (never coerced to "NONE").
+    db_path = tmp_path / "empty_gen.sqlite3"
+    with GenerationDB(db_path):
+        pass
+    reg = build_local_db_tool_registry(db_path, include_sec=False)
+    bad_tkr = run_pull_search(
+        [
+            PullCallSpec("t_none", "get_prior_journal", {"ticker": None}, hop=1),
+            PullCallSpec("t_int", "get_trailing_returns", {"ticker": 123}, hop=1),
+            PullCallSpec("t_blank", "get_prior_journal", {"ticker": "   "}, hop=1),
+        ],
+        as_of_session="2026-06-15",
+        now_utc="2026-06-16T00:00:00Z",
+        registry=reg,
+    )
+    assert [r.status for r in bad_tkr.receipts] == ["source_error", "source_error", "source_error"]
+    assert all("ticker" in (r.error or "") for r in bad_tkr.receipts)
+
+    # (f) _normalize_cik rejects non-ASCII digits (Arabic-Indic "٠١٢٣") and huge ints.
+    monkeypatch.setenv(SEC_USER_AGENT_ENV, "EventEdgeResearch/1.0 test@example.com")
+    for bad_cik in ("٠١٢٣", "²³", -1, 10**10, 10**5000, True):
+        with pytest.raises(ValueError, match="cik"):
+            fetch_sec_submissions(bad_cik)  # type: ignore[arg-type]
+
+
+def test_r2_build_local_db_tool_registry_reuses_preloaded_corpus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Material #1: passing preloaded AuditCorpus avoids calling load_readonly_corpus again."""
+    cal = list(xnys_sessions_between("2026-05-01", "2026-05-15"))
+    db_path = tmp_path / "gen.sqlite3"
+    with GenerationDB(db_path) as db, db.connect() as conn:
+        conn.execute("INSERT INTO metric_epochs (epoch_id, generation_id, schema_version, status, start_session, payload_json) VALUES ('ep1', 'g', 3, 'active', ?, '{}')", (cal[0],))
+        for i, s in enumerate(cal[:5]):
+            px = 100.0 + 5.0 * i
+            conn.execute("INSERT INTO marks (mark_id, ticker, session, open, high, low, close, source, observed_at, adjusted) VALUES (?, 'AAPL', ?, ?, ?, ?, ?, 'test', ?, 1)", (f"m-{s}", s, f"{px}", f"{px}", f"{px}", f"{px}", f"{s}T20:00:00Z"))
+
+    preloaded = load_readonly_corpus([db_path])
+    monkeypatch.setattr(pull_search_mod, "load_readonly_corpus", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not reload corpus")))
+    reg = build_local_db_tool_registry(db_path, include_sec=False, corpus=preloaded)
+    res = run_pull_search(
+        [PullCallSpec("r1", "get_trailing_returns", {"ticker": "AAPL", "windows": [2]}, hop=1)],
+        as_of_session=cal[4],
+        now_utc="2026-06-01T00:00:00Z",
+        registry=reg,
+    )
+    assert res.receipts[0].status == "ok" and res.outputs["r1"]["items"][0]["total_return"] == pytest.approx(120.0 / 110.0 - 1.0, abs=1e-6)
