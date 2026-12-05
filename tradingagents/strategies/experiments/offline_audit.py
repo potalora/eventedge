@@ -28,8 +28,9 @@ from tradingagents.strategies.execution.cost_model import PaperCostModel, quanti
 from tradingagents.strategies.execution.ids import sha256_canonical
 from tradingagents.strategies.experiments._common import (
     AuditCorpus, CAP_TIERS, CommitteeRecord, ReturnGrid, SignalEvent,
-    build_return_grid, classify_cap_tier, compute_total_return, fmt_num,
-    format_utc_iso, load_readonly_corpus, require_finite_float, write_report_files,
+    build_return_grid, classify_cap_tier, compute_total_return,
+    compute_total_return_components, fmt_num, format_utc_iso,
+    load_readonly_corpus, require_finite_float, write_report_files,
 )
 from tradingagents.strategies.experiments.stats import (
     OlsFactorModel, benjamini_hochberg, bootstrap_ci, compute_abnormal_returns,
@@ -59,6 +60,8 @@ _FF5_COLS: tuple[str, ...] = ("mkt_rf", "smb", "hml", "rmw", "cma")
 _FF_FIRST_COL: frozenset[str] = frozenset({"", "date", "session", "yyyymmdd"})
 _LLM_NON_ACTIONABLE: frozenset[str] = frozenset({"model_sample_incomplete", "required_analysis_failed"})
 _ACTION_SKIP_REASONS: frozenset[str] = frozenset({"unadjusted_corporate_action", "adjusted_flag_mismatch"})
+_EXCLUDED_COMMITTEE_STATUSES: frozenset[str] = frozenset({"failed", "research_hold", "degraded"})
+_ISO_NON_COMPARABLE_ROLES: frozenset[str] = frozenset({"rule_baseline"})
 _SIZE_RANK: dict[str, int] = {"100k": 4, "50k": 3, "10k": 2, "5k": 1}
 _TRIAL_SEQ = itertools.count(1)
 _FFSource = str | Path | bytes | bytearray | pd.DataFrame | Mapping[str, Mapping[str, float]]
@@ -178,6 +181,8 @@ def _load_daily_ff_factors_with_meta(
                     break
                 continue
             sess = _normalize_date_str(raw_d)
+            if sess in seen_dates:
+                raise ValueError(f"duplicate daily FF factor date: {sess}")
             seen_dates.add(sess)
             saw_data = True
             if len(parts) - 1 < len(header_cols):
@@ -190,14 +195,20 @@ def _load_daily_ff_factors_with_meta(
             raise ValueError(f"no FF3/FF5 header found in {label}")
     elif isinstance(source, (pd.DataFrame, Mapping)):
         if isinstance(source, pd.DataFrame):
-            dcol = next((c for c in source.columns if str(c).strip().lower() in {"date", "session"}), None)
-            raw_iter = [((rec[dcol] if dcol is not None else idx), rec.to_dict()) for idx, rec in source.iterrows()]
+            dcol_idx = next(
+                (i for i, c in enumerate(source.columns) if str(c).strip().lower() in {"date", "session", "yyyymmdd"}),
+                None,
+            )
+            raw_dates = source.iloc[:, dcol_idx].tolist() if dcol_idx is not None else source.index.tolist()
+            raw_iter = list(zip(raw_dates, source.to_dict("records")))
         else:
             raw_iter = list(source.items())
         for raw_d, rec in raw_iter:
             if not isinstance(rec, Mapping):
                 raise ValueError("daily_ff_factors mapping values must be dicts")
             sess = _normalize_date_str(raw_d)
+            if sess in seen_dates:
+                raise ValueError(f"duplicate daily FF factor date: {sess}")
             seen_dates.add(sess)
             parsed = _canon_ff_pairs(list(rec.items()), values_in_percent=values_in_percent)
             sentinels += int(parsed is None)
@@ -274,7 +285,7 @@ def _welch_ttest(a: Sequence[float], b: Sequence[float]) -> tuple[float | None, 
         return (sp if (sp is not None and math.isfinite(sp)) else None), None, None, None
     aa, bb = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
     peak = max(float(np.max(np.abs(aa))), float(np.max(np.abs(bb))))
-    scale = peak if (peak > 1e150 or 0.0 < peak < 1e-150) else 1.0
+    scale = peak if (peak > 1e100 or 0.0 < peak < 1e-100) else 1.0
     sa, sb = aa / scale, bb / scale
     spread_s = float(np.mean(sa) - np.mean(sb))
     spread = spread_s * scale
@@ -579,22 +590,49 @@ def _signal_is_selected(sig: SignalEvent, rec: CommitteeRecord) -> bool:
     )
 
 
+def _is_non_decision_committee(rec: CommitteeRecord) -> bool:
+    """Return True for failed, research_hold, or degraded non-decision committee records."""
+    st = rec.status.strip().lower()
+    return st in _EXCLUDED_COMMITTEE_STATUSES or (rec.degraded and st not in {"selected", "abstained"})
+
+
 def _pm_spread_section(
     signals_by_sess: Mapping[str, list[SignalEvent]], committee_records: Sequence[CommitteeRecord],
     *, horizons: tuple[int, ...], market_signed: Mapping[int, Mapping[str, float]], null_draws: int, seed: int, threshold: float,
 ) -> dict[str, Any]:
-    active = [r for r in committee_records if r.status.strip().lower() != "failed"]
+    active: list[CommitteeRecord] = []
+    failed_excl = hold_excl = degraded_excl = 0
+    for rec in committee_records:
+        st_low = rec.status.strip().lower()
+        if st_low == "failed":
+            failed_excl += 1
+        elif st_low == "research_hold":
+            hold_excl += 1
+        elif _is_non_decision_committee(rec):
+            degraded_excl += 1
+        else:
+            active.append(rec)
+    excl_meta = {
+        "failed_committee_rows_excluded": failed_excl,
+        "research_hold_rows_excluded": hold_excl,
+        "degraded_non_decision_rows_excluded": degraded_excl,
+        "excluded_committee_rows": failed_excl + hold_excl + degraded_excl,
+    }
     dec_by_sess: dict[str, list[CommitteeRecord]] = defaultdict(list)
     for rec in active:
         dec_by_sess[rec.session].append(rec)
     by_h: dict[str, Any] = {}
     for h in horizons:
         if not active:
-            lim = "no_committee_decisions_recorded" if not committee_records else "all_committee_decisions_failed"
+            lim = (
+                "no_committee_decisions_recorded" if not committee_records
+                else ("all_committee_decisions_failed" if (hold_excl == 0 and degraded_excl == 0) else "all_committee_decisions_failed_or_held")
+            )
             by_h[str(h)] = _envelope(
                 status="unavailable", n=0, spread=None, threshold=threshold, noise_floor=None, limiter=lim,
                 n_paired_sessions=0, paired_spread=None, unpaired_spread=None, selected=_group_stats(()),
                 rejected=_group_stats(()), t_stat=None, p_value=None, unpaired_t_stat=None, unpaired_p_value=None, bootstrap_ci=None,
+                **excl_meta,
             )
             continue
         h_cars = market_signed[h]
@@ -627,10 +665,11 @@ def _pm_spread_section(
             limiter=lim, n_paired_sessions=len(paired), paired_spread=p_tt.mean, unpaired_spread=u_sp,
             selected=_group_stats(sel_all), rejected=_group_stats(rej_all), t_stat=p_tt.t_stat, p_value=p_tt.p_value,
             unpaired_t_stat=u_t, unpaired_p_value=u_p, bootstrap_ci=_bootstrap_dict(paired, n_resamples=null_draws, seed=seed + 600 + h),
+            **excl_meta,
         )
     p_h = horizons[0]
     p_pm = by_h[str(p_h)]
-    return _envelope(status=p_pm["status"], n=p_pm["n"], spread=p_pm["spread"], threshold=threshold, noise_floor=p_pm["noise_floor"], limiter=p_pm["limiter"], primary_horizon=p_h, by_horizon=by_h)
+    return _envelope(status=p_pm["status"], n=p_pm["n"], spread=p_pm["spread"], threshold=threshold, noise_floor=p_pm["noise_floor"], limiter=p_pm["limiter"], primary_horizon=p_h, by_horizon=by_h, **excl_meta)
 
 
 def _rule_replay_section(
@@ -665,29 +704,65 @@ def _rule_replay_section(
             cache[(sess, hz)] = rule_committee.synthesize_horizon(hz, inputs_by_sess.get(sess, []), regime=regimes.get(sess, {}))
         return cache[(sess, hz)]
 
-    recorded_by_scope: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
-    failed_excluded = 0
+    recorded_by_scope: dict[tuple[str, str, str], set[tuple[str, str]]] = defaultdict(set)
+    failed_excluded = hold_excluded = degraded_excluded = iso_excluded = 0
+    has_matrix = False
+    iso_compared: set[str] = set()
     for rec in committee_records:
-        if rec.status.strip().lower() == "failed":
+        st_low = rec.status.strip().lower()
+        if st_low == "failed":
             failed_excluded += 1
             continue
+        if st_low == "research_hold":
+            hold_excluded += 1
+            continue
+        if _is_non_decision_committee(rec):
+            degraded_excluded += 1
+            continue
         info = _parse_cohort_id(rec.cohort_id, fallback_horizon=rec.horizon, fallback_size=rec.size_profile)
-        scope = (rec.session, info["horizon"] if info["horizon"] != "unknown" else "3m")
+        eff_h = info["horizon"] if info["horizon"] != "unknown" else "3m"
+        if info["layout"] == "isolated":
+            role = info["role"]
+            if role in _ISO_NON_COMPARABLE_ROLES or role.startswith("src_"):
+                iso_excluded += 1
+                continue
+            scope = (rec.session, eff_h, rec.cohort_id)
+            iso_compared.add(rec.cohort_id)
+        else:
+            scope = (rec.session, eff_h, "")
+            has_matrix = True
         recorded_by_scope.setdefault(scope, set())
         for it in rec.recommendations:
             tkr, d = str(it.get("ticker", "")).strip().upper(), str(it.get("direction", "")).strip().lower()
             if tkr and d in {"long", "short"}:
                 recorded_by_scope[scope].add((tkr, d))
 
-    fallback = {sess: _replay(sess, "3m" if ("3m" in (sh := sorted({hz for sk, hz in recorded_by_scope if sk == sess})) or not sh) else sh[0]) for sess in sorted(inputs_by_sess)}
+    scope_mode = (
+        "mixed_matrix_and_isolated" if (has_matrix and iso_compared)
+        else "session_horizon_cohort_isolated" if iso_compared
+        else "session_horizon_matrix" if has_matrix
+        else "none"
+    )
+    fallback = {sess: _replay(sess, "3m" if ("3m" in (sh := sorted({hz for sk, hz, _ in recorded_by_scope if sk == sess})) or not sh) else sh[0]) for sess in sorted(inputs_by_sess)}
     meta_out = {
         "comparison_basis": "recorded_post_policy_vs_replayed_pre_policy",
         "comparison_note": "Recorded committee_decisions are post-PortfolioPolicy; rule-only replay invokes PortfolioCommittee.synthesize_horizon(enabled=False) pre-policy.",
-        "failed_committee_rows_excluded": failed_excluded, "neutralized_signals_included": neutralized,
+        "scope_mode": scope_mode,
+        "isolated_cohorts_compared": sorted(iso_compared),
+        "isolated_non_comparable_rows_excluded": iso_excluded,
+        "failed_committee_rows_excluded": failed_excluded,
+        "research_hold_rows_excluded": hold_excluded,
+        "degraded_non_decision_rows_excluded": degraded_excluded,
+        "neutralized_signals_included": neutralized,
         "replayed_sessions": len(fallback),
     }
     if not recorded_by_scope:
-        lim = "no_committee_decisions_recorded" if not committee_records else "all_committee_decisions_failed"
+        lim = (
+            "no_committee_decisions_recorded" if not committee_records
+            else "no_comparable_full_source_cohorts" if iso_excluded > 0
+            else "all_committee_decisions_failed" if (hold_excluded == 0 and degraded_excluded == 0)
+            else "all_committee_decisions_failed_or_held"
+        )
         return _envelope(
             status="unavailable", n=0, spread=None, threshold=threshold, noise_floor=None, limiter=lim,
             mean_jaccard_active=None, mean_jaccard_all=None, pooled_jaccard=None, both_abstained_sessions=0,
@@ -701,7 +776,7 @@ def _rule_replay_section(
     all_j: list[float] = []
     car_diffs: list[float] = []
     both_abstained = rec_total = rep_total = inter_total = union_total = 0
-    for (sess, eff_h), rec_set in sorted(recorded_by_scope.items()):
+    for (sess, eff_h, _cid), rec_set in sorted(recorded_by_scope.items()):
         rule_set = {(r.ticker, r.direction) for r in _replay(sess, eff_h)}
         rec_total += len(rec_set); rep_total += len(rule_set)
         inter, union = len(rec_set & rule_set), len(rec_set | rule_set)
@@ -733,7 +808,7 @@ def _rule_replay_section(
         mean_jaccard_active=j_st["mean"], mean_jaccard_all=float(np.mean(all_j)) if all_j else None,
         pooled_jaccard=(inter_total / float(union_total)) if union_total > 0 else None,
         both_abstained_sessions=both_abstained, replayed_total_picks=rep_total, recorded_total_picks=rec_total,
-        intersection_count=inter_total, union_count=union_total, horizons_replayed=sorted({hz for _, hz in recorded_by_scope}),
+        intersection_count=inter_total, union_count=union_total, horizons_replayed=sorted({hz for _, hz, _ in recorded_by_scope}),
         car_diff_recorded_minus_rule=ttest_1samp(car_diffs, 0.0).to_dict() if car_diffs else None, **meta_out,
     ), fallback
 
@@ -743,7 +818,7 @@ def _canonical_session_recs(
 ) -> tuple[dict[str, list[TradeRecommendation]], str]:
     by_sess: dict[str, list[tuple[CommitteeRecord, str]]] = defaultdict(list)
     for rec in committee_records:
-        if rec.recommendations and rec.status.strip().lower() != "failed":
+        if rec.recommendations and not _is_non_decision_committee(rec):
             by_sess[rec.session].append((rec, _parse_cohort_id(rec.cohort_id, fallback_horizon=rec.horizon, fallback_size=rec.size_profile)["size_profile"]))
     out: dict[str, list[TradeRecommendation]] = {}
     for sess in sorted(by_sess):
@@ -810,12 +885,18 @@ def _budget_sweep_section(
     if not budgets:
         return _envelope(status="unavailable", n=0, spread=None, threshold=threshold, noise_floor=None, limiter="no_budgets_specified", reference_tier=None, comparison_tier=None, tiers={}, **base_meta)
 
-    signal_borrow = {
-        (s.session, s.ticker): bv
-        for s in corpus.signals if s.direction == "short"
-        for bk in ("annual_borrow_rate", "borrow_rate")
-        if (bv := _opt_float(s.metadata.get(bk))) is not None and bv >= 0.0
-    }
+    signal_borrow: dict[tuple[str, str], float] = {}
+    signal_borrow_prio: dict[tuple[str, str], int] = {}
+    for s in corpus.signals:
+        if s.direction != "short":
+            continue
+        key = (s.session, s.ticker)
+        for prio, bk in ((2, "annual_borrow_rate"), (1, "borrow_rate")):
+            if (bv := _opt_float(s.metadata.get(bk))) is not None and bv >= 0.0:
+                if prio >= signal_borrow_prio.get(key, 0):
+                    signal_borrow[key] = bv
+                    signal_borrow_prio[key] = prio
+                break
     policy, slip_frac = PortfolioPolicy(), cost_model.slippage_bps / Decimal("10000")
     fill_fee = float(quantize_cash(cost_model.commission_per_fill) + quantize_cash(cost_model.other_fee_per_fill))
     p_settings = {"version": "portfolio_policy_v2", "volatility_lookback_sessions": 60, "annualized_volatility_floor": 0.15, "max_open_chase_pct": max_open_chase_pct, "margin_requirement": float(cost_model.margin_requirement)}
@@ -887,15 +968,20 @@ def _budget_sweep_section(
                     if (gap_ret if rec.direction == "long" else -gap_ret) > max_open_chase_pct + 1e-9:
                         chase_rej += 1
                         continue
-                hold_ret, hold_rsn = compute_total_return(corpus, rec.ticker, entry_s, exit_s, entry_price=entry_raw, exit_price=exit_raw)
-                if hold_ret is None:
+                hold_ret, share_factor, cash_dist, hold_rsn = compute_total_return_components(
+                    corpus, rec.ticker, entry_s, exit_s, entry_price=entry_raw, exit_price=exit_raw
+                )
+                if hold_ret is None or share_factor is None or cash_dist is None:
                     action_rej += int(hold_rsn in _ACTION_SKIP_REASONS)
                     continue
 
                 e_dec = Decimal(str(float(entry_raw)))
-                x_gross = e_dec * (Decimal("1") + Decimal(str(hold_ret)))
+                x_shares_gross = Decimal(str(float(exit_raw))) * Decimal(str(share_factor))
+                dist_dec = Decimal(str(cash_dist))
                 sign = Decimal("1") if rec.direction == "long" else Decimal("-1")
-                e_fill_d, x_fill_d = e_dec * (Decimal("1") + sign * slip_frac), x_gross * (Decimal("1") - sign * slip_frac)
+                e_fill_d = e_dec * (Decimal("1") + sign * slip_frac)
+                x_shares_fill_d = x_shares_gross * (Decimal("1") - sign * slip_frac)
+                x_fill_d = x_shares_fill_d + dist_dec
                 e_fill, x_fill = float(e_fill_d), float(x_fill_d)
                 target, pool = rec.position_size_pct * cap, cash - margin_used
                 if rec.direction == "long":
@@ -910,7 +996,10 @@ def _budget_sweep_section(
                     continue
 
                 notional = qty * e_fill
-                slip_cost = float(quantize_cash(abs(e_fill_d - e_dec) * qty) + quantize_cash(abs(x_fill_d - x_gross) * qty))
+                slip_cost = float(
+                    quantize_cash(abs(e_fill_d - e_dec) * qty)
+                    + quantize_cash(abs(x_shares_fill_d - x_shares_gross) * qty)
+                )
                 borrow_fee = margin_locked = 0.0
                 if rec.direction == "long":
                     cash = max(0.0, cash - notional - fill_fee)
@@ -974,6 +1063,57 @@ def _budget_sweep_section(
     )
 
 
+def _hash_corpus_contents(corpus: AuditCorpus) -> dict[str, str]:
+    """Compute compact deterministic SHA-256 digests of all DB corpus tables."""
+    marks_h = hashlib.sha256()
+    for tkr in sorted(corpus.closes):
+        c_ser = corpus.closes[tkr]
+        o_ser = corpus.opens.get(tkr, {})
+        a_ser = corpus.mark_adjusted.get(tkr, {})
+        for sess in sorted(c_ser):
+            marks_h.update(f"{tkr}|{sess}|{c_ser[sess]!r}|{o_ser.get(sess)!r}|{a_ser.get(sess, 1)}\n".encode("utf-8"))
+
+    act_h = hashlib.sha256()
+    if corpus._actions_sha256:
+        act_h.update(corpus._actions_sha256.encode("ascii"))
+    for (tkr, sess), val in sorted(corpus._splits_dec.items()):
+        act_h.update(f"S|{tkr}|{sess}|{val}\n".encode("utf-8"))
+    for (tkr, sess), val in sorted(corpus._divs_dec.items()):
+        act_h.update(f"D|{tkr}|{sess}|{val}\n".encode("utf-8"))
+    for tkr, sess in sorted(corpus.blocked_actions):
+        act_h.update(f"B|{tkr}|{sess}\n".encode("utf-8"))
+
+    comm_h = hashlib.sha256()
+    if corpus._committee_sha:
+        for (cid, sess, eid, pid), sha in sorted(corpus._committee_sha.items()):
+            comm_h.update(f"{cid}|{sess}|{eid}|{pid}|{sha}\n".encode("utf-8"))
+    else:
+        for rec in sorted(corpus.committee_records, key=lambda r: (r.cohort_id, r.session, r.epoch_id, r.policy_id)):
+            row = (rec.cohort_id, rec.session, rec.epoch_id, rec.policy_id, rec.status, rec.degraded, rec.recommendations, sorted(rec.selected_signal_ids))
+            comm_h.update(json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8"))
+            comm_h.update(b"\n")
+
+    sig_h = hashlib.sha256()
+    for s in corpus.signals:
+        row = (
+            s.signal_id, s.session, s.strategy, s.ticker, s.direction, s.raw_direction,
+            s.event_key, s.score, s.raw_signal_score, s.confidence, s.llm_conviction,
+            s.journal_only, s.sector, s.market_cap, s.market_cap_source, s.cap_tier,
+            s.strategy_tags, s.risk_tags, s.metadata,
+        )
+        sig_h.update(json.dumps(row, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8"))
+        sig_h.update(b"\n")
+
+    return {
+        "marks_sha256": marks_h.hexdigest(),
+        "corporate_actions_sha256": act_h.hexdigest(),
+        "benchmarks_sha256": corpus._benchmarks_sha256 or hashlib.sha256(b"").hexdigest(),
+        "regimes_sha256": sha256_canonical(corpus.regimes)[1],
+        "committee_decisions_sha256": comm_h.hexdigest(),
+        "signals_sha256": sig_h.hexdigest(),
+    }
+
+
 def run_offline_audit(
     db_paths: Sequence[str | Path], *, horizons: Sequence[int] = (5, 20, 60), est_window: int = 60, est_gap: int = 5,
     min_est_obs: int = 20, null_draws: int = 1000, seed: int = 0, market_symbol: str = "SPY",
@@ -988,9 +1128,23 @@ def run_offline_audit(
     """Run the full read-only offline diagnostic audit across one or more SQLite DBs."""
     if not db_paths:
         raise ValueError("db_paths must contain at least one database path")
-    norm_h = tuple(int(h) for h in horizons)
-    if not norm_h or any(h < 1 for h in norm_h):
+    norm_h_list: list[int] = []
+    seen_h: set[int] = set()
+    for h in horizons:
+        if isinstance(h, (bool, np.bool_)) or not isinstance(h, (int, np.integer)):
+            raise ValueError(f"horizons must contain positive integers (not bool), got {h!r}")
+        hi = int(h)
+        if hi < 1:
+            raise ValueError(f"horizons must contain positive integers, got {horizons!r}")
+        if hi in seen_h:
+            raise ValueError(f"horizons must not contain duplicates, got {horizons!r}")
+        seen_h.add(hi)
+        norm_h_list.append(hi)
+    if not norm_h_list:
         raise ValueError(f"horizons must contain positive integers, got {horizons!r}")
+    norm_h = tuple(norm_h_list)
+    if any(isinstance(v, (bool, np.bool_)) for v in (est_window, est_gap, min_est_obs, null_draws, seed)):
+        raise ValueError("invalid causal estimation parameters or null_draws")
     if est_gap < 1 or est_window <= est_gap or min_est_obs < 3 or null_draws < 1:
         raise ValueError("invalid causal estimation parameters or null_draws")
     slip_val = require_finite_float(slippage_bps, "slippage_bps")
@@ -1022,6 +1176,17 @@ def run_offline_audit(
                 sigs_by_sess[s.session].append(s)
             if s.raw_direction in {"long", "short"}:
                 replay_by_sess[s.session].append(s)
+        elif (
+            s.metadata.get("non_actionable_reason") in _LLM_NON_ACTIONABLE
+            and s.raw_direction in {"long", "short"}
+        ):
+            clean_meta = {
+                k: v for k, v in s.metadata.items()
+                if k not in {"llm_analysis", "analysis_failure_reason", "non_actionable_reason"}
+            }
+            replay_by_sess[s.session].append(
+                replace(s, journal_only=False, llm_conviction=None, metadata=clean_meta)
+            )
 
     p_h = norm_h[0]
     car_sec, mkt_signed, mkt_car, bh_car = _car_section(dir_sigs, horizons=norm_h, est_window=est_window, est_gap=est_gap, min_est_obs=min_est_obs, null_draws=null_draws, seed=seed, mkt_sym=mkt_sym, sector_etf=norm_sec, ff_table=ff_table, ff_cols=ff_cols, ff_sentinels=ff_sentinels, grid=grid, threshold=thresholds["causal_car"])
@@ -1037,13 +1202,14 @@ def run_offline_audit(
         "null_draws": null_draws, "seed": seed, "market_symbol": mkt_sym, "sector_etf_map": dict(sorted(norm_sec.items())),
         "has_daily_ff_factors": ff_table is not None, "ff_cols": list(ff_cols), "ff_values_in_percent": bool(ff_values_in_percent),
         "slippage_bps": float(eff_cost.slippage_bps), "commission_per_fill": float(eff_cost.commission_per_fill),
-        "other_fee_per_fill": float(eff_cost.other_fee_per_fill), "short_borrow_rate": float(borrow_val),
-        "max_open_chase_pct": float(chase_val), "budgets": list(norm_budgets),
+        "other_fee_per_fill": float(eff_cost.other_fee_per_fill), "margin_requirement": float(eff_cost.margin_requirement),
+        "short_borrow_rate": float(borrow_val), "max_open_chase_pct": float(chase_val), "budgets": list(norm_budgets),
     }
     _, cfg_sha = sha256_canonical(cfg_payload)
     ds_payload = {
         "dbs": [{k: m[k] for k in ("schema_version", "signals", "marks", "corporate_actions", "benchmark_observations", "committee_decisions")} | {"name": Path(m["path"]).name} for m in corpus.db_meta],
         "signal_ids_sha256": hashlib.sha256("\n".join(s.signal_id for s in corpus.signals).encode("utf-8")).hexdigest(),
+        **_hash_corpus_contents(corpus),
         "ff_table_sha256": sha256_canonical(ff_table)[1] if ff_table is not None else None,
         "external_prices_sha256": sha256_canonical(norm_ext)[1] if norm_ext else None,
         "historical_market_caps_sha256": sha256_canonical({f"{t}|{s}": v for (t, s), v in sorted(hist_mcap.items())})[1] if hist_mcap else None,

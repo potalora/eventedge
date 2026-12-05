@@ -52,6 +52,7 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         hypothesis_count INTEGER NOT NULL CHECK(hypothesis_count >= 1),
         metadata_json TEXT NOT NULL
     )""",
+    "CREATE TRIGGER IF NOT EXISTS trg_trials_no_duplicate BEFORE INSERT ON trials WHEN EXISTS (SELECT 1 FROM trials WHERE trial_id = NEW.trial_id) BEGIN SELECT RAISE(ABORT, 'duplicate trial_id: trials ledger is append-only'); END",
     "CREATE TRIGGER IF NOT EXISTS trg_trials_no_update BEFORE UPDATE ON trials BEGIN SELECT RAISE(ABORT, 'trials ledger is append-only'); END",
     "CREATE TRIGGER IF NOT EXISTS trg_trials_no_delete BEFORE DELETE ON trials BEGIN SELECT RAISE(ABORT, 'trials ledger is append-only'); END",
 )
@@ -165,6 +166,20 @@ class TrialLedgerSummary:
         }
 
 
+def _assert_no_foreign_tables(conn: sqlite3.Connection, target: Path) -> None:
+    objs = {
+        str(r["name"]).lower()
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'"
+        )
+    }
+    unexpected = sorted(objs - {"trials"})
+    if unexpected:
+        raise ValueError(
+            f"refusing to append trials to unrelated SQLite database {target} with existing tables {unexpected}"
+        )
+
+
 def append_trial_record(path: str | Path, record: TrialRecord, *, mode: int = 0o600) -> Path:
     """Atomically append one ``TrialRecord`` to the append-only SQLite ledger."""
     if not isinstance(record, TrialRecord):
@@ -175,9 +190,14 @@ def append_trial_record(path: str | Path, record: TrialRecord, *, mode: int = 0o
     rec_us = to_epoch_us(record.recorded_at, field_name="recorded_at")
     meta_json = json.dumps(_thaw(record.metadata), sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     try:
+        if existed:
+            with open_sqlite(target, readonly=True) as ro_conn:
+                _assert_no_foreign_tables(ro_conn, target)
         with open_sqlite(target, isolation_level=None) as conn:
+            conn.execute("PRAGMA recursive_triggers = ON")
             conn.execute("BEGIN IMMEDIATE")
             try:
+                _assert_no_foreign_tables(conn, target)
                 for stmt in _DDL_STATEMENTS:
                     conn.execute(stmt)
                 conn.execute(
@@ -193,8 +213,10 @@ def append_trial_record(path: str | Path, record: TrialRecord, *, mode: int = 0o
                     ),
                 )
             except sqlite3.IntegrityError as exc:
-                conn.execute("ROLLBACK")
-                if "UNIQUE" in str(exc).upper() or "PRIMARY KEY" in str(exc).upper():
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                msg_upper = str(exc).upper()
+                if "DUPLICATE TRIAL_ID" in msg_upper or "UNIQUE" in msg_upper or "PRIMARY KEY" in msg_upper:
                     raise ValueError(f"duplicate trial_id: {record.trial_id}") from None
                 raise ValueError(f"trial ledger integrity error: {exc}") from exc
             except BaseException:

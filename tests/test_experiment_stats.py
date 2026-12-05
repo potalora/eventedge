@@ -27,10 +27,13 @@ from tradingagents.strategies.data_sources.request_policy import (
 from tradingagents.strategies.execution.models import CorporateAction, MarketBar
 from tradingagents.strategies.experiments._common import (
     BENCHMARK_RETURN_BASIS,
+    AuditCorpus,
+    _assert_finite_numbers,
     assert_not_tier1_db,
     build_return_grid,
     classify_cap_tier,
     compute_total_return,
+    compute_total_return_components,
     fetch_strict_json,
     fmt_num,
     format_utc_iso,
@@ -842,3 +845,380 @@ def test_readonly_corpus_splits_dividends_gaps_and_multidb_integrity(tmp_path: P
 
     assert classify_cap_tier(None) == "etf_or_unknown" and classify_cap_tier(0.0) == "etf_or_unknown"
     assert classify_cap_tier(1e8) == "micro" and classify_cap_tier(5e11) == "mega"
+
+
+# ---------------------------------------------------------------------------
+# Round 2 regression tests (#69 Bugs #1, #5, #6, #7, #8, #9, #67 #2, Mats #1/#2/#4a)
+# ---------------------------------------------------------------------------
+
+
+def test_r2_tier1_sidecars_and_raw_sidecar_paths_rejected(tmp_path: Path) -> None:
+    # Active WAL-mode generation.sqlite3 must survive attempts to target its sidecars.
+    gen_db = tmp_path / "generation.sqlite3"
+    with sqlite3.connect(str(gen_db)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE lots (lot_id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO lots VALUES ('l1')")
+        conn.commit()
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    for sfx in ("-wal", "-shm", "-journal", "-WAL"):
+        with pytest.raises(ValueError, match="Tier-1"):
+            append_trial_record(tmp_path / f"generation.sqlite3{sfx}", _make_record(f"g_{sfx}"))
+    with sqlite3.connect(str(gen_db)) as conn:
+        assert conn.execute("SELECT lot_id FROM lots").fetchall() == [("l1",)]
+
+    # Renamed Tier-1 copy: sidecars rejected as Tier-1 even when absent or 0-byte or stacked.
+    renamed = tmp_path / "disguised_prod.sqlite3"
+    with sqlite3.connect(str(renamed)) as conn:
+        conn.execute("CREATE TABLE order_intents (id TEXT PRIMARY KEY)")
+    (tmp_path / "disguised_prod.sqlite3-wal").write_bytes(b"")
+    for name in (
+        "disguised_prod.sqlite3-wal",
+        "disguised_prod.sqlite3-shm",
+        "disguised_prod.sqlite3-journal",
+        "disguised_prod.sqlite3-wal-journal",
+    ):
+        with pytest.raises(ValueError, match="Tier-1"):
+            append_trial_record(tmp_path / name, _make_record(f"r_{name}"))
+
+    # Symlink to generation.sqlite3-wal caught even with reject_symlink=False.
+    link_wal = tmp_path / "alias.sqlite3"
+    link_wal.symlink_to(tmp_path / "generation.sqlite3-wal")
+    with pytest.raises(ValueError, match="Tier-1"):
+        assert_not_tier1_db(link_wal, reject_symlink=False)
+
+    # Non-Tier-1 raw sidecar writes also rejected completely.
+    for raw_sidecar in ("ledger.sqlite3-wal", "ledger.sqlite3-shm", "ledger.sqlite3-journal", "-wal"):
+        with pytest.raises(ValueError, match="sidecar"):
+            append_trial_record(tmp_path / raw_sidecar, _make_record(f"s_{raw_sidecar}"))
+
+
+def test_r2_deep_nested_json_no_recursion_error_and_iterative_finite_check() -> None:
+    # Moderate nesting (1000): either succeeds (iterative _assert_finite_numbers avoids Python stack overflow)
+    # or raises ValueError on older CPython _json limits — NEVER RecursionError!
+    mid_deep = b"[" * 1000 + b"]" * 1000
+    try:
+        loads_json_strict(mid_deep)
+    except ValueError:
+        pass
+
+    # Extreme nesting (20000 = 40 KB << max_bytes): hits C _json RecursionError -> converted cleanly.
+    deep = b"[" * 20_000 + b"]" * 20_000
+    with pytest.raises(ValueError, match="nesting depth"):
+        loads_json_strict(deep)
+
+    class _DeepResp:
+        status_code = 200
+        headers: dict[str, str] = {}
+
+        def iter_bytes(self, chunk_size: int | None = None):
+            yield deep
+
+        def close(self) -> None:
+            pass
+
+    with pytest.raises(SourceFetchError) as exc_info:
+        fetch_strict_json(
+            "prediction_markets",
+            "https://example.com/deep?token=TOPSECRET",
+            timeout=1.0,
+            transport=lambda u, **o: _DeepResp(),
+        )
+    assert exc_info.value.reason_code == "invalid_response"
+    assert "TOPSECRET" not in str(exc_info.value)
+
+    # Iterative _assert_finite_numbers handles depth > recursion limit without RecursionError.
+    nested_ok: Any = 1.5
+    nested_bad: Any = float("nan")
+    for _ in range(2500):
+        nested_ok = [nested_ok]
+        nested_bad = {"k": nested_bad}
+    _assert_finite_numbers(nested_ok)
+    with pytest.raises(ValueError, match="non-finite"):
+        _assert_finite_numbers(nested_bad)
+
+
+def test_r2_fetch_strict_json_retries_mid_stream_read_timeout_and_diagnostics() -> None:
+    import httpx
+
+    class _StreamResp:
+        def __init__(self, *, fail_mid: bool = False, body: bytes = b'{"ok":true}') -> None:
+            self.status_code = 200
+            self.headers: dict[str, str] = {}
+            self._fail_mid = fail_mid
+            self._body = body
+            self.closed = False
+
+        def iter_bytes(self, chunk_size: int | None = None):
+            if self._fail_mid:
+                yield b'{"partial":'
+                raise httpx.ReadTimeout("mid-stream timeout")
+            yield self._body
+
+        def close(self) -> None:
+            self.closed = True
+
+    # Recover on attempt 2 after mid-stream ReadTimeout.
+    resps: list[_StreamResp] = []
+    now = [200.0]
+
+    def _flaky(url: str, **opts: Any) -> _StreamResp:
+        r = _StreamResp(fail_mid=len(resps) == 0)
+        resps.append(r)
+        return r
+
+    with provider_budget(
+        "prediction_markets", 210.0, clock=lambda: now[0],
+        sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+        random_fn=lambda: 0.0, max_attempts=3, limits=((10, 1),), base_backoff=0.05, jitter=0.0,
+    ) as diags:
+        out = fetch_strict_json("prediction_markets", "https://example.com/stream", timeout=5.0, transport=_flaky)
+    assert out == {"ok": True}
+    assert len(resps) == 2 and all(r.closed for r in resps)
+    assert len(diags) == 1 and diags[0]["reason_code"] is None and diags[0]["attempts"] == 2 and diags[0]["recovered"] is True
+
+    # Exhaust all 3 attempts on mid-stream ReadTimeout -> NO false http_status=200/reason_code=None!
+    fail_resps: list[_StreamResp] = []
+    now2 = [300.0]
+
+    def _always_timeout(url: str, **opts: Any) -> _StreamResp:
+        r = _StreamResp(fail_mid=True)
+        fail_resps.append(r)
+        return r
+
+    with provider_budget(
+        "prediction_markets", 310.0, clock=lambda: now2[0],
+        sleep=lambda dt: now2.__setitem__(0, now2[0] + dt),
+        random_fn=lambda: 0.0, max_attempts=3, limits=((10, 1),), base_backoff=0.05, jitter=0.0,
+    ) as diags2:
+        with pytest.raises(SourceFetchError) as exc_to:
+            fetch_strict_json("prediction_markets", "https://example.com/stream", timeout=5.0, transport=_always_timeout)
+    assert exc_to.value.reason_code == "timeout" and exc_to.value.attempts == 3
+    assert len(fail_resps) == 3 and all(r.closed for r in fail_resps)
+    assert len(diags2) == 1 and diags2[0]["reason_code"] == "timeout" and diags2[0]["http_status"] is None and diags2[0]["attempts"] == 3
+
+    # Oversize body inside response_validator fails immediately (no retry) and records invalid_response.
+    big_resps: list[_StreamResp] = []
+    now3 = [400.0]
+    with provider_budget(
+        "prediction_markets", 410.0, clock=lambda: now3[0],
+        sleep=lambda dt: now3.__setitem__(0, now3[0] + dt),
+        random_fn=lambda: 0.0, max_attempts=3, limits=((10, 1),), base_backoff=0.05, jitter=0.0,
+    ) as diags3:
+        with pytest.raises(SourceFetchError) as exc_big:
+            fetch_strict_json(
+                "prediction_markets", "https://example.com/big", max_bytes=4, timeout=5.0,
+                transport=lambda u, **o: (big_resps.append(r := _StreamResp(body=b'{"x":12345}')), r)[1],
+            )
+    assert exc_big.value.reason_code == "invalid_response" and exc_big.value.attempts == 1
+    assert len(big_resps) == 1 and big_resps[0].closed
+    assert len(diags3) == 1 and diags3[0]["reason_code"] == "invalid_response"
+
+
+def test_r2_trial_ledger_rejects_foreign_tables_blocks_insert_or_replace_and_atomic_ddl(tmp_path: Path) -> None:
+    # Unrelated SQLite DB (e.g. prediction_lab.sqlite3) rejected with zero bytes modified.
+    foreign = tmp_path / "prediction_lab.sqlite3"
+    with sqlite3.connect(str(foreign)) as conn:
+        conn.execute("CREATE TABLE pm_markets (market_id TEXT PRIMARY KEY)")
+    before = foreign.read_bytes()
+    with pytest.raises(ValueError, match="unrelated SQLite database"):
+        append_trial_record(foreign, _make_record("f1"))
+    assert foreign.read_bytes() == before
+    assert not (tmp_path / "prediction_lab.sqlite3-wal").exists()
+
+    # Foreign view also rejected.
+    foreign_view = tmp_path / "view_only.sqlite3"
+    with sqlite3.connect(str(foreign_view)) as conn:
+        conn.execute("CREATE VIEW v_other AS SELECT 1 AS x")
+    with pytest.raises(ValueError, match="unrelated SQLite database"):
+        append_trial_record(foreign_view, _make_record("fv1"))
+
+    # INSERT OR REPLACE blocked even with recursive_triggers=OFF AND foreign_keys=OFF (#67 Bug #2)!
+    ledger = tmp_path / "append_only.sqlite3"
+    append_trial_record(ledger, _make_record("t1", p=0.42))
+    with sqlite3.connect(str(ledger)) as conn:
+        conn.execute("PRAGMA recursive_triggers = OFF")
+        conn.execute("PRAGMA foreign_keys = OFF")
+        with pytest.raises(sqlite3.IntegrityError, match="duplicate trial_id: trials ledger is append-only"):
+            conn.execute(
+                "INSERT OR REPLACE INTO trials VALUES "
+                "('t1', 1, 0, '2026-06-01T20:00:00.000000Z', 'offline_audit', 'tampered', "
+                "'deadbeef', 'a', 'b', 60, 0.99, 5.0, 0.001, 1, '{}')"
+            )
+    assert read_trial_ledger(ledger).entries[0].record.p_value == pytest.approx(0.42)
+
+    # Legacy trials DB without BEFORE INSERT trigger is upgraded seamlessly on append.
+    legacy = tmp_path / "legacy_trials.sqlite3"
+    with sqlite3.connect(str(legacy)) as conn:
+        conn.execute(
+            "CREATE TABLE trials (trial_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, "
+            "recorded_at_us INTEGER NOT NULL, recorded_at_utc TEXT NOT NULL, experiment_kind TEXT NOT NULL, "
+            "label TEXT NOT NULL, git_commit TEXT NOT NULL, config_sha256 TEXT NOT NULL, "
+            "dataset_fingerprint TEXT NOT NULL, n_obs INTEGER NOT NULL, primary_metric REAL, "
+            "sharpe REAL, p_value REAL, hypothesis_count INTEGER NOT NULL, metadata_json TEXT NOT NULL)"
+        )
+    append_trial_record(legacy, _make_record("leg1", p=0.33))
+    with sqlite3.connect(str(legacy)) as conn:
+        conn.execute("PRAGMA recursive_triggers = OFF")
+        with pytest.raises(sqlite3.IntegrityError, match="duplicate trial_id"):
+            conn.execute(
+                "INSERT OR REPLACE INTO trials VALUES "
+                "('leg1', 1, 0, '2026-06-01T20:00:00.000000Z', 'k', 'l', 'g', 'c', 'd', 10, 0.1, 0.1, 0.001, 1, '{}')"
+            )
+
+    # Atomic DDL rollback on failed first write: no half-initialized trials table left behind.
+    import tradingagents.strategies.experiments.trial_ledger as tl_mod
+    atomic_db = tmp_path / "atomic.sqlite3"
+    orig_ddl = tl_mod._DDL_STATEMENTS
+    bad_ddl = orig_ddl + ("CREATE TABLE bad_syntax(((",)
+    tl_mod._DDL_STATEMENTS = bad_ddl  # type: ignore[misc]
+    try:
+        with pytest.raises(ValueError, match="corrupt trial ledger"):
+            append_trial_record(atomic_db, _make_record("a1"))
+    finally:
+        tl_mod._DDL_STATEMENTS = orig_ddl  # type: ignore[misc]
+    with sqlite3.connect(str(atomic_db)) as conn:
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").fetchall() == []
+    # Subsequent valid append initializes table + all 3 triggers cleanly.
+    append_trial_record(atomic_db, _make_record("a1"))
+    with sqlite3.connect(str(atomic_db)) as conn:
+        trgs = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+    assert {"trg_trials_no_duplicate", "trg_trials_no_update", "trg_trials_no_delete"} <= trgs
+
+
+def test_r2_stats_tail_precision_complex_subnormal_and_unknown_strata() -> None:
+    import warnings
+
+    # Bug #7: student_t_critical cancellation loss & StatisticsError for tiny alpha.
+    expected_z = -NormalDist().inv_cdf(0.5e-15)
+    assert student_t_critical(1e-15, 1e9) == pytest.approx(expected_z, rel=1e-12)
+    for tiny_a in (1e-16, 1e-20):
+        tc = student_t_critical(tiny_a, 10)
+        assert math.isfinite(tc) and tc > 0.0
+        assert student_t_two_sided_p(tc, 10) == pytest.approx(tiny_a, rel=1e-8)
+    with pytest.raises(ValueError, match="underflow"):
+        student_t_critical(math.nextafter(0.0, 1.0), 10)
+
+    # Bug #8 minor: tiny subnormal df never throws lgamma(0) ValueError and returns limit 1.0.
+    for tiny_df in (math.nextafter(0.0, 1.0), 1e-323, 1e-300):
+        for tv in (1.0, 1e10, 1e200):
+            assert student_t_two_sided_p(tv, tiny_df) == 1.0
+
+    # Bug #8 minor: subnormal spread [1e-149, 1e-149 + 1e-163] does NOT return bogus std=0.0.
+    sub = ttest_1samp([1e-149, 1e-149 + 1e-163])
+    assert sub.std is not None and sub.std > 0.0 and math.isfinite(sub.std)
+    assert sub.t_stat is not None and math.isfinite(sub.t_stat)
+    assert sub.p_value is not None and 0.0 <= sub.p_value <= 1.0
+
+    # Bug #8: complex numbers explicitly rejected with ValueError and zero ComplexWarning.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for bad_c in ([1 + 0j, 2 + 3j], np.array([1.0, 2 + 1j], dtype=object)):
+            with pytest.raises(ValueError, match="complex"):
+                ttest_1samp(bad_c)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="complex"):
+                sum_car(bad_c)  # type: ignore[arg-type]
+
+    # Bug #8: matched_random_null extreme 1e308 inputs are JSON-safe (no inf/nan).
+    ext_peers = [
+        {"session": "2026-01-05", "ticker": "A", "cap_tier": "mega", "sector": "tech", "direction": "long", "value": 1e308},
+        {"session": "2026-01-05", "ticker": "B", "cap_tier": "mega", "sector": "tech", "direction": "long", "value": 0.5e308},
+    ]
+    ext_evts = [
+        {"session": "2026-01-05", "ticker": "C", "cap_tier": "mega", "sector": "tech", "direction": "long", "value": 1e308},
+    ]
+    r_ext = matched_random_null(ext_evts, ext_peers, n_draws=50, seed=7)
+    json.dumps(r_ext.to_dict(), allow_nan=False)
+    assert r_ext.observed_mean == pytest.approx(1e308) and r_ext.null_mean is not None and math.isfinite(r_ext.null_mean)
+
+    # Opposite-sign 1.5e308 vs -1.5e308 whose spread exceeds DBL_MAX stays JSON-safe (spread=None).
+    opp_peers = [
+        {"session": "2026-01-05", "ticker": "A", "cap_tier": "mega", "sector": "tech", "direction": "long", "value": -1.5e308},
+        {"session": "2026-01-05", "ticker": "B", "cap_tier": "mega", "sector": "tech", "direction": "long", "value": -1.5e308},
+    ]
+    opp_evts = [
+        {"session": "2026-01-05", "ticker": "C", "cap_tier": "mega", "sector": "tech", "direction": "long", "value": 1.5e308},
+    ]
+    r_opp = matched_random_null(opp_evts, opp_peers, n_draws=20, seed=1)
+    json.dumps(r_opp.to_dict(), allow_nan=False)
+    assert r_opp.spread is None and "numeric_overflow" in r_opp.limiter
+
+    # Material #4a: unknown cap_tier / sector sentinels NEVER count as exact match!
+    unk_peers = [
+        {"session": "2026-01-05", "ticker": "P1", "cap_tier": "etf_or_unknown", "sector": "unknown", "direction": "long", "value": 0.01},
+        {"session": "2026-01-05", "ticker": "P2", "cap_tier": "etf_or_unknown", "sector": "unknown", "direction": "long", "value": 0.02},
+        {"session": "2026-01-05", "ticker": "E1", "cap_tier": "large", "sector": "energy", "direction": "long", "value": 0.03},
+        {"session": "2026-01-05", "ticker": "E2", "cap_tier": "mid", "sector": "energy", "direction": "long", "value": 0.04},
+        {"session": "2026-01-05", "ticker": "M1", "cap_tier": "mid", "sector": "healthcare", "direction": "long", "value": 0.05},
+    ]
+    evt_both_unk = [{"session": "2026-01-05", "ticker": "U", "cap_tier": "etf_or_unknown", "sector": "unknown", "direction": "long", "value": 0.10}]
+    r_unk = matched_random_null(evt_both_unk, unk_peers, n_draws=50, seed=2)
+    assert r_unk.status == "ok_with_fallback" and r_unk.exact_matched_count == 0
+    assert r_unk.fallback_count == 1 and r_unk.fallback_breakdown == {"session_direction": 1}
+    assert "unknown_strata_fallback=1" in r_unk.limiter
+    assert matched_random_null(evt_both_unk, unk_peers, n_draws=50, allow_fallback=False).skipped_count == 1
+
+    evt_cap_unk = [{"session": "2026-01-05", "ticker": "U2", "cap_tier": "etf_or_unknown", "sector": "energy", "direction": "long", "value": 0.10}]
+    r_sec = matched_random_null(evt_cap_unk, unk_peers, n_draws=50, seed=2)
+    assert r_sec.exact_matched_count == 0 and r_sec.fallback_breakdown == {"session_sector_direction": 1}
+
+    evt_sec_unk = [{"session": "2026-01-05", "ticker": "U3", "cap_tier": "mid", "sector": "unknown", "direction": "long", "value": 0.10}]
+    r_cap = matched_random_null(evt_sec_unk, unk_peers, n_draws=50, seed=2)
+    assert r_cap.exact_matched_count == 0 and r_cap.fallback_breakdown == {"session_cap_tier_direction": 1}
+
+
+def test_r2_historical_mcap_validation_return_components_and_adj_transitions(tmp_path: Path) -> None:
+    db_path = tmp_path / "mcap_comp.sqlite3"
+    db = _init_db(db_path)
+    with db.connect() as conn:
+        for i, bad_tkr in enumerate(("NEG", "ZERO", "NAN", "INF", "BOOL", "STR", "GOOD")):
+            conn.execute(
+                "INSERT INTO signals VALUES (?, 'e1', 'p1', 'ek', 'earnings_call', ?, 'long', NULL, '2026-05-01T20:00:00Z', '2026-05-01', '100', '2026-05-01T20:00:00Z', 'h')",
+                (f"s_{i}", bad_tkr),
+            )
+        conn.executemany(
+            "INSERT INTO marks (mark_id, ticker, session, open, close, source, observed_at, adjusted) VALUES (?,?,?,?,?,'alpaca','2026-05-08T21:00:00Z',0)",
+            [("m1", "BOTH", "2026-05-01", "100", "100"), ("m2", "BOTH", "2026-05-04", "49", "49")],
+        )
+        conn.executemany(
+            "INSERT INTO corporate_actions (action_id, ticker, session, action_type, ratio, cash_per_share, source, fetched_at, verified) VALUES (?,?,?,?,?,?,?,'2026-05-08T21:00:00Z',1)",
+            [
+                ("a_s", "BOTH", "2026-05-04", "split", "2", None, "yf"),
+                ("a_d", "BOTH", "2026-05-04", "cash_dividend", None, "1", "yf"),
+            ],
+        )
+
+    corpus = load_readonly_corpus(
+        [db_path],
+        historical_market_caps={
+            ("NEG", "2026-05-01"): -100.0,
+            ("ZERO", "2026-05-01"): 0.0,
+            ("NAN", "2026-05-01"): float("nan"),
+            ("INF", "2026-05-01"): float("inf"),
+            ("BOOL", "2026-05-01"): True,  # type: ignore[dict-item]
+            ("STR", "2026-05-01"): "bad",  # type: ignore[dict-item]
+            ("GOOD", "2026-05-01"): 5_000_000_000.0,
+        },
+    )
+    by_tkr = {s.ticker: s for s in corpus.signals}
+    for bad_tkr in ("NEG", "ZERO", "NAN", "INF", "BOOL", "STR"):
+        assert by_tkr[bad_tkr].market_cap is None and by_tkr[bad_tkr].market_cap_source == "missing"
+    assert by_tkr["GOOD"].market_cap == pytest.approx(5e9) and by_tkr["GOOD"].market_cap_source == "historical_mapping"
+
+    ret, shares, dist, rsn = compute_total_return_components(corpus, "BOTH", "2026-05-01", "2026-05-04")
+    assert rsn is None and ret == pytest.approx(0.0) and shares == pytest.approx(2.0) and dist == pytest.approx(2.0)
+    assert compute_total_return_components(corpus, "MISSING", "2026-05-01", "2026-05-04") == (None, None, None, "missing_mark")
+
+    # Material #1 transition-index edge cases: uniform adj=0 with missing endpoints (default adj=1), and mixed flips.
+    manual = AuditCorpus(
+        [], [], 0,
+        {"UNIF": {}, "MIX": {"2026-05-01": 100.0, "2026-05-04": 100.0, "2026-05-05": 100.0, "2026-05-06": 100.0}},
+        {},
+        {"UNIF": {"2026-05-04": 0}, "MIX": {"2026-05-01": 0, "2026-05-04": 0, "2026-05-05": 1, "2026-05-06": 0}},
+        4, {}, {}, set(), {}, {}, [], 0, {},
+    )
+    assert compute_total_return(manual, "UNIF", "2026-05-01", "2026-05-05", entry_price=100.0, exit_price=100.0) == (None, "adjusted_flag_mismatch")
+    assert compute_total_return(manual, "MIX", "2026-05-01", "2026-05-04") == (pytest.approx(0.0), None)
+    assert compute_total_return(manual, "MIX", "2026-05-01", "2026-05-06") == (None, "adjusted_flag_mismatch")
+    assert compute_total_return(manual, "MIX", "2026-05-04", "2026-05-05") == (None, "adjusted_flag_mismatch")
