@@ -257,15 +257,18 @@ def test_deterministic_derangement_and_insufficient_candidates_disclosure(tmp_pa
     out2, status2, donor_map2 = shuffle_session_candidates(same_tkr, seed=1)
     assert (out2, status2, donor_map2) == ([], "insufficient_candidates", {})
 
-    # Multi-ticker derangement moves blobs across strictly distinct tickers without mutating inputs.
+    # Multi-ticker derangement moves blobs (incl. trailing_return/evidence_mode/gate_reasons)
+    # across strictly distinct tickers without mutating inputs, skipping empty-ticker rows.
     multi = [
-        {"ticker": "AAPL", "direction": "long", "llm_conviction": 0.9, "metadata": {"thesis": "apple-thesis", "headline": "h-aapl"}},
-        {"ticker": "MSFT", "direction": "long", "llm_conviction": 0.4, "metadata": {"thesis": "msft-thesis", "headline": "h-msft"}},
-        {"ticker": "NVDA", "direction": "long", "llm_conviction": 0.7, "metadata": {"thesis": "nvda-thesis", "headline": "h-nvda"}},
+        {"ticker": "AAPL", "direction": "long", "llm_conviction": 0.9, "metadata": {"thesis": "apple-thesis", "headline": "h-aapl", "trailing_return": 0.11, "evidence_mode": "aapl_mode", "gate_reasons": ["aapl_gate"]}},
+        {"ticker": "MSFT", "direction": "long", "llm_conviction": 0.4, "metadata": {"thesis": "msft-thesis", "headline": "h-msft", "trailing_return": -0.05, "evidence_mode": "msft_mode", "gate_reasons": ["msft_gate"]}},
+        {"ticker": "NVDA", "direction": "long", "llm_conviction": 0.7, "metadata": {"thesis": "nvda-thesis", "headline": "h-nvda", "trailing_return": 0.22, "evidence_mode": "nvda_mode", "gate_reasons": ["nvda_gate"]}},
+        {"ticker": "   ", "direction": "long", "metadata": {"thesis": "blank-ticker"}},
     ]
     orig_snapshot = json.dumps(multi, sort_keys=True)
     shuf, st, dmap = shuffle_session_candidates(multi, seed=123)
     assert st == "ok"
+    assert len(shuf) == 3
     assert json.dumps(multi, sort_keys=True) == orig_snapshot
     for row in shuf:
         tkr = row["ticker"]
@@ -273,6 +276,9 @@ def test_deterministic_derangement_and_insufficient_candidates_disclosure(tmp_pa
         assert donor != tkr
         assert row["metadata"]["placebo_donor_ticker"] == donor
         assert tkr.lower() not in row["metadata"]["thesis"]
+        assert row["metadata"]["evidence_mode"] == f"{donor.lower()}_mode"
+        assert row["metadata"]["gate_reasons"] == [f"{donor.lower()}_gate"]
+        assert row["metadata"]["trailing_return"] != next(m["metadata"]["trailing_return"] for m in multi if m["ticker"] == tkr)
 
     # End-to-end DB run discloses the single-ticker session and excludes it from B-D / C-D.
     db_path = _build_synthetic_db(
@@ -567,3 +573,57 @@ def test_push_b_prompt_bytes_and_receipt_hash_identical_when_optional_blocks_emp
     )
     assert "\nPrediction markets:\n  NVDA: " in flat_prompt
     assert "KXNVDA-26Q2" in flat_prompt
+
+
+def test_rule_arm_scores_flipped_raw_direction_accurately(tmp_path: Path) -> None:
+    """When LLM flips raw_direction='long' to direction='short' on a +20% move, rule gets +0.20."""
+    db_path = tmp_path / "flip.sqlite3"
+    with GenerationDB(db_path) as db:
+        with db.connect() as conn:
+            conn.execute(
+                """INSERT INTO metric_epochs
+                   (epoch_id, generation_id, schema_version, status, start_session, payload_json)
+                   VALUES ('ep1', 'gen-flip', 3, 'active', '2026-04-01', '{}')"""
+            )
+            for sess, px in (("2026-04-01", "100.0"), ("2026-04-02", "120.0")):
+                conn.execute(
+                    """INSERT INTO marks
+                       (mark_id, ticker, session, open, high, low, close, source, observed_at, adjusted)
+                       VALUES (?, 'AAPL', ?, ?, ?, ?, ?, 'test', ?, 1)""",
+                    (f"m-{sess}", sess, px, px, px, px, f"{sess}T20:00:00Z"),
+                )
+            ctx = {
+                "signal": {
+                    "ticker": "AAPL",
+                    "strategy": "earnings_call",
+                    "direction": "short",
+                    "score": 0.85,
+                    "raw_signal_score": 0.80,
+                    "llm_conviction": 0.85,
+                    "metadata": {
+                        "raw_direction": "long",
+                        "llm_analysis": {"direction": "short", "conviction": 0.85, "rationale": "fade"},
+                    },
+                }
+            }
+            conn.execute(
+                """INSERT INTO signals
+                   (signal_id, epoch_id, policy_id, event_key, strategy, ticker, direction,
+                    event_at, observed_at, reference_session, reference_close, decision_at, evidence_hash)
+                   VALUES ('s1', 'ep1', 'pol', 'ev1', 'earnings_call', 'AAPL', 'short',
+                           '2026-04-01T15:00:00Z', '2026-04-01T15:05:00Z', '2026-04-01', '100.0', '2026-04-01T20:00:00Z', 'eh')"""
+            )
+            conn.execute(
+                """INSERT INTO signal_candidate_contexts
+                   (signal_id, payload_json, payload_hash, captured_at)
+                   VALUES ('s1', ?, 'ph', '2026-04-01T20:00:00Z')""",
+                (json.dumps(ctx),),
+            )
+
+    rep = run_paired_ablation(
+        db_path, horizon="30d", horizon_sessions=1, arms="rule,push", dry_run=True, n_resamples=50
+    )
+    arms_out = rep["sessions"]["2026-04-01"]["arms"]
+    assert arms_out["rule"]["portfolio_return"] == pytest.approx(0.20)
+    assert arms_out["push"]["portfolio_return"] == pytest.approx(-0.20)
+    assert rep["contrasts"]["B-A"]["mean"] == pytest.approx(-0.40)

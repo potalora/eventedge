@@ -513,6 +513,41 @@ def test_causal_filter_drops_future_and_undated_fail_closed_and_sec_1600_et() ->
         run_pull_search([], as_of_session="2026-06-15", now_utc=datetime(2026, 6, 15, 16, 0))
     assert session_close_cutoff_utc("2026-06-15").astimezone(EASTERN_TZ).hour == 16
 
+    # Multi-list envelope must filter ALL present list keys (and clear all on bad envelope timestamp).
+    multi = run_pull_search(
+        [
+            PullCallSpec("ml_ok", "get_company_news", {"q": "multi"}, hop=1),
+            PullCallSpec("ml_env", "get_company_news", {"q": "bad_env"}, hop=1),
+        ],
+        as_of_session="2026-06-15",
+        now_utc="2026-07-25T00:00:00Z",
+        handlers={
+            "get_company_news": lambda args, _c: (
+                {
+                    "items": [{"id": "ok1", "available_at": "2026-06-15T18:00:00Z"}],
+                    "articles": [
+                        {"id": "ok2", "available_at": "2026-06-15T17:00:00Z"},
+                        {"id": "leak", "available_at": "2026-07-20T18:00:00Z"},
+                        {"id": "nodate"},
+                    ],
+                }
+                if args["q"] == "multi"
+                else {
+                    "recorded_at": "2026-07-20T18:00:00Z",
+                    "items": [{"id": "a", "available_at": "2026-06-15T18:00:00Z"}],
+                    "articles": [{"id": "b", "available_at": "2026-06-15T18:00:00Z"}],
+                }
+            )
+        },
+    )
+    assert [x["id"] for x in multi.outputs["ml_ok"]["items"]] == ["ok1"]
+    assert [x["id"] for x in multi.outputs["ml_ok"]["articles"]] == ["ok2"]
+    assert multi.receipts[0].dropped_future_items == 1
+    assert multi.receipts[0].dropped_undated_items == 1
+    assert multi.outputs["ml_env"]["items"] == []
+    assert multi.outputs["ml_env"]["articles"] == []
+    assert multi.receipts[1].dropped_future_items == 2
+
 
 def test_sec_user_agent_fail_closed_and_mock_transport(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(SEC_USER_AGENT_ENV, raising=False)

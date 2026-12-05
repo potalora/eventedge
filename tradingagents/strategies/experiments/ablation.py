@@ -68,7 +68,8 @@ HORIZON_TRADING_SESSIONS: dict[str, int] = {"30d": 20, "3m": 60, "6m": 126, "1y"
 _SHUFFLED_META_KEYS: tuple[str, ...] = (
     "llm_analysis", "thesis", "headline", "summary", "rationale", "reasoning",
     "evidence_claim", "news", "articles", "analysis_text", "catalyst",
-    "eps_surprise_pct", "contract_amount", "cot_percentile", "drought_score", "affected_peers",
+    "eps_surprise_pct", "contract_amount", "cot_percentile", "drought_score",
+    "trailing_return", "evidence_mode", "gate_reasons", "affected_peers",
 )
 
 LlmSelectorFn = Callable[[str, str, str, list[dict[str, Any]], dict[str, Any]], str | list[dict[str, Any]]]
@@ -189,6 +190,8 @@ def shuffle_session_candidates(
     for sig in signals:
         target = copy.deepcopy(dict(sig))
         tkr = str(target.get("ticker", "")).strip().upper()
+        if not tkr:
+            continue
         donor_tkr = donor_map[tkr]
         donor = by_ticker[donor_tkr][seen[tkr] % len(by_ticker[donor_tkr])]
         seen[tkr] += 1
@@ -340,15 +343,21 @@ def _load_session_snapshots(
         exit_sess = calendar[idx + horizon_sessions]
         window = calendar[idx + 1 : idx + horizon_sessions + 1]
         fwd: dict[tuple[str, str], float] = {}
+        checked_tickers: set[str] = set()
         for sig in sigs_by_sess[sess]:
-            pair = (sig["ticker"], sig["direction"])
-            if pair[1] not in {"long", "short"} or pair in fwd:
+            tkr = sig["ticker"]
+            raw_dir = (sig.get("metadata") or {}).get("raw_direction")
+            if sig["direction"] not in {"long", "short"} and raw_dir not in {"long", "short"}:
                 continue
-            raw_ret, reason = _compute_forward_return(pair[0], sess, exit_sess, window, closes, mark_adj, verified_splits, blocked_splits)
+            if tkr in checked_tickers:
+                continue
+            checked_tickers.add(tkr)
+            raw_ret, reason = _compute_forward_return(tkr, sess, exit_sess, window, closes, mark_adj, verified_splits, blocked_splits)
             if reason == "unadjusted_split":
                 split_skips += 1
             elif raw_ret is not None:
-                fwd[pair] = raw_ret if pair[1] == "long" else -raw_ret
+                fwd[(tkr, "long")] = raw_ret
+                fwd[(tkr, "short")] = -raw_ret
         if not fwd:
             skipped_no_exit += 1
             continue

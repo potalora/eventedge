@@ -354,19 +354,25 @@ def filter_causal_payload(
         return _filter_seq(payload)
     if not isinstance(payload, Mapping):
         return None, 0, 1
-    list_key = next((k for k in _ENVELOPE_LIST_KEYS if isinstance(payload.get(k), (list, tuple))), None)
-    if list_key is not None:
-        raw_items = payload[list_key]
+    list_keys = [k for k in _ENVELOPE_LIST_KEYS if isinstance(payload.get(k), (list, tuple))]
+    if list_keys:
+        total_raw = sum(len(payload[k]) for k in list_keys)
         for env_key in _ENV_TS_KEYS:
             if payload.get(env_key) is not None:
                 env_ts = _safe_utc(payload[env_key], env_key)
                 if env_ts is None:
-                    return {**payload, list_key: []}, 0, max(1, len(raw_items))
+                    return {**payload, **{k: [] for k in list_keys}}, 0, max(1, total_raw)
                 if env_ts > cutoff:
-                    return {**payload, list_key: []}, max(1, len(raw_items)), 0
+                    return {**payload, **{k: [] for k in list_keys}}, max(1, total_raw), 0
                 break
-        kept, future, undated = _filter_seq(raw_items)
-        return {**payload, list_key: kept}, future, undated
+        out = dict(payload)
+        total_future = total_undated = 0
+        for key in list_keys:
+            kept, future, undated = _filter_seq(payload[key])
+            out[key] = kept
+            total_future += future
+            total_undated += undated
+        return out, total_future, total_undated
     ts = _extract_item_timestamp(payload, tool=tool)
     if ts is None:
         return {}, 0, 1
