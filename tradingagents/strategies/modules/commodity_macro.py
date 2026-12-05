@@ -42,7 +42,7 @@ class CommodityMacroStrategy:
 
     name = "commodity_macro"
     track = "paper_trade"
-    data_sources = ["yfinance", "cftc", "fred", "finnhub"]
+    data_sources = ["cftc", "fred"]
 
     def get_default_params(self, horizon: str = "30d") -> dict[str, Any]:
         from tradingagents.strategies.config import HORIZON_PARAMS

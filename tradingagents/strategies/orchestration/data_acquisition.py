@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
+import inspect
 import logging
 import math
 import os
@@ -33,30 +34,19 @@ from tradingagents.strategies.data_sources.registry import (
 from tradingagents.strategies.data_sources.request_policy import provider_budget
 from tradingagents.strategies.modules.earnings_call import earnings_priority_key
 from tradingagents.strategies.modules.supply_chain import get_supply_chain_universe
+from tradingagents.strategies.modules.weather_ag import AG_TICKERS_FULL
 from tradingagents.strategies.orchestration._io import SOURCE_TAXONOMY
 from tradingagents.strategies.orchestration.trading_calendar import exchange_date
 
 logger = logging.getLogger(__name__)
 
-# Trimmed from 37 -> 13 live tickers (removed 24 dead state_economics &
-# legacy govt_contracts momentum tickers).
+# Derived from market/regime proxies plus the full weather_ag ticker universe
+# (19 live tickers; single source of truth via AG_TICKERS_FULL).
 YAHOO_RESEARCH_CORE_TICKERS: tuple[str, ...] = (
-    # Market + regime model
     "SPY",
     "SHY",
     "TLT",
-    # Active weather_ag universe
-    "DBA",
-    "WEAT",
-    "CORN",
-    "MOO",
-    "SOYB",
-    "ADM",
-    "BG",
-    "CTVA",
-    "DE",
-    "FMC",
-)
+) + tuple(AG_TICKERS_FULL.values())
 
 # Canonical mapping from runtime data-source keys to _io.SOURCE_TAXONOMY names.
 _SOURCE_TAXONOMY_ALIASES: dict[str, str] = {
@@ -615,7 +605,7 @@ class DataAcquisitionService:
         return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
 
     def fetch_yfinance_data(self, start_date: str, end_date: str) -> dict[str, Any]:
-        """Fetch Yahoo research prices for the 13 live core tickers + VIX."""
+        """Fetch Yahoo research prices for the 19 live core tickers + VIX."""
         from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
 
         source = self.registry.get("yfinance")
@@ -640,10 +630,13 @@ class DataAcquisitionService:
             failure_details.append((error.reason_code, error.http_status, error.attempts))
             prices_df = error.partial_data.get("prices", pd.DataFrame())
             failed_ops = getattr(error, "failed_operations", None) or {}
+            # SourceFetchError truncates failed_operations at 16 entries (islice(..., 16)).
+            # With 19 core tickers, hitting the 16-entry cap means additional tickers may
+            # also have failed, so fail closed as a full prices_outage.
             if (
                 error.reason_code == "invalid_response"
                 and isinstance(failed_ops, Mapping)
-                and failed_ops
+                and 0 < len(failed_ops) < 16
                 and set(failed_ops) < core_ticker_set
                 and all(reason == "invalid_response" for reason in failed_ops.values())
             ):
@@ -938,13 +931,31 @@ class DataAcquisitionService:
         source = self.registry.get("usaspending")
         if source is None:
             return {}
+        usa_cfg = getattr(self.config, "usaspending", None)
+        if usa_cfg is None:
+            raw_usa = self.ar_config.get("usaspending")
+            usa_cfg = raw_usa if isinstance(raw_usa, Mapping) else {}
+        if isinstance(usa_cfg, Mapping):
+            min_fetch_amount = float(usa_cfg.get("min_fetch_amount", 50_000_000.0))
+            max_pages = int(usa_cfg.get("max_pages", 200))
+        else:
+            min_fetch_amount = float(getattr(usa_cfg, "min_fetch_amount", 50_000_000.0))
+            max_pages = int(getattr(usa_cfg, "max_pages", 200))
+
         payload: dict[str, Any] = {}
         try:
-            contracts = source.get_recent_large_contracts(
-                min_amount=50_000_000,
-                days_back=30,
-                as_of=trading_date,
+            call_kwargs: dict[str, Any] = {
+                "min_amount": min_fetch_amount,
+                "days_back": 30,
+                "as_of": trading_date,
+            }
+            sig = inspect.signature(source.get_recent_large_contracts)
+            accepts_max_pages = "max_pages" in sig.parameters or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
+            if accepts_max_pages or max_pages != 200:
+                call_kwargs["max_pages"] = max_pages
+            contracts = source.get_recent_large_contracts(**call_kwargs)
             result = {"contracts": list(contracts)}
             if hasattr(contracts, "coverage"):
                 result["coverage"] = contracts.coverage

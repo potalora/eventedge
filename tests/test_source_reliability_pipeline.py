@@ -579,9 +579,9 @@ def test_transport_faults_agree_across_health_accounting_wire_and_report(pipelin
         assert result["outcome"] == "degraded"
         assert result["input_coverage_valid"] is False
         failed = [row for row in records if row.status == "data_failure"]
-        assert len(failed) == 12
-        assert {row.strategy for row in failed} == {"earnings_call", "supply_chain", "commodity_macro"}
-        assert len(result["source_health_failures"]) == 12
+        assert len(failed) == 8
+        assert {row.strategy for row in failed} == {"earnings_call", "supply_chain"}
+        assert len(result["source_health_failures"]) == 8
         assert all("finnhub" in row["sources"] for row in result["source_health_failures"])
         assert {row["policy_id"] for row in result["source_health_failures"]} == {
             "foundation-30d", "foundation-3m", "foundation-6m", "foundation-1y"

@@ -29,6 +29,13 @@ ACTIVE_STRATEGIES: tuple[str, ...] = (
 VALID_STRATEGIES: frozenset[str] = frozenset(ACTIVE_STRATEGIES)
 VALID_EFFORT_LEVELS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh", "max"})
 VALID_EXECUTION_MODES: frozenset[str] = frozenset({"paper"})
+VALID_COHORT_HORIZONS: frozenset[str] = frozenset(COHORT_HORIZONS)
+VALID_COHORT_LAYOUTS: frozenset[str] = frozenset({"matrix", "isolated"})
+VALID_COMMITTEE_MODES: frozenset[str] = frozenset({"committee", "formula"})
+VALID_SEARCH_MODES: frozenset[str] = frozenset({"push", "pull"})
+VALID_USASPENDING_SCORING_MODES: frozenset[str] = frozenset(
+    {"absolute_legacy", "cap_normalized"}
+)
 LEGACY_READONLY_CONFIG_KEYS: frozenset[str] = frozenset(
     {
         "chatgpt_plan_auth_path",
@@ -202,6 +209,20 @@ class CohortConfig:
     horizon: str  # "30d", "3m", "6m", "1y"
     size_profile: str  # "5k", "10k", "50k", "100k"
     use_llm: bool = True
+    allowed_strategies: tuple[str, ...] | None = None
+    committee_mode: str = "committee"  # "committee" | "formula"
+    search_mode: str = "push"  # "push" | "pull"
+
+    def __post_init__(self) -> None:
+        if self.allowed_strategies is not None:
+            self.allowed_strategies = _check_tuple(
+                self.allowed_strategies,
+                "cohort.allowed_strategies",
+                allow_empty=False,
+                allowed=VALID_STRATEGIES,
+            )
+        _check_str(self.committee_mode, "cohort.committee_mode", allowed=VALID_COMMITTEE_MODES)
+        _check_str(self.search_mode, "cohort.search_mode", allowed=VALID_SEARCH_MODES)
 
 
 def build_default_cohorts(
@@ -222,6 +243,74 @@ def build_default_cohorts(
         for h in COHORT_HORIZONS
         for s in COHORT_SIZES
     ]
+
+
+def build_isolated_cohorts(
+    state_dir: str | Path = "data/state",
+    *,
+    horizon: str = "3m",
+    use_llm: bool = True,
+) -> list[CohortConfig]:
+    """Build the 9-book $100k one-change-at-a-time isolated experiment layout."""
+    _check_str(horizon, "isolated_horizon", allowed=VALID_COHORT_HORIZONS)
+    base = str(state_dir)
+    cohorts: list[CohortConfig] = []
+    for strategy in ACTIVE_STRATEGIES:
+        name = f"iso_src_{strategy}"
+        cohorts.append(
+            CohortConfig(
+                name=name,
+                state_dir=f"{base}/{name}",
+                horizon=horizon,
+                size_profile="100k",
+                use_llm=False if strategy == "govt_contracts" else use_llm,
+                allowed_strategies=(strategy,),
+                committee_mode="formula",
+                search_mode="push",
+            )
+        )
+    ladder = (
+        ("iso_rule_baseline", False, "formula", "push"),
+        ("iso_push_formula", use_llm, "formula", "push"),
+        ("iso_pull_formula", use_llm, "formula", "pull"),
+        ("iso_full_ai_pm", use_llm, "committee", "push"),
+    )
+    for name, book_use_llm, committee_mode, search_mode in ladder:
+        cohorts.append(
+            CohortConfig(
+                name=name,
+                state_dir=f"{base}/{name}",
+                horizon=horizon,
+                size_profile="100k",
+                use_llm=book_use_llm,
+                allowed_strategies=None,
+                committee_mode=committee_mode,
+                search_mode=search_mode,
+            )
+        )
+    return cohorts
+
+
+def build_cohorts_for_config(
+    config: GenerationConfig,
+    state_dir: str | Path = "data/state",
+    *,
+    use_llm: bool = True,
+) -> list[CohortConfig]:
+    """Build cohort configs matching ``config.cohort_layout`` (matrix or isolated)."""
+    if config.cohort_layout == "isolated":
+        return build_isolated_cohorts(
+            state_dir,
+            horizon=config.isolated_horizon,
+            use_llm=use_llm,
+        )
+    if config.cohort_layout == "matrix":
+        cohorts = build_default_cohorts(state_dir, use_llm=use_llm)
+        if config.search_mode != "push":
+            for cohort in cohorts:
+                cohort.search_mode = config.search_mode
+        return cohorts
+    raise ConfigValidationError(f"unsupported cohort_layout: {config.cohort_layout!r}")
 
 
 def _validate_secret_free(value: Any, depth: int = 0) -> None:
@@ -638,6 +727,55 @@ class FinnhubReliabilityConfig:
 
 
 @dataclass(frozen=True)
+class USASpendingConfig:
+    min_fetch_amount: float = 50_000_000.0
+    max_pages: int = 200
+    scoring_mode: str = "absolute_legacy"
+    min_award_amount: float = 10_000_000.0
+    min_award_to_mcap: float = 0.005
+    full_score_ratio: float = 0.05
+    crosswalk_path: str | None = None
+    crosswalk_sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_section(
+            self,
+            "usaspending",
+            {
+                "min_fetch_amount": ("float", 0.0, None),
+                "max_pages": ("int", 1, 1000),
+                "scoring_mode": ("str", VALID_USASPENDING_SCORING_MODES),
+                "min_award_amount": ("float", 0.0, None),
+                "min_award_to_mcap": ("float", 0.0, 1.0),
+                "full_score_ratio": ("float", 0.0, 10.0, True),
+                "crosswalk_path": ("opt_str",),
+                "crosswalk_sha256": ("opt_str",),
+            },
+        )
+        if self.full_score_ratio < self.min_award_to_mcap:
+            raise ConfigValidationError(
+                "usaspending.full_score_ratio must be >= min_award_to_mcap"
+            )
+        if (self.crosswalk_path is None) != (self.crosswalk_sha256 is None):
+            raise ConfigValidationError(
+                "usaspending.crosswalk_path and crosswalk_sha256 must be set together"
+            )
+        if self.crosswalk_sha256 is not None and not _SHA256_RE.fullmatch(
+            self.crosswalk_sha256
+        ):
+            raise ConfigValidationError(
+                "usaspending.crosswalk_sha256 must be a 64-char lowercase hex digest"
+            )
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> USASpendingConfig:
+        return _from_mapping(cls, data, "usaspending")
+
+    def to_dict(self) -> dict[str, Any]:
+        return _to_plain(self)
+
+
+@dataclass(frozen=True)
 class GenerationConfig:
     """Canonical typed Gemini-only generation configuration contract."""
 
@@ -652,6 +790,11 @@ class GenerationConfig:
     candidate_analysis_workers: int = 32
     total_capital: float = 5000.0
     execution_mode: str = "paper"
+    cohort_layout: str = "matrix"
+    isolated_horizon: str = "3m"
+    search_mode: str = "push"
+    pull_max_calls: int = 6
+    prediction_market_enrichment: bool = False
     paper_ledger: PaperLedgerConfig = field(default_factory=PaperLedgerConfig)
     portfolio_policy: PortfolioPolicyConfig = field(default_factory=PortfolioPolicyConfig)
     risk_discipline: RiskDisciplineConfig = field(default_factory=RiskDisciplineConfig)
@@ -660,6 +803,7 @@ class GenerationConfig:
     finnhub_reliability: FinnhubReliabilityConfig = field(
         default_factory=FinnhubReliabilityConfig
     )
+    usaspending: USASpendingConfig = field(default_factory=USASpendingConfig)
 
     def __post_init__(self) -> None:
         _validate_section(
@@ -677,12 +821,18 @@ class GenerationConfig:
                 "candidate_analysis_workers": ("int", 1, 64),
                 "total_capital": ("float", 100.0, 10_000_000.0),
                 "execution_mode": ("str", VALID_EXECUTION_MODES),
+                "cohort_layout": ("str", VALID_COHORT_LAYOUTS),
+                "isolated_horizon": ("str", VALID_COHORT_HORIZONS),
+                "search_mode": ("str", VALID_SEARCH_MODES),
+                "pull_max_calls": ("int", 3, 6),
+                "prediction_market_enrichment": ("bool",),
                 "paper_ledger": ("sub", PaperLedgerConfig),
                 "portfolio_policy": ("sub", PortfolioPolicyConfig),
                 "risk_discipline": ("sub", RiskDisciplineConfig),
                 "short_selling": ("sub", ShortSellingConfig),
                 "risk_gate": ("sub", RiskGateSettings),
                 "finnhub_reliability": ("sub", FinnhubReliabilityConfig),
+                "usaspending": ("sub", USASpendingConfig),
             },
         )
 
@@ -707,6 +857,7 @@ class GenerationConfig:
                 "short_selling": ShortSellingConfig,
                 "risk_gate": RiskGateSettings,
                 "finnhub_reliability": FinnhubReliabilityConfig,
+                "usaspending": USASpendingConfig,
             },
             ignore_keys=ignore,
             allow_legacy_keys=allow_legacy_keys,
@@ -734,7 +885,7 @@ class GenerationConfig:
                 max_positions=profile.max_positions,
                 max_position_pct=profile.max_position_pct,
                 min_position_value=profile.min_position_value,
-                long_only=not profile.short_eligible,
+                long_only=self.risk_gate.long_only or (not profile.short_eligible),
             ),
         )
 
@@ -851,6 +1002,11 @@ __all__ = [
     "VALID_STRATEGIES",
     "VALID_EFFORT_LEVELS",
     "VALID_EXECUTION_MODES",
+    "VALID_COHORT_HORIZONS",
+    "VALID_COHORT_LAYOUTS",
+    "VALID_COMMITTEE_MODES",
+    "VALID_SEARCH_MODES",
+    "VALID_USASPENDING_SCORING_MODES",
     "LEGACY_READONLY_CONFIG_KEYS",
     "RETIRED_CONFIG_KEYS",
     "MAX_CONFIG_BYTES",
@@ -861,6 +1017,8 @@ __all__ = [
     "HORIZON_PARAMS",
     "CohortConfig",
     "build_default_cohorts",
+    "build_isolated_cohorts",
+    "build_cohorts_for_config",
     "PaperLedgerConfig",
     "PortfolioPolicyConfig",
     "RiskDisciplineConfig",
@@ -868,6 +1026,7 @@ __all__ = [
     "RiskGateSettings",
     "FinnhubEndpointConfig",
     "FinnhubReliabilityConfig",
+    "USASpendingConfig",
     "GenerationConfig",
     "read_generation_config_bytes",
     "missing_gemini_credentials",
