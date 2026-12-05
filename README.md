@@ -34,7 +34,7 @@ EventEdge uses 10 direct source integrations (2 Tier-1 accounting + 8 Tier-2 str
   - **NOAA (`noaa`)**: NCEI Access v1 daily summaries (`TMAX`, `TMIN`, `PRCP`) for 22 Corn Belt ASOS stations during the April–September growing season.
   - **USDA NASS (`usda`)**: Weekly crop condition progress across corn, soybeans, and wheat.
   - **US Drought Monitor (`drought_monitor`)**: State-level categorical drought severity.
-  - **CFTC COT (`cftc`)**: Commitments of Traders ZIP archives with direct `As_of_Date_in_Form_YYYY-MM-DD` validation.
+  - **CFTC COT (`cftc`)**: Commitments of Traders Disaggregated Futures Only positioning via CFTC's official public Socrata Open Data API (`publicreporting.cftc.gov/resource/72hh-3qpy.json`, zero API key) with report-date freshness validation.
   - **FRED (`fred`)**: Macro time series with vintage awareness over the shared `httpx.Client` under bounded timeouts and chunk-level wall-clock deadlines.
 - **Tier-2 optional enrichment (`EnrichmentSource` & opt-in `PredictionMarketsSource`):**
   - **Yahoo Profiles (`yfinance_profile`)**: Direct company profile metadata.

@@ -10,12 +10,56 @@ import subprocess
 
 import pytest
 
+from tradingagents.strategies.orchestration._io import CANONICAL_COHORTS
 from tradingagents.strategies.orchestration.generation_manager import (
     CircuitBreakerError,
     GenerationManager,
     GenerationManifestError,
 )
-from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME
+from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME, GenerationDB
+
+
+def _seed_db_session(
+    state_dir: str | Path,
+    session: str,
+    *,
+    cohorts: tuple[str, ...] = CANONICAL_COHORTS,
+    include_staging: bool = True,
+    include_snapshots: bool = True,
+    valid: int = 1,
+    snapshot_valid: int = 1,
+) -> None:
+    db = GenerationDB(Path(state_dir) / GENERATION_DB_FILENAME)
+    with db.connect() as conn:
+        for cid in cohorts:
+            conn.execute(
+                """INSERT INTO session_runs
+                   (session_run_id, cohort_id, session, valid, invalid_reason, started_at, completed_at)
+                   VALUES (?, ?, ?, ?, '', ?, ?)""",
+                (f"sr-{cid}-{session}", cid, session, valid, f"{session}T23:00:00+00:00", f"{session}T23:01:00+00:00"),
+            )
+            if include_staging:
+                conn.execute(
+                    """INSERT INTO staging_runs
+                       (staging_run_id, cohort_id, session, epoch_id, policy_id, completed_at, post_state_digest)
+                       VALUES (?, ?, ?, 'ep1', 'pol1', ?, 'dig')""",
+                    (f"st-{cid}-{session}", cid, session, f"{session}T23:01:00+00:00"),
+                )
+            if include_snapshots:
+                conn.execute(
+                    """INSERT INTO account_snapshots
+                       (snapshot_id, cohort_id, epoch_id, session, valuation_at, cash,
+                        long_market_value, short_liability, gross_exposure, net_exposure,
+                        margin_used, buying_power, realized_pnl, unrealized_pnl, gross_equity,
+                        slippage_cost, commission_cost, other_fees, borrow_cost, financing_cost,
+                        dividend_cash, net_equity, high_water_mark, valid, invalid_reason)
+                       VALUES (?, ?, 'ep1', ?, ?, '5000', '0', '0', '0', '0',
+                               '0', '5000', '0', '0', '5000',
+                               '0', '0', '0', '0', '0',
+                               '0', '5000', '5000', ?, '')""",
+                    (f"sn-{cid}-{session}", cid, session, f"{session}T23:01:00+00:00", snapshot_valid),
+                )
+        conn.commit()
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -170,6 +214,76 @@ class TestCircuitBreakerAndHistory:
         loaded = manager.get_generation(info.gen_id)
         assert loaded is not None
         assert [row["date"] for row in loaded.run_history] == ["2026-10-12", "2026-10-13", "2026-10-14"]
+
+    def test_failed_run_history_overrides_legacy_valid_session_runs(self, manager):
+        """Regression for gen_007: legacy session_runs.valid=1 rows with outcome='failed' must not bypass breaker."""
+        g1 = manager.start_generation("g1", config_file=GEMINI4_PROFILE)
+        g2 = manager.start_generation("g2", config_file=GEMINI4_PROFILE)
+        _seed_db_session(g1.state_dir, "2026-11-27")
+        manager.record_run_history(g1.gen_id, {"date": "2026-11-27", "outcome": "degraded", "success": False, "execution_valid": True})
+
+        _seed_db_session(g2.state_dir, "2026-11-30")
+        _seed_db_session(g2.state_dir, "2026-12-01")  # even if all 3 tables have rows
+        manager.record_run_history(g2.gen_id, {"date": "2026-11-30", "outcome": "clean", "success": True, "execution_valid": True})
+        manager.record_run_history(g2.gen_id, {"date": "2026-12-01", "outcome": "failed", "success": False, "execution_valid": None})
+
+        tripped, reason = manager.check_two_gen_circuit_breaker()
+        assert tripped is True and reason is not None
+        assert "gen_001=1, gen_002=1" in reason
+
+    def test_incomplete_db_session_without_history_is_not_counted(self, manager):
+        """Crashed session with session_runs.valid=1 but missing staging_runs/account_snapshots does not count."""
+        g1 = manager.start_generation("g1", config_file=GEMINI4_PROFILE)
+        g2 = manager.start_generation("g2", config_file=GEMINI4_PROFILE)
+        _seed_db_session(g1.state_dir, "2026-11-27")
+        _seed_db_session(g2.state_dir, "2026-11-30")
+        _seed_db_session(g2.state_dir, "2026-12-01", include_staging=False)
+        _seed_db_session(g2.state_dir, "2026-12-02", include_snapshots=False)
+        _seed_db_session(g2.state_dir, "2026-12-03", snapshot_valid=0)
+
+        tripped, reason = manager.check_two_gen_circuit_breaker()
+        assert tripped is True and reason is not None
+        assert "gen_001=1, gen_002=1" in reason
+
+    def test_latest_run_history_entry_wins_for_same_session_date(self, manager):
+        """A clean retry supersedes an earlier failure; a later failure supersedes an earlier clean entry."""
+        g1 = manager.start_generation("g1", config_file=GEMINI4_PROFILE)
+        g2 = manager.start_generation("g2", config_file=GEMINI4_PROFILE)
+        _seed_db_session(g1.state_dir, "2026-11-27")
+        _seed_db_session(g2.state_dir, "2026-11-30")
+        _seed_db_session(g2.state_dir, "2026-12-01")
+        manager.record_run_history(g2.gen_id, {"date": "2026-11-30", "outcome": "clean"})
+        manager.record_run_history(g2.gen_id, {"date": "2026-12-01", "outcome": "failed"})
+        manager.record_run_history(g2.gen_id, {"date": "2026-12-01", "outcome": "clean"})
+
+        assert manager.check_two_gen_circuit_breaker() == (False, None)
+
+        manager.record_run_history(g2.gen_id, {"date": "2026-12-01", "outcome": "failed"})
+        tripped, reason = manager.check_two_gen_circuit_breaker()
+        assert tripped is True and reason is not None
+        assert "gen_002=1" in reason
+
+    def test_complete_db_sessions_survive_truncated_run_history_and_isolated_layout(self, manager, tmp_path):
+        """Complete SQLite sessions older than max_entries stay counted, honoring isolated 8-cohort configs."""
+        from tradingagents.strategies.config import build_cohorts_for_config, read_generation_config_bytes
+
+        iso_cfg = json.loads(GEMINI4_PROFILE.read_text(encoding="utf-8"))
+        iso_cfg["cohort_layout"] = "isolated"
+        iso_path = tmp_path / "isolated.json"
+        iso_path.write_text(json.dumps(iso_cfg), encoding="utf-8")
+        _, loaded, _ = read_generation_config_bytes(iso_path)
+        iso_cohorts = tuple(c.name for c in build_cohorts_for_config(loaded))
+        assert len(iso_cohorts) == 8
+
+        g1 = manager.start_generation("g1", config_file=iso_path)
+        g2 = manager.start_generation("g2", config_file=iso_path)
+        _seed_db_session(g1.state_dir, "2026-11-27", cohorts=iso_cohorts)
+        _seed_db_session(g2.state_dir, "2026-11-30", cohorts=iso_cohorts)
+        _seed_db_session(g2.state_dir, "2026-12-01", cohorts=iso_cohorts)
+        manager.record_run_history(g2.gen_id, {"date": "2026-11-30", "outcome": "clean"}, max_entries=1)
+        manager.record_run_history(g2.gen_id, {"date": "2026-12-01", "outcome": "clean"}, max_entries=1)
+
+        assert manager.check_two_gen_circuit_breaker() == (False, None)
 
 
 @pytest.mark.parametrize("damage", ["truncated", "missing_roster", "wrong_roster", "duplicate_id", "bad_status", "bad_history"])
