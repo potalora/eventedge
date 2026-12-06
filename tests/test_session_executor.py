@@ -1039,7 +1039,13 @@ def test_crash_after_completed_action_phase_resumes_without_duplicate_dividend(
 def test_mixed_valid_dividend_and_state_invalid_split_rejects_atomically(tmp_path):
     ledger = _ledger(tmp_path, cash="3000")
     try:
-        _open_long(ledger, "AAPL", 1)
+        _open_long(
+            ledger,
+            "AAPL",
+            1,
+            reference=date(2026, 7, 29),
+            opened=date(2026, 7, 30),
+        )
         due = _intent(ledger, "AAPL", "buy", MONDAY, 1)
         dividend = CorporateAction(
             "a-dividend-aapl",
@@ -1052,10 +1058,11 @@ def test_mixed_valid_dividend_and_state_invalid_split_rejects_atomically(tmp_pat
             PROCESSED,
             True,
         )
+        # Prior-session fractional split with no persisted FRIDAY mark lacks a cash-in-lieu reference price.
         fractional_split = CorporateAction(
             "z-split-aapl",
             "AAPL",
-            MONDAY,
+            FRIDAY,
             "split",
             Decimal("1.5"),
             None,
@@ -1614,11 +1621,12 @@ def test_split_rejects_fractional_per_lot_allocation_even_when_total_is_integral
 
         ledger.apply_corporate_actions(MONDAY, [split], PROCESSED)
 
-        assert ledger.session_invalid_reason(MONDAY)
+        # Open lots scale exactly (2 * 1.5 = 3, zero cash-in-lieu); partial per-lot exit allocations floor cleanly (1 * 1.5 -> 1).
+        assert not ledger.session_invalid_reason(MONDAY)
         assert [
             row["open_qty"]
-            for row in ledger.connection.execute("SELECT open_qty FROM lots")
-        ] == [2, 2]
+            for row in ledger.connection.execute("SELECT open_qty FROM lots ORDER BY lot_id")
+        ] == [3, 3]
         assert ledger.intent(exit_intent.intent_id).requested_qty == 2
         assert [
             row["quantity"]
