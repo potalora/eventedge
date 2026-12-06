@@ -453,7 +453,27 @@ def test_prior_split_state_errors_ignores_post_split_odd_qty_and_catches_origina
             True,
         )
         errs = ledger2.corporate_action_batch_state_errors(TUE, (rev,))
-        assert any("fractional share quantity" in err for err in errs)
+        # open_qty=10 * 0.5 = 5 is exact whole shares (no cash-in-lieu needed even though original_qty=15 * 0.5 = 7.5).
+        assert errs == ()
+        ledger2.apply_corporate_actions(TUE, [rev], session_close(TUE))
+        row = ledger2.connection.execute(
+            "SELECT original_qty, open_qty FROM lots WHERE lot_id = ?", (lot_id,)
+        ).fetchone()
+        assert (int(row["original_qty"]), int(row["open_qty"])) == (7, 5)
+        # Missing cash-in-lieu reference price STILL fails closed when open_qty * ratio is fractional (5 * 0.5 = 2.5).
+        rev2 = CorporateAction(
+            "rev-partial-2",
+            "AAPL",
+            TUE,
+            "split",
+            Decimal("0.5"),
+            None,
+            "fixture",
+            session_close(TUE),
+            True,
+        )
+        errs2 = ledger2.corporate_action_batch_state_errors(TUE, (rev2,))
+        assert any("missing cash-in-lieu reference price" in err for err in errs2)
     finally:
         ledger2.close()
 

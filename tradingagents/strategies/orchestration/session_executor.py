@@ -310,9 +310,17 @@ class SessionExecutor:
                          WHERE c.lot_id = l.lot_id
                            AND f.session >= ?
                      )
+                     OR EXISTS (
+                         SELECT 1
+                         FROM lot_action_applications la
+                         JOIN corporate_actions ca ON ca.action_id = la.action_id
+                         WHERE la.lot_id = l.lot_id
+                           AND ca.action_type = 'split'
+                           AND ca.session >= ?
+                     )
                  )
                LIMIT 1""",
-            (session_iso, ticker, session_iso, session_iso),
+            (session_iso, ticker, session_iso, session_iso, session_iso),
         ).fetchone()
         return row is not None
 
@@ -992,8 +1000,15 @@ class SessionExecutor:
         """Preflight a fresh cohort bundle without mutating its P0 ledger."""
         self._validate_clock(session, epoch_id, processed_at)
         required = self.required_tickers(session, epoch_id)
-        _, actions, _ = self._validate_bundle(bundle, required, session, processed_at)
-        state_errors = self.ledger.corporate_action_batch_errors(session, actions, processed_at, allow_prior=True)
+        bars, actions, _ = self._validate_bundle(bundle, required, session, processed_at)
+        split_ref_prices = {ticker: bar.open for ticker, bar in bars.items()}
+        state_errors = self.ledger.corporate_action_batch_errors(
+            session,
+            actions,
+            processed_at,
+            allow_prior=True,
+            split_reference_prices=split_ref_prices,
+        )
         if state_errors:
             raise CorporateActionBatchError(actions, state_errors)
 
@@ -1077,8 +1092,13 @@ class SessionExecutor:
             bars, actions, benchmarks = self._validate_bundle(
                 bundle, required, session, processed_at
             )
+            split_ref_prices = {ticker: bar.open for ticker, bar in bars.items()}
             state_errors = self.ledger.corporate_action_batch_errors(
-                session, actions, processed_at, allow_prior=True
+                session,
+                actions,
+                processed_at,
+                allow_prior=True,
+                split_reference_prices=split_ref_prices,
             )
             if state_errors:
                 raise CorporateActionBatchError(actions, state_errors)
@@ -1163,7 +1183,12 @@ class SessionExecutor:
                 )
                 _run_step(
                     "apply_corporate_actions",
-                    lambda: self._apply_inventory_actions(session, actions, processed_at),
+                    lambda: self._apply_inventory_actions(
+                        session,
+                        actions,
+                        processed_at,
+                        split_reference_prices=opening_prices,
+                    ),
                 )
                 _run_step(
                     "execute_exits",
@@ -1534,8 +1559,21 @@ class SessionExecutor:
                 )
             )
 
-    def _apply_inventory_actions(self, session: date, actions: tuple[CorporateAction, ...], processed_at: datetime) -> None:
-        events = self.ledger.apply_corporate_actions(session, list(actions), processed_at, allow_prior=True)
+    def _apply_inventory_actions(
+        self,
+        session: date,
+        actions: tuple[CorporateAction, ...],
+        processed_at: datetime,
+        *,
+        split_reference_prices: dict[str, Decimal] | None = None,
+    ) -> None:
+        events = self.ledger.apply_corporate_actions(
+            session,
+            list(actions),
+            processed_at,
+            allow_prior=True,
+            split_reference_prices=split_reference_prices,
+        )
         if any(event.flagged for event in events):
             raise ValueError("inventory action application failed")
         self.ledger.settle_dividends(session, processed_at)

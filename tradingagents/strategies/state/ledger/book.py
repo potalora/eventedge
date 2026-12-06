@@ -31,6 +31,13 @@ from tradingagents.strategies.execution.price_source import (
 )
 from tradingagents.strategies.orchestration.trading_calendar import previous_session
 
+from .corporate_actions import (
+    _later_ratio_for_action,
+    _split_action_sort_key,
+    parse_split_application_detail,
+    parse_split_cil_realized_pnl,
+    scale_split_quantity,
+)
 from .connection import (
     LedgerConflictError,
     MissingMarkError,
@@ -75,6 +82,7 @@ class IntentMeta(TypedDict, total=False):
     exit_reason: str
     signal_ref_close: str
     split_adjustment_ratio: str
+    pre_split_exit_lots: list[list[object]]
 
 
 def _decode_intent_meta(raw_json: object) -> IntentMeta:
@@ -1074,7 +1082,52 @@ class LedgerBookMixin:
         """Accrue ACT/365 borrow once per short ticker at that session close."""
         _require_timezone_aware(valuation_at, "valuation_at")
         with self.transaction():
-            lots = self._open_lots_for_direction("short")
+            lots = list(self._open_lots_for_direction("short"))
+            prior_session_row = (
+                self._connection.execute(
+                    "SELECT session FROM account_snapshots "
+                    "WHERE cohort_id = ? AND session < ? AND valid = 1 "
+                    "ORDER BY session DESC LIMIT 1",
+                    (self.cohort_id, session.isoformat()),
+                ).fetchone()
+                if carried_calendar
+                else None
+            )
+            prior_session_val = (
+                _date(prior_session_row["session"])
+                if prior_session_row is not None
+                else None
+            )
+            if prior_session_val is not None:
+                seen_lot_ids = {str(lot["lot_id"]) for lot in lots}
+                cil_closed_rows = self._connection.execute(
+                    """SELECT DISTINCT l.* FROM lots l
+                       JOIN lot_action_applications a ON a.lot_id = l.lot_id
+                       JOIN corporate_actions ca ON ca.action_id = a.action_id
+                       WHERE l.cohort_id = ? AND l.direction = 'short'
+                         AND l.open_qty = 0 AND l.opened_session <= ?
+                         AND ca.action_type = 'split'
+                         AND ca.session > ? AND ca.session <= ?
+                         AND NOT EXISTS (
+                             SELECT 1 FROM lot_closures lc
+                             JOIN fills f ON f.fill_id = lc.fill_id
+                             WHERE lc.lot_id = l.lot_id AND f.session <= ?
+                               AND f.session > ?
+                         )
+                       ORDER BY l.lot_id""",
+                    (
+                        self.cohort_id,
+                        prior_session_val.isoformat(),
+                        prior_session_val.isoformat(),
+                        session.isoformat(),
+                        session.isoformat(),
+                        prior_session_val.isoformat(),
+                    ),
+                ).fetchall()
+                for crow in cil_closed_rows:
+                    if str(crow["lot_id"]) not in seen_lot_ids:
+                        lots.append(crow)
+                        seen_lot_ids.add(str(crow["lot_id"]))
             tickers = sorted({lot["ticker"] for lot in lots})
             marks = self._validate_session_bars(
                 session,
@@ -1109,16 +1162,10 @@ class LedgerBookMixin:
                 notional = quantity * marks[ticker].close
                 days = 1
                 if carried_calendar:
-                    previous = self._connection.execute(
-                        "SELECT session FROM account_snapshots "
-                        "WHERE cohort_id = ? AND session < ? AND valid = 1 "
-                        "ORDER BY session DESC LIMIT 1",
-                        (self.cohort_id, session.isoformat()),
-                    ).fetchone()
-                    if previous is None:
+                    if prior_session_val is None:
                         days = 0
                     else:
-                        prior_session = _date(previous["session"])
+                        prior_session = prior_session_val
                         days = (session - prior_session).days
                         mark = self._connection.execute(
                             "SELECT close FROM marks "
@@ -1135,17 +1182,37 @@ class LedgerBookMixin:
                                 continue
                             lot_qty = Decimal(lot["open_qty"])
                             for split in self._connection.execute(
-                                """SELECT ca.ratio FROM lot_action_applications a
+                                """SELECT ca.ratio, a.detail FROM lot_action_applications a
                                    JOIN corporate_actions ca ON ca.action_id = a.action_id
                                    WHERE a.lot_id = ? AND ca.action_type = 'split'
-                                     AND ca.session > ? AND ca.session <= ?""",
+                                     AND ca.session > ? AND ca.session <= ?
+                                   ORDER BY ca.session DESC, a.applied_at DESC, ca.action_id DESC""",
                                 (
                                     lot["lot_id"],
                                     prior_session.isoformat(),
                                     session.isoformat(),
                                 ),
                             ):
-                                lot_qty /= _decimal(split["ratio"])
+                                detail_map = parse_split_application_detail(
+                                    split["detail"]
+                                )
+                                if (
+                                    detail_map is not None
+                                    and isinstance(detail_map.get("old_open_qty"), int)
+                                    and not isinstance(detail_map.get("old_open_qty"), bool)
+                                    and isinstance(detail_map.get("new_open_qty"), int)
+                                    and not isinstance(detail_map.get("new_open_qty"), bool)
+                                    and lot_qty == Decimal(detail_map["new_open_qty"])
+                                ):
+                                    lot_qty = Decimal(detail_map["old_open_qty"])
+                                else:
+                                    rem = (
+                                        _decimal(detail_map["remainder"])
+                                        if detail_map is not None
+                                        and "remainder" in detail_map
+                                        else Decimal("0")
+                                    )
+                                    lot_qty = (lot_qty + rem) / _decimal(split["ratio"])
                             carried_quantity += lot_qty
                         notional = carried_quantity * _decimal(mark["close"])
                 amount = self._cost_model.borrow_charge(notional * days, annual_rate)
@@ -1767,11 +1834,16 @@ class LedgerBookMixin:
         for fill in self.read_fills(session, session):
             pnl -= fill.commission + fill.other_fees
         rows = self._connection.execute(
-            "SELECT amount FROM cash_events WHERE cohort_id = ? AND session = ? "
-            "AND event_type IN ('borrow', 'financing', 'dividend')",
+            "SELECT event_type, amount, detail FROM cash_events WHERE cohort_id = ? AND session = ? "
+            "AND event_type IN ('borrow', 'financing', 'dividend', 'split_cash_in_lieu')",
             (self.cohort_id, session.isoformat()),
         ).fetchall()
-        return pnl + sum((_decimal(r["amount"]) for r in rows), Decimal(0))
+        for r in rows:
+            if r["event_type"] == "split_cash_in_lieu":
+                pnl += parse_split_cil_realized_pnl(r["detail"])
+            else:
+                pnl += _decimal(r["amount"])
+        return pnl
 
     def cooling_tickers(self, session: date, sessions: int) -> set[str]:
         if sessions <= 0:
@@ -1815,12 +1887,13 @@ class LedgerBookMixin:
         equity = summary["cash"] + self.dividend_receivable()
         unique_actions = sorted(
             {a.action_id: a for a in actions}.values(),
-            key=lambda action: (
-                action.session,
-                action.action_type != "split",
-                action.action_id,
-            ),
+            key=_split_action_sort_key,
         )
+        unapplied_splits = [
+            act
+            for act in unique_actions
+            if act.action_type == "split" and not self._cohort_applied_action(act.action_id)
+        ]
         applied_rows = self._connection.execute(
             """SELECT a.action_id AS action_id, a.lot_id AS lot_id
                FROM lot_action_applications a
@@ -1848,7 +1921,20 @@ class LedgerBookMixin:
                 ):
                     continue
                 if action.action_type == "split" and action.ratio is not None:
-                    quantity *= action.ratio
+                    whole_int, rem = scale_split_quantity(int(quantity), action.ratio)
+                    if rem > 0:
+                        later_ratio = _later_ratio_for_action(
+                            action, unapplied_splits
+                        )
+                        cil_price = self._resolve_split_cil_price(
+                            action, session, prices, later_ratio
+                        )
+                        if cil_price is None:
+                            raise ValueError(
+                                f"missing cash-in-lieu reference price for fractional split {action.action_id}"
+                            )
+                        equity += sign * quantize_cash(rem * cil_price)
+                    quantity = Decimal(whole_int)
                 elif (
                     action.action_type == "cash_dividend"
                     and action.cash_per_share is not None
@@ -2262,7 +2348,7 @@ class LedgerBookMixin:
     def _accounting_summary(self) -> dict[str, Decimal]:
         """Compute exact Python ``Decimal`` accounting totals directly from source rows."""
         cash_rows = self._connection.execute(
-            "SELECT event_type, amount FROM cash_events WHERE cohort_id = ?",
+            "SELECT event_type, amount, detail FROM cash_events WHERE cohort_id = ?",
             (self.cohort_id,),
         ).fetchall()
         opening_amounts = [
@@ -2278,7 +2364,15 @@ class LedgerBookMixin:
             (_decimal(r["amount"]) for r in cash_rows if r["event_type"] == "dividend"),
             Decimal("0"),
         )
-        realized_pnl = sum(
+        split_cil_realized = sum(
+            (
+                parse_split_cil_realized_pnl(r["detail"])
+                for r in cash_rows
+                if r["event_type"] == "split_cash_in_lieu"
+            ),
+            Decimal("0"),
+        )
+        realized_pnl = split_cil_realized + sum(
             (
                 _decimal(r["realized_pnl"])
                 for r in self._connection.execute(

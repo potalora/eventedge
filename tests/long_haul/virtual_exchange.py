@@ -307,8 +307,9 @@ class SyntheticMarket:
             hy_by_session[day] = round(max(2.1, hy_b + rng.uniform(-0.12, 0.12)), 2)
             yc_by_session[day] = round(yc_b + rng.uniform(-0.05, 0.05), 3)
 
-        # Corporate actions: forward 2:1 splits, delayed-enrichment ex->pay dividends,
-        # and a 1:2 reverse split on RVSP targeting a pending entry intent (not held lots).
+        # Corporate actions: exact 2:1, fractional 3:2 forward, and 1:2 reverse splits
+        # on held tickers (exercising held-lot cash-in-lieu), delayed-enrichment ex->pay
+        # dividends, plus a 1:2 reverse split on RVSP targeting a pending entry intent.
         actions_map: dict[date, list[_ActionSpec]] = {}
 
         def _add_action(spec: _ActionSpec) -> None:
@@ -316,18 +317,26 @@ class SyntheticMarket:
 
         rvsp_signal_idx: int | None = None
         if session_count >= 12:
+            # Schedule splits right inside active holding windows (earnings_pool emits
+            # AAPL idx=0, MSFT idx=2, AMZN idx=4, NVDA idx=6, repeating every 16 sessions).
             split_targets = [
-                (min(session_count - 3, max(4, int(session_count * 0.16))), "AAPL"),
-                (min(session_count - 3, max(6, int(session_count * 0.24))), "ACN"),
-                (min(session_count - 3, max(8, int(session_count * 0.72))), "MSFT"),
+                (min(session_count - 3, 6), "AAPL", Decimal("0.5")),
+                (min(session_count - 3, 9), "MSFT", Decimal("1.5")),
+                (min(session_count - 3, max(11, int(session_count * 0.16))), "AAPL", Decimal("2")),
             ]
             if session_count >= 100:
-                split_targets.extend([(int(session_count * 0.48), "BAH"), (int(session_count * 0.84), "AMZN")])
+                split_targets.extend(
+                    [
+                        (int(session_count * 0.48), "AMZN", Decimal("0.5")),
+                        (int(session_count * 0.72), "NVDA", Decimal("1.5")),
+                        (int(session_count * 0.84), "AAPL", Decimal("0.5")),
+                    ]
+                )
             seen_splits: set[tuple[str, date]] = set()
-            for s_idx, tk in split_targets:
+            for s_idx, tk, ratio in split_targets:
                 if 2 <= s_idx < session_count - 2 and (tk, sessions[s_idx]) not in seen_splits:
                     seen_splits.add((tk, sessions[s_idx]))
-                    _add_action(_ActionSpec(tk, sessions[s_idx], "split", ratio=Decimal("2")))
+                    _add_action(_ActionSpec(tk, sessions[s_idx], "split", ratio=ratio))
 
             # Reverse 1:2 split on unheld RVSP the morning after its single staged buy signal
             rvsp_signal_idx = max(3, min(session_count - 4, int(session_count * 0.22)))

@@ -38,6 +38,11 @@ from tradingagents.strategies.state.generation_db import (
     GENERATION_DB_FILENAME,
     GenerationDB,
 )
+from tradingagents.strategies.state.ledger.corporate_actions import (
+    parse_split_application_detail,
+    parse_split_cil_realized_pnl,
+    scale_split_quantity,
+)
 
 EXPECTED_COHORTS: tuple[str, ...] = CANONICAL_COHORTS
 _SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
@@ -440,9 +445,10 @@ def _reconcile_snapshots(
 
     cash_totals: dict[str, Decimal] = {}
     div_cash_totals: dict[str, Decimal] = {}
+    split_cil_realized_totals: dict[str, Decimal] = {}
     cash_cohorts: set[str] = set()
-    for cid, ev_type, raw_amt in conn.execute(
-        f"""SELECT cohort_id, event_type, amount FROM cash_events
+    for cid, ev_type, raw_amt, raw_detail in conn.execute(
+        f"""SELECT cohort_id, event_type, amount, detail FROM cash_events
             WHERE cohort_id IN ({ph}) AND (session IS NULL OR session <= ?)""",
         (*cohorts, session),
     ):
@@ -455,8 +461,18 @@ def _reconcile_snapshots(
             )
         else:
             cash_totals[key] = cash_totals.get(key, _ZERO) + amt
-            if str(ev_type) == "dividend":
+            ev_name = str(ev_type)
+            if ev_name == "dividend":
                 div_cash_totals[key] = div_cash_totals.get(key, _ZERO) + amt
+            elif ev_name == "split_cash_in_lieu":
+                try:
+                    cil_pnl = parse_split_cil_realized_pnl(raw_detail)
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    violations.append(
+                        {"code": "equity_conservation", "cohort": key, "field": "split_cash_in_lieu", "reason": "invalid_split_cil_detail"}
+                    )
+                else:
+                    split_cil_realized_totals[key] = split_cil_realized_totals.get(key, _ZERO) + cil_pnl
     enforce_cash = strict_ledger or bool(cash_cohorts)
 
     div_recv_totals = _sum_dec_by_cohort(
@@ -477,6 +493,8 @@ def _reconcile_snapshots(
         table="lot_closures",
         violations=violations,
     )
+    for key, cil_pnl in split_cil_realized_totals.items():
+        realized_totals[key] = realized_totals.get(key, _ZERO) + cil_pnl
     slip_totals: dict[str, Decimal] = {}
     comm_totals: dict[str, Decimal] = {}
     fee_totals: dict[str, Decimal] = {}
@@ -663,9 +681,12 @@ def check_session_invariants(
         latest_cohorts = {c for c in cohort_tuple if max_sess.get(c, session) <= session}
 
         lot_rows = conn.execute(
-            f"""SELECT cohort_id, lot_id, ticker, direction, original_qty, open_qty
-                FROM lots WHERE cohort_id IN ({ph}) AND opened_session <= ?
-                ORDER BY cohort_id, lot_id""",
+            f"""SELECT l.cohort_id, l.lot_id, l.ticker, l.direction,
+                       l.original_qty, l.open_qty, f.quantity
+                FROM lots l
+                LEFT JOIN fills f ON f.fill_id = l.fill_id
+                WHERE l.cohort_id IN ({ph}) AND l.opened_session <= ?
+                ORDER BY l.cohort_id, l.lot_id""",
             (*cohort_tuple, session),
         ).fetchall()
         open_lots = [
@@ -695,19 +716,28 @@ def check_session_invariants(
 
         # (b) Lot quantity bounds & exact split-adjusted closure conservation.
         has_lot_actions = _table_exists(conn, "lot_action_applications")
-        splits_by_lot: dict[str, list[tuple[str, Decimal]]] = {}
+        splits_by_lot: dict[str, list[tuple[str, str, Decimal, dict[str, Any] | None]]] = {}
+        bad_split_detail_lots: set[str] = set()
         if has_lot_actions:
-            for lid, split_sess, raw_ratio in conn.execute(
-                f"""SELECT a.lot_id, ca.session, ca.ratio
+            for lid, split_sess, action_id, raw_ratio, raw_detail in conn.execute(
+                f"""SELECT a.lot_id, ca.session, ca.action_id, ca.ratio, a.detail
                     FROM lot_action_applications a
                     JOIN corporate_actions ca ON ca.action_id = a.action_id
                     JOIN lots l ON l.lot_id = a.lot_id
-                    WHERE ca.action_type = 'split' AND l.cohort_id IN ({ph})""",
+                    WHERE ca.action_type = 'split' AND l.cohort_id IN ({ph})
+                    ORDER BY ca.session, a.applied_at, ca.action_id""",
                 cohort_tuple,
             ):
                 ratio = _parse_dec(raw_ratio)
                 if ratio is not None and ratio > _ZERO:
-                    splits_by_lot.setdefault(str(lid), []).append((str(split_sess), ratio))
+                    try:
+                        parsed_detail = parse_split_application_detail(raw_detail)
+                    except (ValueError, TypeError, json.JSONDecodeError):
+                        bad_split_detail_lots.add(str(lid))
+                        continue
+                    splits_by_lot.setdefault(str(lid), []).append(
+                        (str(split_sess), str(action_id), ratio, parsed_detail)
+                    )
         closures_by_lot: dict[str, list[tuple[int, str]]] = {}
         for lid, qty, fill_sess in conn.execute(
             f"""SELECT lc.lot_id, lc.quantity, f.session
@@ -717,7 +747,7 @@ def check_session_invariants(
         ):
             closures_by_lot.setdefault(str(lid), []).append((int(qty), str(fill_sess)))
 
-        for r_cid, r_lid, r_tkr, _r_dir, r_orig, r_open in lot_rows:
+        for r_cid, r_lid, r_tkr, _r_dir, r_orig, r_open, r_fill_qty in lot_rows:
             cid, lid, tkr, orig, open_q = str(r_cid), str(r_lid), str(r_tkr), int(r_orig), int(r_open)
             base = {"code": "lot_quantity_invalid", "cohort": cid, "lot_id": lid, "ticker": tkr, "original_qty": orig, "open_qty": open_q}
             if open_q < 0:
@@ -731,23 +761,84 @@ def check_session_invariants(
                 )
             elif open_q > orig:
                 violations.append({**base, "reason": "open_qty_exceeds_original_qty"})
+            if lid in bad_split_detail_lots:
+                violations.append({**base, "reason": "invalid_split_application_detail"})
+                continue
             if has_lot_actions and orig > 0:
                 closures = closures_by_lot.get(lid, ())
                 if any(q < 0 for q, _ in closures):
                     violations.append({**base, "reason": "negative_closed_qty"})
                 else:
                     lot_splits = splits_by_lot.get(lid, ())
-                    adj_closed = _ZERO
-                    for q, fs in closures:
-                        scaled = Decimal(q)
-                        for split_sess, ratio in lot_splits:
-                            if split_sess > fs:
-                                scaled *= ratio
-                        adj_closed += scaled
-                    if adj_closed >= orig and open_q != 0:
-                        violations.append({**base, "reason": "closed_lot_nonzero_open_qty", "closed_qty": str(adj_closed)})
-                    elif 0 <= open_q <= orig and Decimal(open_q) + adj_closed != Decimal(orig):
-                        violations.append({**base, "reason": "lot_closure_quantity_mismatch", "closed_qty": str(adj_closed)})
+                    has_fractional = any(d is not None for _, _, _, d in lot_splits)
+                    if has_fractional and r_fill_qty is None:
+                        violations.append(
+                            {**base, "reason": "missing_entry_fill_for_fractional_split"}
+                        )
+                    elif has_fractional and r_fill_qty is not None:
+                        qty_walk = int(r_fill_qty)
+                        sessions_all = sorted(
+                            {s for s, _, _, _ in lot_splits} | {fs for _, fs in closures}
+                        )
+                        invalid_walk = False
+                        for ev_sess in sessions_all:
+                            for sp_sess, _aid, ratio, dmap in lot_splits:
+                                if sp_sess != ev_sess:
+                                    continue
+                                if qty_walk < 0:
+                                    invalid_walk = True
+                                    break
+                                floored, exp_rem = scale_split_quantity(qty_walk, ratio)
+                                if dmap is None:
+                                    if exp_rem != _ZERO:
+                                        invalid_walk = True
+                                        break
+                                    qty_walk = floored
+                                else:
+                                    rem = _parse_dec(dmap.get("remainder"))
+                                    exp_new = dmap.get("new_open_qty")
+                                    exp_old = dmap.get("old_open_qty")
+                                    if (
+                                        rem is None
+                                        or rem < _ZERO
+                                        or rem >= Decimal("1")
+                                        or not isinstance(exp_new, int)
+                                        or isinstance(exp_new, bool)
+                                        or exp_new != floored
+                                        or rem != exp_rem
+                                        or (
+                                            exp_old is not None
+                                            and (
+                                                not isinstance(exp_old, int)
+                                                or isinstance(exp_old, bool)
+                                                or exp_old != qty_walk
+                                            )
+                                        )
+                                    ):
+                                        invalid_walk = True
+                                        break
+                                    qty_walk = floored
+                            if invalid_walk:
+                                break
+                            for q, fs in closures:
+                                if fs == ev_sess:
+                                    qty_walk -= q
+                        if invalid_walk or qty_walk != open_q:
+                            violations.append(
+                                {**base, "reason": "lot_closure_quantity_mismatch", "expected_open_qty": str(qty_walk)}
+                            )
+                    else:
+                        adj_closed = _ZERO
+                        for q, fs in closures:
+                            scaled = Decimal(q)
+                            for split_sess, _aid, ratio, _dmap in lot_splits:
+                                if split_sess > fs:
+                                    scaled *= ratio
+                            adj_closed += scaled
+                        if adj_closed >= orig and open_q != 0:
+                            violations.append({**base, "reason": "closed_lot_nonzero_open_qty", "closed_qty": str(adj_closed)})
+                        elif 0 <= open_q <= orig and Decimal(open_q) + adj_closed != Decimal(orig):
+                            violations.append({**base, "reason": "lot_closure_quantity_mismatch", "closed_qty": str(adj_closed)})
 
         # (c) Latest-session staged open lots: exact SUM(eil.quantity) == open_qty, valid price_rule & stop_price > 0.
         if staged_cohorts is not None:

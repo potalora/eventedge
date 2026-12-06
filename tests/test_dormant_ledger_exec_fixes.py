@@ -1635,6 +1635,7 @@ def test_intent_meta_contract_canonical_ratio_fail_closed_decode_and_consumed_li
         "exit_reason",
         "signal_ref_close",
         "split_adjustment_ratio",
+        "pre_split_exit_lots",
     }
     assert set(IntentMeta.__annotations__) == expected_keys
     assert _decode_intent_meta(None) == {}
