@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 import exchange_calendars
@@ -31,11 +32,13 @@ def _label(session: date) -> pd.Timestamp:
     return pd.Timestamp(session, tz=_UTC).tz_localize(None)
 
 
+@lru_cache(maxsize=4096)
 def is_session(session: date) -> bool:
     """Whether *session* is an XNYS trading session."""
     return bool(_XNYS.is_session(_label(session)))
 
 
+@lru_cache(maxsize=4096)
 def next_session(session: date) -> date:
     """Return the XNYS session after *session*, or the next session on/after it."""
     label = _label(session)
@@ -44,6 +47,7 @@ def next_session(session: date) -> date:
     return _XNYS.date_to_session(label, direction="next").date()
 
 
+@lru_cache(maxsize=4096)
 def previous_session(session: date) -> date:
     """Return the XNYS session before *session*, or the prior session on/before it."""
     label = _label(session)
@@ -52,6 +56,7 @@ def previous_session(session: date) -> date:
     return _XNYS.date_to_session(label, direction="previous").date()
 
 
+@lru_cache(maxsize=4096)
 def session_open(session: date) -> datetime:
     """Return the exact UTC opening timestamp for an XNYS session."""
     if not is_session(session):
@@ -59,6 +64,7 @@ def session_open(session: date) -> datetime:
     return _XNYS.session_open(_label(session)).to_pydatetime()
 
 
+@lru_cache(maxsize=4096)
 def session_close(session: date) -> datetime:
     """Return the exact UTC closing timestamp for an XNYS session."""
     if not is_session(session):
@@ -76,6 +82,7 @@ def latest_completed_session(now: datetime | None = None) -> date:
     return local if is_session(local) and session_close(local) <= utc_now else previous_session(local)
 
 
+@lru_cache(maxsize=4096)
 def held_session(entry_session: date, holding_sessions: int) -> date:
     """Return the XNYS session *holding_sessions* trading days inclusive from *entry_session*."""
     if holding_sessions <= 0:

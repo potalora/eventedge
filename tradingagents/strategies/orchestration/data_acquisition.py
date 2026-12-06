@@ -32,11 +32,17 @@ from tradingagents.strategies.data_sources.registry import (
     build_default_registry,
 )
 from tradingagents.strategies.data_sources.request_policy import provider_budget
+from tradingagents.strategies.http_client import get_http_client, strip_url_query
 from tradingagents.strategies.modules.earnings_call import earnings_priority_key
 from tradingagents.strategies.modules.supply_chain import get_supply_chain_universe
 from tradingagents.strategies.modules.weather_ag import AG_TICKERS_FULL
 from tradingagents.strategies.orchestration._io import SOURCE_TAXONOMY
-from tradingagents.strategies.orchestration.trading_calendar import exchange_date
+from tradingagents.strategies.orchestration.trading_calendar import (
+    exchange_date,
+    is_session,
+    latest_completed_session,
+    session_close,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -333,6 +339,73 @@ def evaluate_strategy_circuit_breaker(
     return decisions
 
 
+def _extract_enabled_and_registry_cfg(config: Any) -> tuple[tuple[str, ...], Any]:
+    from tradingagents.strategies.config import GenerationConfig
+
+    if isinstance(config, GenerationConfig):
+        return config.enabled_strategies, config
+    if isinstance(config, Mapping):
+        ar_cfg = dict(config.get("autoresearch", config))
+        enabled = tuple(ar_cfg.get("enabled_strategies") or STRATEGY_REQUIRED_SOURCES.keys())
+        return enabled, ar_cfg
+    return tuple(STRATEGY_REQUIRED_SOURCES.keys()), {}
+
+
+def _required_tier2_sources(enabled_strategies: Sequence[str]) -> tuple[str, ...]:
+    required: set[str] = {"yfinance", "fred"}
+    for strat in enabled_strategies:
+        required.update(STRATEGY_REQUIRED_SOURCES.get(str(strat), ()))
+    return tuple(sorted(required))
+
+
+def _credential_status(config: Any, env: Mapping[str, str]) -> dict[str, bool]:
+    from tradingagents.strategies.config import missing_gemini_credentials
+
+    return {
+        "gemini": not missing_gemini_credentials(config, environ=env),
+        "alpaca": bool(str(env.get("ALPACA_API_KEY", "")).strip() and str(env.get("ALPACA_SECRET_KEY", "")).strip()),
+        "finnhub": bool(str(env.get("FINNHUB_API_KEY", "")).strip()),
+        "fred": bool(str(env.get("FRED_API_KEY", "")).strip()),
+        "usda": bool(str(env.get("USDA_NASS_API_KEY", "")).strip()),
+    }
+
+
+def _sanitize_probe_error(text: Any) -> str:
+    """Redact allowlisted secret values before stripping URL query strings and truncating."""
+    from tradingagents.cli import SECRET_ENV_ALLOWLIST
+
+    cleaned = str(text or "")
+    for key in SECRET_ENV_ALLOWLIST:
+        if key == "GEMINI_BASE_URL":
+            continue
+        secret = str(os.environ.get(key, "") or "").strip()
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    return strip_url_query(cleaned)
+
+
+def _probe_fail(
+    reason_code: str,
+    error_msg: Any,
+    *,
+    elapsed_s: float,
+    http_status: int | None = None,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "ok": False,
+        "status": "unavailable",
+        "reason_code": reason_code,
+        "error": _sanitize_probe_error(error_msg),
+        "elapsed_s": elapsed_s,
+    }
+    if http_status is not None:
+        entry["http_status"] = http_status
+    if extra:
+        entry.update(extra)
+    return entry
+
+
 def check_sources(
     config: Any,
     session: date | str | None = None,
@@ -340,36 +413,16 @@ def check_sources(
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Lightweight credential and Tier-2 source availability check (no DB backup, no Alpaca double-fetch)."""
-    from tradingagents.strategies.config import GenerationConfig, missing_gemini_credentials
-
     env = os.environ if environ is None else environ
     session_str = (
         session.isoformat()
         if isinstance(session, date)
         else (str(session) if session is not None else exchange_date().isoformat())
     )
-    if isinstance(config, GenerationConfig):
-        enabled = config.enabled_strategies
-        registry_cfg: Any = config
-    elif isinstance(config, Mapping):
-        ar_cfg = dict(config.get("autoresearch", config))
-        enabled = tuple(ar_cfg.get("enabled_strategies") or STRATEGY_REQUIRED_SOURCES.keys())
-        registry_cfg = ar_cfg
-    else:
-        enabled = tuple(STRATEGY_REQUIRED_SOURCES.keys())
-        registry_cfg = {}
+    enabled, registry_cfg = _extract_enabled_and_registry_cfg(config)
+    required_tier2 = _required_tier2_sources(enabled)
 
-    required_tier2: set[str] = {"yfinance", "fred"}
-    for strat in enabled:
-        required_tier2.update(STRATEGY_REQUIRED_SOURCES.get(str(strat), ()))
-
-    credentials: dict[str, bool] = {
-        "gemini": not missing_gemini_credentials(config, environ=env),
-        "alpaca": bool(str(env.get("ALPACA_API_KEY", "")).strip() and str(env.get("ALPACA_SECRET_KEY", "")).strip()),
-        "finnhub": bool(str(env.get("FINNHUB_API_KEY", "")).strip()),
-        "fred": bool(str(env.get("FRED_API_KEY", "")).strip()),
-        "usda": bool(str(env.get("USDA_NASS_API_KEY", "")).strip()),
-    }
+    credentials = _credential_status(config, env)
     registry = build_default_registry(registry_cfg)
     sources: dict[str, dict[str, Any]] = {}
     missing_required: list[str] = []
@@ -378,7 +431,7 @@ def check_sources(
     if not credentials["alpaca"]:
         missing_required.append("alpaca_credentials")
 
-    for name in sorted(required_tier2):
+    for name in required_tier2:
         src = registry.get(name)
         available = bool(src is not None and src.is_available())
         sources[name] = {
@@ -396,6 +449,362 @@ def check_sources(
         "sources": sources,
         "missing": missing_required,
     }
+
+
+def _probe_gemini_models(
+    config: Any,
+    overall_deadline: float,
+) -> dict[str, dict[str, Any]]:
+    """Run tiny 1-word read-only generateContent checks via ``_call_gemini_direct``."""
+    from tradingagents.strategies.config import GenerationConfig
+    from tradingagents.strategies.llm_utils import (
+        GEMINI_DEFAULT_BASE_URL,
+        GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
+        GeminiClient,
+        GeminiTransportError,
+        _call_gemini_direct,
+    )
+
+    if isinstance(config, GenerationConfig):
+        raw_models = (config.thesis_model, config.portfolio_committee_model, config.bounded_model)
+    elif isinstance(config, Mapping):
+        ar = config.get("autoresearch", config)
+        raw_models = (
+            ar.get("thesis_model", "gemini-4-neon"),
+            ar.get("portfolio_committee_model", "gemini-4-neon"),
+            ar.get("bounded_model", "gemini-4-hydrogen"),
+        )
+    else:
+        raw_models = ("gemini-4-neon", "gemini-4-hydrogen")
+    models = list(dict.fromkeys(str(m).strip() for m in raw_models if m))
+
+    api_key = (
+        os.environ.get("GEMINI_API_KEY", "").strip()
+        or os.environ.get("GOOGLE_API_KEY", "").strip()
+    )
+    if not api_key:
+        return {
+            model: _probe_fail(
+                "missing_credentials",
+                "Missing GEMINI_API_KEY or GOOGLE_API_KEY",
+                elapsed_s=0.0,
+            )
+            for model in models
+        }
+
+    base_url = (
+        os.environ.get("GEMINI_BASE_URL", "").strip() or GEMINI_DEFAULT_BASE_URL
+    ).rstrip("/")
+    client = GeminiClient(api_key=api_key, base_url=base_url)
+
+    def _probe_one(model: str) -> dict[str, Any]:
+        t0 = time.monotonic()
+        remaining = overall_deadline - t0
+        if remaining <= 0.0:
+            return _probe_fail("timeout", "probe deadline exhausted", elapsed_s=0.0)
+        try:
+            _call_gemini_direct(
+                client,
+                model=model,
+                system="",
+                prompt="Reply with one word: OK",
+                max_tokens=GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
+                temperature=0.0,
+                effort="low",
+                timeout=remaining,
+                http_client=get_http_client(),
+            )
+            return {
+                "ok": True,
+                "status": "ok",
+                "finish_reason": "STOP",
+                "elapsed_s": round(time.monotonic() - t0, 3),
+            }
+        except GeminiTransportError as exc:
+            return _probe_fail(
+                exc.code,
+                exc,
+                http_status=exc.status_code,
+                elapsed_s=round(time.monotonic() - t0, 3),
+            )
+        except Exception as exc:
+            safe = source_fetch_error("Gemini probe failed", exc)
+            return _probe_fail(
+                safe.reason_code,
+                safe,
+                http_status=safe.http_status,
+                elapsed_s=round(time.monotonic() - t0, 3),
+            )
+
+    return {model: _probe_one(model) for model in models}
+
+
+def probe_live_sources(
+    config: Any,
+    session: date | str | None = None,
+    *,
+    include_gemini: bool = False,
+    timeout_s: float = 20.0,
+) -> dict[str, Any]:
+    """Execute read-only, bounded-timeout live source-drift probes (zero DB writes, zero secret leaks)."""
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(float(timeout_s))
+        or float(timeout_s) <= 0.0
+    ):
+        raise ValueError("--timeout / timeout_s must be a finite number > 0")
+    timeout_val = float(timeout_s)
+    started = time.monotonic()
+    overall_deadline = started + timeout_val
+
+    def _remaining() -> float:
+        return max(0.0, overall_deadline - time.monotonic())
+
+    now_utc = datetime.now(timezone.utc)
+    today_et = exchange_date(now_utc)
+    if session is None:
+        tier2_end = today_et
+        alpaca_session = latest_completed_session(now_utc - timedelta(minutes=15))
+    else:
+        parsed_session = (
+            session
+            if isinstance(session, date) and not isinstance(session, datetime)
+            else date.fromisoformat(str(session).strip())
+        )
+        tier2_end = parsed_session
+        if (
+            is_session(parsed_session)
+            and session_close(parsed_session) + timedelta(minutes=15) <= now_utc
+        ):
+            alpaca_session = parsed_session
+        else:
+            alpaca_session = latest_completed_session(now_utc - timedelta(minutes=15))
+
+    session_str = tier2_end.isoformat()
+    vintage_str = today_et.isoformat()
+    credentials = _credential_status(config, os.environ)
+    enabled_strategies, _ = _extract_enabled_and_registry_cfg(config)
+    tier2_sources = _required_tier2_sources(enabled_strategies)
+
+    def _probe_alpaca_sip() -> dict[str, Any]:
+        t0 = time.monotonic()
+        alpaca_extra = {"symbol": "SPY", "session": alpaca_session.isoformat()}
+        if not credentials["alpaca"]:
+            return _probe_fail(
+                "missing_credentials",
+                "Missing ALPACA_API_KEY or ALPACA_SECRET_KEY",
+                elapsed_s=round(time.monotonic() - t0, 3),
+                extra=alpaca_extra,
+            )
+        if _remaining() <= 0.0:
+            return _probe_fail("timeout", "probe deadline exhausted", elapsed_s=0.0, extra=alpaca_extra)
+        try:
+            from tradingagents.strategies.execution.alpaca_daily_bar import (
+                AlpacaHistoricalSIPSource,
+            )
+
+            source = AlpacaHistoricalSIPSource()
+            with provider_budget("alpaca", overall_deadline, max_attempts=2):
+                res = source.fetch_daily_bar("SPY", alpaca_session)
+            elapsed = round(time.monotonic() - t0, 3)
+            if res.failure is None and res.bar is not None:
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "symbol": "SPY",
+                    "session": alpaca_session.isoformat(),
+                    "close": str(res.bar.close),
+                    "elapsed_s": elapsed,
+                }
+            reason = res.reason_code or (
+                res.failure.value if res.failure is not None else "provider_error"
+            )
+            return _probe_fail(
+                reason,
+                f"Alpaca SIP SPY bar probe failed ({reason})",
+                http_status=res.http_status,
+                elapsed_s=elapsed,
+                extra=alpaca_extra,
+            )
+        except Exception as exc:
+            safe = source_fetch_error("Alpaca SIP probe failed", exc)
+            return _probe_fail(
+                safe.reason_code,
+                safe,
+                http_status=safe.http_status,
+                elapsed_s=round(time.monotonic() - t0, 3),
+                extra=alpaca_extra,
+            )
+
+    def _probe_yfinance_actions_benchmarks() -> dict[str, Any]:
+        t0 = time.monotonic()
+        extra = {"symbol": "SPY", "session": alpaca_session.isoformat()}
+        if _remaining() <= 0.0:
+            return _probe_fail("timeout", "probe deadline exhausted", elapsed_s=0.0, extra=extra)
+        try:
+            from tradingagents.strategies.execution.price_source import (
+                YahooActionsBenchmarksSource,
+            )
+
+            source = YahooActionsBenchmarksSource()
+            closes = source.get_total_return_closes(["SPY"], alpaca_session, alpaca_session)
+            elapsed = round(time.monotonic() - t0, 3)
+            obs = closes.get(("SPY", alpaca_session))
+            if obs is None:
+                return _probe_fail(
+                    "invalid_response",
+                    f"missing adjusted close SPY/{alpaca_session}",
+                    elapsed_s=elapsed,
+                    extra=extra,
+                )
+            return {
+                "ok": True,
+                "status": "ok",
+                "symbol": "SPY",
+                "session": alpaca_session.isoformat(),
+                "close": str(obs.close),
+                "elapsed_s": elapsed,
+            }
+        except Exception as exc:
+            safe = source_fetch_error("Yahoo actions/benchmarks probe failed", exc)
+            return _probe_fail(
+                safe.reason_code,
+                safe,
+                http_status=safe.http_status,
+                elapsed_s=round(time.monotonic() - t0, 3),
+                extra=extra,
+            )
+
+    svc = DataAcquisitionService(config)
+
+    def _classify_tier2_dict(payload: Any, elapsed_s: float) -> dict[str, Any]:
+        if not isinstance(payload, Mapping) or not payload:
+            return _probe_fail("invalid_response", "empty or invalid source payload", elapsed_s=elapsed_s)
+        cov = payload.get("_coverage") if isinstance(payload.get("_coverage"), Mapping) else {}
+        if payload.get("off_season_skipped") is True and not payload.get("error"):
+            out: dict[str, Any] = {
+                "ok": True,
+                "status": "off_season_skipped",
+                "elapsed_s": elapsed_s,
+            }
+            if cov.get("reason"):
+                out["reason"] = str(cov["reason"])
+            return out
+        if not is_source_available(payload):
+            reason = str(cov.get("reason_code") or "provider_error")
+            http_status = cov.get("http_status") if isinstance(cov.get("http_status"), int) else None
+            err_msg = payload.get("error") or f"source unavailable ({reason})"
+            return _probe_fail(reason, err_msg, http_status=http_status, elapsed_s=elapsed_s)
+        return {"ok": True, "status": "ok", "elapsed_s": elapsed_s}
+
+    def _probe_tier2_source(name: str) -> dict[str, Any]:
+        t0 = time.monotonic()
+        try:
+            src = svc.registry.get(name)
+            if src is None:
+                return _probe_fail("unavailable", f"{name} source not registered", elapsed_s=round(time.monotonic() - t0, 3))
+            if name in ("finnhub", "fred", "usda") and not credentials[name]:
+                return _probe_fail("missing_credentials", f"Missing credentials for {name}", elapsed_s=round(time.monotonic() - t0, 3))
+            if not src.is_available():
+                reason = "missing_credentials" if getattr(src, "requires_api_key", False) else "unavailable"
+                return _probe_fail(reason, f"{name} source unavailable", elapsed_s=round(time.monotonic() - t0, 3))
+            rem = _remaining()
+            if rem <= 0.0:
+                return _probe_fail("timeout", "probe deadline exhausted", elapsed_s=0.0)
+
+            dict_fetchers = {
+                "cftc": lambda: svc.fetch_cftc_data(session_str, vintage_as_of=vintage_str),
+                "fred": lambda: svc.fetch_fred_data((tier2_end - timedelta(days=30)).isoformat(), session_str),
+                "drought_monitor": lambda: svc.fetch_drought_data(session_str, vintage_as_of=vintage_str),
+                "noaa": lambda: svc.fetch_noaa_data(session_str, vintage_as_of=vintage_str),
+                "usda": lambda: svc.fetch_usda_data(session_str, vintage_as_of=vintage_str),
+            }
+            with provider_budget(name, overall_deadline, max_attempts=2):
+                if name in dict_fetchers:
+                    return _classify_tier2_dict(dict_fetchers[name](), round(time.monotonic() - t0, 3))
+                if name == "usaspending":
+                    raw_usa = (
+                        config.usaspending
+                        if hasattr(config, "usaspending")
+                        else (svc.ar_config.get("usaspending") if isinstance(svc.ar_config, Mapping) else None)
+                    )
+                    if isinstance(raw_usa, USASpendingConfig):
+                        min_amt = float(raw_usa.min_fetch_amount or 50_000_000.0)
+                    elif isinstance(raw_usa, Mapping):
+                        min_amt = float(USASpendingConfig.from_dict(raw_usa).min_fetch_amount or 50_000_000.0)
+                    else:
+                        min_amt = 50_000_000.0
+                    contracts = src.get_recent_large_contracts(
+                        min_amount=min_amt,
+                        days_back=7,
+                        as_of=session_str,
+                        max_pages=1,
+                        max_detail_lookups=0,
+                        budget_seconds=max(0.05, _remaining()),
+                    )
+                    elapsed = round(time.monotonic() - t0, 3)
+                    if not isinstance(contracts, list):
+                        return _probe_fail("invalid_response", "invalid USASpending contracts response", elapsed_s=elapsed)
+                    return {"ok": True, "status": "ok", "elapsed_s": elapsed}
+                if name == "finnhub":
+                    date_from = (tier2_end - timedelta(days=7)).isoformat()
+                    earnings = src.fetch_recent_earnings(date_from, session_str, deadline=overall_deadline)
+                    elapsed = round(time.monotonic() - t0, 3)
+                    if not isinstance(earnings, list):
+                        return _probe_fail("invalid_response", "invalid Finnhub earnings response", elapsed_s=elapsed)
+                    return {"ok": True, "status": "ok", "elapsed_s": elapsed}
+                if name == "yfinance":
+                    yf_start = (tier2_end - timedelta(days=14)).isoformat()
+                    yf_end = (tier2_end + timedelta(days=1)).isoformat()
+                    df = src.fetch_prices(["SPY"], yf_start, yf_end)
+                    elapsed = round(time.monotonic() - t0, 3)
+                    if not isinstance(df, pd.DataFrame) or df.empty:
+                        return _probe_fail("invalid_response", "empty yfinance price frame", elapsed_s=elapsed)
+                    return {"ok": True, "status": "ok", "elapsed_s": elapsed}
+                return _probe_fail("provider_error", f"unsupported Tier-2 probe source {name}", elapsed_s=round(time.monotonic() - t0, 3))
+        except Exception as exc:
+            safe = source_fetch_error(f"{name} probe failed", exc)
+            return _probe_fail(safe.reason_code, safe, http_status=safe.http_status, elapsed_s=round(time.monotonic() - t0, 3))
+
+    def _gather_error(name: str, exc: Exception) -> dict[str, Any]:
+        safe = source_fetch_error(f"{name} probe failed", exc)
+        return _probe_fail(safe.reason_code, safe, http_status=safe.http_status, elapsed_s=round(time.monotonic() - started, 3))
+
+    tier1 = _gather_with_timeout(
+        {
+            "alpaca_sip": (_probe_alpaca_sip, ()),
+            "yfinance_actions_benchmarks": (_probe_yfinance_actions_benchmarks, ()),
+        },
+        _remaining(),
+        _gather_error,
+    )
+    tier2 = _gather_with_timeout(
+        {name: (_probe_tier2_source, (name,)) for name in tier2_sources},
+        _remaining(),
+        _gather_error,
+    )
+    gemini_results = _probe_gemini_models(config, overall_deadline) if include_gemini else None
+
+    failed: list[str] = []
+    for prefix, bucket in (("tier1", tier1), ("tier2", tier2), ("gemini", gemini_results or {})):
+        for name, entry in sorted(bucket.items()):
+            if not entry.get("ok"):
+                failed.append(f"{prefix}:{name}")
+
+    result: dict[str, Any] = {
+        "ok": not failed,
+        "session": session_str,
+        "probe_live": True,
+        "credentials": credentials,
+        "tier1": tier1,
+        "tier2": {name: tier2[name] for name in sorted(tier2)},
+        "failed": failed,
+        "elapsed_s": round(time.monotonic() - started, 3),
+    }
+    if gemini_results is not None:
+        result["gemini"] = gemini_results
+    return result
 
 
 class DataAcquisitionService:

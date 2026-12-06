@@ -52,7 +52,7 @@ jobs:
           path: /tmp/eventedge-public-historical-acceptance.json
           retention-days: 14
       - name: Run remaining non-live suite
-        run: python -m pytest -q -m 'not live and not scheduled_acceptance and not document_qualification' tests
+        run: python -m pytest -q -m 'not live and not scheduled_acceptance and not document_qualification and not soak' tests
 
   scheduled-acceptance:
     runs-on: ubuntu-latest
@@ -68,4 +68,4 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e . pytest
       - name: Scheduled workflow acceptance gate
-        run: python -m pytest -q --durations=10 -m 'scheduled_acceptance and not document_qualification and not live' tests
+        run: python -m pytest -q --durations=10 -m 'scheduled_acceptance and not document_qualification and not live and not soak' tests

@@ -1,0 +1,109 @@
+{
+  "gamma_markets": [
+    {
+      "id": "550001",
+      "conditionId": "0xaa00112233445566778899aabbccddeeff00112233445566778899aabbcc0001",
+      "question": "Will the Federal Reserve cut rates at the December 2026 meeting?",
+      "slug": "fed-decision-december-2026",
+      "eventSlug": "fed-decision",
+      "outcomes": "[\"Yes\", \"No\"]",
+      "outcomePrices": "[\"0.64\", \"0.36\"]",
+      "clobTokenIds": "[\"100001\", \"100002\"]",
+      "enableOrderBook": true,
+      "active": true,
+      "closed": false,
+      "bestBid": "0.63",
+      "bestAsk": "0.65",
+      "lastTradePrice": "0.64",
+      "volumeNum": 412500.5,
+      "liquidityNum": 85000.0,
+      "endDate": "2026-12-16T19:00:00Z",
+      "updatedAt": "2026-12-01T15:10:00Z"
+    },
+    {
+      "id": "550002",
+      "conditionId": "0xaa00112233445566778899aabbccddeeff00112233445566778899aabbcc0002",
+      "question": "Will US CPI YoY exceed 3.0% in November 2026?",
+      "slug": "us-cpi-november-2026-above-3pct",
+      "eventSlug": "us-cpi",
+      "outcomes": "[\"No\", \"Yes\"]",
+      "outcomePrices": "[\"0.72\", \"0.28\"]",
+      "clobTokenIds": "[\"200001\", \"200002\"]",
+      "enableOrderBook": true,
+      "active": true,
+      "closed": false,
+      "bestBid": "0.71",
+      "bestAsk": "0.73",
+      "lastTradePrice": "0.72",
+      "volumeNum": 98200.0,
+      "liquidityNum": 21000.0,
+      "endDate": "2026-12-11T13:30:00Z",
+      "updatedAt": "2026-12-01T15:10:00Z"
+    },
+    {
+      "id": "550003",
+      "conditionId": "0xaa00112233445566778899aabbccddeeff00112233445566778899aabbcc0003",
+      "question": "Will Gold settle above $2800 in December 2026?",
+      "slug": "gold-price-december-2026",
+      "eventSlug": "gold-price",
+      "outcomes": "[\"Yes\", \"No\"]",
+      "outcomePrices": "[\"0.47\", \"0.53\"]",
+      "clobTokenIds": "[\"300001\", \"300002\"]",
+      "enableOrderBook": true,
+      "active": true,
+      "closed": false,
+      "volumeNum": 15400.0,
+      "liquidityNum": 0.0,
+      "endDate": "2026-12-31T21:00:00Z",
+      "updatedAt": "2026-12-01T15:10:00Z"
+    },
+    {
+      "id": "550004",
+      "conditionId": "0xaa00112233445566778899aabbccddeeff00112233445566778899aabbcc0004",
+      "question": "Unmapped sports novelty market",
+      "slug": "sports-novelty-2026",
+      "eventSlug": "sports-novelty",
+      "outcomes": "[\"Yes\", \"No\"]",
+      "outcomePrices": "[\"0.50\", \"0.50\"]",
+      "clobTokenIds": "[\"400001\", \"400002\"]",
+      "enableOrderBook": true,
+      "active": true,
+      "closed": false,
+      "updatedAt": "2026-12-01T15:10:00Z"
+    }
+  ],
+  "clob_books": {
+    "100001": {
+      "market": "0xaa00112233445566778899aabbccddeeff00112233445566778899aabbcc0001",
+      "asset_id": "100001",
+      "timestamp": "1796137800000",
+      "bids": [
+        {"price": "0.62", "size": "250"},
+        {"price": "0.63", "size": "120"}
+      ],
+      "asks": [
+        {"price": "0.65", "size": "180"},
+        {"price": "0.67", "size": "300"}
+      ]
+    },
+    "200002": {
+      "market": "0xaa00112233445566778899aabbccddeeff00112233445566778899aabbcc0002",
+      "asset_id": "200002",
+      "timestamp": "1796137800000",
+      "bids": [
+        {"price": "0.27", "size": "90"}
+      ],
+      "asks": []
+    },
+    "300001": {
+      "market": "0xaa00112233445566778899aabbccddeeff00112233445566778899aabbcc0003",
+      "asset_id": "300001",
+      "timestamp": "1796137800000",
+      "bids": [],
+      "asks": []
+    }
+  },
+  "clob_midpoints": {
+    "200002": {"mid": "0.28"}
+  }
+}

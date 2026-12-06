@@ -1,0 +1,85 @@
+{
+  "earnings_calendar": {
+    "earningsCalendar": [
+      {
+        "date": "2026-11-30",
+        "epsActual": 2.45,
+        "epsEstimate": 2.0,
+        "hour": "amc",
+        "quarter": 4,
+        "revenueActual": 12500000000,
+        "revenueEstimate": 11900000000,
+        "symbol": "ACME",
+        "year": 2026
+      },
+      {
+        "date": "2026-12-01",
+        "epsActual": null,
+        "epsEstimate": 1.15,
+        "hour": "bmo",
+        "quarter": 4,
+        "revenueActual": null,
+        "revenueEstimate": 4200000000,
+        "symbol": "WAIT",
+        "year": 2026
+      },
+      {
+        "date": "2026-11-29",
+        "epsActual": 0.92,
+        "epsEstimate": null,
+        "hour": "amc",
+        "quarter": 4,
+        "revenueActual": 900000000,
+        "revenueEstimate": null,
+        "symbol": "NOEST",
+        "year": 2026
+      },
+      {
+        "date": "2026-11-28",
+        "epsActual": 1.68,
+        "epsEstimate": 1.4,
+        "hour": "bmo",
+        "quarter": 4,
+        "revenueActual": 3100000000,
+        "revenueEstimate": 2950000000,
+        "symbol": "NEWS",
+        "year": 2026
+      }
+    ]
+  },
+  "company_news": {
+    "ACME": [],
+    "NOEST": [],
+    "NEWS": [
+      {
+        "category": "company",
+        "datetime": 1795872600,
+        "headline": "NEWS Corp Beats Q4 EPS Estimates on Cloud Demand",
+        "id": 910001234,
+        "image": "",
+        "related": "NEWS",
+        "source": "MarketWire",
+        "summary": "NEWS reported quarterly earnings above consensus estimates with stronger enterprise guidance.",
+        "url": "https://example.invalid/news/910001234"
+      }
+    ],
+    "DEFAULT_SC": [
+      {
+        "category": "company",
+        "datetime": 1795959000,
+        "headline": "Semiconductor supplier expands wafer capacity",
+        "id": 910005678,
+        "image": "",
+        "related": "NVDA",
+        "source": "MarketWire",
+        "summary": "Lead times stabilize across core packaging nodes.",
+        "url": "https://example.invalid/news/910005678"
+      }
+    ]
+  },
+  "stock_peers": {
+    "ACME": ["ACME", "BETA", "GAMM"],
+    "NEWS": ["NEWS", "PEER1"],
+    "NVDA": ["NVDA", "AMD", "INTC", "AVGO"]
+  }
+}

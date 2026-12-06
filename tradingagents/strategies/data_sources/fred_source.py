@@ -205,6 +205,7 @@ class FREDSource:
                or (lower is not None and row['observation_date'] < lower)
                or not row['realtime_start'] <= vintage <= row['realtime_end'] for row in records):
             raise SourceFetchError("FRED snapshot bounds invalid", reason_code="invalid_response")
+        records = sorted(records, key=lambda row: row["observation_date"])
         dates = [pd.Timestamp(row["observation_date"]) for row in records]
         if len(dates) != len(set(dates)):
             raise SourceFetchError("FRED snapshot dates duplicated", reason_code="invalid_response")
@@ -212,6 +213,33 @@ class FREDSource:
                          index=pd.DatetimeIndex(dates), dtype=float)
         data.attrs.update(observation_records=records, **self._capture_metadata())
         return data
+
+    _MAX_TRAILING_PLACEHOLDERS = 3
+
+    @classmethod
+    def _has_explicit_trailing_placeholder(cls, data: pd.Series) -> bool:
+        """Return True only when <= 3 trailing NAs come from explicit FRED '.' records."""
+        if data.empty or not pd.isna(data.iloc[-1]):
+            return False
+        records = data.attrs.get("observation_records")
+        if not isinstance(records, list) or len(records) != len(data):
+            return False
+        trailing = 0
+        for idx in range(len(data) - 1, -1, -1):
+            if not pd.isna(data.iloc[idx]):
+                break
+            trailing += 1
+            if trailing > cls._MAX_TRAILING_PLACEHOLDERS:
+                return False
+            rec = records[idx]
+            if not isinstance(rec, dict) or rec.get("value") is not None:
+                return False
+            try:
+                if rec.get("observation_date") != pd.Timestamp(data.index[idx]).date().isoformat():
+                    return False
+            except (TypeError, ValueError):
+                return False
+        return trailing > 0
 
     def fetch_series(
         self, series_id: str, start: str, end: str, *, as_of: str | None = None
@@ -230,7 +258,8 @@ class FREDSource:
                 raise SourceFetchError("FRED series response invalid", reason_code="invalid_response")
             if not data.empty:
                 usable = data.map(source_number)
-                if not usable.any() or (data.notna() & ~usable).any() or not usable.iloc[-1]:
+                trailing_invalid = not usable.iloc[-1] and not self._has_explicit_trailing_placeholder(data)
+                if not usable.any() or (data.notna() & ~usable).any() or trailing_invalid:
                     raise SourceFetchError("FRED series observations invalid", reason_code="invalid_response",
                                            partial_data={series_id: data.loc[usable]})
             data.attrs.update({"observation_start": start, "observation_end": end, "vintage_date": as_of})

@@ -1,0 +1,75 @@
+{
+  "headers": {
+    "Content-Type": "application/json",
+    "Record-Total": "4",
+    "Record-Offset": "0",
+    "Record-Limit": "5",
+    "Total-Records-On-Page": "4"
+  },
+  "rows": [
+    {
+      "accountingYearMonthNumber": 20261015,
+      "averageDailyVolumeQuantity": 35498663,
+      "changePercent": 8.97,
+      "changePreviousNumber": 10828326,
+      "currentShortPositionQuantity": 131591865,
+      "daysToCoverQuantity": 3.71,
+      "issueName": "Apple Inc. Common Stock",
+      "issuerServicesGroupExchangeCode": "R",
+      "marketClassCode": "NNM",
+      "previousShortPositionQuantity": 120763539,
+      "revisionFlag": null,
+      "settlementDate": "2026-10-15",
+      "stockSplitFlag": null,
+      "symbolCode": "AAPL"
+    },
+    {
+      "accountingYearMonthNumber": 20261015,
+      "averageDailyVolumeQuantity": 3035682,
+      "changePercent": -4.59,
+      "changePreviousNumber": -585870,
+      "currentShortPositionQuantity": 12179938,
+      "daysToCoverQuantity": 4.01,
+      "issueName": "Archer Daniels Midland Company",
+      "issuerServicesGroupExchangeCode": "A",
+      "marketClassCode": "NYSE",
+      "previousShortPositionQuantity": 12765808,
+      "revisionFlag": null,
+      "settlementDate": "2026-10-15",
+      "stockSplitFlag": null,
+      "symbolCode": "ADM"
+    },
+    {
+      "accountingYearMonthNumber": 20261015,
+      "averageDailyVolumeQuantity": 3727492,
+      "changePercent": 15.41,
+      "changePreviousNumber": 1216325,
+      "currentShortPositionQuantity": 9109439,
+      "daysToCoverQuantity": 2.44,
+      "issueName": "Cameco Corporation",
+      "issuerServicesGroupExchangeCode": "A",
+      "marketClassCode": "NYSE",
+      "previousShortPositionQuantity": 7893114,
+      "revisionFlag": null,
+      "settlementDate": "2026-10-15",
+      "stockSplitFlag": null,
+      "symbolCode": "CCJ"
+    },
+    {
+      "accountingYearMonthNumber": 20261015,
+      "averageDailyVolumeQuantity": 2000000,
+      "changePercent": 2.5,
+      "changePreviousNumber": 120000,
+      "currentShortPositionQuantity": 5000000,
+      "daysToCoverQuantity": null,
+      "issueName": "Deere & Company",
+      "issuerServicesGroupExchangeCode": "A",
+      "marketClassCode": "NYSE",
+      "previousShortPositionQuantity": 4880000,
+      "revisionFlag": null,
+      "settlementDate": "2026-10-15",
+      "stockSplitFlag": null,
+      "symbolCode": "DE"
+    }
+  ]
+}

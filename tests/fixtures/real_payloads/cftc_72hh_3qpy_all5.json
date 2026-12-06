@@ -1,0 +1,392 @@
+[
+  {
+    "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-09-08T00:00:00.000",
+    "m_money_positions_long_all": "167900",
+    "m_money_positions_short_all": "34250"
+  },
+  {
+    "market_and_exchange_names": "SILVER - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-09-08T00:00:00.000",
+    "m_money_positions_long_all": "29900",
+    "m_money_positions_short_all": "13250"
+  },
+  {
+    "market_and_exchange_names": "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-09-08T00:00:00.000",
+    "m_money_positions_long_all": "197900",
+    "m_money_positions_short_all": "94250"
+  },
+  {
+    "market_and_exchange_names": "HENRY HUB - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-09-08T00:00:00.000",
+    "m_money_positions_long_all": "80194",
+    "m_money_positions_short_all": "83360"
+  },
+  {
+    "market_and_exchange_names": "COPPER- #1 - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-09-08T00:00:00.000",
+    "m_money_positions_long_all": "52400",
+    "m_money_positions_short_all": "27450"
+  },
+  {
+    "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-09-15T00:00:00.000",
+    "m_money_positions_long_all": "169000",
+    "m_money_positions_short_all": "35000"
+  },
+  {
+    "market_and_exchange_names": "SILVER - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-09-15T00:00:00.000",
+    "m_money_positions_long_all": "31000",
+    "m_money_positions_short_all": "14000"
+  },
+  {
+    "market_and_exchange_names": "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-09-15T00:00:00.000",
+    "m_money_positions_long_all": "199000",
+    "m_money_positions_short_all": "95000"
+  },
+  {
+    "market_and_exchange_names": "HENRY HUB - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-09-15T00:00:00.000",
+    "m_money_positions_long_all": "81294",
+    "m_money_positions_short_all": "84110"
+  },
+  {
+    "market_and_exchange_names": "COPPER- #1 - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-09-15T00:00:00.000",
+    "m_money_positions_long_all": "53500",
+    "m_money_positions_short_all": "28200"
+  },
+  {
+    "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-09-22T00:00:00.000",
+    "m_money_positions_long_all": "170100",
+    "m_money_positions_short_all": "35750"
+  },
+  {
+    "market_and_exchange_names": "SILVER - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-09-22T00:00:00.000",
+    "m_money_positions_long_all": "32100",
+    "m_money_positions_short_all": "14750"
+  },
+  {
+    "market_and_exchange_names": "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-09-22T00:00:00.000",
+    "m_money_positions_long_all": "200100",
+    "m_money_positions_short_all": "95750"
+  },
+  {
+    "market_and_exchange_names": "HENRY HUB - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-09-22T00:00:00.000",
+    "m_money_positions_long_all": "82394",
+    "m_money_positions_short_all": "84860"
+  },
+  {
+    "market_and_exchange_names": "COPPER- #1 - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-09-22T00:00:00.000",
+    "m_money_positions_long_all": "54600",
+    "m_money_positions_short_all": "28950"
+  },
+  {
+    "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-09-29T00:00:00.000",
+    "m_money_positions_long_all": "171200",
+    "m_money_positions_short_all": "36500"
+  },
+  {
+    "market_and_exchange_names": "SILVER - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-09-29T00:00:00.000",
+    "m_money_positions_long_all": "33200",
+    "m_money_positions_short_all": "15500"
+  },
+  {
+    "market_and_exchange_names": "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-09-29T00:00:00.000",
+    "m_money_positions_long_all": "201200",
+    "m_money_positions_short_all": "96500"
+  },
+  {
+    "market_and_exchange_names": "HENRY HUB - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-09-29T00:00:00.000",
+    "m_money_positions_long_all": "83494",
+    "m_money_positions_short_all": "85610"
+  },
+  {
+    "market_and_exchange_names": "COPPER- #1 - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-09-29T00:00:00.000",
+    "m_money_positions_long_all": "55700",
+    "m_money_positions_short_all": "29700"
+  },
+  {
+    "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-10-06T00:00:00.000",
+    "m_money_positions_long_all": "172300",
+    "m_money_positions_short_all": "34250"
+  },
+  {
+    "market_and_exchange_names": "SILVER - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-10-06T00:00:00.000",
+    "m_money_positions_long_all": "34300",
+    "m_money_positions_short_all": "13250"
+  },
+  {
+    "market_and_exchange_names": "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-10-06T00:00:00.000",
+    "m_money_positions_long_all": "202300",
+    "m_money_positions_short_all": "94250"
+  },
+  {
+    "market_and_exchange_names": "HENRY HUB - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-10-06T00:00:00.000",
+    "m_money_positions_long_all": "84594",
+    "m_money_positions_short_all": "83360"
+  },
+  {
+    "market_and_exchange_names": "COPPER- #1 - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-10-06T00:00:00.000",
+    "m_money_positions_long_all": "56800",
+    "m_money_positions_short_all": "27450"
+  },
+  {
+    "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-10-13T00:00:00.000",
+    "m_money_positions_long_all": "173400",
+    "m_money_positions_short_all": "35000"
+  },
+  {
+    "market_and_exchange_names": "SILVER - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-10-13T00:00:00.000",
+    "m_money_positions_long_all": "35400",
+    "m_money_positions_short_all": "14000"
+  },
+  {
+    "market_and_exchange_names": "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-10-13T00:00:00.000",
+    "m_money_positions_long_all": "203400",
+    "m_money_positions_short_all": "95000"
+  },
+  {
+    "market_and_exchange_names": "HENRY HUB - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-10-13T00:00:00.000",
+    "m_money_positions_long_all": "85694",
+    "m_money_positions_short_all": "84110"
+  },
+  {
+    "market_and_exchange_names": "COPPER- #1 - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-10-13T00:00:00.000",
+    "m_money_positions_long_all": "57900",
+    "m_money_positions_short_all": "28200"
+  },
+  {
+    "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-10-20T00:00:00.000",
+    "m_money_positions_long_all": "174500",
+    "m_money_positions_short_all": "35750"
+  },
+  {
+    "market_and_exchange_names": "SILVER - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-10-20T00:00:00.000",
+    "m_money_positions_long_all": "36500",
+    "m_money_positions_short_all": "14750"
+  },
+  {
+    "market_and_exchange_names": "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-10-20T00:00:00.000",
+    "m_money_positions_long_all": "204500",
+    "m_money_positions_short_all": "95750"
+  },
+  {
+    "market_and_exchange_names": "HENRY HUB - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-10-20T00:00:00.000",
+    "m_money_positions_long_all": "86794",
+    "m_money_positions_short_all": "84860"
+  },
+  {
+    "market_and_exchange_names": "COPPER- #1 - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-10-20T00:00:00.000",
+    "m_money_positions_long_all": "59000",
+    "m_money_positions_short_all": "28950"
+  },
+  {
+    "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-10-27T00:00:00.000",
+    "m_money_positions_long_all": "175600",
+    "m_money_positions_short_all": "36500"
+  },
+  {
+    "market_and_exchange_names": "SILVER - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-10-27T00:00:00.000",
+    "m_money_positions_long_all": "37600",
+    "m_money_positions_short_all": "15500"
+  },
+  {
+    "market_and_exchange_names": "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-10-27T00:00:00.000",
+    "m_money_positions_long_all": "205600",
+    "m_money_positions_short_all": "96500"
+  },
+  {
+    "market_and_exchange_names": "HENRY HUB - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-10-27T00:00:00.000",
+    "m_money_positions_long_all": "87894",
+    "m_money_positions_short_all": "85610"
+  },
+  {
+    "market_and_exchange_names": "COPPER- #1 - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-10-27T00:00:00.000",
+    "m_money_positions_long_all": "60100",
+    "m_money_positions_short_all": "29700"
+  },
+  {
+    "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-11-03T00:00:00.000",
+    "m_money_positions_long_all": "176700",
+    "m_money_positions_short_all": "34250"
+  },
+  {
+    "market_and_exchange_names": "SILVER - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-11-03T00:00:00.000",
+    "m_money_positions_long_all": "38700",
+    "m_money_positions_short_all": "13250"
+  },
+  {
+    "market_and_exchange_names": "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-11-03T00:00:00.000",
+    "m_money_positions_long_all": "206700",
+    "m_money_positions_short_all": "94250"
+  },
+  {
+    "market_and_exchange_names": "HENRY HUB - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-11-03T00:00:00.000",
+    "m_money_positions_long_all": "88994",
+    "m_money_positions_short_all": "83360"
+  },
+  {
+    "market_and_exchange_names": "COPPER- #1 - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-11-03T00:00:00.000",
+    "m_money_positions_long_all": "61200",
+    "m_money_positions_short_all": "27450"
+  },
+  {
+    "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-11-10T00:00:00.000",
+    "m_money_positions_long_all": "177800",
+    "m_money_positions_short_all": "35000"
+  },
+  {
+    "market_and_exchange_names": "SILVER - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-11-10T00:00:00.000",
+    "m_money_positions_long_all": "39800",
+    "m_money_positions_short_all": "14000"
+  },
+  {
+    "market_and_exchange_names": "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-11-10T00:00:00.000",
+    "m_money_positions_long_all": "207800",
+    "m_money_positions_short_all": "95000"
+  },
+  {
+    "market_and_exchange_names": "HENRY HUB - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-11-10T00:00:00.000",
+    "m_money_positions_long_all": "90094",
+    "m_money_positions_short_all": "84110"
+  },
+  {
+    "market_and_exchange_names": "COPPER- #1 - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-11-10T00:00:00.000",
+    "m_money_positions_long_all": "62300",
+    "m_money_positions_short_all": "28200"
+  },
+  {
+    "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-11-17T00:00:00.000",
+    "m_money_positions_long_all": "178900",
+    "m_money_positions_short_all": "35750"
+  },
+  {
+    "market_and_exchange_names": "SILVER - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-11-17T00:00:00.000",
+    "m_money_positions_long_all": "40900",
+    "m_money_positions_short_all": "14750"
+  },
+  {
+    "market_and_exchange_names": "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-11-17T00:00:00.000",
+    "m_money_positions_long_all": "208900",
+    "m_money_positions_short_all": "95750"
+  },
+  {
+    "market_and_exchange_names": "HENRY HUB - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-11-17T00:00:00.000",
+    "m_money_positions_long_all": "91194",
+    "m_money_positions_short_all": "84860"
+  },
+  {
+    "market_and_exchange_names": "COPPER- #1 - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-11-17T00:00:00.000",
+    "m_money_positions_long_all": "63400",
+    "m_money_positions_short_all": "28950"
+  },
+  {
+    "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-11-24T00:00:00.000",
+    "m_money_positions_long_all": "180000",
+    "m_money_positions_short_all": "36500"
+  },
+  {
+    "market_and_exchange_names": "SILVER - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-11-24T00:00:00.000",
+    "m_money_positions_long_all": "42000",
+    "m_money_positions_short_all": "15500"
+  },
+  {
+    "market_and_exchange_names": "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-11-24T00:00:00.000",
+    "m_money_positions_long_all": "210000",
+    "m_money_positions_short_all": "96500"
+  },
+  {
+    "market_and_exchange_names": "HENRY HUB - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-11-24T00:00:00.000",
+    "m_money_positions_long_all": "92294",
+    "m_money_positions_short_all": "85610"
+  },
+  {
+    "market_and_exchange_names": "COPPER- #1 - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-11-24T00:00:00.000",
+    "m_money_positions_long_all": "64500",
+    "m_money_positions_short_all": "29700"
+  },
+  {
+    "market_and_exchange_names": "GOLD - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-12-01T00:00:00.000",
+    "m_money_positions_long_all": "181100",
+    "m_money_positions_short_all": "34250"
+  },
+  {
+    "market_and_exchange_names": "SILVER - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-12-01T00:00:00.000",
+    "m_money_positions_long_all": "43100",
+    "m_money_positions_short_all": "13250"
+  },
+  {
+    "market_and_exchange_names": "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-12-01T00:00:00.000",
+    "m_money_positions_long_all": "211100",
+    "m_money_positions_short_all": "94250"
+  },
+  {
+    "market_and_exchange_names": "HENRY HUB - NEW YORK MERCANTILE EXCHANGE",
+    "report_date_as_yyyy_mm_dd": "2026-12-01T00:00:00.000",
+    "m_money_positions_long_all": "92294",
+    "m_money_positions_short_all": "83360"
+  },
+  {
+    "market_and_exchange_names": "COPPER- #1 - COMMODITY EXCHANGE INC.",
+    "report_date_as_yyyy_mm_dd": "2026-12-01T00:00:00.000",
+    "m_money_positions_long_all": "65600",
+    "m_money_positions_short_all": "27450"
+  }
+]
