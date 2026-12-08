@@ -553,18 +553,25 @@ def _is_verified_no_listed_award(
         or not str(attr.get("crosswalk_version") or "").strip()
     ):
         return False
-    if isinstance(usaspending_coverage, Mapping):
-        if usaspending_coverage.get("complete") is False:
-            return False
-        cov_attr = usaspending_coverage.get("issuer_attribution")
-        if isinstance(cov_attr, Mapping):
-            if cov_attr.get("complete") is False:
-                return False
-            if "lookup_failures" in cov_attr:
-                lf = cov_attr["lookup_failures"]
-                if isinstance(lf, bool) or not isinstance(lf, (int, float)) or lf != 0:
-                    return False
-    return True
+    if (
+        not isinstance(usaspending_coverage, Mapping)
+        or usaspending_coverage.get("complete") is not True
+    ):
+        return False
+    cov_attr = usaspending_coverage.get("issuer_attribution")
+    if not isinstance(cov_attr, Mapping):
+        return False
+    lf = cov_attr.get("lookup_failures")
+    attr_complete = cov_attr.get("complete")
+    unresolved = cov_attr.get("unresolved")
+    if (
+        type(lf) is not int
+        or lf != 0
+        or type(attr_complete) is not bool
+        or type(unresolved) is not int
+    ):
+        return False
+    return unresolved == 0 if attr_complete else unresolved >= 1
 
 
 def _classify_non_actionable_candidates(
