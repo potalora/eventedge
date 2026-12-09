@@ -47,6 +47,7 @@ from tradingagents.strategies.state.ledger.corporate_actions import (
 EXPECTED_COHORTS: tuple[str, ...] = CANONICAL_COHORTS
 _SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 _HEALTHY_STATUSES = frozenset({"signals", "legitimate_no_event", "disabled_by_policy"})
+_ACTIVE_HEALTHY_STATUSES = frozenset({"signals", "legitimate_no_event"})
 _VALID_EXIT_PRICE_RULES = frozenset({"resting_stop", "next_session_open"})
 _DEFAULT_REENTRY_COOLDOWN_SESSIONS: int = RiskDisciplineConfig().reentry_cooldown_days
 _ZERO = Decimal("0")
@@ -157,6 +158,17 @@ def _is_committee_degraded(payload: Mapping[str, Any]) -> bool:
     if isinstance(status, Mapping):
         return bool(status.get("degraded")) or status.get("status") == "degraded"
     return status == "degraded"
+
+
+def _horizon_from_policy_id(policy_id: str) -> str:
+    text = policy_id.strip()
+    if not text:
+        return ""
+    if text.startswith("foundation-"):
+        return text[len("foundation-"):].strip()
+    if ":" in text:
+        return text.rsplit(":", 1)[-1].strip()
+    return text
 
 
 def _is_off_season_skipped(evidence: Mapping[str, Any]) -> bool:
@@ -1252,6 +1264,82 @@ def detect_quiet_anomalies(
                     "strategies": sorted(deg_strats),
                 }
             )
+
+    # (e) govt_contracts_unreviewed_top_award: purely informational notice when govt_contracts
+    # cleanly skips an admitted unverified_recipient_issuer award on the target session.
+    unreviewed_horizons: set[str] = set()
+    unreviewed_award_ids: set[str] = set()
+    unreviewed_max_count = 0
+    unreviewed_matched = False
+    for r_status, r_payload in conn.execute(
+        """SELECT status, payload_json FROM strategy_health
+           WHERE session = ? AND strategy = 'govt_contracts'
+             AND (? IS NULL OR epoch_id = ?)
+           ORDER BY health_id""",
+        (session, epoch_id, epoch_id),
+    ):
+        if str(r_status) not in _ACTIVE_HEALTHY_STATUSES:
+            continue
+        payload = _safe_json_map(r_payload)
+        ev = payload.get("evidence")
+        if not isinstance(ev, Mapping):
+            continue
+        reasons = ev.get("non_actionable_reasons")
+        if (
+            not isinstance(reasons, Sequence)
+            or isinstance(reasons, (str, bytes))
+            or "unverified_recipient_issuer" not in reasons
+        ):
+            continue
+        unreviewed_matched = True
+        horizon = _horizon_from_policy_id(str(payload.get("policy_id", "")))
+        if horizon:
+            unreviewed_horizons.add(horizon)
+        raw_cnt = ev.get("unreviewed_award_count")
+        if type(raw_cnt) is int and raw_cnt > unreviewed_max_count:
+            unreviewed_max_count = raw_cnt
+        for key in ("unreviewed_award_ids", "award_ids"):
+            raw_ids = ev.get(key)
+            if isinstance(raw_ids, Sequence) and not isinstance(raw_ids, (str, bytes)):
+                for aid in raw_ids:
+                    if isinstance(aid, str) and aid.strip():
+                        unreviewed_award_ids.add(aid.strip())
+        single_aid = ev.get("award_id")
+        if isinstance(single_aid, str) and single_aid.strip():
+            unreviewed_award_ids.add(single_aid.strip())
+        manifest = ev.get("admission_manifest")
+        if isinstance(manifest, Mapping):
+            admitted = manifest.get("admitted")
+            if isinstance(admitted, Sequence) and not isinstance(admitted, (str, bytes)):
+                only_unverified = set(reasons) == {"unverified_recipient_issuer"}
+                admitted_unv = 0
+                for row in admitted:
+                    if not isinstance(row, Mapping):
+                        continue
+                    is_unv_row = row.get("non_actionable_reason") == "unverified_recipient_issuer" or (
+                        only_unverified
+                        and row.get("journal_only") is True
+                        and row.get("ticker") == ""
+                    )
+                    if not is_unv_row:
+                        continue
+                    admitted_unv += 1
+                    row_aid = row.get("award_id")
+                    if isinstance(row_aid, str) and row_aid.strip():
+                        unreviewed_award_ids.add(row_aid.strip())
+                if admitted_unv > unreviewed_max_count:
+                    unreviewed_max_count = admitted_unv
+    if unreviewed_matched:
+        entry: dict[str, Any] = {
+            "code": "govt_contracts_unreviewed_top_award",
+            "strategy": "govt_contracts",
+            "session": session,
+            "horizons": sorted(unreviewed_horizons),
+            "count": max(1, len(unreviewed_award_ids), unreviewed_max_count),
+        }
+        if unreviewed_award_ids:
+            entry["award_ids"] = sorted(unreviewed_award_ids)
+        anomalies.append(entry)
 
     anomalies.sort(key=lambda item: (str(item.get("code", "")), str(item.get("strategy", "")), str(item.get("session", ""))))
     return anomalies

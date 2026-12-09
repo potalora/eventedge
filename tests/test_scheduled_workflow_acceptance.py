@@ -21,9 +21,13 @@ _ACTIVE_STRATEGIES = [
 def assert_complete(harness, session):
     report = harness.report(session)
     assert report['accounting_valid'] and report['staging_complete'], report
+    assert report['staging_valid'] is True, report
     assert report['outcome'] == 'clean', report
     assert report['input_coverage_valid'] is True
     assert report['source_health_failures'] == []
+    assert report['invariant_violations'] == [], report
+    assert report['diagnostics'] == [], report
+    assert report['candidate_input_issues'] == [], report
 
     history = [entry for entry in harness.run_history() if entry.get('date') == session]
     assert history and history[-1]['outcome'] == 'clean', history

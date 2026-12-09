@@ -162,6 +162,105 @@ def _call_proc(run_proc: Any, cmd: list[str], *, cwd: Path, env: dict[str, str],
         return SimpleNamespace(returncode=124, stdout="", stderr=f"timed out after {timeout}s")
 
 
+_REQUIRED_AUDIT_KEYS = (
+    "schema_version",
+    "generated_at",
+    "config_sha256",
+    "dataset_fingerprint",
+    "pre_registered_thresholds",
+    "parameters",
+    "databases",
+    "corpus_summary",
+    "sections",
+    "ledger_record",
+)
+_REQUIRED_AUDIT_SECTIONS = (
+    "causal_car",
+    "matched_random_null",
+    "track1_breakdown",
+    "pm_selection_spread",
+    "rule_only_replay",
+    "budget_sweep",
+)
+
+
+def _validate_audit_json(raw_stdout: str) -> tuple[dict[str, Any] | None, list[str]]:
+    errors: list[str] = []
+    if not raw_stdout.strip():
+        return None, ["audit --json emitted empty stdout"]
+    try:
+        parsed = json.loads(raw_stdout)
+    except (TypeError, ValueError) as exc:
+        return None, [f"audit --json invalid JSON: {exc}"]
+    if not isinstance(parsed, dict):
+        return None, [f"audit --json expected JSON object, got {type(parsed).__name__}"]
+    if parsed.get("ok") is False:
+        errors.append("audit --json reported ok=False")
+    for err_key in ("error", "errors", "failure", "failures"):
+        if parsed.get(err_key):
+            errors.append(f"audit --json reported unexpected {err_key}")
+    missing = [k for k in _REQUIRED_AUDIT_KEYS if k not in parsed]
+    if missing:
+        errors.append(f"audit --json missing keys: {', '.join(missing)}")
+    if "schema_version" in parsed and parsed.get("schema_version") != 1:
+        errors.append(f"audit --json schema_version={parsed.get('schema_version')!r} (expected 1)")
+    databases = parsed.get("databases")
+    if "databases" in parsed and (not isinstance(databases, list) or not databases):
+        errors.append("audit --json databases must be a non-empty list")
+    if "corpus_summary" in parsed and not isinstance(parsed.get("corpus_summary"), dict):
+        errors.append("audit --json corpus_summary must be an object")
+    sections = parsed.get("sections")
+    if "sections" in parsed:
+        if not isinstance(sections, dict):
+            errors.append("audit --json sections must be an object")
+        else:
+            missing_sec = [s for s in _REQUIRED_AUDIT_SECTIONS if s not in sections]
+            if missing_sec:
+                errors.append(f"audit --json missing sections: {', '.join(missing_sec)}")
+    summary = {
+        "schema_version": parsed.get("schema_version"),
+        "databases": len(databases) if isinstance(databases, list) else 0,
+        "sections": sorted(sections) if isinstance(sections, dict) else [],
+    }
+    return summary, errors
+
+
+def _summarize_committee_decisions(conn: sqlite3.Connection, sessions: Sequence[str]) -> dict[str, Any]:
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'committee_decisions'"
+    ).fetchone()
+    if has_table is None:
+        return {"table_present": False, "total_rows": 0, "by_session": {}}
+    by_session: dict[str, dict[str, int]] = {sess: {} for sess in sessions}
+    total_rows = 0
+    placeholders = ",".join("?" for _ in sessions)
+    rows = conn.execute(
+        f"SELECT session, payload_json FROM committee_decisions WHERE session IN ({placeholders}) "
+        "ORDER BY session, cohort_id, policy_id",
+        tuple(sessions),
+    ).fetchall()
+    for sess_val, raw_payload in rows:
+        sess = str(sess_val)
+        total_rows += 1
+        bucket = by_session.setdefault(sess, {})
+        try:
+            payload = json.loads(raw_payload)
+        except (TypeError, ValueError):
+            bucket["invalid_json"] = bucket.get("invalid_json", 0) + 1
+            continue
+        status_obj = payload.get("status") if isinstance(payload, dict) else None
+        if isinstance(status_obj, dict):
+            label = str(status_obj.get("status") or ("degraded" if status_obj.get("degraded") else "unknown"))
+            if status_obj.get("degraded") and label != "degraded":
+                label = f"{label}_degraded"
+        elif status_obj is not None:
+            label = str(status_obj)
+        else:
+            label = "unknown"
+        bucket[label] = bucket.get(label, 0) + 1
+    return {"table_present": True, "total_rows": total_rows, "by_session": by_session}
+
+
 def _safe_error_hint(stderr: str) -> str:
     line = next((ln.strip() for ln in reversed(stderr.splitlines()) if ln.strip()), "")
     return strip_url_query(line)[:160]
@@ -206,6 +305,8 @@ def run_rehearsal(args: argparse.Namespace, *, run_proc: Any = subprocess.run) -
     quick_check = "not_run"
     replay_unchanged = False
     audit_rc: int | None = None
+    audit_summary: dict[str, Any] | None = None
+    committee_decisions: dict[str, Any] = {"table_present": False, "total_rows": 0, "by_session": {}}
 
     try:
         work_repo = work / "repo"
@@ -270,12 +371,23 @@ def run_rehearsal(args: argparse.Namespace, *, run_proc: Any = subprocess.run) -
                 outcome = rep.get("outcome")
                 inv_present = "invariant_violations" in rep
                 inv_violations = rep.get("invariant_violations") if inv_present else None
+                staging_present = "staging_valid" in rep
+                staging_valid = rep.get("staging_valid") if staging_present else None
+                issues_present = "candidate_input_issues" in rep
+                candidate_issues = rep.get("candidate_input_issues") if issues_present else None
+                diags_present = "diagnostics" in rep
+                diagnostics = rep.get("diagnostics") if diags_present else None
+                quiet_anomalies = rep.get("quiet_anomalies") if isinstance(rep.get("quiet_anomalies"), list) else []
                 reports[sess] = {
                     "outcome": outcome,
                     "accounting_valid": bool(rep.get("accounting_valid")),
                     "input_coverage_valid": bool(rep.get("input_coverage_valid")),
+                    "staging_valid": staging_valid,
                     "cohorts": len(rep.get("cohorts") or {}),
                     "source_health_failures": rep.get("source_health_failures") or [],
+                    "candidate_input_issues": candidate_issues,
+                    "diagnostics": diagnostics,
+                    "quiet_anomalies": quiet_anomalies,
                     "invariant_violations": inv_violations,
                 }
                 if not inv_present:
@@ -283,6 +395,20 @@ def run_rehearsal(args: argparse.Namespace, *, run_proc: Any = subprocess.run) -
                 elif inv_violations != []:
                     count = len(inv_violations) if isinstance(inv_violations, list) else 1
                     failures.append(f"{sess} invariant_violations={count} (expected [])")
+                if not staging_present:
+                    failures.append(f"{sess} missing staging_valid in operational report")
+                elif staging_valid is not True:
+                    failures.append(f"{sess} staging_valid={staging_valid!r} (expected True)")
+                if not issues_present:
+                    failures.append(f"{sess} missing candidate_input_issues in operational report")
+                elif candidate_issues != []:
+                    count = len(candidate_issues) if isinstance(candidate_issues, list) else 1
+                    failures.append(f"{sess} candidate_input_issues={count} (expected [])")
+                if not diags_present:
+                    failures.append(f"{sess} missing diagnostics in operational report")
+                elif diagnostics != []:
+                    count = len(diagnostics) if isinstance(diagnostics, list) else 1
+                    failures.append(f"{sess} diagnostics={count} (expected [])")
                 if not args.allow_degraded and outcome != "clean":
                     failures.append(f"{sess} outcome={outcome!r} (expected 'clean')")
                 elif args.allow_degraded and outcome not in {"clean", "degraded"}:
@@ -295,6 +421,7 @@ def run_rehearsal(args: argparse.Namespace, *, run_proc: Any = subprocess.run) -
                     quick_check = str(conn.execute("PRAGMA quick_check").fetchone()[0])
                     fills_count = int(conn.execute("SELECT COUNT(*) FROM fills WHERE session = ?", (s2,)).fetchone()[0])
                     open_lots = int(conn.execute("SELECT COUNT(*) FROM lots WHERE CAST(open_qty AS REAL) > 0").fetchone()[0])
+                    committee_decisions = _summarize_committee_decisions(conn, (s1, s2))
                 finally:
                     conn.close()
                 if quick_check != "ok":
@@ -311,6 +438,9 @@ def run_rehearsal(args: argparse.Namespace, *, run_proc: Any = subprocess.run) -
                 audit_rc = int(aud.returncode)
                 if audit_rc != 0:
                     failures.append(f"audit failed (rc={audit_rc})")
+                else:
+                    audit_summary, audit_errors = _validate_audit_json(aud.stdout)
+                    failures.extend(audit_errors)
     finally:
         if not args.keep_tmp:
             shutil.rmtree(work, ignore_errors=True)
@@ -331,6 +461,8 @@ def run_rehearsal(args: argparse.Namespace, *, run_proc: Any = subprocess.run) -
         "quick_check": quick_check,
         "replay_db_unchanged": replay_unchanged,
         "audit_rc": audit_rc,
+        "audit_summary": audit_summary,
+        "committee_decisions": committee_decisions,
         "live_unchanged": live_unchanged,
         "runs": runs,
         "reports": reports,

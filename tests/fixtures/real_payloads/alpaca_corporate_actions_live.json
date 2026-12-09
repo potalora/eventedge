@@ -1,0 +1,263 @@
+{
+  "corporate_actions": {
+    "cash_dividends": [
+      {
+        "cusip": "037833100",
+        "ex_date": "2025-11-10",
+        "foreign": false,
+        "id": "add7c6e4-96ca-45a3-8de6-51a2e36db7d7",
+        "payable_date": "2025-11-13",
+        "process_date": "2025-11-13",
+        "rate": 0.26,
+        "record_date": "2025-11-10",
+        "special": false,
+        "symbol": "AAPL"
+      },
+      {
+        "cusip": "037833100",
+        "ex_date": "2026-02-09",
+        "foreign": false,
+        "id": "5f891a9b-393d-47ed-b449-b2306f13c63b",
+        "payable_date": "2026-02-12",
+        "process_date": "2026-02-12",
+        "rate": 0.26,
+        "record_date": "2026-02-09",
+        "special": false,
+        "symbol": "AAPL"
+      },
+      {
+        "cusip": "037833100",
+        "ex_date": "2026-05-11",
+        "foreign": false,
+        "id": "a2df24db-32ca-430e-98a9-f8c7992e3468",
+        "payable_date": "2026-05-14",
+        "process_date": "2026-05-14",
+        "rate": 0.27,
+        "record_date": "2026-05-11",
+        "special": false,
+        "symbol": "AAPL"
+      },
+      {
+        "cusip": "037833100",
+        "ex_date": "2026-08-10",
+        "foreign": false,
+        "id": "b1373f73-2e44-4947-931a-ffa630b4ea37",
+        "payable_date": "2026-08-13",
+        "process_date": "2026-08-13",
+        "rate": 0.27,
+        "record_date": "2026-08-10",
+        "special": false,
+        "symbol": "AAPL"
+      },
+      {
+        "cusip": "037833100",
+        "ex_date": "2026-11-12",
+        "foreign": false,
+        "id": "a0630261-f185-4ef9-acf0-643ee1cfb8ad",
+        "payable_date": "2026-11-16",
+        "process_date": "2026-11-16",
+        "rate": 0.27,
+        "record_date": "2026-11-12",
+        "special": false,
+        "symbol": "AAPL"
+      },
+      {
+        "cusip": "539830109",
+        "ex_date": "2025-12-01",
+        "foreign": false,
+        "id": "afc3acef-2726-4b01-b797-b3c97b296141",
+        "payable_date": "2025-12-30",
+        "process_date": "2025-12-30",
+        "rate": 3.45,
+        "record_date": "2025-12-01",
+        "special": false,
+        "symbol": "LMT"
+      },
+      {
+        "cusip": "539830109",
+        "ex_date": "2026-03-02",
+        "foreign": false,
+        "id": "793cf51c-d438-4040-b99c-44a9e9f01b13",
+        "payable_date": "2026-03-27",
+        "process_date": "2026-03-27",
+        "rate": 3.45,
+        "record_date": "2026-03-02",
+        "special": false,
+        "symbol": "LMT"
+      },
+      {
+        "cusip": "539830109",
+        "ex_date": "2026-06-01",
+        "foreign": false,
+        "id": "d7bd8cb6-5846-4d11-9f6c-e7750f015405",
+        "payable_date": "2026-06-26",
+        "process_date": "2026-06-26",
+        "rate": 3.45,
+        "record_date": "2026-06-01",
+        "special": false,
+        "symbol": "LMT"
+      },
+      {
+        "cusip": "539830109",
+        "ex_date": "2026-09-01",
+        "foreign": false,
+        "id": "301cb2c7-213b-407b-8966-f3af3a26255e",
+        "payable_date": "2026-09-25",
+        "process_date": "2026-09-25",
+        "rate": 3.45,
+        "record_date": "2026-09-01",
+        "special": false,
+        "symbol": "LMT"
+      },
+      {
+        "cusip": "78462F103",
+        "ex_date": "2025-12-19",
+        "foreign": false,
+        "id": "6c45d8a2-1d04-4d6e-b7e4-be92f8e195ed",
+        "payable_date": "2026-01-30",
+        "process_date": "2026-01-30",
+        "rate": 1.993368,
+        "record_date": "2025-12-19",
+        "special": false,
+        "symbol": "SPY"
+      },
+      {
+        "cusip": "78462F103",
+        "ex_date": "2026-03-20",
+        "foreign": false,
+        "id": "def285a9-8835-4bc7-be9a-0ebf94e33a09",
+        "payable_date": "2026-04-30",
+        "process_date": "2026-04-30",
+        "rate": 1.796999,
+        "record_date": "2026-03-20",
+        "special": false,
+        "symbol": "SPY"
+      },
+      {
+        "cusip": "78462F103",
+        "ex_date": "2026-06-18",
+        "foreign": false,
+        "id": "ffc81711-c701-489a-b207-92459194380d",
+        "payable_date": "2026-07-31",
+        "process_date": "2026-07-31",
+        "rate": 1.903516,
+        "record_date": "2026-06-18",
+        "special": false,
+        "symbol": "SPY"
+      },
+      {
+        "cusip": "78462F103",
+        "ex_date": "2026-09-18",
+        "foreign": false,
+        "id": "2f18deca-9def-4e0b-b7cf-56f8a76612eb",
+        "payable_date": "2026-10-30",
+        "process_date": "2026-10-30",
+        "rate": 1.888834,
+        "record_date": "2026-09-18",
+        "special": false,
+        "symbol": "SPY"
+      },
+      {
+        "cusip": "81369Y506",
+        "ex_date": "2025-12-22",
+        "foreign": false,
+        "id": "68912d55-6be2-46dd-8b2f-537042d12127",
+        "payable_date": "2025-12-24",
+        "process_date": "2025-12-24",
+        "rate": 0.373015,
+        "record_date": "2025-12-22",
+        "special": false,
+        "symbol": "XLE"
+      },
+      {
+        "cusip": "81369Y506",
+        "ex_date": "2026-03-23",
+        "foreign": false,
+        "id": "09439b7a-15cf-49a8-bb54-261b7a3a59cc",
+        "payable_date": "2026-03-25",
+        "process_date": "2026-03-25",
+        "rate": 0.385178,
+        "record_date": "2026-03-23",
+        "special": false,
+        "symbol": "XLE"
+      },
+      {
+        "cusip": "81369Y506",
+        "ex_date": "2026-06-22",
+        "foreign": false,
+        "id": "f0188c4f-9ff0-4c53-af52-648d356ba374",
+        "payable_date": "2026-06-24",
+        "process_date": "2026-06-24",
+        "rate": 0.384876,
+        "record_date": "2026-06-22",
+        "special": false,
+        "symbol": "XLE"
+      },
+      {
+        "cusip": "81369Y506",
+        "ex_date": "2026-09-21",
+        "foreign": false,
+        "id": "1777a6fa-6981-43f7-9f86-f9945af341e3",
+        "payable_date": "2026-09-23",
+        "process_date": "2026-09-23",
+        "rate": 0.380277,
+        "record_date": "2026-09-21",
+        "special": false,
+        "symbol": "XLE"
+      }
+    ],
+    "forward_splits": [
+      {
+        "cusip": "22788C105",
+        "due_bill_redemption_date": "2026-07-02",
+        "ex_date": "2026-07-02",
+        "id": "040c6d69-f2b6-4cbe-8d51-9e93521ed754",
+        "new_rate": 4,
+        "old_rate": 1,
+        "payable_date": "2026-07-02",
+        "process_date": "2026-07-02",
+        "record_date": "2026-06-25",
+        "symbol": "CRWD"
+      },
+      {
+        "cusip": "81369Y506",
+        "due_bill_redemption_date": "2025-12-05",
+        "ex_date": "2025-12-05",
+        "id": "3e30726f-7fa7-476e-befa-d0dbaf16387b",
+        "new_rate": 2,
+        "old_rate": 1,
+        "payable_date": "2025-12-04",
+        "process_date": "2025-12-05",
+        "record_date": "2025-12-02",
+        "symbol": "XLE"
+      }
+    ],
+    "reverse_splits": [
+      {
+        "ex_date": "2026-03-31",
+        "id": "5f3cb5a1-4846-40b2-8c4b-325274e9171a",
+        "new_cusip": "00857U206",
+        "new_rate": 1,
+        "old_cusip": "00857U107",
+        "old_rate": 25,
+        "payable_date": "2026-03-31",
+        "process_date": "2026-03-31",
+        "record_date": "2026-03-31",
+        "symbol": "AGL"
+      },
+      {
+        "ex_date": "2025-11-25",
+        "id": "af4381f3-cbcf-4da3-9a84-ba484f3c0d11",
+        "new_cusip": "88166A870",
+        "new_rate": 1,
+        "old_cusip": "88166A508",
+        "old_rate": 5,
+        "payable_date": "2025-11-25",
+        "process_date": "2025-11-25",
+        "record_date": "2025-11-25",
+        "symbol": "WEAT"
+      }
+    ]
+  },
+  "next_page_token": null
+}

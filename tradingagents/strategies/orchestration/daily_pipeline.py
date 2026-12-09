@@ -525,46 +525,103 @@ def _pm_error_details(payload: Any) -> tuple[str, dict[str, str]]:
     return (next(iter(tokens)) if len(tokens) == 1 else "provider_error"), errs
 
 
-def _is_verified_no_listed_award(
+_CLEAN_RECIPIENT_IDENTITY_STATUSES = frozenset(
+    {"native_award_verified", "search_recipient", "missing_native_recipient"}
+)
+
+
+@dataclass(frozen=True)
+class _NonActionableClassification:
+    reasons: list[str]
+    has_blocking: bool
+    unreviewed_award_ids: list[str] = field(default_factory=list)
+    unreviewed_award_count: int = 0
+
+
+def _validated_usaspending_coverage(
+    usaspending_coverage: Mapping[str, Any] | None,
+) -> tuple[int, int] | None:
+    """Return ``(unresolved, detail_lookups_skipped)`` or ``None`` if incomplete/malformed."""
+    if (
+        not isinstance(usaspending_coverage, Mapping)
+        or usaspending_coverage.get("complete") is not True
+    ):
+        return None
+    cov_attr = usaspending_coverage.get("issuer_attribution")
+    if not isinstance(cov_attr, Mapping):
+        return None
+    lf = cov_attr.get("lookup_failures")
+    attr_complete = cov_attr.get("complete")
+    unresolved = cov_attr.get("unresolved")
+    if (
+        type(lf) is not int
+        or lf != 0
+        or type(attr_complete) is not bool
+        or type(unresolved) is not int
+    ):
+        return None
+    if attr_complete:
+        if unresolved != 0:
+            return None
+    elif unresolved < 1:
+        return None
+    skipped = 0
+    if "detail_lookups_skipped" in cov_attr:
+        raw_skipped = cov_attr["detail_lookups_skipped"]
+        if type(raw_skipped) is not int or raw_skipped < 0 or raw_skipped > unresolved:
+            return None
+        skipped = raw_skipped
+    return unresolved, skipped
+
+
+def _is_non_degrading_govt_scope_skip(
     candidate: Any,
     strategy_name: str,
     *,
-    usaspending_coverage: Mapping[str, Any] | None = None,
-) -> bool:
-    """Return True only for reviewed, resolved non-public USASpending awards."""
+    validated_coverage: tuple[int, int] | None,
+) -> tuple[bool, bool]:
+    """Return ``(is_non_degrading, is_unverified_scope_skip)`` for a non-actionable candidate."""
     meta = getattr(candidate, "metadata", None)
+    ticker = getattr(candidate, "ticker", None)
     if (
         strategy_name != "govt_contracts"
+        or validated_coverage is None
         or not isinstance(meta, Mapping)
-        or not bool(getattr(candidate, "journal_only", False))
-        or str(getattr(candidate, "ticker", "")) != ""
+        or getattr(candidate, "journal_only", None) is not True
+        or not isinstance(ticker, str)
+        or ticker != ""
         or meta.get("source") != "usaspending"
-        or meta.get("non_actionable_reason") != "verified_no_listed_target"
         or meta.get("analysis_failure_reason")
     ):
-        return False
+        return False, False
+    reason = meta.get("non_actionable_reason")
     attr = meta.get("issuer_attribution")
-    if (
-        not isinstance(attr, Mapping)
-        or attr.get("status") != "verified_no_listed_target"
-        or attr.get("resolved") is not True
-        or attr.get("verified") is not False
-        or attr.get("reason") != "verified_no_listed_target"
-        or not str(attr.get("crosswalk_version") or "").strip()
-    ):
-        return False
-    if isinstance(usaspending_coverage, Mapping):
-        if usaspending_coverage.get("complete") is False:
-            return False
-        cov_attr = usaspending_coverage.get("issuer_attribution")
-        if isinstance(cov_attr, Mapping):
-            if cov_attr.get("complete") is False:
-                return False
-            if "lookup_failures" in cov_attr:
-                lf = cov_attr["lookup_failures"]
-                if isinstance(lf, bool) or not isinstance(lf, (int, float)) or lf != 0:
-                    return False
-    return True
+    if not isinstance(attr, Mapping) or attr.get("verified") is not False:
+        return False, False
+    unresolved, skipped = validated_coverage
+    id_status = meta.get("recipient_identity_status")
+    if reason == "verified_no_listed_target":
+        cw_version = attr.get("crosswalk_version")
+        ok = (
+            (id_status is None or id_status in _CLEAN_RECIPIENT_IDENTITY_STATUSES)
+            and attr.get("status") == "verified_no_listed_target"
+            and attr.get("resolved") is True
+            and attr.get("reason") == "verified_no_listed_target"
+            and isinstance(cw_version, str)
+            and bool(cw_version.strip())
+        )
+        return ok, False
+    if reason == "unverified_recipient_issuer":
+        ok = (
+            id_status in _CLEAN_RECIPIENT_IDENTITY_STATUSES
+            and attr.get("status") == "unresolved"
+            and attr.get("resolved") is False
+            and attr.get("reason") == "unverified_recipient_issuer"
+            and unresolved >= 1
+            and skipped < unresolved
+        )
+        return ok, ok
+    return False, False
 
 
 def _classify_non_actionable_candidates(
@@ -573,10 +630,17 @@ def _classify_non_actionable_candidates(
     *,
     usaspending_coverage: Mapping[str, Any] | None = None,
     ignore_missing_market_cap: bool = False,
-) -> tuple[list[str], bool]:
-    """Return ``(sorted_reasons, has_blocking_non_actionable)`` for screened candidates."""
+) -> _NonActionableClassification:
+    """Classify non-actionable screened candidates under fail-closed scope-skip rules."""
+    validated_coverage = (
+        _validated_usaspending_coverage(usaspending_coverage)
+        if strategy_name == "govt_contracts"
+        else None
+    )
     reasons: set[str] = set()
     has_blocking = False
+    unreviewed_award_ids: set[str] = set()
+    unreviewed_count = 0
     for candidate in candidates:
         meta = getattr(candidate, "metadata", None)
         reason = meta.get("non_actionable_reason") if isinstance(meta, Mapping) else None
@@ -586,11 +650,55 @@ def _classify_non_actionable_candidates(
         if ignore_missing_market_cap and reason_str == "missing_market_cap":
             continue
         reasons.add(reason_str)
-        if not has_blocking and not _is_verified_no_listed_award(
-            candidate, strategy_name, usaspending_coverage=usaspending_coverage
+        if not has_blocking:
+            non_degrading, is_unverified_skip = _is_non_degrading_govt_scope_skip(
+                candidate, strategy_name, validated_coverage=validated_coverage
+            )
+            if not non_degrading:
+                has_blocking = True
+            elif is_unverified_skip:
+                unreviewed_count += 1
+                raw_aid = meta.get("award_id") if isinstance(meta, Mapping) else None
+                if isinstance(raw_aid, str) and raw_aid.strip():
+                    unreviewed_award_ids.add(raw_aid.strip()[:128])
+    if (
+        not has_blocking
+        and unreviewed_count > 0
+        and (
+            validated_coverage is None
+            or unreviewed_count > validated_coverage[0] - validated_coverage[1]
+        )
+    ):
+        has_blocking = True
+    return _NonActionableClassification(
+        reasons=sorted(reasons),
+        has_blocking=has_blocking,
+        unreviewed_award_ids=[] if has_blocking else sorted(unreviewed_award_ids),
+        unreviewed_award_count=0 if has_blocking else unreviewed_count,
+    )
+
+
+def _record_non_actionable_evidence(
+    evidence: dict[str, Any],
+    classification: _NonActionableClassification,
+    *,
+    actionable_count: int,
+    clean_run: bool,
+    force_actionable_count: bool = False,
+) -> None:
+    if classification.reasons:
+        evidence["non_actionable_reasons"] = list(classification.reasons)
+        evidence["actionable_candidate_count"] = actionable_count
+        if (
+            clean_run
+            and not classification.has_blocking
+            and classification.unreviewed_award_count > 0
         ):
-            has_blocking = True
-    return sorted(reasons), has_blocking
+            evidence["unreviewed_award_count"] = classification.unreviewed_award_count
+            if classification.unreviewed_award_ids:
+                evidence["unreviewed_award_ids"] = list(classification.unreviewed_award_ids)
+    elif force_actionable_count:
+        evidence["actionable_candidate_count"] = actionable_count
 
 
 def _rebuild_deferred_govt_health(
@@ -611,13 +719,17 @@ def _rebuild_deferred_govt_health(
     deadline_exhausted = provider_errors.get("analysis") == "model_deadline_exhausted"
     prev_sc = prev_ev.get("source_coverage")
     usa_cov = prev_sc.get("usaspending") if isinstance(prev_sc, Mapping) else None
-    non_actionable, has_blocking = _classify_non_actionable_candidates(
+    classification = _classify_non_actionable_candidates(
         pop, prev.strategy, usaspending_coverage=usa_cov
     )
-    if has_blocking and not deadline_exhausted:
+    if classification.has_blocking and not deadline_exhausted:
         provider_errors["analysis"] = "required_evidence_unavailable"
     enr_errors = enrichment.get("errors")
-    if "missing_market_cap" in non_actionable and isinstance(enr_errors, Mapping) and enr_errors.get("yfinance_profile"):
+    if (
+        "missing_market_cap" in classification.reasons
+        and isinstance(enr_errors, Mapping)
+        and enr_errors.get("yfinance_profile")
+    ):
         provider_errors.setdefault("yfinance_profile", "unavailable")
     rebuilt = classify_strategy_run(
         epoch_id=prev.epoch_id, session=prev.session, policy_id=prev.policy_id,
@@ -629,13 +741,13 @@ def _rebuild_deferred_govt_health(
         isinstance(prev_ev.get("model_coverage"), Mapping)
         and prev_ev["model_coverage"].get("complete") is False
     )
-    if non_actionable:
-        rebuilt.evidence["non_actionable_reasons"] = non_actionable
-        rebuilt.evidence["actionable_candidate_count"] = (
-            0 if incomplete_model else sum(not c.journal_only for c in pop)
-        )
-    elif incomplete_model:
-        rebuilt.evidence["actionable_candidate_count"] = 0
+    _record_non_actionable_evidence(
+        rebuilt.evidence,
+        classification,
+        actionable_count=0 if incomplete_model else sum(not c.journal_only for c in pop),
+        clean_run=not provider_errors and not incomplete_model,
+        force_actionable_count=incomplete_model,
+    )
     if "model_coverage" in prev_ev:
         rebuilt.evidence["model_coverage"] = deepcopy(prev_ev["model_coverage"])
     rebuilt.evidence["cap_normalization_deferred"] = False
@@ -1815,15 +1927,13 @@ class DailyRunner:
                 if strategy.name == "govt_contracts" and isinstance(usa_payload, Mapping)
                 else None
             )
-            non_actionable, has_blocking_non_actionable = (
-                _classify_non_actionable_candidates(
-                    candidates,
-                    strategy.name,
-                    usaspending_coverage=usa_cov,
-                    ignore_missing_market_cap=deferred_cap_norm,
-                )
+            classification = _classify_non_actionable_candidates(
+                candidates,
+                strategy.name,
+                usaspending_coverage=usa_cov,
+                ignore_missing_market_cap=deferred_cap_norm,
             )
-            if has_blocking_non_actionable:
+            if classification.has_blocking:
                 provider_errors = dict(provider_errors, analysis="required_evidence_unavailable")
             if error is None and any(
                 str(c.metadata.get("analysis_failure_reason", "")).startswith(
@@ -1844,11 +1954,12 @@ class DailyRunner:
                 exception=error,
                 admission_manifest=admission_manifest,
             )
-            if non_actionable:
-                health_record.evidence["non_actionable_reasons"] = non_actionable
-                health_record.evidence["actionable_candidate_count"] = sum(
-                    not c.journal_only for c in candidates
-                )
+            _record_non_actionable_evidence(
+                health_record.evidence,
+                classification,
+                actionable_count=sum(not c.journal_only for c in candidates),
+                clean_run=not provider_errors and error is None,
+            )
             if deferred_cap_norm and error is None:
                 health_record.evidence["cap_normalization_deferred"] = True
                 govt_deferred_cap_norm = True

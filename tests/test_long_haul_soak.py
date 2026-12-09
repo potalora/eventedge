@@ -27,6 +27,7 @@ from tests.long_haul import (
     FaultEvent,
     FaultSchedule,
     REVERSE_SPLIT_TICKER,
+    SessionOracle,
     SoakConfig,
     SyntheticMarket,
     normalized_db_state_hash,
@@ -247,6 +248,315 @@ def test_post_midnight_catchup_unsettled_dividend_bug(tmp_path: Path) -> None:
         SoakConfig(seed=2026, sessions=12, layout="isolated", start_date=DEFAULT_START_DATE, faults=faults, reopen_every=0),
     )
     assert report.ok, f"violations={report.violations[:3]}"
+
+
+def test_usaspending_mixed_partial_crosswalk_soak_clean(tmp_path: Path) -> None:
+    """Short no-fault soak with mixed USASpending partial-crosswalk awards stays clean end-to-end."""
+    report = run_soak(
+        tmp_path,
+        SoakConfig(
+            seed=2026,
+            sessions=7,
+            layout="isolated",
+            use_llm=True,
+            start_date=date(2026, 5, 1),
+            faults=FaultSchedule(),
+            reopen_every=0,
+        ),
+    )
+    assert report.ok, f"violations={report.violations[:5]}"
+
+    conn = sqlite3.connect(f"file:{report.db_path}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(
+            """SELECT session, status, payload_json
+               FROM strategy_health
+               WHERE strategy = 'govt_contracts'
+               ORDER BY session"""
+        ).fetchall()
+        govt_signals = int(
+            conn.execute("SELECT COUNT(*) FROM signals WHERE strategy = 'govt_contracts'").fetchone()[0]
+        )
+    finally:
+        conn.close()
+
+    mixed_sessions: list[str] = []
+    for sess, status, raw_payload in rows:
+        payload = json.loads(raw_payload)
+        ev = payload.get("evidence", {})
+        usa_cov = (ev.get("source_coverage") or {}).get("usaspending") or {}
+        attr = usa_cov.get("issuer_attribution") or {}
+        if attr.get("complete") is False:
+            mixed_sessions.append(str(sess))
+            assert status == "signals", f"unexpected status={status!r} on mixed session {sess}: {ev}"
+            assert attr.get("verified", 0) >= 1
+            assert attr.get("verified_no_listed_target", 0) >= 1
+            assert attr.get("unresolved", 0) >= 1
+            assert attr.get("lookup_failures") == 0
+            assert "verified_no_listed_target" in (ev.get("non_actionable_reasons") or [])
+            assert int(ev.get("excluded_count", 0)) >= 1
+            assert not ev.get("provider_errors")
+
+    assert len(mixed_sessions) >= 2, f"expected >=2 mixed USASpending sessions, saw {mixed_sessions}"
+    assert govt_signals >= 2, f"expected actionable govt_contracts signals, saw {govt_signals}"
+
+
+def test_fast_llm_five_strategy_activity_fills_and_clean_outcome(tmp_path: Path) -> None:
+    """Fast --use-llm Apr-Sep isolated run with long_only=False: all 5 strategies signal, fill, and stay clean."""
+    sessions = 16
+    expected_strategies = {
+        "earnings_call",
+        "supply_chain",
+        "govt_contracts",
+        "weather_ag",
+        "commodity_macro",
+    }
+    report = run_soak(
+        tmp_path,
+        SoakConfig(
+            seed=2026,
+            sessions=sessions,
+            layout="isolated",
+            use_llm=True,
+            long_only=False,
+            start_date=date(2026, 5, 1),
+            faults=FaultSchedule(),
+            write_operational_reports=True,
+            reopen_every=0,
+        ),
+    )
+
+    assert report.ok, f"violations={report.violations[:5]}"
+    assert report.violations == ()
+    assert report.sessions_run == sessions
+    assert report.cohorts_count == 8
+    assert report.llm_calls > 0
+    assert "unknown" not in report.regimes_seen
+
+    conn = sqlite3.connect(f"file:{report.db_path}?mode=ro", uri=True)
+    try:
+        signal_counts = dict(
+            conn.execute("SELECT strategy, COUNT(*) FROM signals GROUP BY strategy").fetchall()
+        )
+        fill_counts = dict(
+            conn.execute(
+                """SELECT s.strategy, COUNT(*)
+                   FROM fills f
+                   JOIN intent_signals isig
+                     ON isig.intent_id = f.intent_id
+                    AND isig.cohort_id = f.cohort_id
+                    AND isig.signal_order = 0
+                   JOIN signals s ON s.signal_id = isig.signal_id
+                   GROUP BY s.strategy"""
+            ).fetchall()
+        )
+        short_staged = int(
+            conn.execute("SELECT COUNT(*) FROM order_intents WHERE side = 'short'").fetchone()[0]
+        )
+        health_rows = conn.execute(
+            "SELECT session, strategy, status FROM strategy_health"
+        ).fetchall()
+        committee_rows = conn.execute(
+            "SELECT cohort_id, session, payload_json FROM committee_decisions"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    assert expected_strategies.issubset(signal_counts.keys()), f"missing signals: {signal_counts}"
+    assert expected_strategies.issubset(fill_counts.keys()), f"missing fills: {fill_counts}"
+    for strat in expected_strategies:
+        assert int(signal_counts[strat]) >= 1, f"{strat} emitted 0 signals"
+        assert int(fill_counts[strat]) >= 1, f"{strat} produced 0 fills"
+    assert short_staged >= 1, "expected long_only=False to stage at least one short order intent"
+
+    assert len(health_rows) == sessions * len(expected_strategies)
+    unhealthy = [r for r in health_rows if r[2] not in {"signals", "legitimate_no_event", "disabled_by_policy"}]
+    assert unhealthy == [], f"unexpected unhealthy strategy_health rows: {unhealthy[:5]}"
+
+    assert len(committee_rows) == sessions * report.cohorts_count
+    for cid, sess, raw_payload in committee_rows:
+        payload = json.loads(raw_payload)
+        status = payload.get("status")
+        assert isinstance(status, dict)
+        assert not status.get("degraded"), f"degraded committee decision for {cid} on {sess}: {status}"
+        assert status.get("status") not in {"degraded", "failed"}, f"failed committee for {cid} on {sess}: {status}"
+
+    report_files = sorted((tmp_path / "docs" / "reports").glob(f"*-{report.gen_id}-operational-report.json"))
+    assert len(report_files) == sessions
+    for rep_file in report_files:
+        op_rep = json.loads(rep_file.read_text(encoding="utf-8"))
+        assert op_rep["outcome"] == "clean", f"{rep_file.name}: outcome={op_rep['outcome']!r}"
+        assert op_rep["input_coverage_valid"] is True
+        assert op_rep["staging_valid"] is True
+        assert op_rep["source_health_failures"] == []
+        assert op_rep["candidate_input_issues"] == []
+        assert op_rep["diagnostics"] == []
+
+    closure = run_pipeline_closure(
+        tmp_path,
+        Path(report.db_path),
+        report.gen_id,
+        last_session=report.last_session,
+        expected_sessions=sessions,
+        horizon="3m",
+    )
+    assert closure["ok"], f"closure failures={closure['failures']}"
+
+
+def test_session_oracle_fails_closed_on_hardened_defects(tmp_path: Path) -> None:
+    """Verify SessionOracle fails closed on snapshot gaps, orphan fills, health defects, and degraded committees."""
+    report = run_soak(
+        tmp_path,
+        SoakConfig(
+            seed=2026,
+            sessions=4,
+            layout="isolated",
+            use_llm=True,
+            start_date=date(2026, 5, 1),
+            faults=FaultSchedule(),
+            write_operational_reports=True,
+            reopen_every=0,
+        ),
+    )
+    assert report.ok
+    last_day = date.fromisoformat(report.last_session)
+    op_rep = json.loads(
+        (tmp_path / "docs" / "reports" / f"{report.last_session}-{report.gen_id}-operational-report.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    epoch_id = str(op_rep["epoch_id"])
+    oracle = SessionOracle(check_quick_check=False)
+    expected_strategies = ("commodity_macro", "earnings_call", "govt_contracts", "supply_chain", "weather_ag")
+    expected_policies = ("foundation-3m",)
+
+    def _copy_conn(label: str) -> sqlite3.Connection:
+        dst = tmp_path / f"{label}.sqlite3"
+        src = sqlite3.connect(report.db_path)
+        out = sqlite3.connect(dst)
+        src.backup(out)
+        src.close()
+        return out
+
+    # 1. Invalid account_snapshot (valid=0) must fail closed (never silently continue)
+    c1 = _copy_conn("invalid_snap")
+    try:
+        c1.execute(
+            "UPDATE account_snapshots SET valid = 0, invalid_reason = 'injected' WHERE session = ? AND cohort_id = 'iso_full_ai_pm'",
+            (report.last_session,),
+        )
+        c1.commit()
+        rules = {v.rule for v in oracle.verify_session(c1, last_day, epoch_id=epoch_id, operational_report=op_rep)}
+        assert "account_snapshot_invalid" in rules
+    finally:
+        c1.close()
+
+    # 2. Missing account_snapshot must fail closed
+    c2 = _copy_conn("missing_snap")
+    try:
+        c2.execute(
+            "DELETE FROM account_snapshots WHERE session = ? AND cohort_id = 'iso_full_ai_pm'",
+            (report.last_session,),
+        )
+        c2.commit()
+        rules = {v.rule for v in oracle.verify_session(c2, last_day, epoch_id=epoch_id, operational_report=op_rep)}
+        assert "account_snapshot_missing" in rules
+    finally:
+        c2.close()
+
+    # 3. Orphan fill missing cohort-scoped intent_signals link must fail closed
+    c3 = _copy_conn("orphan_fill")
+    try:
+        fill_row = c3.execute("SELECT session, cohort_id, intent_id FROM fills LIMIT 1").fetchone()
+        assert fill_row is not None
+        fill_sess, fill_cid, fill_iid = str(fill_row[0]), str(fill_row[1]), str(fill_row[2])
+        c3.execute("DELETE FROM intent_signals WHERE intent_id = ? AND cohort_id = ?", (fill_iid, fill_cid))
+        c3.commit()
+        rules = {v.rule for v in oracle.verify_session(c3, date.fromisoformat(fill_sess), epoch_id=epoch_id)}
+        assert "orphan_fill_signal_link" in rules
+    finally:
+        c3.close()
+
+    # 4. Missing strategy_health row & unscheduled strategy_defect / data_failure must fail closed;
+    #    use_llm=False allows ONLY provider_errors == {"analysis": "required_evidence_unavailable"} on LLM-mandatory strategies.
+    c4 = _copy_conn("health_defects")
+    try:
+        c4.execute(
+            "DELETE FROM strategy_health WHERE session = ? AND strategy = 'govt_contracts'",
+            (report.last_session,),
+        )
+        c4.execute(
+            """UPDATE strategy_health
+               SET status = 'strategy_defect'
+               WHERE session = ? AND strategy = 'earnings_call'""",
+            (report.last_session,),
+        )
+        c4.execute(
+            """UPDATE strategy_health
+               SET status = 'data_failure',
+                   payload_json = ?
+               WHERE session = ? AND strategy = 'weather_ag'""",
+            (
+                json.dumps(
+                    {
+                        "policy_id": "foundation-3m",
+                        "evidence": {"provider_errors": {"analysis": "required_evidence_unavailable"}},
+                    }
+                ),
+                report.last_session,
+            ),
+        )
+        c4.commit()
+        v_llm_on = oracle.verify_session(
+            c4,
+            last_day,
+            epoch_id=epoch_id,
+            expected_strategies=expected_strategies,
+            expected_policy_ids=expected_policies,
+            allow_llm_unavailable_data_failure=False,
+        )
+        rules_on = {v.rule for v in v_llm_on}
+        assert {"missing_strategy_health", "unexpected_strategy_defect", "unexpected_strategy_data_failure"}.issubset(
+            rules_on
+        )
+        v_llm_off = oracle.verify_session(
+            c4,
+            last_day,
+            epoch_id=epoch_id,
+            expected_strategies=expected_strategies,
+            expected_policy_ids=expected_policies,
+            allow_llm_unavailable_data_failure=True,
+        )
+        rules_off = {v.rule for v in v_llm_off}
+        assert "unexpected_strategy_data_failure" not in rules_off
+        assert {"missing_strategy_health", "unexpected_strategy_defect"}.issubset(rules_off)
+    finally:
+        c4.close()
+
+    # 5. Degraded committee_decisions row + non-clean operational_report fail closed
+    c5 = _copy_conn("degraded_committee")
+    try:
+        c5.execute(
+            """UPDATE committee_decisions
+               SET payload_json = ?
+               WHERE session = ? AND cohort_id = 'iso_full_ai_pm'""",
+            (
+                json.dumps({"status": {"status": "degraded", "degraded": True, "reason": "injected"}}),
+                report.last_session,
+            ),
+        )
+        c5.commit()
+        v5 = oracle.verify_session(
+            c5,
+            last_day,
+            epoch_id=epoch_id,
+            operational_report={**op_rep, "diagnostics": ["injected_diag"]},
+            require_clean_outcome=True,
+        )
+        rules5 = {v.rule for v in v5}
+        assert {"committee_decision_degraded", "outcome_consistency", "unexpected_degraded_session"}.issubset(rules5)
+    finally:
+        c5.close()
 
 
 # ===========================================================================

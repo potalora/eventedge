@@ -1,0 +1,92 @@
+{
+  "gemini-4-neon": {
+    "http_status": 200,
+    "response": {
+      "candidates": [
+        {
+          "content": {
+            "parts": [
+              {
+                "text": "**Multiplying 17 by 23**\n\nI calculated the product of 17 and 23 to be 391 by applying the difference of squares method, framing the problem as $(20 - 3)(20 + 3)$ to easily arrive at $400 - 9$.\n\n",
+                "thought": true
+              },
+              {
+                "text": "17 * 23 = 391, which can be quickly calculated as (20 - 3)(20 + 3) = 400 - 9.",
+                "thoughtSignature": "EqwGCqkGAVjVB3tNNKi66HPaJgXTSVgY0fLTrI+nX94KsVfPxCgP/qEI5N6xx7/qy+zj+D4CSaJVn7J/V4jcIKQgxN6UQt0Db7kJhgSpnjU1o7tVPUgVilKSYPOopEq0TJS932PEp+JTVyyiFxmTwe6L74OneC3kXywBK8hMt0FSUIt5+Zf1EBDcyP/xMDh6KX4TZIcN7/30qjV6J0SrLrk9LwROYislRPvntdPXnqZFDgUWO7UWc/EwN55lfUI40XH48P1RsSgNMAPkb81h7BeNAkWtLMQuHCgt9dbXJPKE7pFqisPNjdxWDljn8V63aHOd+lMOygj7At9CRrIlTX0mdBAgtItz2JgPUCCA/S7dflq0scdVhAscsJ2kBlHEfDqL0CRacDqaWD0JGZtBrPns9FffB42ZImkZQg8quMe6PR56wbw7bmD968DAG9CpVGD0ClrieIx40kZ5ji6c4/LXXJVg/0pzT/vFHPX5DuNmxsXxuV0UeeWDwD5r8WMGiSCu7D/hZkb59qoBxL4NlRxYVVYVY6RD+UtZBBuD6NFJS72flaYEvCxjmiSzkbjxtWZ+sysXPExdj4xi4J3TsYblhNVPB6OOAdBXL1HyXYXwGLHBsMZfh9fgWKJpo6cQLKAJOFdMLDvkI2Kr75fG8GlCm/IlJ7jgKTPipL+roBWpMQxbRGNLPr6SCmPkCceN/cfTvfDVqeRkRaZDSCe/79RpFcuMlBijx3wm0MFz05L7Fhcz6UJuC7lYMXD0mq1F1665FPvxY6y38AWkS+v116LigetLXkra0qLvJjvO/V9hois0TOeeo3oRxxWvXcWXwGXTuxn9x5cVW8lM8jQ+qaveTaQfTNXU54XHmORs3OY/fMS8oufqq9Azz2a3vfYPITkNHz07QFqLxNKqKvYgxjjLC0qr8jDxgEKrubEkghUzZDF55MznTUOX9P0MoLshIudB8eXnh7EEE+F1i/dGEUPTm15JrIRTazBidwrBhOpFx9DRLd4Ngsfq8rkDJPTEQxU5uxUtMfGPopiLCnUTY5uu+hkKQUJeMzeM6vJKOqrAgUagKNVxZRKElkkFO1M="
+              }
+            ],
+            "role": "model"
+          },
+          "finishReason": "STOP",
+          "index": 0
+        }
+      ],
+      "usageMetadata": {
+        "promptTokenCount": 49,
+        "candidatesTokenCount": 41,
+        "totalTokenCount": 388,
+        "promptTokensDetails": [
+          {
+            "modality": "TEXT",
+            "tokenCount": 49
+          }
+        ],
+        "candidatesTokensDetails": [
+          {
+            "modality": "TEXT",
+            "tokenCount": 41
+          }
+        ],
+        "thoughtsTokenCount": 298,
+        "serviceTier": "standard"
+      },
+      "modelVersion": "gemini-4-neon",
+      "responseId": "VXkZa-qrGeKsuMYPm9i9wQk"
+    }
+  },
+  "gemini-4-hydrogen": {
+    "http_status": 200,
+    "response": {
+      "candidates": [
+        {
+          "content": {
+            "parts": [
+              {
+                "text": "**My Calculation and Concise Explanation**\n\nAlright, let's see. The task is to compute 17 * 23 and explain it in a single, succinct sentence. Hmm, let's try a few approaches. First, I could use the difference of squares: 17 * 23 is the same as (20 - 3) * (20 + 3), which equals 400 - 9, or 391. Alternatively, I could use the distributive property: 17 * 20 + 17 * 3 = 340 + 51, which again equals 391.\n\nOkay, now for the concise explanation. Let's see... how about: \"17 * 23 = 391, because splitting 23 into 20 + 3 gives (17 * 20) + (17 * 3) = 340 + 51.\" That's not bad, but let's see if we can get even simpler. \"17 * 23 equals 391, which comes from adding 17 * 20 (340) and 17 * 3 (51).\" Not quite as concise. Using difference of squares: \"17 * 23 is 391 because (20 - 3)(20 + 3) equals 20\u00b2 - 3\u00b2, or 400 - 9.\" That's the one. Let's make sure it fulfills the prompt... Yes. So, \"17 * 23 = 391, which you can find by calculating (20 - 3)(20 + 3) = 400 - 9.\" That's perfectly concise and clear, that will do.\n\n\n",
+                "thought": true
+              },
+              {
+                "text": "17 * 23 = 391, which you can quickly find using the difference of squares: (20 - 3)(20 + 3) = 400 - 9.",
+                "thoughtSignature": "EpQHCpEHAVjVB3uTSIGYNqJ9SEkRU/DisU5RqnqHyN84lJHp/je4oQyRRHN2UCTSwtpjkuxVT6G5WPn4Bl3INjfAYTgj+YaRvFYcvsH5M8rQX7F88rxRE+FKGfFQj6KclknQH9+p+o0lA1fXkVEBSKTccyNK4xH3aRGJf/vRukzctVw0aCb2CezxJazZ2K521yeJ3qo2+O3c4z7AjpGw+bnMm8/xwnTeAt+YXwot/bNdYSReXjm6TWRWu8vz7Lj7+6xH77brZCWi7SAPT2CsUy+Jjj9iqP9hJ31juEdMQVQDHPdUUWqHUBoPEYFFwTDpaKQ0LcryL/fVxISozlPGlHNbWGBD7BKttprenkJEXhwGQJUQwR65ohvc8SQCBSRyRfKiLXgPQrqlyvNBWyELJZBRr2oC6S6E0gw/dM0Xttv+Mfk86PxanmI3GwmSzJThLTZ/0vxntvMzZQvomxUa1HNNAvZh4wjYdSso9NvaCmYqFCjCw7PG6Qc/IYMNwR+EuiGuESA405bkVqwcIgpUH56DJB3OgfI5q/NQTwpAahkTBXjOF6R2cq3k5z/gHCIa2V0k5xgXosablomtNeBS9vvTha8fahDpzWotJ+6LGrGU8kFkZOn1pttkn/u0msOvhCWAWH6ZooGX/6hkXBJsuEYAAPGmsmsQ+diEW6PGgzfQNr1VMmutQLWixf9YtcJY1YhYx042o8xpLBYujqjis8wRS8+rOafAm2exVwS/rxJ1Uh6k3IkwrPSmUuWTwb2oVKEyvSj+Oxfq2ombJfuGEqaQPdzmbdWv7lb9HYO/vzSRSgNyvTphO3aFMIXd4xqJUtgahg5CKp2Vl85lgmwthwIuMryuTU88+OtCeRbf+PEPnUvya4Z2wYEwc6W+/n7WWlxdGPwAFbzMcqtpslIW8nBCykmnEBheoI49zdYkWbUIqWBhIZmkp+Ke9UMsUCjBKTpLrEOrACS7pL8kz/2qHRbCdVNv3PdY20nZ/C6DE+xQ+b+z8wNiyH+TPw5tyRGtjM5Azc0c6JyciC8yCBAO7gO/RqksBTdgDf51Pf/vIccuI081rWAkoxFv5bfOguX4Hmum0veFZjcGZBCyKHwjEzxh5lST6KcSLeDjJIT+n9MkdEaV6V6EqnxwHZgu2kNQfx63/0HP5Hevf1BnIXtasPsePlpTCU8U8rzAfu+bvQWIg4v6kALjQ5matL8JK9HXF4zP8ZUJDg=="
+              }
+            ],
+            "role": "model"
+          },
+          "finishReason": "STOP",
+          "index": 0
+        }
+      ],
+      "usageMetadata": {
+        "promptTokenCount": 49,
+        "candidatesTokenCount": 46,
+        "totalTokenCount": 430,
+        "promptTokensDetails": [
+          {
+            "modality": "TEXT",
+            "tokenCount": 49
+          }
+        ],
+        "candidatesTokensDetails": [
+          {
+            "modality": "TEXT",
+            "tokenCount": 46
+          }
+        ],
+        "thoughtsTokenCount": 335,
+        "serviceTier": "standard"
+      },
+      "modelVersion": "gemini-4-hydrogen",
+      "responseId": "WHkZa_vsOsrNytMPjZvF0Qc"
+    }
+  }
+}

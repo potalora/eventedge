@@ -1,0 +1,653 @@
+{
+  "cursor": "CgwIyfHl2AYQwM7a9gESMktYTVZFQ1JPU1NDQVRFR09SWS1TMjAyNkQzRFY2QzNSRUw2TEVVTUctRFVKUFpZNDc2",
+  "markets": [
+    {
+      "allowed_leg_misses": 0,
+      "can_close_early": true,
+      "close_time": "2026-12-13T03:30:00Z",
+      "created_time": "2026-12-09T15:50:33.73207Z",
+      "custom_strike": {
+        "Associated Events": "KXNBAGAME-26DEC10DETPHI,KXNBAGAME-26DEC10HOULAC,KXNBAGAME-26DEC10NYKCHA,KXNBAGAME-26DEC10OKCPHX,KXNCAAMBGAME-26DEC09AMERGW,KXNCAAMBGAME-26DEC09CAMPDAV,KXNCAAMBGAME-26DEC09CBUUTAH,KXNCAAMBGAME-26DEC09CCARECU,KXNCAAMBGAME-26DEC09CITGT,KXNCAAMBGAME-26DEC09CSNFRES,KXNCAAMBGAME-26DEC09EIUUMKC,KXNCAAMBGAME-26DEC09JACUSF,KXNCAAMBGAME-26DEC09LMUNEV,KXNCAAMBGAME-26DEC09MICHRUTG,KXNCAAMBGAME-26DEC09MSUMD,KXNCAAMBGAME-26DEC09NEBC,KXNCAAMBGAME-26DEC09PFWXAV,KXNCAAMBGAME-26DEC09PVPEPP,KXNCAAMBGAME-26DEC09QUCBAY,KXNCAAMBGAME-26DEC09RIDGTWN,KXNCAAMBGAME-26DEC09RMUDUQ,KXNCAAMBGAME-26DEC09SHSUDEN,KXNCAAMBGAME-26DEC09USUBYU,KXNCAAMBGAME-26DEC09UTMUNA,KXNCAAMBGAME-26DEC09WSUWEB,KXNCAAMBGAME-26DEC09WVUPITT",
+        "Associated Market Sides": "yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes",
+        "Associated Markets": "KXNBAGAME-26DEC10DETPHI-PHI,KXNBAGAME-26DEC10HOULAC-HOU,KXNBAGAME-26DEC10NYKCHA-NYK,KXNBAGAME-26DEC10OKCPHX-OKC,KXNCAAMBGAME-26DEC09AMERGW-GW,KXNCAAMBGAME-26DEC09CAMPDAV-DAV,KXNCAAMBGAME-26DEC09CBUUTAH-UTAH,KXNCAAMBGAME-26DEC09CCARECU-ECU,KXNCAAMBGAME-26DEC09CITGT-GT,KXNCAAMBGAME-26DEC09CSNFRES-FRES,KXNCAAMBGAME-26DEC09EIUUMKC-UMKC,KXNCAAMBGAME-26DEC09JACUSF-USF,KXNCAAMBGAME-26DEC09LMUNEV-NEV,KXNCAAMBGAME-26DEC09MICHRUTG-MICH,KXNCAAMBGAME-26DEC09MSUMD-MSU,KXNCAAMBGAME-26DEC09NEBC-BC,KXNCAAMBGAME-26DEC09PFWXAV-XAV,KXNCAAMBGAME-26DEC09PVPEPP-PEPP,KXNCAAMBGAME-26DEC09QUCBAY-BAY,KXNCAAMBGAME-26DEC09RIDGTWN-GTWN,KXNCAAMBGAME-26DEC09RMUDUQ-DUQ,KXNCAAMBGAME-26DEC09SHSUDEN-SHSU,KXNCAAMBGAME-26DEC09USUBYU-BYU,KXNCAAMBGAME-26DEC09UTMUNA-UTM,KXNCAAMBGAME-26DEC09WSUWEB-WSU,KXNCAAMBGAME-26DEC09WVUPITT-PITT",
+        "Multivariate Event Ticker": "KXMVECROSSCATEGORY-S2026YUCK2XZX3HPHGBW6"
+      },
+      "event_ticker": "KXMVECROSSCATEGORY-S2026YUCK2XZX3HPHGBW6",
+      "exchange_index": 1,
+      "expected_expiration_time": "2026-12-11T09:30:00Z",
+      "expiration_value": "",
+      "is_provisional": true,
+      "last_price_dollars": "0.0000",
+      "latest_expiration_time": "2026-12-13T03:30:00Z",
+      "market_type": "binary",
+      "mve_collection_ticker": "KXMVECROSSCATEGORY-R",
+      "mve_selected_legs": [
+        {
+          "event_ticker": "KXNBAGAME-26DEC10DETPHI",
+          "market_ticker": "KXNBAGAME-26DEC10DETPHI-PHI",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNBAGAME-26DEC10HOULAC",
+          "market_ticker": "KXNBAGAME-26DEC10HOULAC-HOU",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNBAGAME-26DEC10NYKCHA",
+          "market_ticker": "KXNBAGAME-26DEC10NYKCHA-NYK",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNBAGAME-26DEC10OKCPHX",
+          "market_ticker": "KXNBAGAME-26DEC10OKCPHX-OKC",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09AMERGW",
+          "market_ticker": "KXNCAAMBGAME-26DEC09AMERGW-GW",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09CAMPDAV",
+          "market_ticker": "KXNCAAMBGAME-26DEC09CAMPDAV-DAV",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09CBUUTAH",
+          "market_ticker": "KXNCAAMBGAME-26DEC09CBUUTAH-UTAH",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09CCARECU",
+          "market_ticker": "KXNCAAMBGAME-26DEC09CCARECU-ECU",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09CITGT",
+          "market_ticker": "KXNCAAMBGAME-26DEC09CITGT-GT",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09CSNFRES",
+          "market_ticker": "KXNCAAMBGAME-26DEC09CSNFRES-FRES",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09EIUUMKC",
+          "market_ticker": "KXNCAAMBGAME-26DEC09EIUUMKC-UMKC",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09JACUSF",
+          "market_ticker": "KXNCAAMBGAME-26DEC09JACUSF-USF",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09LMUNEV",
+          "market_ticker": "KXNCAAMBGAME-26DEC09LMUNEV-NEV",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09MICHRUTG",
+          "market_ticker": "KXNCAAMBGAME-26DEC09MICHRUTG-MICH",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09MSUMD",
+          "market_ticker": "KXNCAAMBGAME-26DEC09MSUMD-MSU",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09NEBC",
+          "market_ticker": "KXNCAAMBGAME-26DEC09NEBC-BC",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09PFWXAV",
+          "market_ticker": "KXNCAAMBGAME-26DEC09PFWXAV-XAV",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09PVPEPP",
+          "market_ticker": "KXNCAAMBGAME-26DEC09PVPEPP-PEPP",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09QUCBAY",
+          "market_ticker": "KXNCAAMBGAME-26DEC09QUCBAY-BAY",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09RIDGTWN",
+          "market_ticker": "KXNCAAMBGAME-26DEC09RIDGTWN-GTWN",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09RMUDUQ",
+          "market_ticker": "KXNCAAMBGAME-26DEC09RMUDUQ-DUQ",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09SHSUDEN",
+          "market_ticker": "KXNCAAMBGAME-26DEC09SHSUDEN-SHSU",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09USUBYU",
+          "market_ticker": "KXNCAAMBGAME-26DEC09USUBYU-BYU",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09UTMUNA",
+          "market_ticker": "KXNCAAMBGAME-26DEC09UTMUNA-UTM",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09WSUWEB",
+          "market_ticker": "KXNCAAMBGAME-26DEC09WSUWEB-WSU",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNCAAMBGAME-26DEC09WVUPITT",
+          "market_ticker": "KXNCAAMBGAME-26DEC09WVUPITT-PITT",
+          "side": "yes"
+        }
+      ],
+      "no_ask_dollars": "1.0000",
+      "no_bid_dollars": "1.0000",
+      "no_sub_title": "yes Philadelphia,yes Houston,yes New York,yes Oklahoma City,yes George Washington,yes Davidson,yes Utah,yes East Carolina,yes Georgia Tech,yes Fresno St.,yes Kansas City,yes South Florida,yes Nevada,yes Michigan,yes Michigan St.,yes Boston College,yes Xavier,yes Pepperdine,yes Baylor,yes Georgetown,yes Duquesne,yes Sam Houston,yes BYU,yes Tennessee-Martin,yes Washington St.,yes Pittsburgh",
+      "notional_value_dollars": "1.0000",
+      "open_interest_fp": "0.00",
+      "open_time": "2026-12-09T15:50:33Z",
+      "previous_price_dollars": "0.0000",
+      "previous_yes_ask_dollars": "0.0000",
+      "previous_yes_bid_dollars": "0.0000",
+      "price_level_structure": "center_deci_edge_centi_cent",
+      "price_ranges": [
+        {
+          "end": "0.0100",
+          "start": "0.0000",
+          "step": "0.0001"
+        },
+        {
+          "end": "0.9900",
+          "start": "0.0100",
+          "step": "0.0010"
+        },
+        {
+          "end": "1.0000",
+          "start": "0.9900",
+          "step": "0.0001"
+        }
+      ],
+      "result": "",
+      "rules_primary": "",
+      "rules_secondary": "Kalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Governing League. All trademarks, logos, and brand names are the property of their respective owners.",
+      "settlement_bounds_type": "default",
+      "settlement_timer_seconds": 5,
+      "status": "active",
+      "strike_type": "custom",
+      "ticker": "KXMVECROSSCATEGORY-S2026YUCK2XZX3HPHGBW6-2MDR6IFGU",
+      "title": "yes Philadelphia,yes Houston,yes New York,yes Oklahoma City,yes George Washington,yes Davidson,yes Utah,yes East Carolina,yes Georgia Tech,yes Fresno St.,yes Kansas City,yes South Florida,yes Nevada,yes Michigan,yes Michigan St.,yes Boston College,yes Xavier,yes Pepperdine,yes Baylor,yes Georgetown,yes Duquesne,yes Sam Houston,yes BYU,yes Tennessee-Martin,yes Washington St.,yes Pittsburgh",
+      "updated_time": "2026-12-09T15:50:34.060754Z",
+      "volume_24h_fp": "0.00",
+      "volume_fp": "0.00",
+      "yes_ask_dollars": "0.0000",
+      "yes_ask_size_fp": "0.00",
+      "yes_bid_dollars": "0.0000",
+      "yes_bid_size_fp": "0.00",
+      "yes_sub_title": "yes Philadelphia,yes Houston,yes New York,yes Oklahoma City,yes George Washington,yes Davidson,yes Utah,yes East Carolina,yes Georgia Tech,yes Fresno St.,yes Kansas City,yes South Florida,yes Nevada,yes Michigan,yes Michigan St.,yes Boston College,yes Xavier,yes Pepperdine,yes Baylor,yes Georgetown,yes Duquesne,yes Sam Houston,yes BYU,yes Tennessee-Martin,yes Washington St.,yes Pittsburgh"
+    },
+    {
+      "allowed_leg_misses": 0,
+      "can_close_early": true,
+      "close_time": "2026-12-11T23:00:00Z",
+      "created_time": "2026-12-09T15:50:33.712721Z",
+      "custom_strike": {
+        "Associated Events": "KXINTLFRIENDLYGAME-26DEC09PERPAN,KXINTLFRIENDLYTOTAL-26DEC09PERPAN,KXUCLGAME-26DEC09ARSRMA,KXUCLTOTAL-26DEC09ARSRMA,KXUCLTOTAL-26DEC09BVBINT,KXUCLTOTAL-26DEC09LFCFCP,KXUCLTOTAL-26DEC09PSVATM,KXUCLTOTAL-26DEC09RBBCOM,KXUCLTOTAL-26DEC09RCLBOG",
+        "Associated Market Sides": "yes,yes,yes,yes,yes,yes,yes,yes,yes",
+        "Associated Markets": "KXINTLFRIENDLYGAME-26DEC09PERPAN-PER,KXINTLFRIENDLYTOTAL-26DEC09PERPAN-2,KXUCLGAME-26DEC09ARSRMA-RMA,KXUCLTOTAL-26DEC09ARSRMA-3,KXUCLTOTAL-26DEC09BVBINT-3,KXUCLTOTAL-26DEC09LFCFCP-3,KXUCLTOTAL-26DEC09PSVATM-3,KXUCLTOTAL-26DEC09RBBCOM-3,KXUCLTOTAL-26DEC09RCLBOG-3",
+        "Multivariate Event Ticker": "KXMVECROSSCATEGORY-S20267TIMKWUYY2WEWLYP"
+      },
+      "event_ticker": "KXMVECROSSCATEGORY-S20267TIMKWUYY2WEWLYP",
+      "exchange_index": 1,
+      "expected_expiration_time": "2026-12-10T05:00:00Z",
+      "expiration_value": "",
+      "is_provisional": true,
+      "last_price_dollars": "0.0000",
+      "latest_expiration_time": "2026-12-11T23:00:00Z",
+      "market_type": "binary",
+      "mve_collection_ticker": "KXMVECROSSCATEGORY-R",
+      "mve_selected_legs": [
+        {
+          "event_ticker": "KXINTLFRIENDLYGAME-26DEC09PERPAN",
+          "market_ticker": "KXINTLFRIENDLYGAME-26DEC09PERPAN-PER",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXINTLFRIENDLYTOTAL-26DEC09PERPAN",
+          "market_ticker": "KXINTLFRIENDLYTOTAL-26DEC09PERPAN-2",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLGAME-26DEC09ARSRMA",
+          "market_ticker": "KXUCLGAME-26DEC09ARSRMA-RMA",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09ARSRMA",
+          "market_ticker": "KXUCLTOTAL-26DEC09ARSRMA-3",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09BVBINT",
+          "market_ticker": "KXUCLTOTAL-26DEC09BVBINT-3",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09LFCFCP",
+          "market_ticker": "KXUCLTOTAL-26DEC09LFCFCP-3",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09PSVATM",
+          "market_ticker": "KXUCLTOTAL-26DEC09PSVATM-3",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09RBBCOM",
+          "market_ticker": "KXUCLTOTAL-26DEC09RBBCOM-3",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09RCLBOG",
+          "market_ticker": "KXUCLTOTAL-26DEC09RCLBOG-3",
+          "side": "yes"
+        }
+      ],
+      "no_ask_dollars": "1.0000",
+      "no_bid_dollars": "1.0000",
+      "no_sub_title": "yes Peru,yes Over 1.5 goals scored,yes Real Madrid,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored",
+      "notional_value_dollars": "1.0000",
+      "open_interest_fp": "0.00",
+      "open_time": "2026-12-09T15:50:33Z",
+      "previous_price_dollars": "0.0000",
+      "previous_yes_ask_dollars": "0.0000",
+      "previous_yes_bid_dollars": "0.0000",
+      "price_level_structure": "center_deci_edge_centi_cent",
+      "price_ranges": [
+        {
+          "end": "0.0100",
+          "start": "0.0000",
+          "step": "0.0001"
+        },
+        {
+          "end": "0.9900",
+          "start": "0.0100",
+          "step": "0.0010"
+        },
+        {
+          "end": "1.0000",
+          "start": "0.9900",
+          "step": "0.0001"
+        }
+      ],
+      "result": "",
+      "rules_primary": "",
+      "rules_secondary": "Kalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Governing League. All trademarks, logos, and brand names are the property of their respective owners.",
+      "settlement_bounds_type": "default",
+      "settlement_timer_seconds": 5,
+      "status": "active",
+      "strike_type": "custom",
+      "ticker": "KXMVECROSSCATEGORY-S20267TIMKWUYY2WEWLYP-DSWY4C3JU",
+      "title": "yes Peru,yes Over 1.5 goals scored,yes Real Madrid,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored",
+      "updated_time": "2026-12-09T15:50:34.060754Z",
+      "volume_24h_fp": "0.00",
+      "volume_fp": "0.00",
+      "yes_ask_dollars": "0.0000",
+      "yes_ask_size_fp": "0.00",
+      "yes_bid_dollars": "0.0000",
+      "yes_bid_size_fp": "0.00",
+      "yes_sub_title": "yes Peru,yes Over 1.5 goals scored,yes Real Madrid,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored"
+    },
+    {
+      "allowed_leg_misses": 0,
+      "can_close_early": true,
+      "close_time": "2026-12-11T20:00:00Z",
+      "created_time": "2026-12-09T15:50:33.705649Z",
+      "custom_strike": {
+        "Associated Events": "KXEFLCHAMPIONSHIPTOTAL-26DEC09DERBRC,KXEFLCHAMPIONSHIPTOTAL-26DEC09LICSTK,KXEFLCHAMPIONSHIPTOTAL-26DEC09PNEPOR,KXEFLCHAMPIONSHIPTOTAL-26DEC09SOUBUR,KXUCLTOTAL-26DEC09ARSRMA,KXUCLTOTAL-26DEC09ASKFEN,KXUCLTOTAL-26DEC09BVBINT,KXUCLTOTAL-26DEC09LFCFCP,KXUCLTOTAL-26DEC09PSVATM,KXUCLTOTAL-26DEC09RBBCOM,KXUCLTOTAL-26DEC09RCLBOG,KXUCLTOTAL-26DEC09SLOSHA,KXUCLTOTAL-26DEC09VFBLIL",
+        "Associated Market Sides": "yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes",
+        "Associated Markets": "KXEFLCHAMPIONSHIPTOTAL-26DEC09DERBRC-3,KXEFLCHAMPIONSHIPTOTAL-26DEC09LICSTK-3,KXEFLCHAMPIONSHIPTOTAL-26DEC09PNEPOR-3,KXEFLCHAMPIONSHIPTOTAL-26DEC09SOUBUR-3,KXUCLTOTAL-26DEC09ARSRMA-3,KXUCLTOTAL-26DEC09ASKFEN-3,KXUCLTOTAL-26DEC09BVBINT-2,KXUCLTOTAL-26DEC09LFCFCP-3,KXUCLTOTAL-26DEC09PSVATM-2,KXUCLTOTAL-26DEC09RBBCOM-2,KXUCLTOTAL-26DEC09RCLBOG-3,KXUCLTOTAL-26DEC09SLOSHA-2,KXUCLTOTAL-26DEC09VFBLIL-3",
+        "Multivariate Event Ticker": "KXMVECROSSCATEGORY-S2026EDWA7M7666SMPASL"
+      },
+      "event_ticker": "KXMVECROSSCATEGORY-S2026EDWA7M7666SMPASL",
+      "exchange_index": 1,
+      "expected_expiration_time": "2026-12-10T02:00:00Z",
+      "expiration_value": "",
+      "is_provisional": true,
+      "last_price_dollars": "0.0000",
+      "latest_expiration_time": "2026-12-11T20:00:00Z",
+      "market_type": "binary",
+      "mve_collection_ticker": "KXMVECROSSCATEGORY-R",
+      "mve_selected_legs": [
+        {
+          "event_ticker": "KXEFLCHAMPIONSHIPTOTAL-26DEC09DERBRC",
+          "market_ticker": "KXEFLCHAMPIONSHIPTOTAL-26DEC09DERBRC-3",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXEFLCHAMPIONSHIPTOTAL-26DEC09LICSTK",
+          "market_ticker": "KXEFLCHAMPIONSHIPTOTAL-26DEC09LICSTK-3",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXEFLCHAMPIONSHIPTOTAL-26DEC09PNEPOR",
+          "market_ticker": "KXEFLCHAMPIONSHIPTOTAL-26DEC09PNEPOR-3",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXEFLCHAMPIONSHIPTOTAL-26DEC09SOUBUR",
+          "market_ticker": "KXEFLCHAMPIONSHIPTOTAL-26DEC09SOUBUR-3",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09ARSRMA",
+          "market_ticker": "KXUCLTOTAL-26DEC09ARSRMA-3",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09ASKFEN",
+          "market_ticker": "KXUCLTOTAL-26DEC09ASKFEN-3",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09BVBINT",
+          "market_ticker": "KXUCLTOTAL-26DEC09BVBINT-2",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09LFCFCP",
+          "market_ticker": "KXUCLTOTAL-26DEC09LFCFCP-3",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09PSVATM",
+          "market_ticker": "KXUCLTOTAL-26DEC09PSVATM-2",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09RBBCOM",
+          "market_ticker": "KXUCLTOTAL-26DEC09RBBCOM-2",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09RCLBOG",
+          "market_ticker": "KXUCLTOTAL-26DEC09RCLBOG-3",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09SLOSHA",
+          "market_ticker": "KXUCLTOTAL-26DEC09SLOSHA-2",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09VFBLIL",
+          "market_ticker": "KXUCLTOTAL-26DEC09VFBLIL-3",
+          "side": "yes"
+        }
+      ],
+      "no_ask_dollars": "1.0000",
+      "no_bid_dollars": "1.0000",
+      "no_sub_title": "yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 1.5 goals scored,yes Over 2.5 goals scored,yes Over 1.5 goals scored,yes Over 1.5 goals scored,yes Over 2.5 goals scored,yes Over 1.5 goals scored,yes Over 2.5 goals scored",
+      "notional_value_dollars": "1.0000",
+      "open_interest_fp": "0.00",
+      "open_time": "2026-12-09T15:50:33Z",
+      "previous_price_dollars": "0.0000",
+      "previous_yes_ask_dollars": "0.0000",
+      "previous_yes_bid_dollars": "0.0000",
+      "price_level_structure": "center_deci_edge_centi_cent",
+      "price_ranges": [
+        {
+          "end": "0.0100",
+          "start": "0.0000",
+          "step": "0.0001"
+        },
+        {
+          "end": "0.9900",
+          "start": "0.0100",
+          "step": "0.0010"
+        },
+        {
+          "end": "1.0000",
+          "start": "0.9900",
+          "step": "0.0001"
+        }
+      ],
+      "result": "",
+      "rules_primary": "",
+      "rules_secondary": "Kalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Governing League. All trademarks, logos, and brand names are the property of their respective owners.",
+      "settlement_bounds_type": "default",
+      "settlement_timer_seconds": 5,
+      "status": "active",
+      "strike_type": "custom",
+      "ticker": "KXMVECROSSCATEGORY-S2026EDWA7M7666SMPASL-AK4MD7FOA",
+      "title": "yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 1.5 goals scored,yes Over 2.5 goals scored,yes Over 1.5 goals scored,yes Over 1.5 goals scored,yes Over 2.5 goals scored,yes Over 1.5 goals scored,yes Over 2.5 goals scored",
+      "updated_time": "2026-12-09T15:50:34.060754Z",
+      "volume_24h_fp": "0.00",
+      "volume_fp": "0.00",
+      "yes_ask_dollars": "0.0000",
+      "yes_ask_size_fp": "0.00",
+      "yes_bid_dollars": "0.0000",
+      "yes_bid_size_fp": "0.00",
+      "yes_sub_title": "yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 2.5 goals scored,yes Over 1.5 goals scored,yes Over 2.5 goals scored,yes Over 1.5 goals scored,yes Over 1.5 goals scored,yes Over 2.5 goals scored,yes Over 1.5 goals scored,yes Over 2.5 goals scored"
+    },
+    {
+      "allowed_leg_misses": 0,
+      "can_close_early": true,
+      "close_time": "2026-12-12T02:30:00Z",
+      "created_time": "2026-12-09T15:50:33.702357Z",
+      "custom_strike": {
+        "Associated Events": "KXNCAAMBSPREAD-26DEC09CCARECU,KXNCAAMBSPREAD-26DEC09EIUUMKC,KXNCAAMBSPREAD-26DEC09EMUTOL,KXNCAAMBSPREAD-26DEC09GASOWOF,KXNCAAMBSPREAD-26DEC09JMUNCAT,KXNCAAMBSPREAD-26DEC09KENNGAST,KXNCAAMBSPREAD-26DEC09KENTCMU,KXNCAAMBSPREAD-26DEC09MASSLSHU,KXNCAAMBSPREAD-26DEC09MICHRUTG,KXNCAAMBSPREAD-26DEC09NJITNHC,KXNCAAMBSPREAD-26DEC09SBONSIE,KXNCAAMBSPREAD-26DEC09SHSUDEN,KXNCAAMBSPREAD-26DEC09UNDSIUE,KXNCAAMBSPREAD-26DEC09WMUMASS,KXNCAAMBSPREAD-26DEC09WSUWEB,KXNCAAMBSPREAD-26DEC09WVUPITT,KXNHLTOTAL-26DEC09DETNJ,KXNHLTOTAL-26DEC09SJLA,KXNHLTOTAL-26DEC09TORDAL,KXUCLTOTAL-26DEC09ARSRMA,KXUCLTOTAL-26DEC09ASKFEN,KXUCLTOTAL-26DEC09BVBINT,KXUCLTOTAL-26DEC09LFCFCP,KXUCLTOTAL-26DEC09PSVATM,KXUCLTOTAL-26DEC09RBBCOM,KXUCLTOTAL-26DEC09RCLBOG,KXUCLTOTAL-26DEC09SLOSHA,KXUCLTOTAL-26DEC09VFBLIL",
+        "Associated Market Sides": "no,no,no,no,no,no,no,no,no,no,no,no,no,no,no,no,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes,yes",
+        "Associated Markets": "KXNCAAMBSPREAD-26DEC09CCARECU-CCAR17,KXNCAAMBSPREAD-26DEC09EIUUMKC-EIU12,KXNCAAMBSPREAD-26DEC09EMUTOL-EMU21,KXNCAAMBSPREAD-26DEC09GASOWOF-GASO18,KXNCAAMBSPREAD-26DEC09JMUNCAT-NCAT18,KXNCAAMBSPREAD-26DEC09KENNGAST-GAST21,KXNCAAMBSPREAD-26DEC09KENTCMU-CMU18,KXNCAAMBSPREAD-26DEC09MASSLSHU-SHU18,KXNCAAMBSPREAD-26DEC09MICHRUTG-RUTG20,KXNCAAMBSPREAD-26DEC09NJITNHC-NJIT17,KXNCAAMBSPREAD-26DEC09SBONSIE-SIE21,KXNCAAMBSPREAD-26DEC09SHSUDEN-DEN17,KXNCAAMBSPREAD-26DEC09UNDSIUE-UND21,KXNCAAMBSPREAD-26DEC09WMUMASS-WMU21,KXNCAAMBSPREAD-26DEC09WSUWEB-WEB12,KXNCAAMBSPREAD-26DEC09WVUPITT-PITT22,KXNHLTOTAL-26DEC09DETNJ-2,KXNHLTOTAL-26DEC09SJLA-2,KXNHLTOTAL-26DEC09TORDAL-2,KXUCLTOTAL-26DEC09ARSRMA-1,KXUCLTOTAL-26DEC09ASKFEN-1,KXUCLTOTAL-26DEC09BVBINT-1,KXUCLTOTAL-26DEC09LFCFCP-1,KXUCLTOTAL-26DEC09PSVATM-1,KXUCLTOTAL-26DEC09RBBCOM-1,KXUCLTOTAL-26DEC09RCLBOG-1,KXUCLTOTAL-26DEC09SLOSHA-1,KXUCLTOTAL-26DEC09VFBLIL-1",
+        "Multivariate Event Ticker": "KXMVECROSSCATEGORY-S2026UZ2BWG3WZRGYAV4A"
+      },
+      "event_ticker": "KXMVECROSSCATEGORY-S2026UZ2BWG3WZRGYAV4A",
+      "exchange_index": 1,
+      "expected_expiration_time": "2026-12-10T08:30:00Z",
+      "expiration_value": "",
+      "is_provisional": true,
+      "last_price_dollars": "0.0000",
+      "latest_expiration_time": "2026-12-12T02:30:00Z",
+      "market_type": "binary",
+      "mve_collection_ticker": "KXMVECROSSCATEGORY-R",
+      "mve_selected_legs": [
+        {
+          "event_ticker": "KXNCAAMBSPREAD-26DEC09CCARECU",
+          "market_ticker": "KXNCAAMBSPREAD-26DEC09CCARECU-CCAR17",
+          "side": "no"
+        },
+        {
+          "event_ticker": "KXNCAAMBSPREAD-26DEC09EIUUMKC",
+          "market_ticker": "KXNCAAMBSPREAD-26DEC09EIUUMKC-EIU12",
+          "side": "no"
+        },
+        {
+          "event_ticker": "KXNCAAMBSPREAD-26DEC09EMUTOL",
+          "market_ticker": "KXNCAAMBSPREAD-26DEC09EMUTOL-EMU21",
+          "side": "no"
+        },
+        {
+          "event_ticker": "KXNCAAMBSPREAD-26DEC09GASOWOF",
+          "market_ticker": "KXNCAAMBSPREAD-26DEC09GASOWOF-GASO18",
+          "side": "no"
+        },
+        {
+          "event_ticker": "KXNCAAMBSPREAD-26DEC09JMUNCAT",
+          "market_ticker": "KXNCAAMBSPREAD-26DEC09JMUNCAT-NCAT18",
+          "side": "no"
+        },
+        {
+          "event_ticker": "KXNCAAMBSPREAD-26DEC09KENNGAST",
+          "market_ticker": "KXNCAAMBSPREAD-26DEC09KENNGAST-GAST21",
+          "side": "no"
+        },
+        {
+          "event_ticker": "KXNCAAMBSPREAD-26DEC09KENTCMU",
+          "market_ticker": "KXNCAAMBSPREAD-26DEC09KENTCMU-CMU18",
+          "side": "no"
+        },
+        {
+          "event_ticker": "KXNCAAMBSPREAD-26DEC09MASSLSHU",
+          "market_ticker": "KXNCAAMBSPREAD-26DEC09MASSLSHU-SHU18",
+          "side": "no"
+        },
+        {
+          "event_ticker": "KXNCAAMBSPREAD-26DEC09MICHRUTG",
+          "market_ticker": "KXNCAAMBSPREAD-26DEC09MICHRUTG-RUTG20",
+          "side": "no"
+        },
+        {
+          "event_ticker": "KXNCAAMBSPREAD-26DEC09NJITNHC",
+          "market_ticker": "KXNCAAMBSPREAD-26DEC09NJITNHC-NJIT17",
+          "side": "no"
+        },
+        {
+          "event_ticker": "KXNCAAMBSPREAD-26DEC09SBONSIE",
+          "market_ticker": "KXNCAAMBSPREAD-26DEC09SBONSIE-SIE21",
+          "side": "no"
+        },
+        {
+          "event_ticker": "KXNCAAMBSPREAD-26DEC09SHSUDEN",
+          "market_ticker": "KXNCAAMBSPREAD-26DEC09SHSUDEN-DEN17",
+          "side": "no"
+        },
+        {
+          "event_ticker": "KXNCAAMBSPREAD-26DEC09UNDSIUE",
+          "market_ticker": "KXNCAAMBSPREAD-26DEC09UNDSIUE-UND21",
+          "side": "no"
+        },
+        {
+          "event_ticker": "KXNCAAMBSPREAD-26DEC09WMUMASS",
+          "market_ticker": "KXNCAAMBSPREAD-26DEC09WMUMASS-WMU21",
+          "side": "no"
+        },
+        {
+          "event_ticker": "KXNCAAMBSPREAD-26DEC09WSUWEB",
+          "market_ticker": "KXNCAAMBSPREAD-26DEC09WSUWEB-WEB12",
+          "side": "no"
+        },
+        {
+          "event_ticker": "KXNCAAMBSPREAD-26DEC09WVUPITT",
+          "market_ticker": "KXNCAAMBSPREAD-26DEC09WVUPITT-PITT22",
+          "side": "no"
+        },
+        {
+          "event_ticker": "KXNHLTOTAL-26DEC09DETNJ",
+          "market_ticker": "KXNHLTOTAL-26DEC09DETNJ-2",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNHLTOTAL-26DEC09SJLA",
+          "market_ticker": "KXNHLTOTAL-26DEC09SJLA-2",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXNHLTOTAL-26DEC09TORDAL",
+          "market_ticker": "KXNHLTOTAL-26DEC09TORDAL-2",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09ARSRMA",
+          "market_ticker": "KXUCLTOTAL-26DEC09ARSRMA-1",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09ASKFEN",
+          "market_ticker": "KXUCLTOTAL-26DEC09ASKFEN-1",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09BVBINT",
+          "market_ticker": "KXUCLTOTAL-26DEC09BVBINT-1",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09LFCFCP",
+          "market_ticker": "KXUCLTOTAL-26DEC09LFCFCP-1",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09PSVATM",
+          "market_ticker": "KXUCLTOTAL-26DEC09PSVATM-1",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09RBBCOM",
+          "market_ticker": "KXUCLTOTAL-26DEC09RBBCOM-1",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09RCLBOG",
+          "market_ticker": "KXUCLTOTAL-26DEC09RCLBOG-1",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09SLOSHA",
+          "market_ticker": "KXUCLTOTAL-26DEC09SLOSHA-1",
+          "side": "yes"
+        },
+        {
+          "event_ticker": "KXUCLTOTAL-26DEC09VFBLIL",
+          "market_ticker": "KXUCLTOTAL-26DEC09VFBLIL-1",
+          "side": "yes"
+        }
+      ],
+      "no_ask_dollars": "1.0000",
+      "no_bid_dollars": "1.0000",
+      "no_sub_title": "no Coastal Carolina wins by over 16.5 points,no Eastern Illinois wins by over 11.5 points,no Eastern Michigan wins by over 20.5 points,no Georgia Southern wins by over 17.5 points,no North Carolina A&T wins by over 17.5 points,no Georgia St. wins by over 20.5 points,no Central Michigan wins by over 17.5 points,no Sacred Heart wins by over 17.5 points,no Rutgers wins by over 19.5 points,no NJIT wins by over 16.5 points,no Siena wins by over 20.5 points,no Denver wins by over 16.5 points,no North Dakota wins by over 20.5 points,no Western Michigan wins by over 20.5 points,no Weber St. wins by over 11.5 points,no Pittsburgh wins by over 21.5 points,yes Over 1.5 goals scored,yes Over 1.5 goals scored,yes Over 1.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored",
+      "notional_value_dollars": "1.0000",
+      "open_interest_fp": "0.00",
+      "open_time": "2026-12-09T15:50:33Z",
+      "previous_price_dollars": "0.0000",
+      "previous_yes_ask_dollars": "0.0000",
+      "previous_yes_bid_dollars": "0.0000",
+      "price_level_structure": "center_deci_edge_centi_cent",
+      "price_ranges": [
+        {
+          "end": "0.0100",
+          "start": "0.0000",
+          "step": "0.0001"
+        },
+        {
+          "end": "0.9900",
+          "start": "0.0100",
+          "step": "0.0010"
+        },
+        {
+          "end": "1.0000",
+          "start": "0.9900",
+          "step": "0.0001"
+        }
+      ],
+      "result": "",
+      "rules_primary": "",
+      "rules_secondary": "Kalshi is not affiliated, associated, authorized, endorsed by, or in any way officially connected with the Governing League. All trademarks, logos, and brand names are the property of their respective owners.",
+      "settlement_bounds_type": "default",
+      "settlement_timer_seconds": 5,
+      "status": "active",
+      "strike_type": "custom",
+      "ticker": "KXMVECROSSCATEGORY-S2026UZ2BWG3WZRGYAV4A-TE45HPDVO",
+      "title": "no Coastal Carolina wins by over 16.5 points,no Eastern Illinois wins by over 11.5 points,no Eastern Michigan wins by over 20.5 points,no Georgia Southern wins by over 17.5 points,no North Carolina A&T wins by over 17.5 points,no Georgia St. wins by over 20.5 points,no Central Michigan wins by over 17.5 points,no Sacred Heart wins by over 17.5 points,no Rutgers wins by over 19.5 points,no NJIT wins by over 16.5 points,no Siena wins by over 20.5 points,no Denver wins by over 16.5 points,no North Dakota wins by over 20.5 points,no Western Michigan wins by over 20.5 points,no Weber St. wins by over 11.5 points,no Pittsburgh wins by over 21.5 points,yes Over 1.5 goals scored,yes Over 1.5 goals scored,yes Over 1.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored",
+      "updated_time": "2026-12-09T15:50:34.060754Z",
+      "volume_24h_fp": "0.00",
+      "volume_fp": "0.00",
+      "yes_ask_dollars": "0.0000",
+      "yes_ask_size_fp": "0.00",
+      "yes_bid_dollars": "0.0000",
+      "yes_bid_size_fp": "0.00",
+      "yes_sub_title": "no Coastal Carolina wins by over 16.5 points,no Eastern Illinois wins by over 11.5 points,no Eastern Michigan wins by over 20.5 points,no Georgia Southern wins by over 17.5 points,no North Carolina A&T wins by over 17.5 points,no Georgia St. wins by over 20.5 points,no Central Michigan wins by over 17.5 points,no Sacred Heart wins by over 17.5 points,no Rutgers wins by over 19.5 points,no NJIT wins by over 16.5 points,no Siena wins by over 20.5 points,no Denver wins by over 16.5 points,no North Dakota wins by over 20.5 points,no Western Michigan wins by over 20.5 points,no Weber St. wins by over 11.5 points,no Pittsburgh wins by over 21.5 points,yes Over 1.5 goals scored,yes Over 1.5 goals scored,yes Over 1.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored,yes Over 0.5 goals scored"
+    }
+  ]
+}

@@ -45,17 +45,58 @@ def _init_fake_db(db_path: Path, *, fills_s2: int = 2, fills_s1: int = 0, open_l
     try:
         conn.execute("CREATE TABLE IF NOT EXISTS fills (id INTEGER PRIMARY KEY, session TEXT NOT NULL)")
         conn.execute("CREATE TABLE IF NOT EXISTS lots (id INTEGER PRIMARY KEY, open_qty TEXT)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS committee_decisions ("
+            "cohort_id TEXT NOT NULL, session TEXT NOT NULL, epoch_id TEXT NOT NULL, "
+            "policy_id TEXT NOT NULL, payload_json TEXT NOT NULL, "
+            "PRIMARY KEY(cohort_id, session, epoch_id, policy_id))"
+        )
         conn.execute("DELETE FROM fills")
         conn.execute("DELETE FROM lots")
+        conn.execute("DELETE FROM committee_decisions")
         for _ in range(fills_s1):
             conn.execute("INSERT INTO fills (session) VALUES ('2026-12-03')")
         for _ in range(fills_s2):
             conn.execute("INSERT INTO fills (session) VALUES ('2026-12-04')")
         for _ in range(open_lots):
             conn.execute("INSERT INTO lots (open_qty) VALUES ('5')")
+        if fills_s2 > 0 or fills_s1 > 0:
+            conn.execute(
+                "INSERT INTO committee_decisions (cohort_id, session, epoch_id, policy_id, payload_json) "
+                "VALUES ('a', '2026-12-03', 'ep1', 'p1', ?)",
+                (json.dumps({"status": {"status": "selected", "degraded": False}}),),
+            )
+            conn.execute(
+                "INSERT INTO committee_decisions (cohort_id, session, epoch_id, policy_id, payload_json) "
+                "VALUES ('a', '2026-12-04', 'ep1', 'p1', ?)",
+                (json.dumps({"status": {"status": "abstained", "degraded": False}}),),
+            )
         conn.commit()
     finally:
         conn.close()
+
+
+def _valid_audit_payload() -> dict[str, Any]:
+    section = {"status": "insufficient_data", "n": 0, "spread": None, "decision_threshold": 0.0, "noise_floor": None, "limiter": "sample"}
+    return {
+        "schema_version": 1,
+        "generated_at": "2026-12-04T21:00:00+00:00",
+        "config_sha256": "a" * 64,
+        "dataset_fingerprint": "b" * 64,
+        "pre_registered_thresholds": {},
+        "parameters": {},
+        "databases": [{"name": "generation.sqlite3"}],
+        "corpus_summary": {"total_unique_signals": 2},
+        "sections": {
+            "causal_car": section,
+            "matched_random_null": section,
+            "track1_breakdown": section,
+            "pm_selection_spread": section,
+            "rule_only_replay": section,
+            "budget_sweep": section,
+        },
+        "ledger_record": None,
+    }
 
 
 def _base_args(src: Path, tmp_base: Path, **overrides: Any) -> argparse.Namespace:
@@ -85,6 +126,7 @@ def _fake_runner(
     mutate_replay: bool = False,
     mutate_replay_wal: bool = False,
     audit_rc: int = 0,
+    audit_stdout: str | None = None,
     stdout_on_s1: str = "",
     timeout_on_s1: bool = False,
     stderr_with_secret_url: str = "",
@@ -93,6 +135,13 @@ def _fake_runner(
     invariant_violations_s1: Any = (),
     invariant_violations_s2: Any = (),
     omit_invariant_violations_s1: bool = False,
+    staging_valid_s1: Any = True,
+    omit_staging_valid_s1: bool = False,
+    candidate_input_issues_s1: Any = (),
+    omit_candidate_input_issues_s1: bool = False,
+    diagnostics_s1: Any = (),
+    omit_diagnostics_s1: bool = False,
+    quiet_anomalies_s1: Any = (),
 ) -> tuple[Any, list[dict[str, Any]]]:
     calls: list[dict[str, Any]] = []
     seen_s2 = {"count": 0}
@@ -105,7 +154,8 @@ def _fake_runner(
             _init_fake_db(db_path, fills_s2=0, open_lots=0)
             return SimpleNamespace(returncode=0, stdout="Started gen_001\n", stderr="")
         if "audit" in cmd:
-            return SimpleNamespace(returncode=audit_rc, stdout="{}", stderr="")
+            out = audit_stdout if audit_stdout is not None else json.dumps(_valid_audit_payload())
+            return SimpleNamespace(returncode=audit_rc, stdout=out, stderr="")
         sess, acq = cmd[4], cmd[5]
         if sess == "2026-12-03":
             assert acq == expected_acq_s1
@@ -118,9 +168,16 @@ def _fake_runner(
                 "accounting_valid": True,
                 "input_coverage_valid": outcome_s1 == "clean",
                 "cohorts": {"a": {}},
+                "quiet_anomalies": list(quiet_anomalies_s1),
             }
             if not omit_invariant_violations_s1:
                 rep_s1["invariant_violations"] = list(invariant_violations_s1)
+            if not omit_staging_valid_s1:
+                rep_s1["staging_valid"] = staging_valid_s1
+            if not omit_candidate_input_issues_s1:
+                rep_s1["candidate_input_issues"] = list(candidate_input_issues_s1)
+            if not omit_diagnostics_s1:
+                rep_s1["diagnostics"] = list(diagnostics_s1)
             (work_repo / "docs" / "reports" / f"{sess}-gen_001-operational-report.json").write_text(
                 json.dumps(rep_s1),
                 encoding="utf-8",
@@ -133,7 +190,11 @@ def _fake_runner(
                 "outcome": outcome_s2,
                 "accounting_valid": True,
                 "input_coverage_valid": outcome_s2 == "clean",
+                "staging_valid": True,
                 "cohorts": {"a": {}},
+                "candidate_input_issues": [],
+                "diagnostics": [],
+                "quiet_anomalies": [],
                 "invariant_violations": list(invariant_violations_s2),
             }
             (work_repo / "docs" / "reports" / f"{sess}-gen_001-operational-report.json").write_text(
@@ -166,6 +227,12 @@ def test_clean_pass_isolates_env_caches_git_and_cleans_tmp(tmp_path: Path, monke
     assert res["fills"] == 3 and res["open_lots"] == 3
     assert res["replay_db_unchanged"] is True and res["live_unchanged"] is True
     assert res["quick_check"] == "ok" and res["audit_rc"] == 0
+    assert res["audit_summary"]["schema_version"] == 1
+    assert res["committee_decisions"] == {
+        "table_present": True,
+        "total_rows": 2,
+        "by_session": {"2026-12-03": {"selected": 1}, "2026-12-04": {"abstained": 1}},
+    }
     assert not list(tmp_base.glob("eventedge-rehearsal-*"))
     for call in calls:
         assert "GEMINI_API_KEY" not in call["env"] and "ALPACA_API_KEY" not in call["env"]
@@ -193,6 +260,16 @@ def test_no_llm_allow_degraded_and_clock_none_pass(tmp_path: Path) -> None:
         ("replay_db_mutation", {"mutate_replay": True}, "mutated generation.sqlite3"),
         ("replay_wal_mutation", {"mutate_replay_wal": True}, "mutated generation.sqlite3"),
         ("audit_failure", {"audit_rc": 1}, "audit failed"),
+        ("audit_invalid_json", {"audit_stdout": "not-json"}, "invalid JSON"),
+        ("audit_non_dict", {"audit_stdout": "[]"}, "expected JSON object"),
+        ("audit_missing_keys", {"audit_stdout": "{}"}, "missing keys"),
+        ("audit_error_field", {"audit_stdout": json.dumps({**_valid_audit_payload(), "error": "boom"})}, "unexpected error"),
+        ("staging_valid_false", {"staging_valid_s1": False}, "staging_valid=False"),
+        ("staging_valid_missing", {"omit_staging_valid_s1": True}, "missing staging_valid"),
+        ("candidate_input_issues_nonempty", {"candidate_input_issues_s1": [{"issue_id": "x"}]}, "candidate_input_issues=1"),
+        ("candidate_input_issues_missing", {"omit_candidate_input_issues_s1": True}, "missing candidate_input_issues"),
+        ("diagnostics_nonempty", {"diagnostics_s1": [{"code": "db_warn"}]}, "diagnostics=1"),
+        ("diagnostics_missing", {"omit_diagnostics_s1": True}, "missing diagnostics"),
         ("stdout_rejected", {"stdout_on_s1": "noisy"}, "stdout bytes"),
         ("timeout_caught", {"timeout_on_s1": True}, "exited 124"),
     ],
@@ -249,6 +326,17 @@ def test_fails_closed_on_invariant_violations_even_with_allow_degraded(
     )
     assert res["ok"] is False and res["live_unchanged"] is True
     assert any(expected_substr in f for f in res["failures"]), res["failures"]
+
+
+def test_surfaces_quiet_anomalies_without_inventing_report_keys(tmp_path: Path) -> None:
+    mod = _load_module()
+    src = _make_source_repo(tmp_path)
+    anomalies = [{"code": "quiet_zero_intent_session", "cohort": "a"}]
+    runner, _ = _fake_runner(quiet_anomalies_s1=anomalies)
+    res = mod.run_rehearsal(_base_args(src, tmp_path / "tmp"), run_proc=runner)
+    assert res["ok"] is True
+    assert res["reports"]["2026-12-03"]["quiet_anomalies"] == anomalies
+    assert "committee_decision_status" not in res["reports"]["2026-12-03"]
 
 
 def test_redacts_query_string_in_failure_hint(tmp_path: Path) -> None:

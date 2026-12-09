@@ -30,8 +30,13 @@ import pandas as pd
 
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.config import CohortConfig, GenerationConfig, build_cohorts_for_config
+from tradingagents.strategies.data_sources.award_identity import resolve_award_issuer
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.data_sources.registry import DataSourceRegistry
+from tradingagents.strategies.data_sources.usaspending_source import (
+    DEFAULT_MAX_DETAIL_LOOKUPS,
+    USASpendingSource,
+)
 from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
 from tradingagents.strategies.execution import CorporateAction, MarketBar, stable_id
 from tradingagents.strategies.execution.alpaca_daily_bar import SOURCE as SIP_BAR_SOURCE
@@ -45,6 +50,7 @@ from tradingagents.strategies.modules.weather_ag import AG_TICKERS_FULL
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.data_acquisition import (
     DataAcquisitionService,
+    STRATEGY_REQUIRED_SOURCES,
     YAHOO_RESEARCH_CORE_TICKERS,
 )
 from tradingagents.strategies.orchestration.generation_manager import GenerationManager
@@ -75,12 +81,25 @@ EQUITY_UNIVERSE: tuple[str, ...] = ("AAPL", "MSFT", "AMZN", "NVDA", "CAT", "DE",
 QUARANTINE_TICKER = "QRTN"
 REVERSE_SPLIT_TICKER = "RVSP"
 
-# Verified UEI / legal-name issuers from bundled config/govt_contracts_uei_crosswalk.json
+# Verified native UEI issuers from bundled config/govt_contracts_uei_crosswalk.json
 _VERIFIED_AWARD_ISSUERS: tuple[tuple[str, str, str], ...] = (
     ("ACN", "C47BNA8GM833", "ACCENTURE FEDERAL SERVICES LLC"),
     ("OMC", "CZJKHV86FSB2", "KETCHUM INC"),
-    ("AMZN", "Q9L8M7N6P5R4", "AMAZON WEB SERVICES INC"),
-    ("BAH", "A1B2C3D4E5F6", "BOOZ ALLEN HAMILTON HOLDING CORPORATION"),
+    ("LMT", "H7PNSVNN5827", "LOCKHEED MARTIN CORPORATION"),
+    ("BA", "NU2UC8MX6NK1", "THE BOEING COMPANY"),
+)
+
+# Reviewed private / non-listed UEIs from bundled config/govt_contracts_uei_crosswalk.json
+_VERIFIED_NO_LISTED_AWARD_ISSUERS: tuple[tuple[str, str], ...] = (
+    ("J7M9HPTGJ1S9", "TRIWEST HEALTHCARE ALLIANCE CORP"),
+    ("DT8KJHZXVJH5", "CARAHSOFT TECHNOLOGY CORP"),
+    ("H1KPDZLCMNR8", "HENSEL PHELPS CONSTRUCTION CO"),
+)
+
+# Synthetic unreviewed contractor UEI (valid 12-char format, absent from static crosswalk)
+_UNRESOLVED_AWARD_ISSUER: tuple[str, str] = (
+    "ZZ99UNREV001",
+    "UNREVIEWED FEDERAL LOGISTICS LLC",
 )
 
 # Compact ticker metadata: (base_price, sector, market_cap, asset_type)
@@ -134,6 +153,38 @@ def warmup_sessions(first_session: date, count: int = 65) -> tuple[date, ...]:
 
 def _dec_px(val: float) -> Decimal:
     return Decimal(f"{max(0.50, val):.4f}")
+
+
+def _build_usaspending_payload(
+    day: date,
+    contracts: list[dict[str, Any]],
+    *,
+    detail_lookups_performed: int = 0,
+) -> dict[str, Any]:
+    """Build a live-shaped USASpending payload using real ``USASpendingSource._identity_coverage``."""
+    detail_state = {
+        "lookups_used": detail_lookups_performed,
+        "deduplicated": 0,
+        "skipped": 0,
+        "max_lookups": DEFAULT_MAX_DETAIL_LOOKUPS,
+    }
+    coverage: dict[str, Any] = {
+        "mode": "exhaustive_window",
+        "complete": True,
+        "returned": len(contracts),
+        "date_from": (day - timedelta(days=30)).isoformat(),
+        "date_to": day.isoformat(),
+        "pages": 1,
+        "date_type": "new_awards_only",
+        "amount_basis": "cumulative_award_obligations",
+        "issuer_attribution": USASpendingSource._identity_coverage(
+            contracts, detail_state=detail_state
+        ),
+    }
+    return {
+        "data": {"contracts": contracts, "coverage": coverage},
+        "coverage": coverage,
+    }
 
 
 def _build_price_frames(
@@ -560,28 +611,83 @@ class SyntheticMarket:
             }
 
             contracts: list[dict[str, Any]] = []
+            detail_lookups_performed = 0
             if idx % 3 == 0:
                 issuer_tk, uei, legal_name = _VERIFIED_AWARD_ISSUERS[(idx // 3) % len(_VERIFIED_AWARD_ISSUERS)]
                 award_id = f"CONT_AWD_{seed}_{idx:04d}_{issuer_tk}"
-                contracts.append(
-                    {
-                        "award_id": award_id,
-                        "award_key": f"usaspending:{award_id}",
-                        "recipient_name": legal_name,
-                        "recipient_uei": uei,
-                        "recipient_id": f"REC-{uei}",
+                listed_contract: dict[str, Any] = {
+                    "award_id": award_id,
+                    "award_key": f"usaspending:{award_id}",
+                    "recipient_name": legal_name,
+                    "recipient_uei": uei,
+                    "recipient_id": f"REC-{uei}",
+                    "parent_recipient_uei": "",
+                    "parent_recipient_name": "",
+                    "recipient_identity_status": "search_recipient",
+                    "recipient_identity_source": "virtual_usaspending",
+                    "amount": 420_000_000.0 + (idx % 5) * 45_000_000.0,
+                    "base_obligation_date": prev_day.isoformat(),
+                    "award_scope": "new_awards_only",
+                    "amount_basis": "cumulative_award_obligations",
+                    "observed_at": obs_ts,
+                }
+                listed_contract["issuer_attribution"] = resolve_award_issuer(listed_contract)
+                contracts.append(listed_contract)
+
+                # Periodic mixed partial-crosswalk sessions matching live USASpending:
+                # listed UEI award + 2 larger reviewed non-listed UEI awards + smaller
+                # excluded unresolved UEI award (analysis_budget=3 admits listed + 2 private).
+                if idx % 6 == 0:
+                    priv_base = (idx // 6) % len(_VERIFIED_NO_LISTED_AWARD_ISSUERS)
+                    for p_offset, priv_amount in enumerate((680_000_000.0, 590_000_000.0)):
+                        priv_uei, priv_name = _VERIFIED_NO_LISTED_AWARD_ISSUERS[
+                            (priv_base + p_offset) % len(_VERIFIED_NO_LISTED_AWARD_ISSUERS)
+                        ]
+                        priv_award_id = f"CONT_AWD_{seed}_{idx:04d}_PRIV{p_offset}"
+                        priv_contract: dict[str, Any] = {
+                            "award_id": priv_award_id,
+                            "award_key": f"usaspending:{priv_award_id}",
+                            "recipient_name": priv_name,
+                            "recipient_uei": priv_uei,
+                            "recipient_id": f"REC-{priv_uei}",
+                            "parent_recipient_uei": "",
+                            "parent_recipient_name": "",
+                            "recipient_identity_status": "search_recipient",
+                            "recipient_identity_source": "virtual_usaspending",
+                            "amount": priv_amount,
+                            "base_obligation_date": prev_day.isoformat(),
+                            "award_scope": "new_awards_only",
+                            "amount_basis": "cumulative_award_obligations",
+                            "observed_at": obs_ts,
+                        }
+                        priv_contract["issuer_attribution"] = resolve_award_issuer(priv_contract)
+                        contracts.append(priv_contract)
+
+                    unrev_uei, unrev_name = _UNRESOLVED_AWARD_ISSUER
+                    unrev_award_id = f"CONT_AWD_{seed}_{idx:04d}_UNREV"
+                    unrev_contract: dict[str, Any] = {
+                        "award_id": unrev_award_id,
+                        "award_key": f"usaspending:{unrev_award_id}",
+                        "recipient_name": unrev_name,
+                        "recipient_uei": unrev_uei,
+                        "recipient_id": f"REC-{unrev_uei}",
                         "parent_recipient_uei": "",
                         "parent_recipient_name": "",
                         "recipient_identity_status": "native_award_verified",
                         "recipient_identity_source": "virtual_usaspending",
-                        "amount": 420_000_000.0 + (idx % 5) * 45_000_000.0,
+                        "amount": 125_000_000.0,
                         "base_obligation_date": prev_day.isoformat(),
                         "award_scope": "new_awards_only",
                         "amount_basis": "cumulative_award_obligations",
                         "observed_at": obs_ts,
                     }
-                )
-            usaspending_by_session[day] = {"data": {"contracts": contracts}, "coverage": {"complete": True, "status": "ok"}}
+                    unrev_contract["issuer_attribution"] = resolve_award_issuer(unrev_contract)
+                    contracts.append(unrev_contract)
+                    detail_lookups_performed = 1
+                    contracts.sort(key=lambda row: (-float(row["amount"]), str(row["award_id"])))
+            usaspending_by_session[day] = _build_usaspending_payload(
+                day, contracts, detail_lookups_performed=detail_lookups_performed
+            )
 
             week_num = idx // 5
             extreme_long = (week_num % 2 == 0)
@@ -994,7 +1100,7 @@ class VirtualDataAcquisition(DataAcquisitionService):
         if idx >= 0 and self.faults.has_rate_limit(idx, "usaspending"):
             self.injected_faults.append({"session": end_date, "kind": "partial_rate_limit", "target": "usaspending"})
             raise SourceFetchError("simulated usaspending HTTP 429 burst", reason_code="http_error", http_status=429)
-        return self.market.usaspending_by_session.get(day, {"data": {"contracts": []}, "coverage": {"complete": True, "status": "ok"}})
+        return self.market.usaspending_by_session.get(day, _build_usaspending_payload(day, []))
 
     def fetch_cftc_data(self, end_date: str, vintage: str | None = None) -> dict[str, Any]:
         _ = vintage
@@ -1082,7 +1188,30 @@ class VirtualGeminiTransport:
         if "agricultural supply disruption" in system.lower():
             return json.dumps({"direction": "long", "score": conviction, "reasoning": "Drought and crop decline support ag supply tightness."}, sort_keys=True)
         if "supply chain disruption" in system.lower():
-            return json.dumps({"direction": "short", "conviction": conviction, "primary_impact": "Component backlog pressures margins.", "secondary_impacts": [], "duration_estimate": "4-6 weeks", "rationale": "Verified supplier bottleneck."}, sort_keys=True)
+            sc_direction = "long" if (digest % 2 == 0) else "short"
+            if sc_direction == "long":
+                return json.dumps(
+                    {
+                        "direction": "long",
+                        "conviction": conviction,
+                        "primary_impact": "Competitor bottleneck lifts domestic pricing power.",
+                        "secondary_impacts": [],
+                        "duration_estimate": "4-6 weeks",
+                        "rationale": "Verified supplier disruption benefits resilient producer.",
+                    },
+                    sort_keys=True,
+                )
+            return json.dumps(
+                {
+                    "direction": "short",
+                    "conviction": conviction,
+                    "primary_impact": "Component backlog pressures margins.",
+                    "secondary_impacts": [],
+                    "duration_estimate": "4-6 weeks",
+                    "rationale": "Verified supplier bottleneck.",
+                },
+                sort_keys=True,
+            )
         return json.dumps({"direction": "long", "conviction": conviction, "tone_assessment": "Constructive guidance.", "guidance_changes": ["Raised annual outlook"], "red_flags": [], "rationale": "Positive EPS beat.", "evidence_claim": "Company beat EPS above consensus."}, sort_keys=True)
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
@@ -1137,6 +1266,7 @@ class SoakConfig:
     sessions: int = 252
     layout: str = "matrix"
     use_llm: bool = False
+    long_only: bool | None = None
     start_date: date = DEFAULT_START_DATE
     faults: FaultSchedule | None = None
     verify_every_session: bool = True
@@ -1194,12 +1324,14 @@ class SoakReport:
         return {"ok": self.ok, **asdict(self)}
 
 
-def build_soak_generation_config(layout: str) -> GenerationConfig:
+def build_soak_generation_config(layout: str, *, long_only: bool | None = None) -> GenerationConfig:
     """Build a typed ``GenerationConfig`` matching production defaults for ``layout``."""
     raw = DEFAULT_GENERATION_CONFIG.to_dict()
     raw["cohort_layout"] = layout
     if layout == "isolated":
         raw["isolated_horizon"] = "3m"
+    if long_only is not None:
+        raw["risk_gate"]["long_only"] = bool(long_only)
     raw["candidate_analysis_workers"] = 4
     return GenerationConfig.from_dict(raw)
 
@@ -1208,7 +1340,7 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
     """Execute a full offline multi-session EventEdge soak and return ``SoakReport``."""
     work_dir = Path(work_dir).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
-    gen_config = build_soak_generation_config(cfg.layout)
+    gen_config = build_soak_generation_config(cfg.layout, long_only=cfg.long_only)
     syn_market = market or SyntheticMarket.generate(seed=cfg.seed, session_count=cfg.sessions, start_date=cfg.start_date)
     schedule = cfg.faults if cfg.faults is not None else default_fault_schedule(cfg.sessions, seed=cfg.seed, include_llm_retry=cfg.use_llm)
     clock = VirtualClock()
@@ -1338,8 +1470,28 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
                         violations.append(InvariantViolation(day_str, cname, "cohort_execution_error", f"invalid_reason={cres.get('invalid_reason')!r}"))
 
                 # Real operational report + history_entry_from_report
+                has_usaspending_fault = (
+                    schedule.is_source_down(idx, "usaspending")
+                    or schedule.has_rate_limit(idx, "usaspending")
+                )
+                allowed_data_failure_strategies = tuple(
+                    sorted(
+                        strat
+                        for strat, req_sources in STRATEGY_REQUIRED_SOURCES.items()
+                        if any(
+                            schedule.is_source_down(idx, src) or schedule.has_rate_limit(idx, src)
+                            for src in req_sources
+                        )
+                    )
+                )
+                has_degrading_fault = any(
+                    schedule.has_kind(idx, k)
+                    for k in ("tier2_outage", "partial_rate_limit", "missing_candidate_bar")
+                )
+                need_report_for_oracle = cfg.verify_every_session
                 should_write = cfg.write_operational_reports or idx == len(syn_market.sessions) - 1
-                if cfg.record_manifest_history or should_write:
+                rep: dict[str, Any] | None = None
+                if cfg.record_manifest_history or should_write or need_report_for_oracle:
                     rep = build_operational_report(work_dir, gen_info.gen_id, day_str, state_dir=state_dir, expected_cohorts=expected_cohort_names)
                     if cfg.record_manifest_history:
                         mgr.record_run_history(gen_info.gen_id, history_entry_from_report(rep, elapsed_s=round(elapsed_ms / 1000.0, 4)))
@@ -1347,7 +1499,30 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
                         write_operational_report(rep, work_dir / "docs" / "reports")
 
                 if cfg.verify_every_session:
-                    violations.extend(oracle.verify_session(runner.generation_db.shared_connection, day, expected_cohorts=expected_cohort_names, require_staging=True))
+                    expected_strategies = tuple(sorted(runner._active_strategy_names))
+                    expected_policy_ids = tuple(sorted({book.policy_id for book in runner.cohorts}))
+                    epoch_id = (
+                        str(rep["epoch_id"])
+                        if isinstance(rep, Mapping) and rep.get("epoch_id")
+                        else getattr(runner, "_epoch_id", None)
+                    )
+                    violations.extend(
+                        oracle.verify_session(
+                            runner.generation_db.shared_connection,
+                            day,
+                            epoch_id=epoch_id,
+                            expected_cohorts=expected_cohort_names,
+                            expected_strategies=expected_strategies,
+                            expected_policy_ids=expected_policy_ids,
+                            require_staging=True,
+                            allow_govt_contracts_data_failure=has_usaspending_fault,
+                            allowed_data_failure_strategies=allowed_data_failure_strategies,
+                            allow_llm_unavailable_data_failure=not cfg.use_llm,
+                            allow_committee_degraded=False,
+                            operational_report=rep,
+                            require_clean_outcome=cfg.use_llm and not has_degrading_fault,
+                        )
+                    )
 
                 if schedule.has_kind(idx, "idempotent_replay"):
                     before_hashes = sqlite_file_hashes(db_path)

@@ -1,0 +1,701 @@
+{
+  "earnings_calendar": {
+    "earningsCalendar": [
+      {
+        "symbol": "ALOT",
+        "date": "2026-12-08",
+        "hour": "",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": null,
+        "epsActual": null,
+        "revenueEstimate": null,
+        "revenueActual": null
+      },
+      {
+        "symbol": "ANTA",
+        "date": "2026-12-08",
+        "hour": "bmo",
+        "quarter": 3,
+        "year": 2026,
+        "epsEstimate": 0.1224,
+        "epsActual": 0.11,
+        "revenueEstimate": 11679000,
+        "revenueActual": 11610000
+      },
+      {
+        "symbol": "ASO",
+        "date": "2026-12-08",
+        "hour": "bmo",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": 1.3267,
+        "epsActual": 1.29,
+        "revenueEstimate": 1457929950,
+        "revenueActual": 1444670000
+      },
+      {
+        "symbol": "AVAV",
+        "date": "2026-12-08",
+        "hour": "amc",
+        "quarter": 2,
+        "year": 2027,
+        "epsEstimate": 0.3975,
+        "epsActual": 0.89,
+        "revenueEstimate": 519925467,
+        "revenueActual": 549470000
+      },
+      {
+        "symbol": "AZO",
+        "date": "2026-12-08",
+        "hour": "bmo",
+        "quarter": 1,
+        "year": 2027,
+        "epsEstimate": 35.58,
+        "epsActual": 37.51,
+        "revenueEstimate": 4991924161,
+        "revenueActual": 4961540000
+      },
+      {
+        "symbol": "BNED",
+        "date": "2026-12-08",
+        "hour": "amc",
+        "quarter": 2,
+        "year": 2027,
+        "epsEstimate": 0.8568,
+        "epsActual": 0.88,
+        "revenueEstimate": 686405940,
+        "revenueActual": 663980000
+      },
+      {
+        "symbol": "BRC",
+        "date": "2026-12-08",
+        "hour": "bmo",
+        "quarter": 1,
+        "year": 2027,
+        "epsEstimate": 1.4494,
+        "epsActual": 1.6,
+        "revenueEstimate": 712813560,
+        "revenueActual": 726430000
+      },
+      {
+        "symbol": "BRZE",
+        "date": "2026-12-08",
+        "hour": "amc",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": 0.1429,
+        "epsActual": 0.17,
+        "revenueEstimate": 234464972,
+        "revenueActual": 236730000
+      },
+      {
+        "symbol": "CASY",
+        "date": "2026-12-08",
+        "hour": "amc",
+        "quarter": 2,
+        "year": 2027,
+        "epsEstimate": 5.9642,
+        "epsActual": 5.95,
+        "revenueEstimate": 5675425574,
+        "revenueActual": 5879080000
+      },
+      {
+        "symbol": "CNM",
+        "date": "2026-12-08",
+        "hour": "bmo",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": 0.8952,
+        "epsActual": 0.91,
+        "revenueEstimate": 2175165077,
+        "revenueActual": 2125000000
+      },
+      {
+        "symbol": "GIII",
+        "date": "2026-12-08",
+        "hour": "bmo",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": 1.4532,
+        "epsActual": 1.53,
+        "revenueEstimate": 885442620,
+        "revenueActual": 932590000
+      },
+      {
+        "symbol": "GLOO",
+        "date": "2026-12-08",
+        "hour": "amc",
+        "quarter": 3,
+        "year": 2026,
+        "epsEstimate": null,
+        "epsActual": -0.14,
+        "revenueEstimate": null,
+        "revenueActual": 60710000
+      },
+      {
+        "symbol": "GLOO",
+        "date": "2026-12-08",
+        "hour": "amc",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": -0.1292,
+        "epsActual": -0.14,
+        "revenueEstimate": 56176500,
+        "revenueActual": 60710000
+      },
+      {
+        "symbol": "JILL",
+        "date": "2026-12-08",
+        "hour": "",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": 0.7364,
+        "epsActual": null,
+        "revenueEstimate": 160711200,
+        "revenueActual": null
+      },
+      {
+        "symbol": "KFY",
+        "date": "2026-12-08",
+        "hour": "bmo",
+        "quarter": 2,
+        "year": 2027,
+        "epsEstimate": 1.3787,
+        "epsActual": 1.42,
+        "revenueEstimate": 881338625,
+        "revenueActual": 887840000
+      },
+      {
+        "symbol": "KITL",
+        "date": "2026-12-08",
+        "hour": "",
+        "quarter": 3,
+        "year": 2026,
+        "epsEstimate": null,
+        "epsActual": null,
+        "revenueEstimate": null,
+        "revenueActual": null
+      },
+      {
+        "symbol": "MAMA",
+        "date": "2026-12-08",
+        "hour": "amc",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": 0.0555,
+        "epsActual": -0.03,
+        "revenueEstimate": 57106852,
+        "revenueActual": 53890000
+      },
+      {
+        "symbol": "MCDIF",
+        "date": "2026-12-08",
+        "hour": "",
+        "quarter": 3,
+        "year": 2026,
+        "epsEstimate": null,
+        "epsActual": null,
+        "revenueEstimate": null,
+        "revenueActual": null
+      },
+      {
+        "symbol": "MIND",
+        "date": "2026-12-08",
+        "hour": "amc",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": -0.1428,
+        "epsActual": -0.32,
+        "revenueEstimate": 6120000,
+        "revenueActual": 2810000
+      },
+      {
+        "symbol": "NAVN",
+        "date": "2026-12-08",
+        "hour": "amc",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": 0.1186,
+        "epsActual": 0.16,
+        "revenueEstimate": 259395812,
+        "revenueActual": 273470000
+      },
+      {
+        "symbol": "NCL",
+        "date": "2026-12-08",
+        "hour": "",
+        "quarter": 3,
+        "year": 2026,
+        "epsEstimate": null,
+        "epsActual": null,
+        "revenueEstimate": null,
+        "revenueActual": null
+      },
+      {
+        "symbol": "OCCI",
+        "date": "2026-12-08",
+        "hour": "",
+        "quarter": 4,
+        "year": 2026,
+        "epsEstimate": 0.2448,
+        "epsActual": null,
+        "revenueEstimate": 10000080,
+        "revenueActual": null
+      },
+      {
+        "symbol": "OLLI",
+        "date": "2026-12-08",
+        "hour": "bmo",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": 0.7904,
+        "epsActual": 0.8,
+        "revenueEstimate": 691571434,
+        "revenueActual": 680160000
+      },
+      {
+        "symbol": "OXM",
+        "date": "2026-12-08",
+        "hour": "",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": -1.3004,
+        "epsActual": null,
+        "revenueEstimate": 296695075,
+        "revenueActual": null
+      },
+      {
+        "symbol": "SAIL",
+        "date": "2026-12-08",
+        "hour": "bmo",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": 0.0827,
+        "epsActual": 0.08,
+        "revenueEstimate": 334925241,
+        "revenueActual": 328550000
+      },
+      {
+        "symbol": "SKIL",
+        "date": "2026-12-08",
+        "hour": "",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": 1.3709,
+        "epsActual": null,
+        "revenueEstimate": 97858800,
+        "revenueActual": null
+      },
+      {
+        "symbol": "SNPS",
+        "date": "2026-12-08",
+        "hour": "amc",
+        "quarter": 4,
+        "year": 2026,
+        "epsEstimate": 4.2059,
+        "epsActual": 4.42,
+        "revenueEstimate": 2609825611,
+        "revenueActual": 2612350000
+      },
+      {
+        "symbol": "SUNB",
+        "date": "2026-12-08",
+        "hour": "bmo",
+        "quarter": 2,
+        "year": 2027,
+        "epsEstimate": 1.2981,
+        "epsActual": 1.42,
+        "revenueEstimate": 3297254376,
+        "revenueActual": 3341000000
+      },
+      {
+        "symbol": "UNFI",
+        "date": "2026-12-08",
+        "hour": "bmo",
+        "quarter": 1,
+        "year": 2027,
+        "epsEstimate": 0.6949,
+        "epsActual": 0.81,
+        "revenueEstimate": 7957435364,
+        "revenueActual": 7777000000
+      },
+      {
+        "symbol": "USAU",
+        "date": "2026-12-08",
+        "hour": "",
+        "quarter": 2,
+        "year": 2027,
+        "epsEstimate": -0.2397,
+        "epsActual": null,
+        "revenueEstimate": null,
+        "revenueActual": null
+      },
+      {
+        "symbol": "VLGEA",
+        "date": "2026-12-08",
+        "hour": "",
+        "quarter": 1,
+        "year": 2027,
+        "epsEstimate": null,
+        "epsActual": null,
+        "revenueEstimate": null,
+        "revenueActual": null
+      },
+      {
+        "symbol": "WLY",
+        "date": "2026-12-08",
+        "hour": "bmo",
+        "quarter": 2,
+        "year": 2027,
+        "epsEstimate": 1.2524,
+        "epsActual": 1.19,
+        "revenueEstimate": 452480000,
+        "revenueActual": 457500000
+      },
+      {
+        "symbol": "WOOF",
+        "date": "2026-12-08",
+        "hour": "amc",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": 0.0407,
+        "epsActual": 0.02,
+        "revenueEstimate": 1504786518,
+        "revenueActual": 1460200000
+      },
+      {
+        "symbol": "YEXT",
+        "date": "2026-12-08",
+        "hour": "bmo",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": 0.1938,
+        "epsActual": 0.21,
+        "revenueEstimate": 114036000,
+        "revenueActual": 111780000
+      },
+      {
+        "symbol": "ALZN",
+        "date": "2026-12-07",
+        "hour": "",
+        "quarter": 2,
+        "year": 2027,
+        "epsEstimate": -0.2346,
+        "epsActual": null,
+        "revenueEstimate": 0,
+        "revenueActual": null
+      },
+      {
+        "symbol": "ARQQ",
+        "date": "2026-12-07",
+        "hour": "amc",
+        "quarter": 4,
+        "year": 2026,
+        "epsEstimate": null,
+        "epsActual": null,
+        "revenueEstimate": null,
+        "revenueActual": null
+      },
+      {
+        "symbol": "ASGI",
+        "date": "2026-12-07",
+        "hour": "",
+        "quarter": 4,
+        "year": 2026,
+        "epsEstimate": null,
+        "epsActual": null,
+        "revenueEstimate": null,
+        "revenueActual": null
+      },
+      {
+        "symbol": "BCV",
+        "date": "2026-12-07",
+        "hour": "",
+        "quarter": 4,
+        "year": 2026,
+        "epsEstimate": null,
+        "epsActual": null,
+        "revenueEstimate": null,
+        "revenueActual": null
+      },
+      {
+        "symbol": "CAL",
+        "date": "2026-12-07",
+        "hour": "",
+        "quarter": 3,
+        "year": 2027,
+        "epsEstimate": 0.6397,
+        "epsActual": null,
+        "revenueEstimate": 809110323,
+        "revenueActual": null
+      },
+      {
+        "symbol": "COE",
+        "date": "2026-12-07",
+        "hour": "",
+        "quarter": 3,
+        "year": 2026,
+        "epsEstimate": null,
+        "epsActual": null,
+        "revenueEstimate": null,
+        "revenueActual": null
+      }
+    ]
+  },
+  "company_news": {
+    "AAPL": [
+      {
+        "category": "company",
+        "datetime": 1796771963,
+        "headline": "Apple (AAPL), What Is Behind The Fresh Attention On This Stock?",
+        "id": 144425031,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "AAPL",
+        "source": "Yahoo",
+        "summary": "Apple (AAPL) has appointed Gunjit Jain as Head of Marketing, India, effective December 1, 2026, drawing on his 18 year tenure at Colgate-Palmolive across multiple consumer markets. Recent headlines around Apple range from the Siri AI content partnership with Postmedia in Canada to fresh (RED) hardware launches and speculation about new AI agent app stores. That backdrop has coincided with a 12.28% 90 day share price return and a 108.07% total shareholder return over five years, signalling...",
+        "url": "https://finnhub.io/api/news?id=c6fc440e73d9af8a9c2a7b95b2b4e06b794535fc7fd02e1ce54a3c09d63f8e11"
+      },
+      {
+        "category": "company",
+        "datetime": 1796770235,
+        "headline": "Qualcomm\u2019s Handset Revenue Fell 26%. Now Phones Will \u201cContinue to Collapse in 2027\u201d",
+        "id": 144425032,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "AAPL",
+        "source": "Yahoo",
+        "summary": "Key TakeawaysQualcomm\u2019s handset chip revenue fell 26% to $5. 1 billion in its September quarter, and IDC now expects smartphone shipments to drop 12.",
+        "url": "https://finnhub.io/api/news?id=82bf56c54c766c817e09eb05bfd77112a9d8d026f3904e0213d82a6a3a2766e2"
+      },
+      {
+        "category": "company",
+        "datetime": 1796769328,
+        "headline": "Tesla\u2019s China Business Was \u201cat the Epicenter\u201d of the SpaceX Deal\u2019s Collapse, per William Blair. Gary Black Disagrees",
+        "id": 144425033,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "AAPL",
+        "source": "Yahoo",
+        "summary": "Key TakeawaysTesla and SpaceX ended their merger talks on Dec. 7.",
+        "url": "https://finnhub.io/api/news?id=0089979d19f39235ae1558d75d044c0821a4ba1cbad76faebde04aab9bebd82c"
+      },
+      {
+        "category": "company",
+        "datetime": 1796767460,
+        "headline": "Google Maps Has a New Name for San Bernardino National Forest After Trump\u2019s John Wayne Order",
+        "id": 144463450,
+        "image": "https://cdn.benzinga.com/files/images/story/2026/12/09/President-Donald-Trump-speaks-Monday-a-t.jpg?width=2048&height=1536",
+        "related": "AAPL",
+        "source": "Benzinga",
+        "summary": "Google Maps and Waze have renamed two Southern California landmarks after John Wayne following Trump\u2019s executive order.",
+        "url": "https://finnhub.io/api/news?id=51e42701ab9af0be837244b9a7c7689e53a531e52f0a7bffb8d05852bc3e3409"
+      },
+      {
+        "category": "company",
+        "datetime": 1796766565,
+        "headline": "How major US stock indexes fared Tuesday 12/8/2026",
+        "id": 144424004,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "AAPL",
+        "source": "Yahoo",
+        "summary": "Technology stocks rebounded from a two-day sell-off and powered Wall Street\u2019s gains. The Dow Jones Industrial Average rose 0.",
+        "url": "https://finnhub.io/api/news?id=f51d9671613f4c14db151f469060e1aa8df7ffc660f878afccbe4d7e0400a604"
+      },
+      {
+        "category": "company",
+        "datetime": 1796765633,
+        "headline": "Asian stocks mostly rise after two-day drop but AI worries linger",
+        "id": 144412366,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "AAPL",
+        "source": "Yahoo",
+        "summary": "Asian stocks clawed back some gains Tuesday following a two-day selloff but sentiment remains fragile as long-running worries about AI profitability are compounded by the Jensen Huang saga.He said that while the US attorney general had seen no evidence of criminality by Huang, the\u00a0uncertainty was weighing on sentiment.",
+        "url": "https://finnhub.io/api/news?id=a846bd329c90ed26e3f7992720885bf3a7d2ccbb5d27aeee71582c99332786e7"
+      },
+      {
+        "category": "company",
+        "datetime": 1796763937,
+        "headline": "\u201cDo You Really Need an iPhone Anymore?\u201d Asks M.G. Siegler. Apple Is Weighing an App Store for AI Agents",
+        "id": 144423992,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "AAPL",
+        "source": "Yahoo",
+        "summary": "Key TakeawaysBloomberg\u2019s Mark Gurman reported that Apple has discussed an app store for AI agents to protect an App Store business that brings in more than $20 billion a year. M.",
+        "url": "https://finnhub.io/api/news?id=f7d096809b49ce94152fca5cc55865199631e97734fd30ab99ab16e3880f63dd"
+      },
+      {
+        "category": "company",
+        "datetime": 1796763480,
+        "headline": "Oracle Stock Has a Massive $300 Price-Target Spread. Why It\u2019s AI\u2019s Biggest Battleground.",
+        "id": 144424000,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "AAPL",
+        "source": "Yahoo",
+        "summary": "Oracle is planning to spend nearly $500 billion more to expand AI computing capacity. Citi cut its price target on the stock to $270 from $300.",
+        "url": "https://finnhub.io/api/news?id=98842f282e70be99c3dd9e577fefac43aa6b4a22dbacb958ea4320e73e6f75f3"
+      },
+      {
+        "category": "company",
+        "datetime": 1796763103,
+        "headline": "Market Chatter: Apple Pushing to Introduce Robotic HomeView Next Year",
+        "id": 144423994,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "AAPL",
+        "source": "Yahoo",
+        "summary": "Apple (AAPL) is pushing to introduce a robotic version of its new HomeView smart display next year a",
+        "url": "https://finnhub.io/api/news?id=6a9808dd5c5614a25cb6de64254e7fcb7fb8609afa882351d74ba65253ffae6e"
+      },
+      {
+        "category": "company",
+        "datetime": 1796761980,
+        "headline": "Do Options Traders Know Something About Apple Stock We Don't?",
+        "id": 144423995,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "AAPL",
+        "source": "Yahoo",
+        "summary": "Investors need to pay close attention to AAPL stock based on the movements in the options market lately.",
+        "url": "https://finnhub.io/api/news?id=849e13bcd0a25006fb51bd1ba59d46004a7e44fc6bdb27ed8859287ec128d7a1"
+      }
+    ],
+    "LMT": [
+      {
+        "category": "company",
+        "datetime": 1796762380,
+        "headline": "Rocket Lab Will Use \u201c50% of Neutron\u2019s Capacity\u201d for Its Own Satellites: Straight Out of the SpaceX Playbook",
+        "id": 144424211,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "LMT",
+        "source": "Yahoo",
+        "summary": "Key TakeawaysRocket Lab CEO Peter Beck says 50% of Neutron\u2019s capacity will go to launching the company\u2019s own spacecraft. SpaceX runs the same model, and it\u2019s the right move for Rocket Lab.",
+        "url": "https://finnhub.io/api/news?id=d5b6a76d0d4ebdab732d13f79c28c60dfbcce38407d83eb311ce1eebedf05de3"
+      },
+      {
+        "category": "company",
+        "datetime": 1796753903,
+        "headline": "Hedge Fund Sentiment on Lockheed Martin Corporation (LMT) Remains Strong Heading Into 2027",
+        "id": 144423012,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "LMT",
+        "source": "Yahoo",
+        "summary": "We just published the list of the 10 Best Aerospace Stocks to Buy for 2027 and Lockheed Martin Corporation (NYSE:LMT) ranked 7th on this list. During an episode of Mad Money on CNBC in late September, host Jim Cramer said that he was on the receiving end of an investment in his Charitable Trust and [\u2026]",
+        "url": "https://finnhub.io/api/news?id=08d38afd5b5c7554ff0011941af13ff8dfd727d8a0609ff3a93007ad68a15039"
+      },
+      {
+        "category": "company",
+        "datetime": 1796751832,
+        "headline": "L3Harris Secures $544M Lockheed Martin Contract For Viper Shield Electronic Warfare Systems \u2014 A Look At The Key Takeaways",
+        "id": 144421977,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "LMT",
+        "source": "Yahoo",
+        "summary": "L3Harris President Shawn Miller said Viper Shield is designed to strengthen allied and coalition forces through improved interoperability and an advantage in the electromagnetic spectrum.",
+        "url": "https://finnhub.io/api/news?id=90c66ced66e6fccee7611897e07e34ab28b128a1134623ec598a537d191dc591"
+      },
+      {
+        "category": "company",
+        "datetime": 1796742602,
+        "headline": "Should You Pick Lockheed Martin Over Its Rivals?",
+        "id": 144420470,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "LMT",
+        "source": "Yahoo",
+        "summary": "Lockheed Martin stock returned about 41% with dividends over the past year, more than any of five large aerospace and defense rivals. Yet its sales growth ranks only fourth of the six, and its price on earnings sits in the middle. We think the run has been a bet on profit margins rather than growth, and the company's report expected in January is the next test.",
+        "url": "https://finnhub.io/api/news?id=cf993def30d57bb36c2c6f15648ff1f418834178397d0dba25ea3a62b4beda89"
+      },
+      {
+        "category": "company",
+        "datetime": 1796742000,
+        "headline": "L3Harris Receives $544M Contract to Deliver Viper Shield Electronic Warfare Systems",
+        "id": 144420606,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "LMT",
+        "source": "Yahoo",
+        "summary": "CLIFTON, N.J., December 08, 2026--L3Harris Technologies (NYSE: LHX) has received a $544 million contract from Lockheed Martin to provide partner countries, including Poland and Peru, with Viper Shield\u2122 electronic warfare (EW) systems.",
+        "url": "https://finnhub.io/api/news?id=7bb9f841239895d067480c0ea4cc22a68b145f98de4f326a17b084ba20000395"
+      },
+      {
+        "category": "company",
+        "datetime": 1796737203,
+        "headline": "Is Lockheed Martin (LMT) Stock Outpacing Its Aerospace Peers This Year?",
+        "id": 144420607,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "LMT",
+        "source": "Yahoo",
+        "summary": "Here is how Lockheed Martin (LMT) and Mercury Systems (MRCY) have performed compared to their sector so far this year.",
+        "url": "https://finnhub.io/api/news?id=28766d8e92cf8ce4d0b3f4ce1b34b504a54e86e50a2f306e92bba40304719bcc"
+      },
+      {
+        "category": "company",
+        "datetime": 1796734560,
+        "headline": "RTX Outperforms Industry in the Past Month: Should You Buy?",
+        "id": 144420469,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "LMT",
+        "source": "Yahoo",
+        "summary": "A military engine contract and rising earnings estimates strengthen the case for RTX, though its premium valuation raises the stakes for growth.",
+        "url": "https://finnhub.io/api/news?id=917b341cdee52a75facaa80ea4c8db6f3fc9e083d611893ec2b8605e02389dd1"
+      },
+      {
+        "category": "company",
+        "datetime": 1796733960,
+        "headline": "Defense ETFs to Buy as Trump Urges on $1.5T US Military Budget",
+        "id": 144417737,
+        "image": "https://s.yimg.com/rz/stage/p/yahoo_finance_en-US_h_p_finance_2.png",
+        "related": "LMT",
+        "source": "Yahoo",
+        "summary": "ITA and other defense ETFs draw attention as Trump urges a record $1.5 trillion FY2027 military budget amid global rearmament and geopolitical tensions.",
+        "url": "https://finnhub.io/api/news?id=3543becb37ea4142fd7c28bac54158a093ac60c691b8c8906093514ed4160f40"
+      },
+      {
+        "category": "company",
+        "datetime": 1796730948,
+        "headline": "'Peru signs second F-16 Block 70 contract and completes 24-fighter deal'",
+        "id": 144463571,
+        "image": "",
+        "related": "LMT",
+        "source": "Benzinga",
+        "summary": "https://www.aviacionline.com/english/defence/latin-america---defence/peru-signs-second-f-16-block-70-contract-and-completes-24-fighter-deal_a6b181e27187bed94815cd694",
+        "url": "https://finnhub.io/api/news?id=789a016d9fae5f0cbc86a090801b2dd9d472affa902726dfd33f59a64acd17c5"
+      },
+      {
+        "category": "company",
+        "datetime": 1796723121,
+        "headline": "'SpaceX, Blue Origin Are Tapping Supercooled LNG for Rocket Fuel' - Bloomberg Exclusive",
+        "id": 144418278,
+        "image": "",
+        "related": "LMT",
+        "source": "Benzinga",
+        "summary": "https://www.bloomberg.com/news/features/2026-12-08/spacex-blue-origin-are-using-lng-for-rocket-fuel",
+        "url": "https://finnhub.io/api/news?id=2db144ace09a34a5949b9975c8570c81da91a0ed2af3644401eda314d5d291f1"
+      }
+    ]
+  },
+  "stock_peers": {
+    "AAPL": [
+      "AAPL",
+      "DELL",
+      "WDC",
+      "SNDK",
+      "HPE",
+      "P",
+      "NTAP",
+      "HPQ",
+      "SMCI",
+      "GPGI",
+      "INFQ"
+    ],
+    "LMT": [
+      "GE",
+      "RTX",
+      "LMT.TO",
+      "LMT",
+      "BA",
+      "GD",
+      "HWM",
+      "NOC",
+      "TDG",
+      "HONA",
+      "LHX",
+      "HEI"
+    ]
+  }
+}

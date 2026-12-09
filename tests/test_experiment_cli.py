@@ -1876,9 +1876,9 @@ def test_govt_contracts_verified_no_listed_target_is_not_data_failure(
         registry=SimpleNamespace(get=lambda n: StaticProfiles() if n == "enrichment" else None),
         strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION),
     )
-    # 4. unverified_recipient_issuer -> still fails closed as data_failure
+    # 4. unverified_recipient_issuer with complete_cov (unresolved==0 contradiction) -> fails closed
     r_unv, _ = _seed_runner(tmp_path / "unv", [cohort], leg_cfg, {}, tickers, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
-    # 5. incomplete issuer_attribution coverage (lookup_failures > 0 or complete=False) -> fails closed
+    # 5. issuer_attribution lookup_failures > 0 -> fails closed
     r_inc, _ = _seed_runner(tmp_path / "inc", [cohort], leg_cfg, {}, tickers, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
     try:
         _, _, h_mix = r_mix._screen_for_horizon(
@@ -1941,6 +1941,8 @@ def test_govt_contracts_verified_no_listed_target_is_not_data_failure(
         ("verified_true", lambda c: c.metadata["issuer_attribution"].__setitem__("verified", True)),
         ("wrong_attr_status", lambda c: c.metadata["issuer_attribution"].__setitem__("status", "unresolved")),
         ("empty_crosswalk_version", lambda c: c.metadata["issuer_attribution"].__setitem__("crosswalk_version", "")),
+        ("recipient_identity_lookup_failed", lambda c: c.metadata.__setitem__("recipient_identity_status", "lookup_failed")),
+        ("recipient_identity_lookup_skipped", lambda c: c.metadata.__setitem__("recipient_identity_status", "lookup_skipped")),
     ],
 )
 def test_tampered_verified_no_listed_target_fails_closed(tmp_path: Path, label: str, mutate: Any) -> None:
@@ -1980,9 +1982,758 @@ def test_tampered_verified_no_listed_target_fails_closed(tmp_path: Path, label: 
     cohort = CohortConfig("c_3m_100k", str(tmp_path / label), "3m", "100k", use_llm=False, committee_mode="formula")
     cfg = GenerationConfig(enabled_strategies=("govt_contracts",))
     runner, _ = _seed_runner(tmp_path / label, [cohort], cfg, {}, [], strategies=[StubGovt()], processed_at=session_close(SESSION))
+    valid_cov = {
+        "mode": "exhaustive_window",
+        "complete": True,
+        "issuer_attribution": {"complete": True, "lookup_failures": 0, "unresolved": 0},
+    }
     try:
-        _, _, health = runner._screen_for_horizon({"usaspending": {"data": {"contracts": []}}}, SESSION.isoformat(), "3m")
+        _, _, health = runner._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": []}, "coverage": valid_cov}},
+            SESSION.isoformat(), "3m",
+        )
         assert health[0].status == "data_failure", label
         assert health[0].evidence["provider_errors"] == {"analysis": "required_evidence_unavailable"}, label
+    finally:
+        runner.close()
+
+
+def test_govt_contracts_partial_crosswalk_unresolved_does_not_degrade_verified_no_listed_target(
+    tmp_path: Path,
+) -> None:
+    """Partial crosswalk coverage (unresolved>=1, lookup_failures=0) keeps reviewed awards healthy."""
+    assert_worktree_import()
+    tickers, verified = _sample_verified_contracts(1, [40e6])
+    priv_1 = {
+        "award_id": "PRIV-REV-1",
+        "award_key": "KEY-PRIV-REV-1",
+        "award_scope": "new_awards_only",
+        "amount_basis": "cumulative_award_obligations",
+        "base_obligation_date": SESSION.isoformat(),
+        "observed_at": f"{SESSION.isoformat()}T14:00:00Z",
+        "recipient_name": "REVIEWED PRIVATE ENTITY 1",
+        "recipient_uei": "SQLVDBFQ4SD8",
+        "recipient_identity_status": "native_award_verified",
+        "amount": 95e6,
+    }
+    priv_2 = {
+        **priv_1,
+        "award_id": "PRIV-REV-2",
+        "award_key": "KEY-PRIV-REV-2",
+        "recipient_name": "REVIEWED PRIVATE ENTITY 2",
+        "recipient_uei": "DMFWBVTL9324",
+        "amount": 85e6,
+    }
+    small_unv = {
+        **priv_1,
+        "award_id": "UNV-SMALL-1",
+        "award_key": "KEY-UNV-SMALL-1",
+        "recipient_name": "UNREVIEWED SMALL LLC",
+        "recipient_uei": "ZZZZZZZZZZZZ",
+        "amount": 20e6,
+    }
+    large_unv = {
+        **small_unv,
+        "award_id": "UNV-LARGE-1",
+        "award_key": "KEY-UNV-LARGE-1",
+        "recipient_name": "UNREVIEWED LARGE LLC",
+        "amount": 120e6,
+    }
+    partial_cov = {
+        "mode": "exhaustive_window",
+        "complete": True,
+        "issuer_attribution": {
+            "complete": False,
+            "lookup_failures": 0,
+            "resolved": 8,
+            "unresolved": 1,
+            "verified": 1,
+            "verified_no_listed_target": 7,
+            "crosswalk_version": "reviewed_2026-10-22",
+        },
+    }
+    capped_partial_cov = {
+        "mode": "exhaustive_window",
+        "complete": True,
+        "issuer_attribution": {
+            **partial_cov["issuer_attribution"],
+            "unresolved": 3,
+            "detail_lookups_performed": 2,
+            "detail_lookups_skipped": 2,
+            "max_detail_lookups": 2,
+        },
+    }
+    caps = {t: {"market_cap": 1e9, "as_of_date": SESSION.isoformat()} for t in tickers}
+
+    class StaticProfiles:
+        def is_available(self) -> bool:
+            return True
+
+        def fetch_profiles(self, _req: list[str]) -> dict[str, Any]:
+            return {"profiles": dict(caps)}
+
+    cohort = CohortConfig("c_3m_100k", str(tmp_path / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
+    leg_cfg = GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(scoring_mode="absolute_legacy"))
+    cap_cfg = GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(scoring_mode="cap_normalized"))
+    enr_registry = SimpleNamespace(get=lambda n: StaticProfiles() if n == "enrichment" else None)
+
+    r_leg, _ = _seed_runner(tmp_path / "leg", [cohort], leg_cfg, {}, tickers, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
+    r_cap, s_cap = _seed_runner(tmp_path / "cap", [cohort], cap_cfg, {}, tickers, registry=enr_registry, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
+    r_cap_excl, s_cap_excl = _seed_runner(tmp_path / "cap_excl", [cohort], cap_cfg, {}, tickers, registry=enr_registry, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
+    r_leg_admit, _ = _seed_runner(tmp_path / "leg_admit", [cohort], leg_cfg, {}, tickers, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
+    r_cap_admit, s_cap_admit = _seed_runner(tmp_path / "cap_admit", [cohort], cap_cfg, {}, tickers, registry=enr_registry, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
+    r_skip_leg, _ = _seed_runner(tmp_path / "skip_leg", [cohort], leg_cfg, {}, tickers, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
+    r_skip_cap, s_skip_cap = _seed_runner(tmp_path / "skip_cap", [cohort], cap_cfg, {}, tickers, registry=enr_registry, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
+    r_cand_fail, _ = _seed_runner(tmp_path / "cand_fail", [cohort], leg_cfg, {}, tickers, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
+    r_cand_skip, _ = _seed_runner(tmp_path / "cand_skip", [cohort], leg_cfg, {}, tickers, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
+    try:
+        # 1. absolute_legacy: 1 verified + 2 reviewed private admitted (1 smaller unresolved excluded by budget)
+        _, _, h_leg = r_leg._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": [*verified, priv_1, priv_2, small_unv]}, "coverage": partial_cov}},
+            SESSION.isoformat(), "3m",
+        )
+        assert h_leg[0].status == "signals"
+        assert "provider_errors" not in h_leg[0].evidence
+        assert h_leg[0].evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
+        assert h_leg[0].evidence["actionable_candidate_count"] == 1
+
+        # 2. cap_normalized deferred: 1 verified + 2 reviewed private -> healthy before & after finalization
+        cap_sigs, cap_reg, cap_h = r_cap._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": [*verified, priv_1, priv_2]}, "coverage": partial_cov}},
+            SESSION.isoformat(), "3m",
+        )
+        assert cap_h[0].status == "signals"
+        assert "provider_errors" not in cap_h[0].evidence
+        s_cap.horizon_signals["3m"] = (cap_sigs, cap_reg, cap_h)
+        r_cap._prefetch_and_apply_govt_cap_normalization(s_cap)
+        fin_h = s_cap.horizon_signals["3m"][2][0]
+        assert fin_h.status == "signals"
+        assert "provider_errors" not in fin_h.evidence
+        assert fin_h.evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
+        assert fin_h.evidence["actionable_candidate_count"] == 1
+
+        # 3. cap_normalized deferred: smaller unresolved is clean scope-skip pre-finalization, then excluded by budget=3
+        ex_sigs, ex_reg, ex_h = r_cap_excl._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": [*verified, priv_1, priv_2, small_unv]}, "coverage": partial_cov}},
+            SESSION.isoformat(), "3m",
+        )
+        assert ex_h[0].status == "signals"
+        assert "provider_errors" not in ex_h[0].evidence
+        assert ex_h[0].evidence["non_actionable_reasons"] == [
+            "unverified_recipient_issuer",
+            "verified_no_listed_target",
+        ]
+        assert ex_h[0].evidence["unreviewed_award_count"] == 1
+        assert ex_h[0].evidence["unreviewed_award_ids"] == ["UNV-SMALL-1"]
+        s_cap_excl.horizon_signals["3m"] = (ex_sigs, ex_reg, ex_h)
+        r_cap_excl._prefetch_and_apply_govt_cap_normalization(s_cap_excl)
+        fin_ex_h = s_cap_excl.horizon_signals["3m"][2][0]
+        assert fin_ex_h.status == "signals"
+        assert "provider_errors" not in fin_ex_h.evidence
+        assert fin_ex_h.evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
+        assert "unreviewed_award_count" not in fin_ex_h.evidence
+        assert "unreviewed_award_ids" not in fin_ex_h.evidence
+        assert fin_ex_h.evidence["actionable_candidate_count"] == 1
+
+        # 4. Cleanly-fetched admitted unresolved candidate is a non-degrading scope skip in both modes
+        _, _, h_leg_admit = r_leg_admit._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": [*verified, priv_1, large_unv]}, "coverage": partial_cov}},
+            SESSION.isoformat(), "3m",
+        )
+        assert h_leg_admit[0].status == "signals"
+        assert "provider_errors" not in h_leg_admit[0].evidence
+        assert h_leg_admit[0].evidence["non_actionable_reasons"] == [
+            "unverified_recipient_issuer",
+            "verified_no_listed_target",
+        ]
+        assert h_leg_admit[0].evidence["actionable_candidate_count"] == 1
+        assert h_leg_admit[0].evidence["unreviewed_award_count"] == 1
+        assert h_leg_admit[0].evidence["unreviewed_award_ids"] == ["UNV-LARGE-1"]
+
+        ad_sigs, ad_reg, ad_h = r_cap_admit._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": [*verified, priv_1, large_unv]}, "coverage": partial_cov}},
+            SESSION.isoformat(), "3m",
+        )
+        assert ad_h[0].status == "signals"
+        assert "provider_errors" not in ad_h[0].evidence
+        s_cap_admit.horizon_signals["3m"] = (ad_sigs, ad_reg, ad_h)
+        r_cap_admit._prefetch_and_apply_govt_cap_normalization(s_cap_admit)
+        fin_ad_h = s_cap_admit.horizon_signals["3m"][2][0]
+        assert fin_ad_h.status == "signals"
+        assert "provider_errors" not in fin_ad_h.evidence
+        assert fin_ad_h.evidence["non_actionable_reasons"] == [
+            "unverified_recipient_issuer",
+            "verified_no_listed_target",
+        ]
+        assert fin_ad_h.evidence["actionable_candidate_count"] == 1
+        assert fin_ad_h.evidence["unreviewed_award_count"] == 1
+        assert fin_ad_h.evidence["unreviewed_award_ids"] == ["UNV-LARGE-1"]
+
+        # 5. Valid positive detail_lookups_skipped keeps reviewed awards healthy in both modes
+        _, _, h_skip_leg = r_skip_leg._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": [*verified, priv_1, priv_2, small_unv]}, "coverage": capped_partial_cov}},
+            SESSION.isoformat(), "3m",
+        )
+        assert h_skip_leg[0].status == "signals"
+        assert "provider_errors" not in h_skip_leg[0].evidence
+        assert h_skip_leg[0].evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
+        assert h_skip_leg[0].evidence["actionable_candidate_count"] == 1
+
+        sk_sigs, sk_reg, sk_h = r_skip_cap._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": [*verified, priv_1, priv_2]}, "coverage": capped_partial_cov}},
+            SESSION.isoformat(), "3m",
+        )
+        assert sk_h[0].status == "signals"
+        s_skip_cap.horizon_signals["3m"] = (sk_sigs, sk_reg, sk_h)
+        r_skip_cap._prefetch_and_apply_govt_cap_normalization(s_skip_cap)
+        fin_sk_h = s_skip_cap.horizon_signals["3m"][2][0]
+        assert fin_sk_h.status == "signals"
+        assert "provider_errors" not in fin_sk_h.evidence
+        assert fin_sk_h.evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
+        assert fin_sk_h.evidence["actionable_candidate_count"] == 1
+
+        # 6. Fail-closed: candidate with recipient_identity_status lookup_failed / lookup_skipped
+        priv_failed = {**priv_1, "recipient_identity_status": "lookup_failed"}
+        priv_skipped = {**priv_1, "recipient_identity_status": "lookup_skipped"}
+        _, _, h_cf = r_cand_fail._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": [*verified, priv_failed]}, "coverage": partial_cov}},
+            SESSION.isoformat(), "3m",
+        )
+        assert h_cf[0].status == "data_failure"
+        assert h_cf[0].evidence["provider_errors"] == {"analysis": "required_evidence_unavailable"}
+
+        _, _, h_cs = r_cand_skip._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": [*verified, priv_skipped]}, "coverage": capped_partial_cov}},
+            SESSION.isoformat(), "3m",
+        )
+        assert h_cs[0].status == "data_failure"
+        assert h_cs[0].evidence["provider_errors"] == {"analysis": "required_evidence_unavailable"}
+    finally:
+        for r in (
+            r_leg, r_cap, r_cap_excl, r_leg_admit, r_cap_admit,
+            r_skip_leg, r_skip_cap, r_cand_fail, r_cand_skip,
+        ):
+            r.close()
+
+
+@pytest.mark.parametrize(
+    "label,bad_cov",
+    [
+        ("missing_coverage_key", ...),
+        ("null_coverage", None),
+        ("non_mapping_coverage", "corrupted"),
+        ("empty_coverage", {}),
+        (
+            "missing_window_complete",
+            {"mode": "exhaustive_window", "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1}},
+        ),
+        (
+            "window_incomplete_with_complete_attr",
+            {"mode": "exhaustive_window", "complete": False, "issuer_attribution": {"complete": True, "lookup_failures": 0, "unresolved": 0}},
+        ),
+        (
+            "window_incomplete_with_partial_attr",
+            {"mode": "exhaustive_window", "complete": False, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1}},
+        ),
+        (
+            "missing_issuer_attribution",
+            {"mode": "exhaustive_window", "complete": True},
+        ),
+        (
+            "non_mapping_issuer_attribution",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": "corrupted"},
+        ),
+        (
+            "missing_attr_complete",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"lookup_failures": 0, "unresolved": 0}},
+        ),
+        (
+            "missing_lookup_failures_when_complete",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": True, "unresolved": 0}},
+        ),
+        (
+            "missing_unresolved_when_complete",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": True, "lookup_failures": 0}},
+        ),
+        (
+            "lookup_failures_nonzero",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 1, "unresolved": 1}},
+        ),
+        (
+            "lookup_failures_negative",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": -1, "unresolved": 1}},
+        ),
+        (
+            "lookup_failures_float_zero",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0.0, "unresolved": 1}},
+        ),
+        (
+            "lookup_failures_nan",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": float("nan"), "unresolved": 1}},
+        ),
+        (
+            "lookup_failures_missing_when_incomplete",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "unresolved": 1}},
+        ),
+        (
+            "lookup_failures_bool",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": False, "unresolved": 1}},
+        ),
+        (
+            "incomplete_attr_zero_unresolved",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 0}},
+        ),
+        (
+            "incomplete_attr_negative_unresolved",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": -1}},
+        ),
+        (
+            "incomplete_attr_missing_unresolved",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0}},
+        ),
+        (
+            "incomplete_attr_bool_unresolved",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": True}},
+        ),
+        (
+            "complete_attr_nonzero_unresolved",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": True, "lookup_failures": 0, "unresolved": 1}},
+        ),
+        (
+            "detail_lookups_skipped_negative",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1, "detail_lookups_skipped": -1}},
+        ),
+        (
+            "detail_lookups_skipped_bool_true",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1, "detail_lookups_skipped": True}},
+        ),
+        (
+            "detail_lookups_skipped_bool_false",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1, "detail_lookups_skipped": False}},
+        ),
+        (
+            "detail_lookups_skipped_float",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1, "detail_lookups_skipped": 0.0}},
+        ),
+        (
+            "detail_lookups_skipped_none",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1, "detail_lookups_skipped": None}},
+        ),
+        (
+            "detail_lookups_skipped_str",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1, "detail_lookups_skipped": "2"}},
+        ),
+        (
+            "complete_attr_nonzero_detail_lookups_skipped",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": True, "lookup_failures": 0, "unresolved": 0, "detail_lookups_skipped": 1}},
+        ),
+        (
+            "detail_lookups_skipped_exceeds_unresolved",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1, "detail_lookups_skipped": 2}},
+        ),
+    ],
+)
+def test_govt_contracts_verified_no_listed_target_coverage_fail_closed(
+    tmp_path: Path, label: str, bad_cov: Any
+) -> None:
+    """Incomplete window, lookup failures, or missing/malformed attribution coverage must fail closed."""
+    assert_worktree_import()
+    tickers, verified = _sample_verified_contracts(1, [40e6])
+    private_award = {
+        "award_id": "PRIV-REV-1",
+        "award_key": "KEY-PRIV-REV-1",
+        "award_scope": "new_awards_only",
+        "amount_basis": "cumulative_award_obligations",
+        "base_obligation_date": SESSION.isoformat(),
+        "observed_at": f"{SESSION.isoformat()}T14:00:00Z",
+        "recipient_name": "REVIEWED PRIVATE ENTITY",
+        "recipient_uei": "SQLVDBFQ4SD8",
+        "recipient_identity_status": "native_award_verified",
+        "amount": 95e6,
+    }
+    caps = {t: {"market_cap": 1e9, "as_of_date": SESSION.isoformat()} for t in tickers}
+
+    class StaticProfiles:
+        def is_available(self) -> bool:
+            return True
+
+        def fetch_profiles(self, _req: list[str]) -> dict[str, Any]:
+            return {"profiles": dict(caps)}
+
+    cohort = CohortConfig("c_3m_100k", str(tmp_path / label), "3m", "100k", use_llm=False, committee_mode="formula")
+    leg_cfg = GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(scoring_mode="absolute_legacy"))
+    runner, _ = _seed_runner(tmp_path / label / "leg", [cohort], leg_cfg, {}, tickers, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
+    usa_payload: dict[str, Any] = {"data": {"contracts": [*verified, private_award]}}
+    if bad_cov is not ...:
+        usa_payload["coverage"] = bad_cov
+    try:
+        _, _, health = runner._screen_for_horizon({"usaspending": usa_payload}, SESSION.isoformat(), "3m")
+        assert health[0].status == "data_failure", label
+        assert health[0].evidence["provider_errors"] == {"analysis": "required_evidence_unavailable"}, label
+    finally:
+        runner.close()
+
+    # Also prove deferred cap_normalized finalization stays fail-closed on missing/invalid coverage.
+    if label in {
+        "missing_coverage_key",
+        "lookup_failures_nonzero",
+        "window_incomplete_with_partial_attr",
+        "incomplete_attr_zero_unresolved",
+        "detail_lookups_skipped_negative",
+        "detail_lookups_skipped_exceeds_unresolved",
+    }:
+        cap_cfg = GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(scoring_mode="cap_normalized"))
+        enr_registry = SimpleNamespace(get=lambda n: StaticProfiles() if n == "enrichment" else None)
+        r_cap, s_cap = _seed_runner(
+            tmp_path / label / "cap", [cohort], cap_cfg, {}, tickers,
+            registry=enr_registry, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION),
+        )
+        try:
+            sigs, reg, cap_h = r_cap._screen_for_horizon({"usaspending": usa_payload}, SESSION.isoformat(), "3m")
+            s_cap.horizon_signals["3m"] = (sigs, reg, cap_h)
+            r_cap._prefetch_and_apply_govt_cap_normalization(s_cap)
+            fin_h = s_cap.horizon_signals["3m"][2][0]
+            assert fin_h.status == "data_failure", label
+            assert fin_h.evidence["provider_errors"] == {"analysis": "required_evidence_unavailable"}, label
+        finally:
+            r_cap.close()
+
+
+@pytest.mark.parametrize(
+    "identity_status",
+    ["native_award_verified", "search_recipient", "missing_native_recipient"],
+)
+def test_govt_contracts_clean_unverified_scope_skip_both_modes_and_quiet_anomaly(
+    tmp_path: Path, identity_status: str
+) -> None:
+    """Cleanly-fetched admitted unverified awards skip without degrading and emit a quiet anomaly."""
+    assert_worktree_import()
+    tickers, verified = _sample_verified_contracts(1, [40e6])
+    unv_award = {
+        "award_id": "UNV-CLEAN-1",
+        "award_key": "KEY-UNV-CLEAN-1",
+        "award_scope": "new_awards_only",
+        "amount_basis": "cumulative_award_obligations",
+        "base_obligation_date": SESSION.isoformat(),
+        "observed_at": f"{SESSION.isoformat()}T14:00:00Z",
+        "recipient_name": "UNREVIEWED CONTRACTOR LLC",
+        "recipient_uei": "" if identity_status == "missing_native_recipient" else "ZZZZZZZZZZZZ",
+        "recipient_identity_status": identity_status,
+        "amount": 120e6,
+    }
+    cov_plain = {
+        "mode": "exhaustive_window",
+        "complete": True,
+        "issuer_attribution": {
+            "complete": False,
+            "lookup_failures": 0,
+            "resolved": 1,
+            "unresolved": 1,
+            "verified": 1,
+            "verified_no_listed_target": 0,
+            "crosswalk_version": "reviewed_2026-10-22",
+        },
+    }
+    cov_with_valid_skip = {
+        "mode": "exhaustive_window",
+        "complete": True,
+        "issuer_attribution": {
+            **cov_plain["issuer_attribution"],
+            "unresolved": 3,
+            "detail_lookups_performed": 2,
+            "detail_lookups_skipped": 2,
+            "max_detail_lookups": 2,
+        },
+    }
+    caps = {t: {"market_cap": 1e9, "as_of_date": SESSION.isoformat()} for t in tickers}
+
+    class StaticProfiles:
+        def is_available(self) -> bool:
+            return True
+
+        def fetch_profiles(self, _req: list[str]) -> dict[str, Any]:
+            return {"profiles": dict(caps)}
+
+    enr_registry = SimpleNamespace(get=lambda n: StaticProfiles() if n == "enrichment" else None)
+    cohort = CohortConfig("c_3m_100k", str(tmp_path / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
+    leg_cfg = GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(scoring_mode="absolute_legacy"))
+    cap_cfg = GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(scoring_mode="cap_normalized"))
+
+    for case_name, contracts, cov, expected_actionable in (
+        ("mixed_plain", [*verified, unv_award], cov_plain, 1),
+        ("unverified_only", [unv_award], cov_plain, 0),
+        ("mixed_with_valid_skip", [*verified, unv_award], cov_with_valid_skip, 1),
+    ):
+        case_dir = tmp_path / identity_status / case_name
+        r_leg, _ = _seed_runner(
+            case_dir / "leg", [cohort], leg_cfg, {}, tickers,
+            strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION),
+        )
+        r_cap, s_cap = _seed_runner(
+            case_dir / "cap", [cohort], cap_cfg, {}, tickers,
+            registry=enr_registry, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION),
+        )
+        try:
+            leg_sigs, _, leg_h = r_leg._screen_for_horizon(
+                {"usaspending": {"data": {"contracts": contracts}, "coverage": cov}},
+                SESSION.isoformat(), "3m",
+            )
+            assert leg_h[0].status == "signals", (identity_status, case_name)
+            assert "provider_errors" not in leg_h[0].evidence
+            assert leg_h[0].evidence["non_actionable_reasons"] == ["unverified_recipient_issuer"]
+            assert leg_h[0].evidence["actionable_candidate_count"] == expected_actionable
+            assert leg_h[0].evidence["unreviewed_award_count"] == 1
+            assert leg_h[0].evidence["unreviewed_award_ids"] == ["UNV-CLEAN-1"]
+            assert len(leg_sigs) == expected_actionable
+
+            cap_sigs, cap_reg, cap_h = r_cap._screen_for_horizon(
+                {"usaspending": {"data": {"contracts": contracts}, "coverage": cov}},
+                SESSION.isoformat(), "3m",
+            )
+            assert cap_h[0].status == "signals"
+            assert "provider_errors" not in cap_h[0].evidence
+            s_cap.horizon_signals["3m"] = (cap_sigs, cap_reg, cap_h)
+            r_cap._prefetch_and_apply_govt_cap_normalization(s_cap)
+            fin_sigs, _, fin_h = s_cap.horizon_signals["3m"]
+            assert fin_h[0].status == "signals"
+            assert "provider_errors" not in fin_h[0].evidence
+            assert fin_h[0].evidence["non_actionable_reasons"] == ["unverified_recipient_issuer"]
+            assert fin_h[0].evidence["actionable_candidate_count"] == expected_actionable
+            assert fin_h[0].evidence["unreviewed_award_count"] == 1
+            assert fin_h[0].evidence["unreviewed_award_ids"] == ["UNV-CLEAN-1"]
+            assert fin_h[0].evidence["cap_normalization_deferred"] is False
+            assert len(fin_sigs) == expected_actionable
+        finally:
+            r_leg.close()
+            r_cap.close()
+
+
+@pytest.mark.parametrize(
+    "label,contracts_kind,cov",
+    [
+        (
+            "lookup_failures_nonzero",
+            "clean_unv",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 1, "unresolved": 1}},
+        ),
+        (
+            "candidate_lookup_failed",
+            "lookup_failed",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1}},
+        ),
+        (
+            "candidate_lookup_skipped",
+            "lookup_skipped",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 2, "detail_lookups_skipped": 1}},
+        ),
+        (
+            "uei_issuer_conflict",
+            "uei_conflict",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1}},
+        ),
+        (
+            "listed_vs_private_conflict",
+            "listed_private_conflict",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1}},
+        ),
+        (
+            "unresolved_zero_contradiction",
+            "clean_unv",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": True, "lookup_failures": 0, "unresolved": 0}},
+        ),
+        (
+            "detail_lookups_skipped_exceeds_unresolved",
+            "clean_unv",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1, "detail_lookups_skipped": 2}},
+        ),
+        (
+            "detail_lookups_skipped_equals_unresolved_with_clean_unv",
+            "clean_unv",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1, "detail_lookups_skipped": 1}},
+        ),
+        (
+            "two_unverified_exceeds_unresolved_one",
+            "two_clean_unv",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1}},
+        ),
+        ("missing_coverage", "clean_unv", ...),
+        (
+            "window_incomplete",
+            "clean_unv",
+            {"mode": "exhaustive_window", "complete": False, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1}},
+        ),
+        (
+            "lookup_failures_bool",
+            "clean_unv",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": False, "unresolved": 1}},
+        ),
+        (
+            "detail_lookups_skipped_negative",
+            "clean_unv",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 2, "detail_lookups_skipped": -1}},
+        ),
+        (
+            "detail_lookups_skipped_bool",
+            "clean_unv",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 2, "detail_lookups_skipped": True}},
+        ),
+    ],
+)
+def test_govt_contracts_unverified_issuer_fail_closed_matrix(
+    tmp_path: Path, label: str, contracts_kind: str, cov: Any
+) -> None:
+    """Every non-clean unverified / conflict / contradictory-coverage case must fail closed in both modes."""
+    assert_worktree_import()
+    tickers, verified = _sample_verified_contracts(1, [40e6])
+    base_unv = {
+        "award_id": "UNV-FC-1",
+        "award_key": "KEY-UNV-FC-1",
+        "award_scope": "new_awards_only",
+        "amount_basis": "cumulative_award_obligations",
+        "base_obligation_date": SESSION.isoformat(),
+        "observed_at": f"{SESSION.isoformat()}T14:00:00Z",
+        "recipient_name": "UNREVIEWED LLC",
+        "recipient_uei": "ZZZZZZZZZZZZ",
+        "recipient_identity_status": "native_award_verified",
+        "amount": 120e6,
+    }
+    if contracts_kind == "clean_unv":
+        extra = [base_unv]
+    elif contracts_kind == "two_clean_unv":
+        extra = [base_unv, {**base_unv, "award_id": "UNV-FC-2", "award_key": "KEY-UNV-FC-2", "amount": 110e6}]
+    elif contracts_kind == "lookup_failed":
+        extra = [{**base_unv, "recipient_identity_status": "lookup_failed"}]
+    elif contracts_kind == "lookup_skipped":
+        extra = [{**base_unv, "recipient_identity_status": "lookup_skipped"}]
+    elif contracts_kind == "uei_conflict":
+        extra = [{**base_unv, "recipient_uei": "WZWRLY4G3PL8", "parent_recipient_uei": "ZFN2JJXBLZT3"}]
+    elif contracts_kind == "listed_private_conflict":
+        extra = [{**base_unv, "recipient_uei": "WZWRLY4G3PL8", "parent_recipient_uei": "SQLVDBFQ4SD8"}]
+    else:
+        raise AssertionError(contracts_kind)
+
+    caps = {t: {"market_cap": 1e9, "as_of_date": SESSION.isoformat()} for t in tickers}
+
+    class StaticProfiles:
+        def is_available(self) -> bool:
+            return True
+
+        def fetch_profiles(self, _req: list[str]) -> dict[str, Any]:
+            return {"profiles": dict(caps)}
+
+    enr_registry = SimpleNamespace(get=lambda n: StaticProfiles() if n == "enrichment" else None)
+    cohort = CohortConfig("c_3m_100k", str(tmp_path / label), "3m", "100k", use_llm=False, committee_mode="formula")
+    leg_cfg = GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(scoring_mode="absolute_legacy"))
+    cap_cfg = GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(scoring_mode="cap_normalized"))
+    usa_payload: dict[str, Any] = {"data": {"contracts": [*verified, *extra]}}
+    if cov is not ...:
+        usa_payload["coverage"] = cov
+
+    r_leg, _ = _seed_runner(
+        tmp_path / label / "leg", [cohort], leg_cfg, {}, tickers,
+        strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION),
+    )
+    r_cap, s_cap = _seed_runner(
+        tmp_path / label / "cap", [cohort], cap_cfg, {}, tickers,
+        registry=enr_registry, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION),
+    )
+    try:
+        _, _, h_leg = r_leg._screen_for_horizon({"usaspending": usa_payload}, SESSION.isoformat(), "3m")
+        assert h_leg[0].status == "data_failure", label
+        assert h_leg[0].evidence["provider_errors"] == {"analysis": "required_evidence_unavailable"}, label
+        assert "unreviewed_award_ids" not in h_leg[0].evidence
+        assert "unreviewed_award_count" not in h_leg[0].evidence
+
+        sigs, reg, cap_h = r_cap._screen_for_horizon({"usaspending": usa_payload}, SESSION.isoformat(), "3m")
+        s_cap.horizon_signals["3m"] = (sigs, reg, cap_h)
+        r_cap._prefetch_and_apply_govt_cap_normalization(s_cap)
+        fin_h = s_cap.horizon_signals["3m"][2][0]
+        assert fin_h.status == "data_failure", label
+        assert fin_h.evidence["provider_errors"] == {"analysis": "required_evidence_unavailable"}, label
+        assert "unreviewed_award_ids" not in fin_h.evidence
+        assert "unreviewed_award_count" not in fin_h.evidence
+    finally:
+        r_leg.close()
+        r_cap.close()
+
+
+@pytest.mark.parametrize(
+    "label,mutate",
+    [
+        ("clean_control", None),
+        ("non_empty_ticker", lambda c: setattr(c, "ticker", "FAKE")),
+        ("not_journal_only", lambda c: setattr(c, "journal_only", False)),
+        ("journal_only_non_bool", lambda c: setattr(c, "journal_only", 1)),
+        ("wrong_source", lambda c: c.metadata.__setitem__("source", "other")),
+        ("analysis_failure_reason", lambda c: c.metadata.__setitem__("analysis_failure_reason", "timeout")),
+        ("attr_resolved_true", lambda c: c.metadata["issuer_attribution"].__setitem__("resolved", True)),
+        ("attr_verified_true", lambda c: c.metadata["issuer_attribution"].__setitem__("verified", True)),
+        ("attr_wrong_status", lambda c: c.metadata["issuer_attribution"].__setitem__("status", "verified_no_listed_target")),
+        ("attr_conflict_reason", lambda c: c.metadata["issuer_attribution"].__setitem__("reason", "conflicting_recipient_issuer")),
+        ("recipient_identity_lookup_failed", lambda c: c.metadata.__setitem__("recipient_identity_status", "lookup_failed")),
+        ("recipient_identity_lookup_skipped", lambda c: c.metadata.__setitem__("recipient_identity_status", "lookup_skipped")),
+        ("recipient_identity_conflict", lambda c: c.metadata.__setitem__("recipient_identity_status", "conflict")),
+        ("recipient_identity_ambiguous", lambda c: c.metadata.__setitem__("recipient_identity_status", "ambiguous")),
+        ("recipient_identity_empty", lambda c: c.metadata.__setitem__("recipient_identity_status", "")),
+        ("recipient_identity_missing", lambda c: c.metadata.pop("recipient_identity_status", None)),
+    ],
+)
+def test_tampered_unverified_recipient_issuer_fails_closed(tmp_path: Path, label: str, mutate: Any) -> None:
+    """Any malformed/tampered unverified_recipient_issuer candidate metadata must stay data_failure."""
+    assert_worktree_import()
+    from tradingagents.strategies.modules.base import Candidate
+
+    class StubGovt:
+        name = "govt_contracts"
+        data_sources = ("usaspending",)
+
+        def get_default_params(self, horizon: str = "3m") -> dict[str, Any]:
+            return {}
+
+        def screen(self, _data: Any, trading_date: str, _params: Any) -> list[Candidate]:
+            cand = Candidate(
+                ticker="",
+                date=trading_date,
+                direction="long",
+                score=0.2,
+                journal_only=True,
+                metadata={
+                    "source": "usaspending",
+                    "award_id": "UNV-STUB-1",
+                    "recipient_identity_status": "native_award_verified",
+                    "non_actionable_reason": "unverified_recipient_issuer",
+                    "issuer_attribution": {
+                        "status": "unresolved",
+                        "resolved": False,
+                        "verified": False,
+                        "reason": "unverified_recipient_issuer",
+                    },
+                },
+            )
+            if mutate is not None:
+                mutate(cand)
+            return [cand]
+
+    cohort = CohortConfig("c_3m_100k", str(tmp_path / label), "3m", "100k", use_llm=False, committee_mode="formula")
+    cfg = GenerationConfig(enabled_strategies=("govt_contracts",))
+    runner, _ = _seed_runner(tmp_path / label, [cohort], cfg, {}, [], strategies=[StubGovt()], processed_at=session_close(SESSION))
+    valid_partial_cov = {
+        "mode": "exhaustive_window",
+        "complete": True,
+        "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1},
+    }
+    try:
+        _, _, health = runner._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": []}, "coverage": valid_partial_cov}},
+            SESSION.isoformat(), "3m",
+        )
+        if mutate is None:
+            assert health[0].status == "signals", label
+            assert "provider_errors" not in health[0].evidence
+            assert health[0].evidence["unreviewed_award_ids"] == ["UNV-STUB-1"]
+        else:
+            assert health[0].status == "data_failure", label
+            assert health[0].evidence["provider_errors"] == {"analysis": "required_evidence_unavailable"}, label
+            assert "unreviewed_award_ids" not in health[0].evidence
     finally:
         runner.close()
