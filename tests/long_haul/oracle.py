@@ -10,7 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from tradingagents.strategies.execution.cost_model import quantize_cash
 from tradingagents.strategies.orchestration.operational_report import check_session_invariants
@@ -60,6 +60,9 @@ class SessionOracle:
         *,
         expected_cohorts: Sequence[str] | None = None,
         require_staging: bool = True,
+        allow_govt_contracts_data_failure: bool = False,
+        operational_report: Mapping[str, Any] | None = None,
+        require_clean_outcome: bool = False,
     ) -> list[InvariantViolation]:
         """Verify canonical production invariants plus test-only fill/exposure/SQLite checks."""
         sess_str = session.isoformat()
@@ -302,6 +305,62 @@ class SessionOracle:
                     f"{len(dup_signals)} duplicate signal keys on {sess_str}",
                 )
             )
+
+        #    (d) Unexpected session degradation / govt_contracts data_failure on non-fault sessions
+        if not allow_govt_contracts_data_failure:
+            govt_failures = conn.execute(
+                """SELECT health_id, payload_json
+                   FROM strategy_health
+                   WHERE session = ? AND strategy = 'govt_contracts' AND status = 'data_failure'
+                   ORDER BY health_id""",
+                (sess_str,),
+            ).fetchall()
+            if govt_failures:
+                details: list[str] = []
+                for health_id, raw_payload in govt_failures:
+                    try:
+                        payload = json.loads(raw_payload)
+                    except ValueError:
+                        payload = {}
+                    ev = payload.get("evidence") if isinstance(payload, dict) else {}
+                    errs = ev.get("provider_errors") if isinstance(ev, dict) else {}
+                    policy_id = payload.get("policy_id", "") if isinstance(payload, dict) else ""
+                    details.append(f"{policy_id or health_id}:{errs}")
+                violations.append(
+                    InvariantViolation(
+                        sess_str,
+                        "*",
+                        "unexpected_degraded_session",
+                        f"govt_contracts data_failure without usaspending fault: {', '.join(details)}",
+                    )
+                )
+
+        if require_clean_outcome:
+            if operational_report is None:
+                violations.append(
+                    InvariantViolation(
+                        sess_str,
+                        "*",
+                        "unexpected_degraded_session",
+                        "operational_report missing while require_clean_outcome=True",
+                    )
+                )
+            else:
+                outcome = operational_report.get("outcome")
+                input_cov_valid = operational_report.get("input_coverage_valid")
+                source_failures = operational_report.get("source_health_failures") or []
+                if outcome != "clean" or input_cov_valid is not True or source_failures:
+                    violations.append(
+                        InvariantViolation(
+                            sess_str,
+                            "*",
+                            "unexpected_degraded_session",
+                            (
+                                f"outcome={outcome!r} input_coverage_valid={input_cov_valid!r} "
+                                f"source_health_failures={source_failures!r}"
+                            ),
+                        )
+                    )
 
         return violations
 

@@ -249,6 +249,57 @@ def test_post_midnight_catchup_unsettled_dividend_bug(tmp_path: Path) -> None:
     assert report.ok, f"violations={report.violations[:3]}"
 
 
+def test_usaspending_mixed_partial_crosswalk_soak_clean(tmp_path: Path) -> None:
+    """Short no-fault soak with mixed USASpending partial-crosswalk awards stays clean end-to-end."""
+    report = run_soak(
+        tmp_path,
+        SoakConfig(
+            seed=2026,
+            sessions=7,
+            layout="isolated",
+            use_llm=True,
+            start_date=date(2026, 5, 1),
+            faults=FaultSchedule(),
+            reopen_every=0,
+        ),
+    )
+    assert report.ok, f"violations={report.violations[:5]}"
+
+    conn = sqlite3.connect(f"file:{report.db_path}?mode=ro", uri=True)
+    try:
+        rows = conn.execute(
+            """SELECT session, status, payload_json
+               FROM strategy_health
+               WHERE strategy = 'govt_contracts'
+               ORDER BY session"""
+        ).fetchall()
+        govt_signals = int(
+            conn.execute("SELECT COUNT(*) FROM signals WHERE strategy = 'govt_contracts'").fetchone()[0]
+        )
+    finally:
+        conn.close()
+
+    mixed_sessions: list[str] = []
+    for sess, status, raw_payload in rows:
+        payload = json.loads(raw_payload)
+        ev = payload.get("evidence", {})
+        usa_cov = (ev.get("source_coverage") or {}).get("usaspending") or {}
+        attr = usa_cov.get("issuer_attribution") or {}
+        if attr.get("complete") is False:
+            mixed_sessions.append(str(sess))
+            assert status == "signals", f"unexpected status={status!r} on mixed session {sess}: {ev}"
+            assert attr.get("verified", 0) >= 1
+            assert attr.get("verified_no_listed_target", 0) >= 1
+            assert attr.get("unresolved", 0) >= 1
+            assert attr.get("lookup_failures") == 0
+            assert "verified_no_listed_target" in (ev.get("non_actionable_reasons") or [])
+            assert int(ev.get("excluded_count", 0)) >= 1
+            assert not ev.get("provider_errors")
+
+    assert len(mixed_sessions) >= 2, f"expected >=2 mixed USASpending sessions, saw {mixed_sessions}"
+    assert govt_signals >= 2, f"expected actionable govt_contracts signals, saw {govt_signals}"
+
+
 # ===========================================================================
 # Full 1-year (252-session) soak suite (@pytest.mark.soak)
 # ===========================================================================
