@@ -1,0 +1,133 @@
+{
+  "generated_at": "2026-12-09T15:53:16.367787+00:00",
+  "file_count": 18,
+  "max_file_bytes": 43922,
+  "files": {
+    "alpaca_corporate_actions_live.json": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 7497,
+      "sha256": "6be8d19d520114c432312604d6ba66ebaf698c539f867e7d16dd66b17688da1f",
+      "provider": "alpaca",
+      "row_count": 21
+    },
+    "alpaca_sip_bars_23_5_paginated.json": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 8021,
+      "sha256": "c3547248e1ca203506fd2bd668abac4bb5bd5dd44639ccf5a5074e17769f8cbf",
+      "provider": "alpaca",
+      "row_count": 30
+    },
+    "cftc_72hh_3qpy_52w.json.gz": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 3183,
+      "sha256": "2b86bb5d5de41825dbf52a62d0c065f2b7b4069366ecf180f0ce934bab9ed834",
+      "provider": "cftc",
+      "row_count": 275
+    },
+    "drought_monitor_52w.json.gz": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 9071,
+      "sha256": "f7dc4d0af860479db8b8502c07c675418478c4e135e15b2f5ed4c9a7a1fd1a86",
+      "provider": "drought_monitor",
+      "row_count": 540
+    },
+    "finnhub_live_earnings_news_peers.json": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 24658,
+      "sha256": "84f23e908b09e173fa0d3ec16b7822a090fc60a15988f9b376d24c755bc484e9",
+      "provider": "finnhub",
+      "row_count": 83
+    },
+    "finra_short_interest_live.json": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 7767,
+      "sha256": "636d349ca562c62cbc2c470a93dd5b7bd49e5bc32da8e71dde81b0a4acbcbb2b",
+      "provider": "finra",
+      "row_count": 15
+    },
+    "fred_all9_series_18m.json.gz": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 14810,
+      "sha256": "9b7f3c384f8a810cfb86fd86eed160a672dcceb781ae1fbe1d2f87905ec05658",
+      "provider": "fred",
+      "row_count": 2553
+    },
+    "gemini4_generate_content_live.json": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 5787,
+      "sha256": "f4742bf85011bfd463d17e7ee85ea6f89ac0788a89b7fcba45c935dd7fd84454",
+      "provider": "gemini4",
+      "row_count": 2
+    },
+    "kalshi_live_markets.json": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 32313,
+      "sha256": "f83b67c00bfac1716897e82dc975daad013798a307fcb31dbf46d7c14902c8b8",
+      "provider": "kalshi",
+      "row_count": 4
+    },
+    "ken_french_3f_5f_live.json.gz": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 1598,
+      "sha256": "01ee644e8d1090ae4c0b86a2b503b6355587d62cbb64d42b2e305cd7f9dcdf24",
+      "provider": "ken_french",
+      "row_count": 48
+    },
+    "noaa_ncei_access_2026_apr_may.csv.gz": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 5825,
+      "sha256": "653b55e7d6fbf8fb33e984579e5ebb1137c93aefda4ae7b383a5ff18f32ced32",
+      "provider": "noaa",
+      "row_count": 770
+    },
+    "polymarket_live_markets.json": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 31000,
+      "sha256": "e3a950b8ad0192a89d541bae0e55f80d344e3ac6df16a7641b20c4c01715da40",
+      "provider": "polymarket",
+      "row_count": 5
+    },
+    "sec_company_tickers_slice.json": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 3048,
+      "sha256": "d4ac5f76eb7a1999b1dc2fc3aa39f4be16fdaed71d793a3fb1ad1339a5a92eea",
+      "provider": "sec_edgar",
+      "row_count": 32
+    },
+    "usaspending_live_award_detail.json": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 7675,
+      "sha256": "c654f8de01ba150730ee9f3ab94c3b4c85bc0240b381ba7cb04ab5e4817a16eb",
+      "provider": "usaspending",
+      "row_count": 1
+    },
+    "usaspending_live_dec2026_mixed.json": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 7995,
+      "sha256": "2d5d6e686bfed866d7b76d715d545a2fd30bcf3bf709a83cff7d88a6f4b07efd",
+      "provider": "usaspending",
+      "row_count": 10
+    },
+    "usda_nass_2026_season.json.gz": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 43922,
+      "sha256": "35293c32bfcb5d7eef6236c6d72fb5a86f4569e11443bd5cef02db344493f086",
+      "provider": "usda",
+      "row_count": 970
+    },
+    "yfinance_multiindex_ohlcv_vix_actions.json.gz": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 7973,
+      "sha256": "65f26af3ef6d7b4a6b570ba89dc55be6f17459887cd9443222ac25901ec74a4c",
+      "provider": "yfinance",
+      "row_count": 140
+    },
+    "yfinance_ticker_info_equity_etf.json": {
+      "observed_at": "2026-12-09T15:53:16.367787+00:00",
+      "bytes": 28641,
+      "sha256": "372228a13a9503ce97181ee98f686e112a329331b50a28e8e0e2ecb0f259f1ff",
+      "provider": "yfinance",
+      "row_count": 4
+    }
+  }
+}

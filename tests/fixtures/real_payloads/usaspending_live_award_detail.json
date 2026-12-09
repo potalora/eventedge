@@ -1,0 +1,234 @@
+{
+  "id": 189552460,
+  "generated_unique_award_id": "CONT_AWD_47PB5227C0001_4740_-NONE-_-NONE-",
+  "piid": "47PB5227C0001",
+  "category": "contract",
+  "type": "D",
+  "type_description": "DEFINITIVE CONTRACT",
+  "description": "CONSTRUCTION SERVICES FOR THE ARMED FORCES RETIREMENT HOME SHERIDAN HALL BUILDING RENOVATION LOCATED AT 3700 NORTH CAPITOL STREET NW, WASHINGTON, DISTRICT OF COLUMBIA 20011-8400",
+  "total_obligation": 89806545.0,
+  "subaward_count": 0,
+  "total_subaward_amount": null,
+  "date_signed": "2026-12-03",
+  "base_exercised_options": 89806545.0,
+  "base_and_all_options": 179811546.0,
+  "total_account_outlay": 0,
+  "total_account_obligation": 0,
+  "account_outlays_by_defc": [],
+  "account_obligations_by_defc": [],
+  "parent_award": null,
+  "latest_transaction_contract_data": {
+    "idv_type_description": null,
+    "type_of_idc_description": null,
+    "referenced_idv_agency_iden": null,
+    "referenced_idv_agency_desc": null,
+    "solicitation_identifier": "47PB5226R0001",
+    "solicitation_procedures": "NP",
+    "number_of_offers_received": "2",
+    "extent_competed": "A",
+    "type_set_aside": "NONE",
+    "type_set_aside_description": "NO SET ASIDE USED.",
+    "evaluated_preference": "NONE",
+    "fed_biz_opps": "Y",
+    "fed_biz_opps_description": "YES",
+    "small_business_competitive": false,
+    "product_or_service_code": "Z2AA",
+    "naics": "236118",
+    "naics_description": "RESIDENTIAL REMODELERS",
+    "sea_transportation": null,
+    "clinger_cohen_act_planning": "N",
+    "labor_standards": "Y",
+    "cost_or_pricing_data": "N",
+    "domestic_or_foreign_entity": "A",
+    "foreign_funding": "X",
+    "major_program": null,
+    "program_acronym": null,
+    "subcontracting_plan": "F",
+    "multi_year_contract": "N",
+    "consolidated_contract": "D",
+    "type_of_contract_pricing": "J",
+    "national_interest_action": null,
+    "multiple_or_single_award_description": null,
+    "solicitation_procedures_description": "NEGOTIATED PROPOSAL/QUOTE",
+    "extent_competed_description": "FULL AND OPEN COMPETITION",
+    "other_than_full_and_open": null,
+    "other_than_full_and_open_description": null,
+    "commercial_item_acquisition": "D",
+    "commercial_item_acquisition_description": "COMMERCIAL PRODUCTS/SERVICES PROCEDURES NOT USED",
+    "commercial_item_test_program": "N",
+    "commercial_item_test_program_description": "NO",
+    "evaluated_preference_description": "NO PREFERENCE USED",
+    "fair_opportunity_limited": null,
+    "fair_opportunity_limited_description": null,
+    "product_or_service_description": "REPAIR OR ALTERATION OF OFFICE BUILDINGS",
+    "dod_claimant_program": null,
+    "dod_claimant_program_description": null,
+    "dod_acquisition_program": null,
+    "dod_acquisition_program_description": null,
+    "information_technology_commercial_item_category": null,
+    "information_technology_commercial_item_category_description": null,
+    "sea_transportation_description": null,
+    "clinger_cohen_act_planning_description": "NO",
+    "construction_wage_rate": "Y",
+    "construction_wage_rate_description": "YES",
+    "labor_standards_description": "YES",
+    "materials_supplies": "Y",
+    "materials_supplies_description": "YES",
+    "cost_or_pricing_data_description": "NO",
+    "domestic_or_foreign_entity_description": "U.S. OWNED BUSINESS",
+    "foreign_funding_description": "NOT APPLICABLE",
+    "interagency_contracting_authority": "B",
+    "interagency_contracting_authority_description": "OTHER STATUTORY AUTHORITY",
+    "price_evaluation_adjustment": "0",
+    "subcontracting_plan_description": "INDIVIDUAL SUBCONTRACT PLAN",
+    "multi_year_contract_description": "NO",
+    "purchase_card_as_payment_method": "N",
+    "purchase_card_as_payment_method_description": "NO",
+    "consolidated_contract_description": "NOT CONSOLIDATED",
+    "type_of_contract_pricing_description": "FIRM FIXED PRICE",
+    "national_interest_action_description": null
+  },
+  "funding_agency": {
+    "id": 880,
+    "has_agency_page": true,
+    "toptier_agency": {
+      "name": "Armed Forces Retirement Home",
+      "code": "084",
+      "abbreviation": "AFRH",
+      "slug": "armed-forces-retirement-home"
+    },
+    "subtier_agency": {
+      "name": "Armed Forces Retirement Home",
+      "code": "84AF",
+      "abbreviation": "AFRH"
+    },
+    "office_agency_name": "ARMED FORCES RETIREMENT HOME"
+  },
+  "awarding_agency": {
+    "id": 636,
+    "has_agency_page": true,
+    "toptier_agency": {
+      "name": "General Services Administration",
+      "code": "047",
+      "abbreviation": "GSA",
+      "slug": "general-services-administration"
+    },
+    "subtier_agency": {
+      "name": "Public Buildings Service",
+      "code": "4740",
+      "abbreviation": "PBS"
+    },
+    "office_agency_name": "PBS CAPITAL PROJECTS - ZONES 3 & 4 BRANCH"
+  },
+  "period_of_performance": {
+    "start_date": "2026-12-03",
+    "end_date": "2029-02-03",
+    "last_modified_date": "2026-12-03",
+    "potential_end_date": "2030-09-20 00:00:00"
+  },
+  "recipient": {
+    "recipient_hash": "97809765-3c0d-c1d2-b9ed-ed8ccbab93f2-C",
+    "recipient_name": "CHRISTMAN COMPANY, THE",
+    "recipient_uei": "LPUNTBN4CNK3",
+    "recipient_unique_id": null,
+    "parent_recipient_hash": "97809765-3c0d-c1d2-b9ed-ed8ccbab93f2-P",
+    "parent_recipient_name": "CHRISTMAN COMPANY, THE",
+    "parent_recipient_uei": "LPUNTBN4CNK3",
+    "parent_recipient_unique_id": null,
+    "business_categories": [
+      "Category Business",
+      "Corporate Entity Not Tax Exempt",
+      "Not Designated a Small Business",
+      "Special Designations",
+      "U.S.-Owned Business"
+    ],
+    "location": {
+      "location_country_code": "USA",
+      "country_name": "UNITED STATES",
+      "state_code": "MI",
+      "state_name": "MICHIGAN",
+      "city_name": "LANSING",
+      "county_code": "065",
+      "county_name": "INGHAM",
+      "address_line1": "208 N CAPITOL AVE",
+      "address_line2": null,
+      "address_line3": null,
+      "congressional_code": "07",
+      "zip4": "1353",
+      "zip5": "48933",
+      "foreign_postal_code": null,
+      "foreign_province": null
+    }
+  },
+  "executive_details": {
+    "officers": [
+      {
+        "name": null,
+        "amount": null
+      },
+      {
+        "name": null,
+        "amount": null
+      },
+      {
+        "name": null,
+        "amount": null
+      },
+      {
+        "name": null,
+        "amount": null
+      },
+      {
+        "name": null,
+        "amount": null
+      }
+    ]
+  },
+  "place_of_performance": {
+    "location_country_code": "USA",
+    "country_name": "UNITED STATES",
+    "county_code": "001",
+    "county_name": "DISTRICT OF COLUMBIA",
+    "city_name": "WASHINGTON",
+    "state_code": "DC",
+    "state_name": "DISTRICT OF COLUMBIA",
+    "congressional_code": "98",
+    "zip4": "8400",
+    "zip5": "20011",
+    "address_line1": null,
+    "address_line2": null,
+    "address_line3": null,
+    "foreign_province": null,
+    "foreign_postal_code": null
+  },
+  "psc_hierarchy": {
+    "toptier_code": {
+      "code": "Z",
+      "description": "MAINT, REPAIR, ALTER REAL PROPERTY"
+    },
+    "midtier_code": {
+      "code": "Z2",
+      "description": "MAINT, ALTER, REPAIR NONBUILDINGS"
+    },
+    "subtier_code": {},
+    "base_code": {
+      "code": "Z2AA",
+      "description": "REPAIR OR ALTERATION OF OFFICE BUILDINGS"
+    }
+  },
+  "naics_hierarchy": {
+    "toptier_code": {
+      "code": "23",
+      "description": "Construction"
+    },
+    "midtier_code": {
+      "code": "2361",
+      "description": "Residential Building Construction"
+    },
+    "base_code": {
+      "code": "236118",
+      "description": "Residential Remodelers"
+    }
+  },
+  "total_outlay": null
+}

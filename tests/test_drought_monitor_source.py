@@ -48,7 +48,37 @@ class TestProtocol:
 # fetch_drought_severity
 # ---------------------------------------------------------------------------
 
+# Live USDM GetDroughtSeverityStatisticsByAreaPercent JSON uses camelCase keys & ISO mapDate.
 MOCK_DROUGHT_RESPONSE = [
+    {
+        "mapDate": "2025-06-10T00:00:00",
+        "statisticFormatID": 2,
+        "stateAbbreviation": "IA",
+        "none": 45.2,
+        "d0": 20.1,
+        "d1": 15.3,
+        "d2": 10.5,
+        "d3": 6.2,
+        "d4": 2.7,
+        "validStart": "2025-06-10T00:00:00",
+        "validEnd": "2025-06-16T00:00:00",
+    },
+    {
+        "mapDate": "2025-06-10T00:00:00",
+        "statisticFormatID": 2,
+        "stateAbbreviation": "IL",
+        "none": 60.0,
+        "d0": 18.0,
+        "d1": 12.0,
+        "d2": 7.0,
+        "d3": 2.5,
+        "d4": 0.5,
+        "validStart": "2025-06-10T00:00:00",
+        "validEnd": "2025-06-16T00:00:00",
+    },
+]
+
+LEGACY_PASCAL_DROUGHT_RESPONSE = [
     {
         "MapDate": "20250610",
         "StatisticFormatID": 2,
@@ -60,17 +90,6 @@ MOCK_DROUGHT_RESPONSE = [
         "D3": 6.2,
         "D4": 2.7,
     },
-    {
-        "MapDate": "20250610",
-        "StatisticFormatID": 2,
-        "StateAbbreviation": "IL",
-        "None": 60.0,
-        "D0": 18.0,
-        "D1": 12.0,
-        "D2": 7.0,
-        "D3": 2.5,
-        "D4": 0.5,
-    },
 ]
 
 
@@ -80,10 +99,19 @@ class TestFetchDroughtSeverity:
             result = source.fetch_drought_severity(["IA", "IL"], "2025-06-03", "2025-06-10")
 
         assert "IA" in result
+        assert result["IA"]["observation_date"] == "2025-06-10"
         assert result["IA"]["D0"] == 20.1
         assert result["IA"]["D2"] == 10.5
         assert result["IA"]["D4"] == 2.7
         assert "IL" in result
+
+    def test_parses_legacy_pascal_case_drought_payload(self, source):
+        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, LEGACY_PASCAL_DROUGHT_RESPONSE)):
+            result = source.fetch_drought_severity(["IA"], "2025-06-03", "2025-06-10")
+
+        assert result["IA"]["observation_date"] == "2025-06-10"
+        assert result["IA"]["D0"] == 20.1
+        assert result["IA"]["D4"] == 2.7
 
     def test_graceful_degradation_on_failure(self, source):
         with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(500)):

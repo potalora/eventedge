@@ -1,0 +1,162 @@
+{
+  "0": {
+    "cik_str": 320193,
+    "ticker": "AAPL",
+    "title": "Apple Inc."
+  },
+  "1": {
+    "cik_str": 1652044,
+    "ticker": "GOOGL",
+    "title": "Alphabet Inc."
+  },
+  "2": {
+    "cik_str": 789019,
+    "ticker": "MSFT",
+    "title": "MICROSOFT CORP"
+  },
+  "3": {
+    "cik_str": 1045810,
+    "ticker": "NVDA",
+    "title": "NVIDIA CORP"
+  },
+  "4": {
+    "cik_str": 1018724,
+    "ticker": "AMZN",
+    "title": "AMAZON COM INC"
+  },
+  "5": {
+    "cik_str": 1326801,
+    "ticker": "META",
+    "title": "Meta Platforms, Inc."
+  },
+  "41": {
+    "cik_str": 101829,
+    "ticker": "RTX",
+    "title": "RTX Corp"
+  },
+  "49": {
+    "cik_str": 1535527,
+    "ticker": "CRWD",
+    "title": "CrowdStrike Holdings, Inc."
+  },
+  "74": {
+    "cik_str": 820313,
+    "ticker": "APH",
+    "title": "AMPHENOL CORP /DE/"
+  },
+  "82": {
+    "cik_str": 315189,
+    "ticker": "DE",
+    "title": "DEERE & CO"
+  },
+  "99": {
+    "cik_str": 1467373,
+    "ticker": "ACN",
+    "title": "Accenture plc"
+  },
+  "109": {
+    "cik_str": 936468,
+    "ticker": "LMT",
+    "title": "LOCKHEED MARTIN CORP"
+  },
+  "122": {
+    "cik_str": 12927,
+    "ticker": "BA",
+    "title": "BOEING CO"
+  },
+  "149": {
+    "cik_str": 1075531,
+    "ticker": "BKNG",
+    "title": "Booking Holdings Inc."
+  },
+  "166": {
+    "cik_str": 40533,
+    "ticker": "GD",
+    "title": "GENERAL DYNAMICS CORP"
+  },
+  "220": {
+    "cik_str": 1133421,
+    "ticker": "NOC",
+    "title": "NORTHROP GRUMMAN CORP /DE/"
+  },
+  "324": {
+    "cik_str": 2046386,
+    "ticker": "MDLN",
+    "title": "Medline Inc."
+  },
+  "468": {
+    "cik_str": 1725964,
+    "ticker": "NTR",
+    "title": "Nutrien Ltd."
+  },
+  "479": {
+    "cik_str": 7084,
+    "ticker": "ADM",
+    "title": "Archer-Daniels-Midland Co"
+  },
+  "554": {
+    "cik_str": 29989,
+    "ticker": "OMC",
+    "title": "OMNICOM GROUP INC."
+  },
+  "611": {
+    "cik_str": 100493,
+    "ticker": "TSN",
+    "title": "TYSON FOODS, INC."
+  },
+  "709": {
+    "cik_str": 1996862,
+    "ticker": "BG",
+    "title": "Bunge Global SA"
+  },
+  "712": {
+    "cik_str": 1324404,
+    "ticker": "CF",
+    "title": "CF Industries Holdings, Inc."
+  },
+  "727": {
+    "cik_str": 1336920,
+    "ticker": "LDOS",
+    "title": "Leidos Holdings, Inc."
+  },
+  "869": {
+    "cik_str": 1443646,
+    "ticker": "BAH",
+    "title": "Booz Allen Hamilton Holding Corp"
+  },
+  "1202": {
+    "cik_str": 1571123,
+    "ticker": "SAIC",
+    "title": "Science Applications International Corp"
+  },
+  "1247": {
+    "cik_str": 1285785,
+    "ticker": "MOS",
+    "title": "MOSAIC CO"
+  },
+  "1359": {
+    "cik_str": 1069258,
+    "ticker": "KTOS",
+    "title": "KRATOS DEFENSE & SECURITY SOLUTIONS, INC."
+  },
+  "1404": {
+    "cik_str": 1755672,
+    "ticker": "CTVA",
+    "title": "Corteva, Inc."
+  },
+  "2252": {
+    "cik_str": 1831097,
+    "ticker": "AGL",
+    "title": "agilon health, inc."
+  },
+  "2300": {
+    "cik_str": 1067294,
+    "ticker": "CBRL",
+    "title": "CRACKER BARREL OLD COUNTRY STORE, INC"
+  },
+  "3128": {
+    "cik_str": 37785,
+    "ticker": "FMC",
+    "title": "FMC CORP"
+  }
+}

@@ -29,14 +29,25 @@ def assert_worktree_import(module: ModuleType | None = None) -> Path:
 
 
 def deny_live_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Patch stdlib socket connect paths to fail fast on accidental live network calls."""
+    """Patch stdlib socket and native curl_cffi paths to fail fast on live network calls."""
 
     def _deny(*_args: Any, **_kwargs: Any) -> Any:
         raise AssertionError("Live network socket call attempted during unit test")
 
+    def _deny_native(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Live native curl_cffi network call attempted during unit test")
+
     monkeypatch.setattr(socket.socket, "connect", _deny)
     monkeypatch.setattr(socket.socket, "connect_ex", _deny)
     monkeypatch.setattr(socket, "create_connection", _deny)
+    monkeypatch.setattr(socket, "getaddrinfo", _deny)
+    try:
+        import curl_cffi
+    except ImportError:
+        curl_cffi = None
+    if curl_cffi is not None:
+        monkeypatch.setattr(curl_cffi.Curl, "perform", _deny_native)
+        monkeypatch.setattr(curl_cffi.AsyncCurl, "add_handle", _deny_native)
 
 
 @pytest.fixture
