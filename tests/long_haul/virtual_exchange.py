@@ -50,6 +50,7 @@ from tradingagents.strategies.modules.weather_ag import AG_TICKERS_FULL
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.data_acquisition import (
     DataAcquisitionService,
+    STRATEGY_REQUIRED_SOURCES,
     YAHOO_RESEARCH_CORE_TICKERS,
 )
 from tradingagents.strategies.orchestration.generation_manager import GenerationManager
@@ -1187,7 +1188,30 @@ class VirtualGeminiTransport:
         if "agricultural supply disruption" in system.lower():
             return json.dumps({"direction": "long", "score": conviction, "reasoning": "Drought and crop decline support ag supply tightness."}, sort_keys=True)
         if "supply chain disruption" in system.lower():
-            return json.dumps({"direction": "short", "conviction": conviction, "primary_impact": "Component backlog pressures margins.", "secondary_impacts": [], "duration_estimate": "4-6 weeks", "rationale": "Verified supplier bottleneck."}, sort_keys=True)
+            sc_direction = "long" if (digest % 2 == 0) else "short"
+            if sc_direction == "long":
+                return json.dumps(
+                    {
+                        "direction": "long",
+                        "conviction": conviction,
+                        "primary_impact": "Competitor bottleneck lifts domestic pricing power.",
+                        "secondary_impacts": [],
+                        "duration_estimate": "4-6 weeks",
+                        "rationale": "Verified supplier disruption benefits resilient producer.",
+                    },
+                    sort_keys=True,
+                )
+            return json.dumps(
+                {
+                    "direction": "short",
+                    "conviction": conviction,
+                    "primary_impact": "Component backlog pressures margins.",
+                    "secondary_impacts": [],
+                    "duration_estimate": "4-6 weeks",
+                    "rationale": "Verified supplier bottleneck.",
+                },
+                sort_keys=True,
+            )
         return json.dumps({"direction": "long", "conviction": conviction, "tone_assessment": "Constructive guidance.", "guidance_changes": ["Raised annual outlook"], "red_flags": [], "rationale": "Positive EPS beat.", "evidence_claim": "Company beat EPS above consensus."}, sort_keys=True)
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
@@ -1242,6 +1266,7 @@ class SoakConfig:
     sessions: int = 252
     layout: str = "matrix"
     use_llm: bool = False
+    long_only: bool | None = None
     start_date: date = DEFAULT_START_DATE
     faults: FaultSchedule | None = None
     verify_every_session: bool = True
@@ -1299,12 +1324,14 @@ class SoakReport:
         return {"ok": self.ok, **asdict(self)}
 
 
-def build_soak_generation_config(layout: str) -> GenerationConfig:
+def build_soak_generation_config(layout: str, *, long_only: bool | None = None) -> GenerationConfig:
     """Build a typed ``GenerationConfig`` matching production defaults for ``layout``."""
     raw = DEFAULT_GENERATION_CONFIG.to_dict()
     raw["cohort_layout"] = layout
     if layout == "isolated":
         raw["isolated_horizon"] = "3m"
+    if long_only is not None:
+        raw["risk_gate"]["long_only"] = bool(long_only)
     raw["candidate_analysis_workers"] = 4
     return GenerationConfig.from_dict(raw)
 
@@ -1313,7 +1340,7 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
     """Execute a full offline multi-session EventEdge soak and return ``SoakReport``."""
     work_dir = Path(work_dir).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
-    gen_config = build_soak_generation_config(cfg.layout)
+    gen_config = build_soak_generation_config(cfg.layout, long_only=cfg.long_only)
     syn_market = market or SyntheticMarket.generate(seed=cfg.seed, session_count=cfg.sessions, start_date=cfg.start_date)
     schedule = cfg.faults if cfg.faults is not None else default_fault_schedule(cfg.sessions, seed=cfg.seed, include_llm_retry=cfg.use_llm)
     clock = VirtualClock()
@@ -1447,11 +1474,21 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
                     schedule.is_source_down(idx, "usaspending")
                     or schedule.has_rate_limit(idx, "usaspending")
                 )
+                allowed_data_failure_strategies = tuple(
+                    sorted(
+                        strat
+                        for strat, req_sources in STRATEGY_REQUIRED_SOURCES.items()
+                        if any(
+                            schedule.is_source_down(idx, src) or schedule.has_rate_limit(idx, src)
+                            for src in req_sources
+                        )
+                    )
+                )
                 has_degrading_fault = any(
                     schedule.has_kind(idx, k)
                     for k in ("tier2_outage", "partial_rate_limit", "missing_candidate_bar")
                 )
-                need_report_for_oracle = cfg.verify_every_session and cfg.use_llm and not has_degrading_fault
+                need_report_for_oracle = cfg.verify_every_session
                 should_write = cfg.write_operational_reports or idx == len(syn_market.sessions) - 1
                 rep: dict[str, Any] | None = None
                 if cfg.record_manifest_history or should_write or need_report_for_oracle:
@@ -1462,13 +1499,26 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
                         write_operational_report(rep, work_dir / "docs" / "reports")
 
                 if cfg.verify_every_session:
+                    expected_strategies = tuple(sorted(runner._active_strategy_names))
+                    expected_policy_ids = tuple(sorted({book.policy_id for book in runner.cohorts}))
+                    epoch_id = (
+                        str(rep["epoch_id"])
+                        if isinstance(rep, Mapping) and rep.get("epoch_id")
+                        else getattr(runner, "_epoch_id", None)
+                    )
                     violations.extend(
                         oracle.verify_session(
                             runner.generation_db.shared_connection,
                             day,
+                            epoch_id=epoch_id,
                             expected_cohorts=expected_cohort_names,
+                            expected_strategies=expected_strategies,
+                            expected_policy_ids=expected_policy_ids,
                             require_staging=True,
                             allow_govt_contracts_data_failure=has_usaspending_fault,
+                            allowed_data_failure_strategies=allowed_data_failure_strategies,
+                            allow_llm_unavailable_data_failure=not cfg.use_llm,
+                            allow_committee_degraded=False,
                             operational_report=rep,
                             require_clean_outcome=cfg.use_llm and not has_degrading_fault,
                         )
