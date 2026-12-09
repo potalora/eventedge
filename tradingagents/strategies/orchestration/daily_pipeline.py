@@ -574,7 +574,7 @@ def _is_verified_no_listed_award(
         return False
     if "detail_lookups_skipped" in cov_attr:
         skipped = cov_attr["detail_lookups_skipped"]
-        if type(skipped) is not int or skipped < 0:
+        if type(skipped) is not int or skipped < 0 or skipped > unresolved:
             return False
     return unresolved == 0 if attr_complete else unresolved >= 1
 

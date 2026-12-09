@@ -2057,6 +2057,7 @@ def test_govt_contracts_partial_crosswalk_unresolved_does_not_degrade_verified_n
         "complete": True,
         "issuer_attribution": {
             **partial_cov["issuer_attribution"],
+            "unresolved": 3,
             "detail_lookups_performed": 2,
             "detail_lookups_skipped": 2,
             "max_detail_lookups": 2,
@@ -2297,6 +2298,14 @@ def test_govt_contracts_partial_crosswalk_unresolved_does_not_degrade_verified_n
             "detail_lookups_skipped_str",
             {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1, "detail_lookups_skipped": "2"}},
         ),
+        (
+            "complete_attr_nonzero_detail_lookups_skipped",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": True, "lookup_failures": 0, "unresolved": 0, "detail_lookups_skipped": 1}},
+        ),
+        (
+            "detail_lookups_skipped_exceeds_unresolved",
+            {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1, "detail_lookups_skipped": 2}},
+        ),
     ],
 )
 def test_govt_contracts_verified_no_listed_target_coverage_fail_closed(
@@ -2346,6 +2355,7 @@ def test_govt_contracts_verified_no_listed_target_coverage_fail_closed(
         "window_incomplete_with_partial_attr",
         "incomplete_attr_zero_unresolved",
         "detail_lookups_skipped_negative",
+        "detail_lookups_skipped_exceeds_unresolved",
     }:
         cap_cfg = GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(scoring_mode="cap_normalized"))
         enr_registry = SimpleNamespace(get=lambda n: StaticProfiles() if n == "enrichment" else None)
