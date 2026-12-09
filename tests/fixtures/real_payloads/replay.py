@@ -40,6 +40,7 @@ _DEFAULT_DUMMY_ENV: dict[str, str] = {
     "FRED_API_KEY": "offline-fred-key",
     "USDA_NASS_API_KEY": "offline-usda-key",
     "GEMINI_API_KEY": "offline-gemini-key",
+    "GEMINI_BASE_URL": "https://generativelanguage.googleapis.com/v1beta",
     "EVENTEDGE_SEC_USER_AGENT": "EventEdgeOfflineTest/1.0 (offline@example.invalid)",
 }
 _FIPS_TO_STATE = {
