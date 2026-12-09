@@ -664,3 +664,356 @@ def test_v2_order_intents_without_terminal_at_or_meta_json_is_read_only_safe(tmp
     assert rep["cohorts"][c0]["order_intents"]["filled"] == 1
     with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
         assert isinstance(detect_quiet_anomalies(conn, session=s2, epoch_id=EPOCH, cohorts=COHORTS), list)
+
+
+# ---------------------------------------------------------------------------
+# 4. Quiet anomaly: govt_contracts_unreviewed_top_award (Sibling A policy)
+# ---------------------------------------------------------------------------
+
+
+def test_quiet_anomaly_govt_contracts_unreviewed_top_award_informational_and_clean(
+    tmp_path: Path,
+) -> None:
+    s1, s2 = _xnys_sessions("2026-10-05", 2)
+    overrides = {
+        (s1, "govt_contracts"): {
+            "status": "signals",
+            "signal_count": 2,
+            "evidence": {
+                "data_sources": ["usaspending"],
+                "non_actionable_reasons": ["unverified_recipient_issuer", "verified_no_listed_target"],
+                "actionable_candidate_count": 1,
+                "unreviewed_award_count": 1,
+                "unreviewed_award_ids": ["70B01C27F00000215"],
+            },
+        },
+        (s2, "govt_contracts"): {
+            "status": "signals",
+            "signal_count": 1,
+            "evidence": {
+                "data_sources": ["usaspending"],
+                "non_actionable_reasons": ["verified_no_listed_target"],
+                "actionable_candidate_count": 1,
+            },
+        },
+    }
+    repo, db_path = _seed_db(tmp_path, [s1, s2], health_overrides=overrides)
+    # Add a second horizon row on s1 (same award) + a different epoch row that must not leak.
+    with sqlite3.connect(db_path) as conn:
+        extra_payload = {
+            "health_id": f"h:{s1}:custom:6m:govt_contracts",
+            "epoch_id": EPOCH,
+            "session": s1,
+            "policy_id": "custom:6m",
+            "strategy": "govt_contracts",
+            "status": "signals",
+            "signal_count": 2,
+            "evidence": {
+                "data_sources": ["usaspending"],
+                "non_actionable_reasons": ["unverified_recipient_issuer"],
+                "actionable_candidate_count": 1,
+                "unreviewed_award_count": 1,
+                "unreviewed_award_ids": ["70B01C27F00000215"],
+            },
+        }
+        _insert(
+            conn,
+            "strategy_health",
+            health_id=extra_payload["health_id"],
+            epoch_id=EPOCH,
+            session=s1,
+            strategy="govt_contracts",
+            status="signals",
+            payload_json=json.dumps(extra_payload),
+        )
+        other_epoch = {
+            "health_id": f"h:{s2}:foundation-3m:govt_contracts:other",
+            "epoch_id": "other-epoch-id",
+            "session": s2,
+            "policy_id": "foundation-3m",
+            "strategy": "govt_contracts",
+            "status": "signals",
+            "signal_count": 1,
+            "evidence": {
+                "data_sources": ["usaspending"],
+                "non_actionable_reasons": ["unverified_recipient_issuer"],
+                "unreviewed_award_count": 1,
+                "unreviewed_award_ids": ["OTHER-EPOCH-AWARD"],
+            },
+        }
+        _insert(
+            conn,
+            "strategy_health",
+            health_id=other_epoch["health_id"],
+            epoch_id="other-epoch-id",
+            session=s2,
+            strategy="govt_contracts",
+            status="signals",
+            payload_json=json.dumps(other_epoch),
+        )
+
+    rep_s1 = build_operational_report(repo, GEN_ID, s1, expected_cohorts=COHORTS)
+    assert rep_s1["outcome"] == "clean"
+    assert rep_s1["input_coverage_valid"] is True
+    assert rep_s1["source_health_failures"] == []
+    assert rep_s1["invariant_violations"] == []
+    assert rep_s1["performance_claims_withheld"] is False
+    assert history_entry_from_report(rep_s1, elapsed_s=1.0)["success"] is True
+    assert rep_s1["quiet_anomalies"] == [
+        {
+            "code": "govt_contracts_unreviewed_top_award",
+            "strategy": "govt_contracts",
+            "session": s1,
+            "horizons": ["30d", "6m"],
+            "count": 1,
+            "award_ids": ["70B01C27F00000215"],
+        }
+    ]
+    md = render_operational_report(rep_s1)
+    assert "## Quiet anomalies" in md
+    assert "govt_contracts_unreviewed_top_award" in md
+    assert "70B01C27F00000215" in md
+    # Purely deterministic output without volatile timestamps.
+    pa = write_operational_report(rep_s1, tmp_path / "out_a")
+    pb = write_operational_report(build_operational_report(repo, GEN_ID, s1, expected_cohorts=COHORTS), tmp_path / "out_b")
+    assert pa["json"].read_bytes() == pb["json"].read_bytes()
+    assert pa["markdown"].read_bytes() == pb["markdown"].read_bytes()
+    assert all(not (k.endswith("_at") or k == "timestamp") for item in rep_s1["quiet_anomalies"] for k in item)
+
+    # s2 has only verified_no_listed_target in EPOCH (s1 and other-epoch must not leak).
+    rep_s2 = build_operational_report(repo, GEN_ID, s2, expected_cohorts=COHORTS)
+    assert rep_s2["outcome"] == "clean"
+    assert rep_s2["quiet_anomalies"] == []
+
+
+@pytest.mark.parametrize(
+    ("label", "status", "evidence", "expected_outcome", "expect_anomaly", "expected_count", "expected_award_ids"),
+    [
+        (
+            "minimal_signals_without_award_ids",
+            "signals",
+            {"data_sources": ["usaspending"], "non_actionable_reasons": ["unverified_recipient_issuer"]},
+            "clean",
+            True,
+            1,
+            None,
+        ),
+        (
+            "legitimate_no_event_with_unverified_reason",
+            "legitimate_no_event",
+            {"data_sources": ["usaspending"], "non_actionable_reasons": ["unverified_recipient_issuer"], "unreviewed_award_ids": ["UNV-A", "UNV-B"]},
+            "clean",
+            True,
+            2,
+            ["UNV-A", "UNV-B"],
+        ),
+        (
+            "data_failure_must_not_emit_quiet_anomaly",
+            "data_failure",
+            {
+                "data_sources": ["usaspending"],
+                "provider_errors": {"analysis": "required_evidence_unavailable"},
+                "non_actionable_reasons": ["unverified_recipient_issuer"],
+                "unreviewed_award_ids": ["UNV-FAIL"],
+            },
+            "degraded",
+            False,
+            0,
+            None,
+        ),
+        (
+            "disabled_by_policy_must_not_emit",
+            "disabled_by_policy",
+            {"reason": "retired", "non_actionable_reasons": ["unverified_recipient_issuer"]},
+            "clean",
+            False,
+            0,
+            None,
+        ),
+        (
+            "verified_no_listed_target_only_must_not_emit",
+            "signals",
+            {"data_sources": ["usaspending"], "non_actionable_reasons": ["verified_no_listed_target"]},
+            "clean",
+            False,
+            0,
+            None,
+        ),
+    ],
+)
+def test_quiet_anomaly_govt_contracts_unreviewed_top_award_boundaries(
+    tmp_path: Path,
+    label: str,
+    status: str,
+    evidence: dict[str, Any],
+    expected_outcome: str,
+    expect_anomaly: bool,
+    expected_count: int,
+    expected_award_ids: list[str] | None,
+) -> None:
+    sess = "2026-10-05"
+    repo, _ = _seed_db(
+        tmp_path / label,
+        [sess],
+        health_overrides={(sess, "govt_contracts"): {"status": status, "signal_count": 1 if status == "signals" else 0, "evidence": evidence}},
+    )
+    rep = build_operational_report(repo, GEN_ID, sess, expected_cohorts=COHORTS)
+    assert rep["outcome"] == expected_outcome, label
+    assert rep["invariant_violations"] == [], label
+    matches = [a for a in rep["quiet_anomalies"] if a["code"] == "govt_contracts_unreviewed_top_award"]
+    if not expect_anomaly:
+        assert matches == [], label
+    else:
+        assert len(matches) == 1, label
+        assert matches[0]["count"] == expected_count
+        assert matches[0]["horizons"] == ["30d"]
+        assert matches[0].get("award_ids") == expected_award_ids
+
+
+def test_end_to_end_daily_runner_govt_contracts_clean_unverified_to_operational_report(
+    tmp_path: Path,
+) -> None:
+    """End-to-end: DailyRunner deferred cap-norm -> SQLite strategy_health -> build_operational_report."""
+    from types import SimpleNamespace
+    from tradingagents.strategies.config import USASpendingConfig
+    from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
+    from tradingagents.strategies.orchestration.trading_calendar import session_close
+
+    sess = date(2026, 10, 9)
+    sess_str = sess.isoformat()
+    state_dir = tmp_path / "data" / "generations" / GEN_ID
+    state_dir.mkdir(parents=True, exist_ok=True)
+    cohort = CohortConfig("horizon_3m_size_100k", str(state_dir / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
+    cfg = GenerationConfig(
+        enabled_strategies=("govt_contracts",),
+        usaspending=USASpendingConfig(scoring_mode="cap_normalized"),
+    )
+    raw_cfg = cfg.canonical_json().encode("utf-8")
+    cfg_path = state_dir / "generation-config.json"
+    cfg_path.write_bytes(raw_cfg)
+    (state_dir.parent / "manifest.json").write_text(
+        json.dumps(
+            {
+                "generations": [
+                    {
+                        "gen_id": GEN_ID,
+                        "git_commit": COMMIT,
+                        "git_branch": "main",
+                        "worktree_path": "",
+                        "state_dir": str(state_dir),
+                        "config_file": str(cfg_path),
+                        "config_sha256": hashlib.sha256(raw_cfg).hexdigest(),
+                        "created_at": f"{sess_str}T00:00:00+00:00",
+                        "status": "active",
+                        "description": "e2e unverified scope skip",
+                        "run_history": [],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class StaticProfiles:
+        def is_available(self) -> bool:
+            return True
+
+        def fetch_profiles(self, _req: list[str]) -> dict[str, Any]:
+            return {"profiles": {"BA": {"market_cap": 1_000_000_000.0, "as_of_date": sess_str}}}
+
+    verified_contract = {
+        "award_id": "FA868227C0011",
+        "award_key": "KEY-BA-1",
+        "award_scope": "new_awards_only",
+        "amount_basis": "cumulative_award_obligations",
+        "base_obligation_date": sess_str,
+        "observed_at": f"{sess_str}T14:00:00Z",
+        "recipient_name": "THE BOEING COMPANY",
+        "recipient_uei": "WZWRLY4G3PL8",
+        "recipient_identity_status": "search_recipient",
+        "amount": 40_000_000.0,
+    }
+    unverified_contract = {
+        "award_id": "70B01C27F00000215",
+        "award_key": "KEY-ALPHA-1",
+        "award_scope": "new_awards_only",
+        "amount_basis": "cumulative_award_obligations",
+        "base_obligation_date": sess_str,
+        "observed_at": f"{sess_str}T14:00:00Z",
+        "recipient_name": "ALPHA PRIVATE HOLDINGS GROUP LLC",
+        "recipient_uei": "ZZZZZZZZZZZZ",
+        "recipient_identity_status": "native_award_verified",
+        "amount": 120_000_000.0,
+    }
+    usa_cov = {
+        "mode": "exhaustive_window",
+        "complete": True,
+        "issuer_attribution": {
+            "complete": False,
+            "lookup_failures": 0,
+            "verified": 1,
+            "verified_no_listed_target": 0,
+            "resolved": 1,
+            "unresolved": 1,
+            "crosswalk_version": "reviewed_2026-10-22",
+        },
+    }
+
+    runner = DailyRunner(
+        [cohort],
+        cfg,
+        generation_id=GEN_ID,
+        generation_commit=COMMIT,
+        state_dir=state_dir,
+        strategies=[GovtContractsStrategy()],
+    )
+    try:
+        runner.data_acquisition.registry = SimpleNamespace(
+            get=lambda n: StaticProfiles() if n == "enrichment" else None
+        )
+        book = runner.cohorts[0]
+        epoch = book.executor.ensure_metric_epoch(runner._metric_epoch_context, sess)
+        runner._epoch_id = epoch.epoch_id
+        cutoff = session_close(sess)
+        state = DailyRunState(
+            owner=runner,
+            trading_date=sess_str,
+            session=sess,
+            processed_at=cutoff,
+            epoch_id=epoch.epoch_id,
+        )
+        sigs, reg, health = runner._screen_for_horizon(
+            {"usaspending": {"data": {"contracts": [verified_contract, unverified_contract]}, "coverage": usa_cov}},
+            sess_str,
+            "3m",
+        )
+        state.horizon_signals["3m"] = (sigs, reg, health)
+        runner._prefetch_and_apply_govt_cap_normalization(state)
+        final_sigs, _, final_health = state.horizon_signals["3m"]
+        assert [s["ticker"] for s in final_sigs] == ["BA"]
+        assert runner._persist_horizon_health(final_health, sess, runner._policy_id_for_horizon("3m"))
+
+        conn = runner.generation_db.shared_connection
+        _insert(conn, "session_runs", session_run_id="sr:1", cohort_id=cohort.name, session=sess_str, valid=1, invalid_reason="", started_at=cutoff.isoformat(), completed_at=cutoff.isoformat())
+        _insert(conn, "account_snapshots", snapshot_id="snap:1", cohort_id=cohort.name, epoch_id=epoch.epoch_id, session=sess_str, valid=1, invalid_reason="", cash="100000", long_market_value="0", short_liability="0", dividend_receivable="0", dividend_cash="0", realized_pnl="0", unrealized_pnl="0", slippage_cost="0", commission_cost="0", other_fees="0", borrow_cost="0", financing_cost="0", gross_equity="100000", net_equity="100000", high_water_mark="100000")
+        _insert(conn, "staging_runs", staging_run_id="st:1", cohort_id=cohort.name, session=sess_str, epoch_id=epoch.epoch_id, policy_id=runner._policy_id_for_horizon("3m"), completed_at=cutoff.isoformat())
+        conn.commit()
+    finally:
+        runner.close()
+
+    rep = build_operational_report(tmp_path, GEN_ID, sess_str, expected_cohorts=(cohort.name,))
+    assert rep["outcome"] == "clean"
+    assert rep["input_coverage_valid"] is True
+    assert rep["source_health_failures"] == []
+    assert rep["invariant_violations"] == []
+    assert rep["performance_claims_withheld"] is False
+    assert rep["quiet_anomalies"] == [
+        {
+            "code": "govt_contracts_unreviewed_top_award",
+            "strategy": "govt_contracts",
+            "session": sess_str,
+            "horizons": ["3m"],
+            "count": 1,
+            "award_ids": ["70B01C27F00000215"],
+        }
+    ]
