@@ -308,21 +308,24 @@ def test_usaspending_partial_crosswalk_budget3_daily_runner_healthy(
     assert usa_cov["issuer_attribution"]["unresolved"] == 1
 
 
-def test_usaspending_partial_crosswalk_budget4_admitting_unresolved_fails_closed(
+def test_usaspending_partial_crosswalk_budget4_clean_unresolved_is_scope_skip(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Admitting the unresolved ALPHA award (analysis_budget=4) must still fail closed."""
-    _signals, record = _run_usaspending_mixed_daily_screen(
+    """Cleanly-fetched admitted unverified_recipient_issuer (analysis_budget=4) is a non-degrading scope skip."""
+    signals, record = _run_usaspending_mixed_daily_screen(
         monkeypatch, tmp_path, analysis_budget=4
     )
 
-    assert record.status == "data_failure"
-    assert record.evidence["provider_errors"]["analysis"] == "required_evidence_unavailable"
+    assert {s["ticker"] for s in signals} == {"LMT", "GD"}
+    assert record.status == "signals"
+    assert "provider_errors" not in record.evidence
     assert record.evidence["non_actionable_reasons"] == [
         "unverified_recipient_issuer",
         "verified_no_listed_target",
     ]
+    assert record.evidence["unreviewed_award_count"] == 1
+    assert record.evidence["unreviewed_award_ids"] == ["70B01C27F00000215"]
     assert record.evidence["actionable_candidate_count"] == 2
     assert record.evidence["admitted_count"] == 4
     assert record.evidence["excluded_count"] == 0
@@ -331,6 +334,71 @@ def test_usaspending_partial_crosswalk_budget4_admitting_unresolved_fails_closed
     assert usa_cov["complete"] is True
     assert usa_cov["issuer_attribution"]["complete"] is False
     assert usa_cov["issuer_attribution"]["lookup_failures"] == 0
+    assert usa_cov["issuer_attribution"]["unresolved"] == 1
+
+
+def test_usaspending_partial_crosswalk_budget4_lookup_failure_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """When detail lookup fails (lookup_failures=1 / lookup_failed), admitting unresolved ALPHA still fails closed."""
+    search_payload = _load_json("usaspending_search_mixed.json")
+
+    def _handle(method: str, url: str, **_kwargs: Any) -> httpx.Response:
+        if method == "POST" and url.endswith("/search/spending_by_award/"):
+            return httpx.Response(200, json=search_payload)
+        if method == "GET" and "/awards/CONT_AWD_70B01C27F00000215_7014_-NONE-_-NONE-/" in url:
+            return httpx.Response(500, json={"detail": "upstream error"})
+        raise AssertionError(f"unexpected USASpending HTTP call: {method} {url}")
+
+    _install_httpx_mock(monkeypatch, _handle)
+    monkeypatch.setattr(usaspending_source, "current_session_date", lambda: "2026-11-30")
+    src = usaspending_source.USASpendingSource()
+    acq = DataAcquisitionService(
+        {},
+        registry=SimpleNamespace(get=lambda name: src if name == "usaspending" else None),
+    )
+    usa_payload = acq.fetch_usaspending_data("2026-11-30")
+    assert "error" in usa_payload
+    assert usa_payload["data"]["coverage"]["issuer_attribution"]["lookup_failures"] == 1
+
+    strategy = GovtContractsStrategy()
+    base_get_default_params = strategy.get_default_params
+    monkeypatch.setattr(
+        strategy,
+        "get_default_params",
+        lambda horizon="3m": {**base_get_default_params(horizon=horizon), "analysis_budget": 4},
+    )
+    cohort = CohortConfig("c_3m_100k", str(tmp_path / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
+    with DailyRunner(
+        [cohort],
+        GenerationConfig(enabled_strategies=("govt_contracts",)),
+        generation_id="gen_contract_fail",
+        generation_commit="a" * 40,
+        state_dir=tmp_path / "state_fail",
+        price_source=MagicMock(),
+        data_acquisition=acq,
+        strategies=[strategy],
+    ) as runner:
+        runner._epoch_id = "epoch_contract_fail"
+        _signals, _regime, health = runner._screen_for_horizon({"usaspending": usa_payload}, "2026-11-30", "3m")
+        assert len(health) == 1
+        assert health[0].status == "data_failure"
+        assert "usaspending" in health[0].evidence["provider_errors"]
+
+        # Even without top-level "error", lookup_failures=1 / lookup_failed fails closed at analysis gate.
+        usa_data_only = {
+            "data": usa_payload["data"],
+            "coverage": usa_payload["data"]["coverage"],
+        }
+        _signals2, _regime2, health2 = runner._screen_for_horizon({"usaspending": usa_data_only}, "2026-11-30", "3m")
+
+    assert len(health2) == 1
+    record = health2[0]
+    assert record.status == "data_failure"
+    assert record.evidence["provider_errors"]["analysis"] == "required_evidence_unavailable"
+    usa_cov = record.evidence["source_coverage"]["usaspending"]
+    assert usa_cov["issuer_attribution"]["lookup_failures"] == 1
     assert usa_cov["issuer_attribution"]["unresolved"] == 1
 
 
