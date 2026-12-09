@@ -12,6 +12,7 @@ from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
+from unittest.mock import MagicMock
 import zipfile
 
 import httpx
@@ -19,6 +20,7 @@ import pytest
 
 from tests.conftest import assert_worktree_import, deny_live_sockets
 from tradingagents.strategies import http_client
+from tradingagents.strategies.config import CohortConfig, GenerationConfig
 from tradingagents.strategies.data_sources import (
     cftc_source,
     drought_monitor_source,
@@ -36,6 +38,7 @@ from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.experiments import _common
 from tradingagents.strategies.modules.earnings_call import EarningsCallStrategy
 from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
+from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "real_payloads"
@@ -105,9 +108,8 @@ def test_real_payload_fixtures_exist_and_under_size_limit() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_usaspending_mixed_crosswalk_private_and_unverified_parent_name(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _install_usaspending_mixed_mock(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, dict[str, Any]]]:
+    """Install offline HTTP mock for the mixed USASpending search + detail fixtures."""
     search_payload = _load_json("usaspending_search_mixed.json")
     detail_payload = _load_json("usaspending_award_detail_unverified.json")
 
@@ -120,6 +122,57 @@ def test_usaspending_mixed_crosswalk_private_and_unverified_parent_name(
 
     calls = _install_httpx_mock(monkeypatch, _handle)
     monkeypatch.setattr(usaspending_source, "current_session_date", lambda: "2026-11-30")
+    return calls
+
+
+def _run_usaspending_mixed_daily_screen(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    analysis_budget: int | None = None,
+) -> tuple[list[dict[str, Any]], Any]:
+    """Replay mixed USASpending fixtures through acquisition and DailyRunner._screen_for_horizon."""
+    _install_usaspending_mixed_mock(monkeypatch)
+    src = usaspending_source.USASpendingSource()
+    acq = DataAcquisitionService(
+        {},
+        registry=SimpleNamespace(get=lambda name: src if name == "usaspending" else None),
+    )
+    usa_payload = acq.fetch_usaspending_data("2026-11-30")
+    assert "error" not in usa_payload
+
+    strategy = GovtContractsStrategy()
+    if analysis_budget is not None:
+        base_get_default_params = strategy.get_default_params
+        monkeypatch.setattr(
+            strategy,
+            "get_default_params",
+            lambda horizon="3m": {**base_get_default_params(horizon=horizon), "analysis_budget": analysis_budget},
+        )
+
+    cohort = CohortConfig("c_3m_100k", str(tmp_path / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
+    cfg = GenerationConfig(enabled_strategies=("govt_contracts",))
+    with DailyRunner(
+        [cohort],
+        cfg,
+        generation_id="gen_contract",
+        generation_commit="a" * 40,
+        state_dir=tmp_path / "state",
+        price_source=MagicMock(),
+        data_acquisition=acq,
+        strategies=[strategy],
+    ) as runner:
+        runner._epoch_id = "epoch_contract"
+        signals, _regime, health = runner._screen_for_horizon({"usaspending": usa_payload}, "2026-11-30", "3m")
+    assert len(health) == 1
+    assert health[0].strategy == "govt_contracts"
+    return signals, health[0]
+
+
+def test_usaspending_mixed_crosswalk_private_and_unverified_parent_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = _install_usaspending_mixed_mock(monkeypatch)
 
     src = usaspending_source.USASpendingSource()
     contracts = src.search_contracts(date_from="2026-11-01", date_to="2026-11-30")
@@ -161,6 +214,54 @@ def test_usaspending_mixed_crosswalk_private_and_unverified_parent_name(
         "verified_no_listed_target",
         "unverified_recipient_issuer",
     }
+
+
+def test_usaspending_partial_crosswalk_budget3_daily_runner_healthy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Partial crosswalk with excluded unresolved award must remain healthy ('signals') at budget=3."""
+    signals, record = _run_usaspending_mixed_daily_screen(monkeypatch, tmp_path)
+
+    assert {s["ticker"] for s in signals} == {"LMT", "GD"}
+    assert record.status == "signals"
+    assert "provider_errors" not in record.evidence
+    assert record.evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
+    assert record.evidence["actionable_candidate_count"] == 2
+    assert record.evidence["admitted_count"] == 3
+    assert record.evidence["excluded_count"] == 1
+
+    usa_cov = record.evidence["source_coverage"]["usaspending"]
+    assert usa_cov["complete"] is True
+    assert usa_cov["issuer_attribution"]["complete"] is False
+    assert usa_cov["issuer_attribution"]["lookup_failures"] == 0
+    assert usa_cov["issuer_attribution"]["unresolved"] == 1
+
+
+def test_usaspending_partial_crosswalk_budget4_admitting_unresolved_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Admitting the unresolved ALPHA award (analysis_budget=4) must still fail closed."""
+    _signals, record = _run_usaspending_mixed_daily_screen(
+        monkeypatch, tmp_path, analysis_budget=4
+    )
+
+    assert record.status == "data_failure"
+    assert record.evidence["provider_errors"]["analysis"] == "required_evidence_unavailable"
+    assert record.evidence["non_actionable_reasons"] == [
+        "unverified_recipient_issuer",
+        "verified_no_listed_target",
+    ]
+    assert record.evidence["actionable_candidate_count"] == 2
+    assert record.evidence["admitted_count"] == 4
+    assert record.evidence["excluded_count"] == 0
+
+    usa_cov = record.evidence["source_coverage"]["usaspending"]
+    assert usa_cov["complete"] is True
+    assert usa_cov["issuer_attribution"]["complete"] is False
+    assert usa_cov["issuer_attribution"]["lookup_failures"] == 0
+    assert usa_cov["issuer_attribution"]["unresolved"] == 1
 
 
 def test_usaspending_missing_null_obligation_fields_rejected(
