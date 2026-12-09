@@ -541,6 +541,7 @@ def _is_verified_no_listed_award(
         or meta.get("source") != "usaspending"
         or meta.get("non_actionable_reason") != "verified_no_listed_target"
         or meta.get("analysis_failure_reason")
+        or meta.get("recipient_identity_status") in ("lookup_failed", "lookup_skipped")
     ):
         return False
     attr = meta.get("issuer_attribution")
@@ -553,18 +554,29 @@ def _is_verified_no_listed_award(
         or not str(attr.get("crosswalk_version") or "").strip()
     ):
         return False
-    if isinstance(usaspending_coverage, Mapping):
-        if usaspending_coverage.get("complete") is False:
+    if (
+        not isinstance(usaspending_coverage, Mapping)
+        or usaspending_coverage.get("complete") is not True
+    ):
+        return False
+    cov_attr = usaspending_coverage.get("issuer_attribution")
+    if not isinstance(cov_attr, Mapping):
+        return False
+    lf = cov_attr.get("lookup_failures")
+    attr_complete = cov_attr.get("complete")
+    unresolved = cov_attr.get("unresolved")
+    if (
+        type(lf) is not int
+        or lf != 0
+        or type(attr_complete) is not bool
+        or type(unresolved) is not int
+    ):
+        return False
+    if "detail_lookups_skipped" in cov_attr:
+        skipped = cov_attr["detail_lookups_skipped"]
+        if type(skipped) is not int or skipped < 0:
             return False
-        cov_attr = usaspending_coverage.get("issuer_attribution")
-        if isinstance(cov_attr, Mapping):
-            if cov_attr.get("complete") is False:
-                return False
-            if "lookup_failures" in cov_attr:
-                lf = cov_attr["lookup_failures"]
-                if isinstance(lf, bool) or not isinstance(lf, (int, float)) or lf != 0:
-                    return False
-    return True
+    return unresolved == 0 if attr_complete else unresolved >= 1
 
 
 def _classify_non_actionable_candidates(
