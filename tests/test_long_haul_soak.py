@@ -15,24 +15,30 @@ from contextlib import redirect_stdout
 from datetime import date
 import io
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
+import statistics
 
 import pytest
 
 from tests.conftest import deny_live_sockets
 from tests.long_haul import (
     DEFAULT_START_DATE,
+    EXPECTED_MATRIX_SIZE_TIERS,
     FaultEvent,
     FaultSchedule,
+    HIGH_VOL_TICKER,
     REVERSE_SPLIT_TICKER,
     SessionOracle,
     SoakConfig,
+    SoakReport,
     SyntheticMarket,
     normalized_db_state_hash,
     run_pipeline_closure,
     run_soak,
+    verify_matrix_size_tier_health,
 )
 from tests.long_haul.__main__ import main as soak_cli_main
 
@@ -85,9 +91,35 @@ def test_fast_matrix_multiregime_faults_and_closure(tmp_path: Path) -> None:
     # Verify real multi-regime classification (zero "unknown")
     assert "unknown" not in report.regimes_seen
     assert {"benign", "stressed"}.issubset(set(report.regimes_seen)), f"regimes={report.regimes_seen}"
+    # Verify cross-tier telemetry covers all 4 matrix size tiers with non-zero fills
+    assert set(report.fills_by_size_tier.keys()) == set(EXPECTED_MATRIX_SIZE_TIERS)
+    assert set(report.min_value_rejections_by_size_tier.keys()) == set(EXPECTED_MATRIX_SIZE_TIERS)
+    assert set(report.entry_terminal_by_size_tier.keys()) == set(EXPECTED_MATRIX_SIZE_TIERS)
+    for tier in EXPECTED_MATRIX_SIZE_TIERS:
+        assert report.fills_by_size_tier[tier] > 0, f"matrix tier {tier} had 0 fills: {report.fills_by_size_tier}"
+        assert report.entry_terminal_by_size_tier[tier] > 0
 
     conn = sqlite3.connect(f"file:{report.db_path}?mode=ro", uri=True)
     try:
+        # High-volatility small/mid-cap ticker HVOL emitted signals and filled on small books
+        hvol_signals = int(
+            conn.execute("SELECT COUNT(*) FROM signals WHERE ticker = ?", (HIGH_VOL_TICKER,)).fetchone()[0]
+        )
+        assert hvol_signals >= 1, "expected HVOL earnings-call signals in matrix soak"
+        hvol_small_fills = int(
+            conn.execute(
+                """SELECT COUNT(*) FROM fills f
+                   JOIN intent_signals isig
+                     ON isig.intent_id = f.intent_id
+                    AND isig.cohort_id = f.cohort_id
+                    AND isig.signal_order = 0
+                   JOIN signals s ON s.signal_id = isig.signal_id
+                   WHERE s.ticker = ?
+                     AND (f.cohort_id LIKE '%_size_5k' OR f.cohort_id LIKE '%_size_10k')""",
+                (HIGH_VOL_TICKER,),
+            ).fetchone()[0]
+        )
+        assert hvol_small_fills >= 1, "expected HVOL fills on 5k/10k matrix books"
         # Candidate-only missing bar quarantined cleanly
         assert int(conn.execute("SELECT COUNT(*) FROM candidate_input_issues WHERE ticker = 'QRTN'").fetchone()[0]) >= 1
         # HTTP 429 rate-limit burst propagated cleanly into strategy_health (not swallowed by TypeError)
@@ -154,6 +186,9 @@ def test_fast_isolated_llm_stub_thought_parts_and_retry(tmp_path: Path) -> None:
     assert report.replay_db_unchanged is True
     assert report.p0_rollback_verified is True
     assert "unknown" not in report.regimes_seen
+    assert report.fills_by_size_tier == {}
+    assert report.min_value_rejections_by_size_tier == {}
+    assert report.entry_terminal_by_size_tier == {}
 
     closure = run_pipeline_closure(
         tmp_path,
@@ -559,6 +594,78 @@ def test_session_oracle_fails_closed_on_hardened_defects(tmp_path: Path) -> None
         c5.close()
 
 
+def test_hvol_ticker_isolation_and_matrix_size_tier_health_gate() -> None:
+    """Verify HVOL exhibits ~65% annualized vol without shifting earnings_pool, and tier gate enforces bounds."""
+    market = SyntheticMarket.generate(seed=2026, session_count=60, start_date=DEFAULT_START_DATE)
+    closes = [float(market.bars[(HIGH_VOL_TICKER, d)].close) for d in market.all_sessions]
+    log_rets = [math.log(closes[i] / closes[i - 1]) for i in range(1, len(closes))]
+    ann_vol = statistics.stdev(log_rets) * math.sqrt(252)
+    assert 0.50 <= ann_vol <= 0.90, f"unexpected HVOL annualized volatility={ann_vol:.3f}"
+
+    # Existing earnings_pool indices 0, 2, 4, 6 remain AAPL, MSFT, AMZN, NVDA (split windows intact)
+    expected_early = {0: "AAPL", 2: "MSFT", 4: "AMZN", 6: "NVDA"}
+    for idx, expected_sym in expected_early.items():
+        day = market.sessions[idx]
+        syms = [row["symbol"] for row in market.finnhub_by_session[day]["earnings_calendar"]]
+        assert expected_sym in syms, f"session idx={idx} missing {expected_sym}: {syms}"
+        assert HIGH_VOL_TICKER not in syms, f"HVOL collided with earnings_pool at idx={idx}"
+
+    hvol_days = [
+        idx
+        for idx, day in enumerate(market.sessions)
+        if any(row["symbol"] == HIGH_VOL_TICKER for row in market.finnhub_by_session[day]["earnings_calendar"])
+    ]
+    assert len(hvol_days) >= 5, f"expected periodic HVOL earnings signals, saw indices={hvol_days}"
+
+    def _stub_report(
+        *,
+        layout: str,
+        fills: dict[str, int],
+        min_val_rej: dict[str, int],
+        entry_term: dict[str, int],
+    ) -> SoakReport:
+        return SoakReport(
+            seed=2026, layout=layout, use_llm=False, sessions_run=60, last_session="2026-05-26",
+            cohorts_count=16 if layout == "matrix" else 8, elapsed_s=1.0,
+            p50_session_ms=10.0, p95_session_ms=20.0, max_session_ms=30.0,
+            first50_p50_ms=10.0, last50_p50_ms=10.0, scaling_ratio=1.0,
+            sqlite_bytes=1024, wal_bytes=0, total_signals=10, total_fills=sum(fills.values()),
+            stop_fills=0, open_chase_rejections=0, dividends_accrued=0, dividends_paid=0,
+            splits_applied=0, outcomes_scored=0, late_signals_seen=0, faults_injected=0,
+            reopens_count=0, regimes_seen=("benign",), replay_db_unchanged=True,
+            p0_rollback_verified=True, quick_check="ok",
+            fills_by_size_tier=fills,
+            min_value_rejections_by_size_tier=min_val_rej,
+            entry_terminal_by_size_tier=entry_term,
+        )
+
+    # Healthy matrix report (exact 10% boundary on 50k and <4 terminal exemption on 5k)
+    healthy = _stub_report(
+        layout="matrix",
+        fills={"5k": 3, "10k": 20, "50k": 20, "100k": 20},
+        min_val_rej={"5k": 2, "10k": 0, "50k": 2, "100k": 1},
+        entry_term={"5k": 3, "10k": 20, "50k": 20, "100k": 20},
+    )
+    assert verify_matrix_size_tier_health(healthy) == []
+
+    # Starved small tier + high-rejection large tiers fail closed
+    unhealthy = _stub_report(
+        layout="matrix",
+        fills={"5k": 0, "10k": 20, "50k": 20, "100k": 20},
+        min_val_rej={"5k": 0, "10k": 0, "50k": 5, "100k": 1},
+        entry_term={"5k": 0, "10k": 20, "50k": 40, "100k": 4},
+    )
+    errs = verify_matrix_size_tier_health(unhealthy)
+    assert any("'5k'" in e and "starved" in e for e in errs), errs
+    assert any("'50k'" in e and "min_position_value" in e for e in errs), errs
+    assert any("'100k'" in e and "min_position_value" in e for e in errs), errs
+    assert len(errs) == 3
+
+    # Isolated layout returns no size-tier failures
+    isolated = _stub_report(layout="isolated", fills={}, min_val_rej={}, entry_term={})
+    assert verify_matrix_size_tier_health(isolated) == []
+
+
 # ===========================================================================
 # Full 1-year (252-session) soak suite (@pytest.mark.soak)
 # ===========================================================================
@@ -597,6 +704,13 @@ def test_soak_full_year_layout(tmp_path: Path, layout: str, expected_cohorts: in
         f"latency degradation ratio={report.scaling_ratio} >= {max_scaling_ratio} ({layout})"
     )
     assert report.sqlite_bytes < 100 * 1024 * 1024 and report.wal_bytes < 100 * 1024 * 1024
+    if layout == "matrix":
+        tier_failures = verify_matrix_size_tier_health(report)
+        assert not tier_failures, f"matrix size-tier health failures={tier_failures}"
+    else:
+        assert report.fills_by_size_tier == {}
+        assert report.min_value_rejections_by_size_tier == {}
+        assert report.entry_terminal_by_size_tier == {}
 
     closure = run_pipeline_closure(
         tmp_path, Path(report.db_path), report.gen_id,
