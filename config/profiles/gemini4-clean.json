@@ -82,7 +82,7 @@
     "max_drawdown_pct": 0.15,
     "max_position_pct": 0.15,
     "max_positions": 8,
-    "min_position_value": 100.0,
+    "min_position_value": 50.0,
     "per_strategy_max": 3
   },
   "short_selling": {

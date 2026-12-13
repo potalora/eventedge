@@ -61,6 +61,10 @@ class ZeroShareIntentError(ValueError):
     """A valid approved allocation cannot fund one whole reference-price share."""
 
 
+class SubFloorIntentError(ZeroShareIntentError):
+    """A whole-share allocation falls below the configured min_position_value floor."""
+
+
 class ExecutionBridge:
     """Persist orders before prices exist, then execute through one paper ledger."""
 
@@ -121,6 +125,7 @@ class ExecutionBridge:
         self._bar_max_age = timedelta(hours=bar_max_age_hours)
         self.ledger = ledger
         self.risk_gate = RiskGate(RiskGateConfig.from_config(config), ledger=ledger)
+        self._min_position_value = Decimal(str(self.risk_gate.config.min_position_value))
         self.last_open_trim: dict[str, Any] | None = None
         try:
             self._borrow_reject_above = Decimal(str(raw_borrow))
@@ -219,6 +224,12 @@ class ExecutionBridge:
         requested_qty = int(allocation / reference_price)
         if requested_qty <= 0:
             raise ZeroShareIntentError("approved recommendation sizes to zero shares")
+        staged_notional = Decimal(requested_qty) * reference_price
+        if self._min_position_value > 0 and staged_notional < self._min_position_value:
+            raise SubFloorIntentError(
+                f"min_position_value: staged notional ${staged_notional:.2f} "
+                f"< floor ${self._min_position_value:.2f}"
+            )
 
         side = "short" if recommendation.direction == "short" else "buy"
         intent = OrderIntent(

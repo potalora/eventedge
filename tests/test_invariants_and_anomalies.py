@@ -23,10 +23,12 @@ from tradingagents.strategies.orchestration.daily_pipeline import (
 )
 from tradingagents.strategies.orchestration.event_identity import ACTIVE_STRATEGY_NAMES
 from tradingagents.strategies.orchestration.operational_report import (
+    EXPECTED_COHORTS,
     build_operational_report,
     check_session_invariants,
     detect_quiet_anomalies,
     history_entry_from_report,
+    parse_cohort_size_tier,
     render_operational_report,
     write_operational_report,
 )
@@ -1017,3 +1019,380 @@ def test_end_to_end_daily_runner_govt_contracts_clean_unverified_to_operational_
             "award_ids": ["70B01C27F00000215"],
         }
     ]
+
+
+# ---------------------------------------------------------------------------
+# 5. Per-size-tier execution telemetry & size_tier_min_value_rejection_spike
+# ---------------------------------------------------------------------------
+
+
+def test_parse_cohort_size_tier_strict() -> None:
+    assert parse_cohort_size_tier("horizon_30d_size_5k") == "5k"
+    assert parse_cohort_size_tier("horizon_3m_size_10k") == "10k"
+    assert parse_cohort_size_tier("horizon_6m_size_50k") == "50k"
+    assert parse_cohort_size_tier("horizon_1y_size_100k") == "100k"
+    assert parse_cohort_size_tier("horizon_30d_size_250k") == "250k"
+    for non_tier in (
+        "iso_rule_baseline",
+        "iso_full_ai_pm",
+        "iso_push_formula",
+        "horizon__size_5k",
+        "horizon_30d_size_",
+        "prefix_horizon_30d_size_5k",
+        "horizon_30d_size_5k_extra",
+        "",
+    ):
+        assert parse_cohort_size_tier(non_tier) is None
+
+
+@pytest.mark.parametrize(
+    ("target_tier", "min_val_rej_count"),
+    [
+        ("10k", 3),
+        ("50k", 2),
+        ("100k", 2),
+    ],
+)
+def test_size_tier_min_value_rejection_spike_fires_below_pooled_threshold(
+    tmp_path: Path, target_tier: str, min_val_rej_count: int
+) -> None:
+    """Reproduces gen_012 Dec 10/14: one tier hits >=2 and >=50% min_position_value rejections
+    while the 16-book pooled rejection rate stays well below 75%."""
+    sess = "2026-12-10"
+    repo, db_path = _seed_db(tmp_path, [sess], cohorts=EXPECTED_COHORTS)
+    with sqlite3.connect(db_path) as conn:
+        _add_mark(conn, "AAPL", sess, "100")
+        target_cohorts = [c for c in EXPECTED_COHORTS if parse_cohort_size_tier(c) == target_tier]
+        other_cohorts = [c for c in EXPECTED_COHORTS if parse_cohort_size_tier(c) != target_tier]
+        for idx, cid in enumerate(target_cohorts):
+            if idx < min_val_rej_count:
+                _insert(
+                    conn,
+                    "order_intents",
+                    intent_id=f"rej-{cid}",
+                    cohort_id=cid,
+                    side="buy",
+                    requested_qty=1,
+                    created_at=f"{sess}T14:00:00+00:00",
+                    eligible_session=sess,
+                    price_rule="next_session_open",
+                    status="rejected",
+                    terminal_at=f"{sess}T14:30:00+00:00",
+                    terminal_reason="min_position_value: $75 < $100",
+                )
+            else:
+                _insert(
+                    conn,
+                    "order_intents",
+                    intent_id=f"fill-{cid}",
+                    cohort_id=cid,
+                    side="buy",
+                    requested_qty=5,
+                    created_at=f"{sess}T14:00:00+00:00",
+                    eligible_session=sess,
+                    price_rule="next_session_open",
+                    status="filled",
+                    terminal_at=f"{sess}T14:30:00+00:00",
+                    terminal_reason="authoritative fill applied",
+                )
+                _insert(
+                    conn,
+                    "fills",
+                    fill_id=f"f-{cid}",
+                    cohort_id=cid,
+                    intent_id=f"fill-{cid}",
+                    side="buy",
+                    session=sess,
+                    quantity=5,
+                )
+        for cid in other_cohorts:
+            _insert(
+                conn,
+                "order_intents",
+                intent_id=f"fill-{cid}",
+                cohort_id=cid,
+                side="buy",
+                requested_qty=5,
+                created_at=f"{sess}T14:00:00+00:00",
+                eligible_session=sess,
+                price_rule="next_session_open",
+                status="filled",
+                terminal_at=f"{sess}T14:30:00+00:00",
+                terminal_reason="authoritative fill applied",
+            )
+            _insert(
+                conn,
+                "fills",
+                fill_id=f"f-{cid}",
+                cohort_id=cid,
+                intent_id=f"fill-{cid}",
+                side="buy",
+                session=sess,
+                quantity=5,
+            )
+
+    rep = build_operational_report(repo, GEN_ID, sess, expected_cohorts=EXPECTED_COHORTS)
+    assert rep["outcome"] == "clean"
+    assert rep["invariant_violations"] == []
+    assert rep["performance_claims_withheld"] is False
+    assert history_entry_from_report(rep, elapsed_s=0.5)["success"] is True
+
+    # Pooled rejection rate is 2/16 (12.5%) or 3/16 (18.75%) < 75%, so intent_rejection_spike must NOT fire.
+    assert rep["quiet_anomalies"] == [
+        {
+            "code": "size_tier_min_value_rejection_spike",
+            "tier": target_tier,
+            "session": sess,
+            "min_position_value_rejected": min_val_rej_count,
+            "rejected": min_val_rej_count,
+            "filled": 4 - min_val_rej_count,
+            "total_terminal_due": 4,
+            "threshold_ratio": "0.50",
+        }
+    ]
+    summary = rep["tier_execution_summary"]
+    assert list(summary.keys()) == ["5k", "10k", "50k", "100k"]
+    assert summary[target_tier] == {
+        "cohorts": 4,
+        "filled": 4 - min_val_rej_count,
+        "rejected": min_val_rej_count,
+        "min_position_value_rejected": min_val_rej_count,
+        "cancelled": 0,
+        "expired": 0,
+        "open_lots": 0,
+    }
+    md = render_operational_report(rep)
+    assert "## Execution by size tier" in md
+    assert f"| {target_tier} | 4 | {4 - min_val_rej_count} | {min_val_rej_count} | {min_val_rej_count} | 0 | 0 | 0 |" in md
+    assert "size_tier_min_value_rejection_spike" in md
+    # JSON round-trip preserves canonical tier ordering in rendered Markdown.
+    reloaded = json.loads(json.dumps(rep, sort_keys=True))
+    assert render_operational_report(reloaded) == md
+
+
+@pytest.mark.parametrize(
+    ("label", "cohorts", "intent_specs", "expect_summary"),
+    [
+        (
+            "max_open_chase_pct_gap",
+            EXPECTED_COHORTS,
+            [
+                (c, "rejected", "max_open_chase_pct: open gap 4.2% > 3.0%")
+                if parse_cohort_size_tier(c) == "10k"
+                else (c, "filled", "authoritative fill applied")
+                for c in EXPECTED_COHORTS
+            ],
+            True,
+        ),
+        (
+            "generic_non_min_value_rejections",
+            EXPECTED_COHORTS,
+            [
+                (c, "rejected", "insufficient_cash")
+                if parse_cohort_size_tier(c) == "50k"
+                else (c, "filled", "authoritative fill applied")
+                for c in EXPECTED_COHORTS
+            ],
+            True,
+        ),
+        (
+            "substring_not_prefix_reason",
+            EXPECTED_COHORTS,
+            [
+                (c, "rejected", "risk_note: min_position_value: $50 < $100")
+                if parse_cohort_size_tier(c) == "10k"
+                else (c, "filled", "authoritative fill applied")
+                for c in EXPECTED_COHORTS
+            ],
+            True,
+        ),
+        (
+            "single_min_value_rejection_below_count_floor",
+            COHORTS,
+            [
+                ("horizon_30d_size_5k", "rejected", "min_position_value: $50 < $100"),
+                ("horizon_30d_size_50k", "filled", "authoritative fill applied"),
+            ],
+            True,
+        ),
+        (
+            "two_min_value_rejections_below_half_ratio",
+            COHORTS,
+            [
+                ("horizon_30d_size_5k", "rejected", "min_position_value: $50 < $100"),
+                ("horizon_30d_size_5k", "rejected", "min_position_value: $60 < $100"),
+                ("horizon_30d_size_5k", "filled", "authoritative fill applied"),
+                ("horizon_30d_size_5k", "filled", "authoritative fill applied"),
+                ("horizon_30d_size_5k", "filled", "authoritative fill applied"),
+            ],
+            True,
+        ),
+        (
+            "isolated_layout_iso_cohorts",
+            ("iso_rule_baseline", "iso_push_formula", "iso_src_earnings_call", "iso_full_ai_pm"),
+            [
+                ("iso_rule_baseline", "rejected", "min_position_value: $50 < $100"),
+                ("iso_push_formula", "rejected", "min_position_value: $50 < $100"),
+                ("iso_src_earnings_call", "filled", "authoritative fill applied"),
+                ("iso_full_ai_pm", "filled", "authoritative fill applied"),
+            ],
+            False,
+        ),
+        (
+            "single_tier_only_no_multi_tier",
+            ("horizon_30d_size_100k", "horizon_3m_size_100k", "horizon_6m_size_100k", "horizon_1y_size_100k"),
+            [
+                ("horizon_30d_size_100k", "rejected", "min_position_value: $50 < $100"),
+                ("horizon_3m_size_100k", "rejected", "min_position_value: $50 < $100"),
+                ("horizon_6m_size_100k", "filled", "authoritative fill applied"),
+                ("horizon_1y_size_100k", "filled", "authoritative fill applied"),
+            ],
+            False,
+        ),
+    ],
+)
+def test_size_tier_min_value_rejection_spike_negative_boundaries(
+    tmp_path: Path,
+    label: str,
+    cohorts: tuple[str, ...],
+    intent_specs: list[tuple[str, str, str]],
+    expect_summary: bool,
+) -> None:
+    sess = "2026-12-14"
+    repo, db_path = _seed_db(tmp_path / label, [sess], cohorts=cohorts)
+    with sqlite3.connect(db_path) as conn:
+        for idx, (cid, status, reason) in enumerate(intent_specs):
+            iid = f"int-{idx}"
+            _insert(
+                conn,
+                "order_intents",
+                intent_id=iid,
+                cohort_id=cid,
+                side="buy",
+                requested_qty=5,
+                created_at=f"{sess}T14:00:00+00:00",
+                eligible_session=sess,
+                price_rule="next_session_open",
+                status=status,
+                terminal_at=f"{sess}T14:30:00+00:00",
+                terminal_reason=reason,
+            )
+            if status == "filled":
+                _insert(
+                    conn,
+                    "fills",
+                    fill_id=f"fill-{idx}",
+                    cohort_id=cid,
+                    intent_id=iid,
+                    side="buy",
+                    session=sess,
+                    quantity=5,
+                )
+
+    rep = build_operational_report(repo, GEN_ID, sess, expected_cohorts=cohorts)
+    assert rep["outcome"] == "clean", label
+    assert [a for a in rep["quiet_anomalies"] if a["code"] == "size_tier_min_value_rejection_spike"] == [], label
+    md = render_operational_report(rep)
+    if expect_summary:
+        assert "tier_execution_summary" in rep, label
+        assert "## Execution by size tier" in md, label
+    else:
+        assert "tier_execution_summary" not in rep, label
+        assert "## Execution by size tier" not in md, label
+
+
+def test_tier_execution_summary_json_and_markdown_counts_and_ordering(tmp_path: Path) -> None:
+    sess = "2026-12-14"
+    cohorts = (
+        "horizon_30d_size_250k",
+        "horizon_30d_size_100k",
+        "horizon_30d_size_25k",
+        "horizon_30d_size_50k",
+        "horizon_30d_size_10k",
+        "horizon_30d_size_5k",
+        "horizon_3m_size_5k",
+    )
+    repo, db_path = _seed_db(tmp_path, [sess], cohorts=cohorts)
+    with sqlite3.connect(db_path) as conn:
+        _add_mark(conn, "AAPL", sess, "100")
+        # 5k tier: 2 cohorts, 1 filled + 1 open lot (+ 1 closed lot ignored), 2 min_position_value rejections, 1 generic rejection, 1 cancelled, 1 expired.
+        _, _, _, lot_open = _add_entry(
+            conn,
+            cohort="horizon_30d_size_5k",
+            session=sess,
+            idx="5k-open",
+            ticker="AAPL",
+            event_key="ev-5k-open",
+            original_qty=5,
+            open_qty=5,
+            price="100",
+        )
+        _link_exit(conn, cohort="horizon_30d_size_5k", lot_id=lot_open, intent_id="ex-5k-open", qty=5, stop_price="90")
+        conn.execute(
+            "UPDATE account_snapshots SET cash='9500', long_market_value='500', net_equity='10000', gross_equity='10000', high_water_mark='10000' WHERE cohort_id=?",
+            ("horizon_30d_size_5k",),
+        )
+        _insert(conn, "cash_events", cash_event_id="ce:5k-buy", cohort_id="horizon_30d_size_5k", session=sess, event_type="fill", amount="-500", effective_at=sess, detail="buy")
+        # Closed lot (open_qty=0) must NOT count toward open_lots.
+        _insert(
+            conn,
+            "lots",
+            lot_id="lot:5k-closed",
+            fill_id="fill:5k-open",
+            cohort_id="horizon_3m_size_5k",
+            ticker="AAPL",
+            direction="long",
+            opened_session=sess,
+            entry_price="100",
+            original_qty=5,
+            open_qty=0,
+            margin_reserved="0",
+        )
+        for idx, (cid, status, reason) in enumerate(
+            [
+                ("horizon_30d_size_5k", "rejected", "min_position_value: $40 < $100"),
+                ("horizon_3m_size_5k", "rejected", "min_position_value: $55 < $100"),
+                ("horizon_3m_size_5k", "rejected", "max_open_chase_pct: 4.1% > 3.0%"),
+                ("horizon_3m_size_5k", "cancelled", "stale_intent"),
+                ("horizon_30d_size_5k", "expired", "ttl_elapsed"),
+            ]
+        ):
+            _insert(
+                conn,
+                "order_intents",
+                intent_id=f"int-5k-{idx}",
+                cohort_id=cid,
+                side="buy",
+                requested_qty=2,
+                created_at=f"{sess}T14:00:00+00:00",
+                eligible_session=sess,
+                price_rule="next_session_open",
+                status=status,
+                terminal_at=f"{sess}T14:30:00+00:00",
+                terminal_reason=reason,
+            )
+
+    rep = build_operational_report(repo, GEN_ID, sess, expected_cohorts=cohorts)
+    summary = rep["tier_execution_summary"]
+    assert list(summary.keys()) == ["5k", "10k", "50k", "100k", "250k", "25k"]
+    assert summary["5k"] == {
+        "cohorts": 2,
+        "filled": 1,
+        "rejected": 3,
+        "min_position_value_rejected": 2,
+        "cancelled": 1,
+        "expired": 1,
+        "open_lots": 1,
+    }
+    assert summary["100k"] == {
+        "cohorts": 1,
+        "filled": 0,
+        "rejected": 0,
+        "min_position_value_rejected": 0,
+        "cancelled": 0,
+        "expired": 0,
+        "open_lots": 0,
+    }
+    md = render_operational_report(rep)
+    assert "| 5k | 2 | 1 | 3 | 2 | 1 | 1 | 1 |" in md
+    assert md.index("| 5k |") < md.index("| 10k |") < md.index("| 50k |") < md.index("| 100k |") < md.index("| 250k |") < md.index("| 25k |")

@@ -103,19 +103,22 @@ SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
         name="5k",
         total_capital=5_000.0,
         max_position_pct=0.25,
-        min_position_value=100.0,
+        min_position_value=50.0,
         max_positions=5,
         sector_concentration_cap=0.50,
         cash_reserve_pct=0.10,
         max_strategy_exposure_pct=0.50,
         max_event_cluster_exposure_pct=0.25,
         max_position_risk_contribution_pct=0.40,
+        commodity_eligible=True,
+        max_commodity_allocation_pct=0.15,
+        commodity_instruments=("GLD", "SLV", "PDBC", "COPX", "XLE"),
     ),
     "10k": PortfolioSizeProfile(
         name="10k",
         total_capital=10_000.0,
         max_position_pct=0.20,
-        min_position_value=250.0,
+        min_position_value=100.0,
         max_positions=8,
         sector_concentration_cap=0.40,
         cash_reserve_pct=0.10,
@@ -124,13 +127,13 @@ SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
         max_position_risk_contribution_pct=0.35,
         commodity_eligible=True,
         max_commodity_allocation_pct=0.10,
-        commodity_instruments=("GLD", "SLV", "PDBC"),
+        commodity_instruments=("GLD", "SLV", "PDBC", "COPX", "XLE"),
     ),
     "50k": PortfolioSizeProfile(
         name="50k",
         total_capital=50_000.0,
         max_position_pct=0.10,
-        min_position_value=1_000.0,
+        min_position_value=250.0,
         max_positions=15,
         sector_concentration_cap=0.30,
         cash_reserve_pct=0.15,
@@ -150,7 +153,7 @@ SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
         name="100k",
         total_capital=100_000.0,
         max_position_pct=0.08,
-        min_position_value=2_000.0,
+        min_position_value=500.0,
         max_positions=20,
         sector_concentration_cap=0.25,
         cash_reserve_pct=0.15,
@@ -620,7 +623,7 @@ class ShortSellingConfig:
 class RiskGateSettings:
     max_positions: int = 8
     max_position_pct: float = 0.15
-    min_position_value: float = 100.0
+    min_position_value: float = 50.0
     daily_loss_limit_pct: float = 0.03
     max_drawdown_pct: float = 0.15
     per_strategy_max: int = 3

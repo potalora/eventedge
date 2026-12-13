@@ -56,7 +56,12 @@ _ZERO_FILL_STREAK = 10
 _REJECTION_MIN_TERMINAL = 4
 _REJECTION_RATIO_NUM = 3
 _REJECTION_RATIO_DEN = 4
+_TIER_MIN_VALUE_REJECTION_MIN = 2
+_TIER_MIN_VALUE_REJECTION_RATIO_NUM = 1
+_TIER_MIN_VALUE_REJECTION_RATIO_DEN = 2
 _DEGRADED_STREAK = 3
+_COHORT_SIZE_TIER_RE = re.compile(r"^horizon_[A-Za-z0-9-]+_size_([A-Za-z0-9]+)$")
+_TIER_SORT_ORDER: dict[str, int] = {"5k": 0, "10k": 1, "50k": 2, "100k": 3}
 _SNAPSHOT_DEC_FIELDS = (
     "cash",
     "long_market_value",
@@ -86,6 +91,55 @@ def _resolve_expected_cohorts(expected_cohorts: Sequence[str] | None) -> tuple[s
     if len(set(resolved)) != len(resolved):
         raise ValueError("expected_cohorts must not contain duplicates")
     return resolved
+
+
+def parse_cohort_size_tier(cohort_id: str) -> str | None:
+    """Parse size tier (e.g. ``'5k'``, ``'100k'``) strictly from ``horizon_<h>_size_<tier>``."""
+    if not isinstance(cohort_id, str):
+        return None
+    match = _COHORT_SIZE_TIER_RE.fullmatch(cohort_id)
+    return match.group(1) if match else None
+
+
+def _tier_sort_key(tier: str) -> tuple[int, str]:
+    return (_TIER_SORT_ORDER.get(tier, len(_TIER_SORT_ORDER)), tier)
+
+
+def _group_cohorts_by_size_tier(cohorts: Sequence[str]) -> dict[str, tuple[str, ...]]:
+    """Group cohorts by parsed size tier only when >= 2 distinct tiers exist."""
+    grouped: dict[str, list[str]] = {}
+    for cid in cohorts:
+        name = str(cid)
+        tier = parse_cohort_size_tier(name)
+        if tier is not None:
+            grouped.setdefault(tier, []).append(name)
+    if len(grouped) < 2:
+        return {}
+    return {tier: tuple(grouped[tier]) for tier in sorted(grouped, key=_tier_sort_key)}
+
+
+def _is_min_position_value_rejection(terminal_reason: Any) -> bool:
+    return isinstance(terminal_reason, str) and terminal_reason.startswith("min_position_value:")
+
+
+def _build_tier_execution_summary(
+    cohorts_by_tier: Mapping[str, tuple[str, ...]],
+    intents_by_cohort: Mapping[str, Mapping[str, int]],
+    min_value_rejected_by_cohort: Mapping[str, int],
+    open_lots_by_cohort: Mapping[str, int],
+) -> dict[str, dict[str, int]]:
+    return {
+        tier: {
+            "cohorts": len(tier_cohorts),
+            "filled": sum(int(intents_by_cohort.get(c, {}).get("filled", 0)) for c in tier_cohorts),
+            "rejected": sum(int(intents_by_cohort.get(c, {}).get("rejected", 0)) for c in tier_cohorts),
+            "min_position_value_rejected": sum(int(min_value_rejected_by_cohort.get(c, 0)) for c in tier_cohorts),
+            "cancelled": sum(int(intents_by_cohort.get(c, {}).get("cancelled", 0)) for c in tier_cohorts),
+            "expired": sum(int(intents_by_cohort.get(c, {}).get("expired", 0)) for c in tier_cohorts),
+            "open_lots": sum(int(open_lots_by_cohort.get(c, 0)) for c in tier_cohorts),
+        }
+        for tier, tier_cohorts in cohorts_by_tier.items()
+    }
 
 
 def _short_history_only(issues: Sequence[Mapping[str, Any]]) -> bool:
@@ -220,17 +274,19 @@ def _empty_intent_bucket() -> dict[str, int]:
     return {"pending": 0, "filled": 0, "cancelled": 0, "rejected": 0, "expired": 0, "total": 0}
 
 
-def _collect_intents_by_cohort(
+def _collect_intent_telemetry_by_cohort(
     conn: sqlite3.Connection, cohorts: tuple[str, ...], session: str
-) -> dict[str, dict[str, int]]:
+) -> tuple[dict[str, dict[str, int]], dict[str, int]]:
     """Bounded single-JOIN scan of order_intents affecting ``session``."""
     if not cohorts:
-        return {}
+        return {}, {}
     ph = ",".join("?" for _ in cohorts)
     # 23:59:59 EST is session+1 04:59:59Z, so substr(created_at,1,10) <= session+1 bounds ET <= session.
     utc_created_upper = (date.fromisoformat(session) + timedelta(days=1)).isoformat()
     has_terminal_at = _column_exists(conn, "order_intents", "terminal_at")
+    has_terminal_reason = _column_exists(conn, "order_intents", "terminal_reason")
     term_select = "i.terminal_at" if has_terminal_at else "NULL"
+    reason_select = "i.terminal_reason" if has_terminal_reason else "''"
     term_pred = (
         "OR i.terminal_at >= ? OR (i.eligible_session > ? AND i.terminal_at IS NULL AND f.session IS NULL)"
         if has_terminal_at
@@ -243,7 +299,7 @@ def _collect_intents_by_cohort(
     )
     rows = conn.execute(
         f"""SELECT i.cohort_id, i.status, i.price_rule, i.created_at,
-                   i.eligible_session, {term_select}, f.session
+                   i.eligible_session, {term_select}, {reason_select}, f.session
             FROM order_intents i
             LEFT JOIN fills f
               ON f.intent_id = i.intent_id AND f.cohort_id = i.cohort_id
@@ -262,7 +318,8 @@ def _collect_intents_by_cohort(
         params,
     ).fetchall()
     out: dict[str, dict[str, int]] = {}
-    for cid, status, price_rule, created_at, elig_sess, term_at, fill_sess in rows:
+    min_value_rejected: dict[str, int] = {}
+    for cid, status, price_rule, created_at, elig_sess, term_at, term_reason, fill_sess in rows:
         eff = _intent_status_for_session(
             status=str(status),
             price_rule=str(price_rule),
@@ -274,11 +331,21 @@ def _collect_intents_by_cohort(
         )
         if eff is None:
             continue
-        bucket = out.setdefault(str(cid), _empty_intent_bucket())
+        cohort_key = str(cid)
+        bucket = out.setdefault(cohort_key, _empty_intent_bucket())
         if eff in bucket:
             bucket[eff] += 1
         bucket["total"] += 1
-    return out
+        if eff == "rejected" and _is_min_position_value_rejection(term_reason):
+            min_value_rejected[cohort_key] = min_value_rejected.get(cohort_key, 0) + 1
+    return out, min_value_rejected
+
+
+def _collect_intents_by_cohort(
+    conn: sqlite3.Connection, cohorts: tuple[str, ...], session: str
+) -> dict[str, dict[str, int]]:
+    intents_by_cohort, _ = _collect_intent_telemetry_by_cohort(conn, cohorts, session)
+    return intents_by_cohort
 
 
 def _derive_session_outcome(
@@ -1096,6 +1163,7 @@ def detect_quiet_anomalies(
     epoch_id: str | None,
     cohorts: Sequence[str],
     intents_by_cohort: Mapping[str, Mapping[str, int]] | None = None,
+    min_value_rejected_by_cohort: Mapping[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Informational rolling-window quiet anomalies (never flips session outcome)."""
     cohort_tuple = tuple(str(c) for c in cohorts)
@@ -1179,12 +1247,21 @@ def detect_quiet_anomalies(
             )
 
     # (c) intent_rejection_spike: total_terminal_due >= 4 and rejected / total_terminal_due >= 0.75.
+    # (c2) size_tier_min_value_rejection_spike (>= 2 distinct size tiers): per-tier
+    # min_position_value_rejected >= 2 and min_position_value_rejected / total_terminal_due >= 0.50.
     if cohort_tuple:
-        buckets = (
-            intents_by_cohort
-            if intents_by_cohort is not None
-            else _collect_intents_by_cohort(conn, cohort_tuple, session)
-        )
+        cohorts_by_tier = _group_cohorts_by_size_tier(cohort_tuple)
+        if intents_by_cohort is None and min_value_rejected_by_cohort is None:
+            buckets, min_val_buckets = _collect_intent_telemetry_by_cohort(conn, cohort_tuple, session)
+        else:
+            if intents_by_cohort is None or (cohorts_by_tier and min_value_rejected_by_cohort is None):
+                queried_buckets, queried_min_val = _collect_intent_telemetry_by_cohort(conn, cohort_tuple, session)
+            else:
+                queried_buckets, queried_min_val = {}, {}
+            buckets = intents_by_cohort if intents_by_cohort is not None else queried_buckets
+            min_val_buckets = (
+                min_value_rejected_by_cohort if min_value_rejected_by_cohort is not None else queried_min_val
+            )
         counts = {k: sum(int(buckets.get(c, {}).get(k, 0)) for c in cohort_tuple) for k in ("filled", "rejected", "cancelled", "expired")}
         total_due = sum(counts.values())
         if total_due >= _REJECTION_MIN_TERMINAL and counts["rejected"] * _REJECTION_RATIO_DEN >= total_due * _REJECTION_RATIO_NUM:
@@ -1198,6 +1275,31 @@ def detect_quiet_anomalies(
                     "threshold_ratio": "0.75",
                 }
             )
+        for tier, tier_cohorts in cohorts_by_tier.items():
+            tier_counts = {
+                k: sum(int(buckets.get(c, {}).get(k, 0)) for c in tier_cohorts)
+                for k in ("filled", "rejected", "cancelled", "expired")
+            }
+            tier_total_due = sum(tier_counts.values())
+            tier_min_val_rej = sum(int(min_val_buckets.get(c, 0)) for c in tier_cohorts)
+            if (
+                tier_min_val_rej >= _TIER_MIN_VALUE_REJECTION_MIN
+                and tier_total_due > 0
+                and tier_min_val_rej * _TIER_MIN_VALUE_REJECTION_RATIO_DEN
+                >= tier_total_due * _TIER_MIN_VALUE_REJECTION_RATIO_NUM
+            ):
+                anomalies.append(
+                    {
+                        "code": "size_tier_min_value_rejection_spike",
+                        "tier": tier,
+                        "session": session,
+                        "min_position_value_rejected": tier_min_val_rej,
+                        "rejected": tier_counts["rejected"],
+                        "filled": tier_counts["filled"],
+                        "total_terminal_due": tier_total_due,
+                        "threshold_ratio": "0.50",
+                    }
+                )
 
     # (d) degraded_session_streak: >= 3 consecutive sessions with unhealthy strategy_health,
     # blocking candidate_input_issues (non-IPO), or committee_decisions degraded status.
@@ -1341,7 +1443,14 @@ def detect_quiet_anomalies(
             entry["award_ids"] = sorted(unreviewed_award_ids)
         anomalies.append(entry)
 
-    anomalies.sort(key=lambda item: (str(item.get("code", "")), str(item.get("strategy", "")), str(item.get("session", ""))))
+    anomalies.sort(
+        key=lambda item: (
+            str(item.get("code", "")),
+            str(item.get("strategy", "")),
+            _tier_sort_key(str(item["tier"])) if "tier" in item else (-1, ""),
+            str(item.get("session", "")),
+        )
+    )
     return anomalies
 
 
@@ -1641,7 +1750,23 @@ def build_operational_report(
             bucket["entries" if str(r["side"]) in {"buy", "short"} else "exits"] += cnt
             bucket["total"] += cnt
 
-        intents_by_cohort = _collect_intents_by_cohort(conn, cohorts, session)
+        intents_by_cohort, min_value_rejected_by_cohort = _collect_intent_telemetry_by_cohort(
+            conn, cohorts, session
+        )
+        cohorts_by_tier = _group_cohorts_by_size_tier(cohorts)
+        open_lots_by_cohort: dict[str, int] = {}
+        if cohorts_by_tier:
+            ph = ",".join("?" for _ in cohorts)
+            open_lots_by_cohort = {
+                str(r[0]): int(r[1])
+                for r in conn.execute(
+                    f"""SELECT cohort_id, COUNT(*)
+                        FROM lots
+                        WHERE cohort_id IN ({ph}) AND opened_session <= ? AND open_qty > 0
+                        GROUP BY cohort_id""",
+                    (*cohorts, session),
+                )
+            }
 
         regime_row = conn.execute(
             "SELECT regime_label, vix_close, captured_at FROM regime_snapshots WHERE session = ?",
@@ -1774,6 +1899,13 @@ def build_operational_report(
             }
 
         report["cohorts"] = cohorts_out
+        if cohorts_by_tier:
+            report["tier_execution_summary"] = _build_tier_execution_summary(
+                cohorts_by_tier,
+                intents_by_cohort,
+                min_value_rejected_by_cohort,
+                open_lots_by_cohort,
+            )
         report["accounting_valid"] = all(c["accounting_valid"] for c in cohorts_out.values())
         report["staging_complete"] = all(c["staging_complete"] for c in cohorts_out.values())
         report["staging_valid"] = all(c["staging_valid"] for c in cohorts_out.values())
@@ -1812,6 +1944,7 @@ def build_operational_report(
             epoch_id=epoch_id,
             cohorts=cohorts,
             intents_by_cohort=intents_by_cohort,
+            min_value_rejected_by_cohort=min_value_rejected_by_cohort,
         )
 
     report["performance_claims_withheld"] = not (
@@ -1867,6 +2000,23 @@ def render_operational_report(report: Mapping[str, Any]) -> str:
             f"{str(row['staging_complete']).lower()} | {equity} | "
             f"{fills['entries']} | {fills['exits']} | {intents['pending']} |"
         )
+    tier_summary = report.get("tier_execution_summary")
+    if isinstance(tier_summary, Mapping) and tier_summary:
+        lines.extend(
+            [
+                "",
+                "## Execution by size tier",
+                "",
+                "| Tier | Books | Filled | Rejected | Min-Value Rejected | Cancelled | Expired | Open Lots |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for tier, row in sorted(tier_summary.items(), key=lambda kv: _tier_sort_key(str(kv[0]))):
+            lines.append(
+                f"| {tier} | {row['cohorts']} | {row['filled']} | {row['rejected']} | "
+                f"{row['min_position_value_rejected']} | {row['cancelled']} | "
+                f"{row['expired']} | {row['open_lots']} |"
+            )
     if report.get("disabled_strategies"):
         lines.extend(
             ["", "Policy exclusions: " + ", ".join(f"{k} ({v})" for k, v in sorted(report["disabled_strategies"].items())) + "."]

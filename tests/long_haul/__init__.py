@@ -16,6 +16,7 @@ from .virtual_exchange import (
     BENCHMARK_SYMBOLS,
     DEFAULT_START_DATE,
     EQUITY_UNIVERSE,
+    HIGH_VOL_TICKER,
     QUARANTINE_TICKER,
     REVERSE_SPLIT_TICKER,
     SoakConfig,
@@ -30,6 +31,40 @@ from .virtual_exchange import (
     warmup_sessions,
     xnys_sessions,
 )
+
+EXPECTED_MATRIX_SIZE_TIERS: tuple[str, ...] = ("5k", "10k", "50k", "100k")
+MAX_MIN_VALUE_REJECTION_RATE: float = 0.10
+MIN_TERMINAL_ENTRIES_FOR_RATE_CHECK: int = 4
+
+
+def verify_matrix_size_tier_health(
+    report: SoakReport,
+    *,
+    expected_tiers: tuple[str, ...] = EXPECTED_MATRIX_SIZE_TIERS,
+    max_min_value_rejection_rate: float = MAX_MIN_VALUE_REJECTION_RATE,
+    min_terminal_entries: int = MIN_TERMINAL_ENTRIES_FOR_RATE_CHECK,
+) -> list[str]:
+    """Verify every matrix size tier has fills and bounded min_position_value rejections."""
+    if report.layout != "matrix":
+        return []
+    failures: list[str] = []
+    for tier in expected_tiers:
+        fills = int(report.fills_by_size_tier.get(tier, 0))
+        if fills <= 0:
+            failures.append(
+                f"matrix size tier {tier!r} starved: fills_by_size_tier[{tier!r}]={fills} <= 0"
+            )
+        terminal_entries = int(report.entry_terminal_by_size_tier.get(tier, 0))
+        min_val_rejections = int(report.min_value_rejections_by_size_tier.get(tier, 0))
+        if terminal_entries >= min_terminal_entries:
+            rejection_rate = min_val_rejections / terminal_entries
+            if rejection_rate > max_min_value_rejection_rate:
+                failures.append(
+                    f"matrix size tier {tier!r} min_position_value rejection rate "
+                    f"{min_val_rejections}/{terminal_entries} ({rejection_rate:.1%}) "
+                    f"exceeds {max_min_value_rejection_rate:.0%}"
+                )
+    return failures
 
 
 def _invoke_cli(argv: list[str]) -> tuple[int, str]:
@@ -293,9 +328,13 @@ __all__ = [
     "BENCHMARK_SYMBOLS",
     "DEFAULT_START_DATE",
     "EQUITY_UNIVERSE",
+    "EXPECTED_MATRIX_SIZE_TIERS",
     "FaultEvent",
     "FaultSchedule",
+    "HIGH_VOL_TICKER",
     "InvariantViolation",
+    "MAX_MIN_VALUE_REJECTION_RATE",
+    "MIN_TERMINAL_ENTRIES_FOR_RATE_CHECK",
     "QUARANTINE_TICKER",
     "REVERSE_SPLIT_TICKER",
     "SessionOracle",
@@ -313,6 +352,7 @@ __all__ = [
     "run_pipeline_closure",
     "run_soak",
     "sqlite_file_hashes",
+    "verify_matrix_size_tier_health",
     "warmup_sessions",
     "xnys_sessions",
 ]

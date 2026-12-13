@@ -24,6 +24,7 @@ from . import (
     SyntheticMarket,
     run_pipeline_closure,
     run_soak,
+    verify_matrix_size_tier_health,
 )
 
 
@@ -96,6 +97,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 failures.append(
                     f"{layout}: {len(report.violations)} invariant violation(s), quick_check={report.quick_check!r}"
                 )
+            failures.extend(verify_matrix_size_tier_health(report))
             if not args.skip_closure:
                 closure = run_pipeline_closure(
                     run_dir,

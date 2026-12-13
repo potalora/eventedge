@@ -80,6 +80,20 @@ BENCHMARK_SYMBOLS: tuple[str, ...] = ("SPY", "BIL", "VTI", "VT")
 EQUITY_UNIVERSE: tuple[str, ...] = ("AAPL", "MSFT", "AMZN", "NVDA", "CAT", "DE", "LMT", "BA", "ACN", "BAH", "OMC")
 QUARANTINE_TICKER = "QRTN"
 REVERSE_SPLIT_TICKER = "RVSP"
+HIGH_VOL_TICKER = "HVOL"
+
+_MATRIX_COHORT_RE = re.compile(r"^horizon_[^_]+_size_([^_]+)$")
+
+
+def _parse_matrix_size_tier(cohort_id: str) -> str | None:
+    match = _MATRIX_COHORT_RE.match(cohort_id)
+    return match.group(1) if match else None
+
+
+def _size_tier_sort_key(tier: str) -> tuple[int, str]:
+    if tier.endswith("k") and tier[:-1].isdigit():
+        return (int(tier[:-1]), tier)
+    return (10**9, tier)
 
 # Verified native UEI issuers from bundled config/govt_contracts_uei_crosswalk.json
 _VERIFIED_AWARD_ISSUERS: tuple[tuple[str, str, str], ...] = (
@@ -126,6 +140,7 @@ _TICKER_META: dict[str, tuple[float, str, float, str]] = {
     "XLE": (90.0, "ETF", 3.5e10, "ETF"), "USO": (75.0, "ETF", 2.0e9, "ETF"),
     "UNG": (16.0, "ETF", 1.0e9, "ETF"),
     "QRTN": (48.0, "Industrials", 5.0e9, "EQUITY"), "RVSP": (24.0, "Industrials", 8.0e9, "EQUITY"),
+    "HVOL": (14.0, "Technology", 1.5e9, "EQUITY"),
 }
 
 
@@ -327,7 +342,8 @@ class SyntheticMarket:
         rng = random.Random(seed)
         tickers = sorted(
             set(BENCHMARK_SYMBOLS) | set(YAHOO_RESEARCH_CORE_TICKERS) | set(EQUITY_UNIVERSE)
-            | set(AG_TICKERS_FULL.values()) | set(COMMODITY_ETFS) | {QUARANTINE_TICKER, REVERSE_SPLIT_TICKER}
+            | set(AG_TICKERS_FULL.values()) | set(COMMODITY_ETFS)
+            | {QUARANTINE_TICKER, REVERSE_SPLIT_TICKER, HIGH_VOL_TICKER}
         )
 
         # Multi-regime macro trajectory covering real benign / stressed / crisis / normal regimes
@@ -450,6 +466,7 @@ class SyntheticMarket:
             raw_close = _TICKER_META.get(tk, (100.0, "ETF", 1e10, "ETF"))[0]
             adj_close = raw_close
             is_bond = tk in {"BIL", "SHY"}
+            is_high_vol = tk == HIGH_VOL_TICKER
 
             for day in all_sessions:
                 reg = regime_by_session[day]
@@ -459,6 +476,16 @@ class SyntheticMarket:
 
                 if is_bond:
                     drift, vol = 0.00018, 0.0004
+                elif is_high_vol:
+                    # Isolated high-vol small/mid-cap equity (~65% annualized vol)
+                    if reg == "benign_rally":
+                        drift, vol = 0.0014, 0.041
+                    elif reg in {"stressed_drawdown", "crisis_shock"}:
+                        drift, vol = -0.0020, 0.041
+                    elif reg == "gap_volatility":
+                        drift, vol = 0.0005, 0.041
+                    else:
+                        drift, vol = 0.0016, 0.041
                 elif reg == "benign_rally":
                     drift, vol = (0.0022 if tk in ag_comm_set else 0.0014), 0.012
                 elif reg in {"stressed_drawdown", "crisis_shock"}:
@@ -553,6 +580,20 @@ class SyntheticMarket:
                         "epsActual": 2.38 if (idx % 6 != 4) else 1.72,
                         "epsEstimate": 2.00,
                         "revenueActual": 25_000_000_000,
+                        "observed_at": obs_ts,
+                    }
+                )
+            if idx % 8 == 7:
+                earnings_cal.append(
+                    {
+                        "symbol": HIGH_VOL_TICKER,
+                        "year": day.year * 10 + 600 + (idx // 8),
+                        "quarter": qtr,
+                        "date": day.isoformat(),
+                        "hour": "bmo",
+                        "epsActual": 1.15,
+                        "epsEstimate": 1.00,
+                        "revenueActual": 450_000_000,
                         "observed_at": obs_ts,
                     }
                 )
@@ -1315,6 +1356,9 @@ class SoakReport:
     gen_id: str = "gen_001"
     llm_calls: int = 0
     llm_retries: int = 0
+    fills_by_size_tier: dict[str, int] = field(default_factory=dict)
+    min_value_rejections_by_size_tier: dict[str, int] = field(default_factory=dict)
+    entry_terminal_by_size_tier: dict[str, int] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -1552,6 +1596,41 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
         outcomes_scored = int(conn.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0])
         late_signals_seen = int(conn.execute("""SELECT COUNT(*) FROM signal_candidate_contexts WHERE payload_json LIKE '%"status":"cutoff-late"%'""").fetchone()[0])
         regimes_seen = tuple(sorted({str(r[0]) for r in conn.execute("SELECT DISTINCT regime_label FROM regime_snapshots")}))
+        matrix_tiers = sorted(
+            {
+                tier
+                for cname in expected_cohort_names
+                if (tier := _parse_matrix_size_tier(cname)) is not None
+            },
+            key=_size_tier_sort_key,
+        )
+        fills_by_size_tier: dict[str, int] = {t: 0 for t in matrix_tiers}
+        min_value_rejections_by_size_tier: dict[str, int] = {t: 0 for t in matrix_tiers}
+        entry_terminal_by_size_tier: dict[str, int] = {t: 0 for t in matrix_tiers}
+        if matrix_tiers:
+            for cohort_id, cnt in conn.execute("SELECT cohort_id, COUNT(*) FROM fills GROUP BY cohort_id"):
+                tier = _parse_matrix_size_tier(str(cohort_id))
+                if tier is not None:
+                    fills_by_size_tier[tier] = fills_by_size_tier.get(tier, 0) + int(cnt)
+            for cohort_id, cnt in conn.execute(
+                """SELECT cohort_id, COUNT(*) FROM order_intents
+                   WHERE status = 'rejected' AND terminal_reason LIKE 'min_position_value:%'
+                   GROUP BY cohort_id"""
+            ):
+                tier = _parse_matrix_size_tier(str(cohort_id))
+                if tier is not None:
+                    min_value_rejections_by_size_tier[tier] = (
+                        min_value_rejections_by_size_tier.get(tier, 0) + int(cnt)
+                    )
+            for cohort_id, cnt in conn.execute(
+                """SELECT cohort_id, COUNT(*) FROM order_intents
+                   WHERE side IN ('buy', 'short')
+                     AND status IN ('filled', 'rejected', 'cancelled', 'expired')
+                   GROUP BY cohort_id"""
+            ):
+                tier = _parse_matrix_size_tier(str(cohort_id))
+                if tier is not None:
+                    entry_terminal_by_size_tier[tier] = entry_terminal_by_size_tier.get(tier, 0) + int(cnt)
     finally:
         conn.close()
 
@@ -1579,4 +1658,7 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
         p0_rollback_verified=p0_rollback_verified, quick_check=quick_check,
         violations=tuple(v.to_dict() for v in violations), db_path=str(db_path),
         gen_id=gen_info.gen_id, llm_calls=gemini.calls, llm_retries=gemini.retries_injected,
+        fills_by_size_tier=fills_by_size_tier,
+        min_value_rejections_by_size_tier=min_value_rejections_by_size_tier,
+        entry_terminal_by_size_tier=entry_terminal_by_size_tier,
     )
