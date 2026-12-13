@@ -112,6 +112,7 @@ from tradingagents.strategies.state.portfolio_ledger import (
 )
 from tradingagents.strategies.trading.execution_bridge import (
     ExecutionBridge,
+    SubFloorIntentError,
     ZeroShareIntentError,
 )
 from tradingagents.strategies.trading.portfolio_committee import (
@@ -1434,6 +1435,7 @@ class DailyRunner:
                     "signals": [s.__dict__ for s in replay_signals],
                     "recommendations": [],
                     "intents_staged": [],
+                    "staging_sizing_skips": [],
                     "cutoff_late": [],
                     "regime": {},
                     "account": snapshots[0].__dict__,
@@ -3684,6 +3686,7 @@ class DailyRunner:
             exit_reasons=exit_reasons,
         )
         staged_ids: list[str] = []
+        staging_sizing_skips: list[dict[str, Any]] = []
 
         def persist_staging() -> None:
             for intent in cancellations:
@@ -3720,11 +3723,31 @@ class DailyRunner:
                         eligible_session,
                         meta=intent_meta,
                     )
-                except ZeroShareIntentError:
-                    logger.info(
-                        "Skipping %s %s: approved allocation sizes to zero shares",
+                except (SubFloorIntentError, ZeroShareIntentError) as error:
+                    ref_close = float(contributor_records[0].reference_close)
+                    min_pos_val = float(bridge.risk_gate.config.min_position_value)
+                    skip_kind = (
+                        "sub_floor_notional"
+                        if isinstance(error, SubFloorIntentError)
+                        else "zero_share_truncation"
+                    )
+                    logger.warning(
+                        "Skipping %s %s in %s: %s (reference_close=%.2f, min_position_value=%.2f)",
                         rec.ticker,
                         rec.direction,
+                        book.config.name,
+                        error,
+                        ref_close,
+                        min_pos_val,
+                    )
+                    staging_sizing_skips.append(
+                        {
+                            "ticker": rec.ticker,
+                            "direction": rec.direction,
+                            "reason": f"{skip_kind}: {error}",
+                            "reference_close": ref_close,
+                            "min_position_value": min_pos_val,
+                        }
                     )
                     continue
                 staged_ids.append(intent.intent_id)
@@ -3734,10 +3757,12 @@ class DailyRunner:
         )
         if not executed:
             staged_ids = []
+            staging_sizing_skips = []
         return {
             "signals": [r.__dict__ for r in records],
             "recommendations": [rec.__dict__ for rec, _ in rec_specs],
             "intents_staged": staged_ids,
+            "staging_sizing_skips": staging_sizing_skips,
             "cutoff_late": late_ids,
             "regime": shared_regime,
             "account": marked_account.__dict__,

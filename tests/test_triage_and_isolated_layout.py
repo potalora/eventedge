@@ -135,7 +135,11 @@ def _signal_dict(
             {
                 "report_id": f"cot-{ticker}-{event_id}",
                 "window_end": "2026-08-11",
-                "commodity": "gold" if ticker == "GLD" else ("copper" if ticker == "COPX" else "crude_oil"),
+                "commodity": (
+                    "gold"
+                    if ticker == "GLD"
+                    else ("copper" if ticker == "COPX" else ("nat_gas" if ticker == "UNG" else "crude_oil"))
+                ),
             }
         )
     elif strategy == "govt_contracts":
@@ -516,9 +520,14 @@ class TestT4YahooResearchCoreTickers:
 
 class TestT5CommodityRulesAndReadmeSchemaCount:
     def test_policy_reuses_strategy_exposure_path_for_commodity_cap(self) -> None:
-        # $5k rejects commodity_macro completely via max_commodity_allocation_pct=0.0
-        ctx_5k = _risk_context("5k", portfolio_value=5_000.0)
-        assert ctx_5k.config.max_commodity_allocation_pct == 0.0
+        # A commodity_eligible=False profile rejects commodity_macro completely via max_commodity_allocation_pct=0.0
+        ineligible_profile = replace(SIZE_PROFILES["5k"], commodity_eligible=False)
+        ineligible_cfg = PortfolioPolicyConfig.from_size_profile(
+            ineligible_profile,
+            GenerationConfig().portfolio_policy,
+        )
+        assert ineligible_cfg.max_commodity_allocation_pct == 0.0
+        ctx_ineligible = replace(_risk_context("5k", portfolio_value=5_000.0), config=ineligible_cfg)
         gld_rec = TradeRecommendation(
             ticker="GLD",
             direction="long",
@@ -528,13 +537,13 @@ class TestT5CommodityRulesAndReadmeSchemaCount:
             event_key="cm-gld",
             strategy_tags=("commodity_macro",),
         )
-        accepted_5k, dec_5k = PortfolioPolicy().evaluate([gld_rec], ctx_5k)
-        assert accepted_5k == []
-        assert dec_5k[0].reason == "strategy:commodity_macro"
+        accepted_inelig, dec_inelig = PortfolioPolicy().evaluate([gld_rec], ctx_ineligible)
+        assert accepted_inelig == []
+        assert dec_inelig[0].reason == "strategy:commodity_macro"
 
-        # $10k caps cumulative commodity_macro exposure at 10% (vs 40% general strategy cap)
-        ctx_10k = _risk_context("10k", portfolio_value=10_000.0)
-        gld_06 = replace(gld_rec, position_size_pct=0.06)
+        # $5k caps cumulative commodity_macro exposure at 15% (vs 50% general strategy cap)
+        ctx_5k = _risk_context("5k", portfolio_value=5_000.0)
+        assert ctx_5k.config.max_commodity_allocation_pct == 0.15
         slv_08 = TradeRecommendation(
             ticker="SLV",
             direction="long",
@@ -553,6 +562,18 @@ class TestT5CommodityRulesAndReadmeSchemaCount:
             event_key="ec-aapl",
             strategy_tags=("earnings_call",),
         )
+        accepted_5k, dec_5k = PortfolioPolicy().evaluate([gld_rec, slv_08, ec_15], ctx_5k)
+        assert [r.ticker for r in accepted_5k] == ["GLD", "SLV", "AAPL"]
+        assert accepted_5k[0].position_size_pct == pytest.approx(0.10)
+        assert accepted_5k[1].position_size_pct == pytest.approx(0.05)
+        assert dec_5k[1].decision == "trimmed"
+        assert dec_5k[1].reason == "strategy:commodity_macro"
+        assert accepted_5k[2].position_size_pct == pytest.approx(0.15)
+        assert dec_5k[2].decision == "accepted"
+
+        # $10k caps cumulative commodity_macro exposure at 10% (vs 40% general strategy cap)
+        ctx_10k = _risk_context("10k", portfolio_value=10_000.0)
+        gld_06 = replace(gld_rec, position_size_pct=0.06)
         accepted_10k, dec_10k = PortfolioPolicy().evaluate([gld_06, slv_08, ec_15], ctx_10k)
         assert [r.ticker for r in accepted_10k] == ["GLD", "SLV", "AAPL"]
         assert accepted_10k[0].position_size_pct == pytest.approx(0.06)
@@ -601,29 +622,29 @@ class TestT5CommodityRulesAndReadmeSchemaCount:
                 event_id="gld",
             ),
             _signal_dict(
-                ticker="XLE",
+                ticker="USO",
                 strategy="commodity_macro",
                 direction="long",
                 score=0.80,
                 llm_conviction=0.80,
-                event_id="xle-cm",
+                event_id="uso-cm",
             ),
-            # Co-occurring non-commodity signal on XLE remains eligible on $10k
+            # Co-occurring non-commodity signal on USO remains eligible on $5k/$10k
             _signal_dict(
-                ticker="XLE",
+                ticker="USO",
                 strategy="supply_chain",
                 direction="long",
                 score=0.80,
                 llm_conviction=0.80,
-                event_id="xle-sc",
+                event_id="uso-sc",
             ),
             _signal_dict(
-                ticker="COPX",
+                ticker="UNG",
                 strategy="commodity_macro",
                 direction="long",
-                score=0.80,
-                llm_conviction=0.80,
-                event_id="copx-cm",
+                score=0.85,
+                llm_conviction=0.85,
+                event_id="ung-cm",
             ),
         ]
         runner, state = _seed_runner_for_staging(
@@ -631,38 +652,34 @@ class TestT5CommodityRulesAndReadmeSchemaCount:
             cohorts,
             GenerationConfig(),
             {"3m": (signals, {"overall_regime": "normal"}, [])},
-            ["GLD", "XLE", "COPX"],
+            ["GLD", "USO", "UNG"],
         )
         try:
             with patch.object(runner, "_fetch_enrichment", return_value={}):
                 results = runner._stage_daily_results(state)
 
-            recs_5k = {r["ticker"]: r for r in results["horizon_3m_size_5k"]["recommendations"]}
-            assert "GLD" not in recs_5k
-            assert "COPX" not in recs_5k
-            assert recs_5k["XLE"]["contributing_strategies"] == ["supply_chain"]
-            # Confidence strictly re-evaluated from supply_chain=0.80 * 0.85 (normal), not inflated 1.0
-            assert recs_5k["XLE"]["confidence"] == pytest.approx(0.68)
-
-            recs_10k = {r["ticker"]: r for r in results["horizon_3m_size_10k"]["recommendations"]}
-            assert "GLD" in recs_10k
-            assert "COPX" not in recs_10k
-            assert recs_10k["XLE"]["contributing_strategies"] == ["supply_chain"]
-            assert recs_10k["XLE"]["confidence"] == pytest.approx(0.68)
+            for sz in ("5k", "10k"):
+                recs = {r["ticker"]: r for r in results[f"horizon_3m_size_{sz}"]["recommendations"]}
+                assert "GLD" in recs
+                assert recs["GLD"]["contributing_strategies"] == ["commodity_macro"]
+                assert "UNG" not in recs
+                assert recs["USO"]["contributing_strategies"] == ["supply_chain"]
+                # Confidence strictly re-evaluated from supply_chain=0.80 * 0.85 (normal), not inflated 1.0
+                assert recs["USO"]["confidence"] == pytest.approx(0.68)
 
             recs_50k = {r["ticker"]: r for r in results["horizon_3m_size_50k"]["recommendations"]}
-            assert set(recs_50k) == {"XLE", "COPX"}
-            assert recs_50k["XLE"]["contributing_strategies"] == [
+            assert set(recs_50k) == {"USO", "UNG"}
+            assert recs_50k["USO"]["contributing_strategies"] == [
                 "commodity_macro",
                 "supply_chain",
             ]
-            assert recs_50k["COPX"]["contributing_strategies"] == ["commodity_macro"]
+            assert recs_50k["UNG"]["contributing_strategies"] == ["commodity_macro"]
             total_cm_weight = sum(
                 r["position_size_pct"]
                 for r in recs_50k.values()
                 if "commodity_macro" in r["contributing_strategies"]
             )
-            # XLE (7.5%) + COPX (trimmed to 2.5%) exhaust the 10% commodity cap, rejecting GLD.
+            # USO (7.5%) + UNG (trimmed to 2.5%) exhaust the 10% commodity cap, rejecting GLD.
             assert total_cm_weight == pytest.approx(
                 SIZE_PROFILES["50k"].max_commodity_allocation_pct
             )
@@ -684,23 +701,23 @@ class TestT5CommodityRulesAndReadmeSchemaCount:
             )
             for sz in ("5k", "10k", "50k")
         ]
-        # XLE: ineligible commodity_macro=0.80 + weak earnings_call=0.40 (< 0.65 long gate)
+        # USO: ineligible commodity_macro=0.80 on 5k/10k + weak earnings_call=0.40 (< 0.65 long gate)
         signals = [
             _signal_dict(
-                ticker="XLE",
+                ticker="USO",
                 strategy="commodity_macro",
                 direction="long",
                 score=0.80,
                 llm_conviction=0.80,
-                event_id="xle-cm",
+                event_id="uso-cm",
             ),
             _signal_dict(
-                ticker="XLE",
+                ticker="USO",
                 strategy="earnings_call",
                 direction="long",
                 score=0.40,
                 llm_conviction=0.40,
-                event_id="xle-ec",
+                event_id="uso-ec",
             ),
         ]
         runner, state = _seed_runner_for_staging(
@@ -708,7 +725,7 @@ class TestT5CommodityRulesAndReadmeSchemaCount:
             cohorts,
             GenerationConfig(),
             {"3m": (signals, {"overall_regime": "normal"}, [])},
-            ["XLE"],
+            ["USO"],
         )
         try:
             with patch.object(runner, "_fetch_enrichment", return_value={}):
@@ -718,7 +735,7 @@ class TestT5CommodityRulesAndReadmeSchemaCount:
                 assert res["recommendations"] == []
                 assert res["intents_staged"] == []
             res_50k = results["horizon_3m_size_50k"]
-            assert [r["ticker"] for r in res_50k["recommendations"]] == ["XLE"]
+            assert [r["ticker"] for r in res_50k["recommendations"]] == ["USO"]
             assert len(res_50k["intents_staged"]) == 1
         finally:
             runner.close()

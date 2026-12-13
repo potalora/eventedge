@@ -786,7 +786,7 @@ def test_budget_sweep_edge_cases_short_margin_commodity_costs_vol_fallback_overl
 
     # Build DB exercising:
     # - USO (commodity_macro): disallowed on 5k & 10k, allowed on 50k & 100k.
-    # - GLD (commodity_macro): disallowed on 5k, allowed on 10k+.
+    # - GLD (commodity_macro): allowed on 5k, 10k, 50k, and 100k.
     # - FALL (open=NULL, next close jumps +12%): must NOT trigger open-chase rejection!
     # - NOVOL (only 2 marks -> 1 return obs): fails closed with volatility_rejections!
     # - SHRT (short on 50k/100k with borrow fee & commissions).
@@ -843,7 +843,7 @@ def test_budget_sweep_edge_cases_short_margin_commodity_costs_vol_fallback_overl
     rep_hc = run_offline_audit([db_path], horizons=(5,), est_window=30, est_gap=2, min_est_obs=10, null_draws=10, cost_model=high_cost)
 
     t5, t10, t50 = rep_hc["sections"]["budget_sweep"]["tiers"]["5k"], rep_hc["sections"]["budget_sweep"]["tiers"]["10k"], rep_hc["sections"]["budget_sweep"]["tiers"]["50k"]
-    assert t5["commodity_rejections"] == 2  # Both USO and GLD rejected on 5k
+    assert t5["commodity_rejections"] == 1  # USO rejected, GLD allowed on 5k
     assert t10["commodity_rejections"] == 1  # USO rejected, GLD allowed on 10k
     assert t50["commodity_rejections"] == 0  # Both allowed on 50k
     assert t50["volatility_rejections"] == 1  # NOVOL rejected (<2 return obs)

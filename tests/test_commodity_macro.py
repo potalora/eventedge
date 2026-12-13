@@ -378,12 +378,15 @@ class TestCohortIntegration:
         hp = HORIZON_PARAMS["30d"]
         assert hp.get("commodity_eligible") is False
 
-    def test_5k_cohort_excludes_commodities(self):
+    def test_5k_cohort_commodity_eligible_excludes_uso_ung(self):
         from tradingagents.strategies.config import SIZE_PROFILES
 
         profile = SIZE_PROFILES["5k"]
-        assert profile.commodity_eligible is False
-        assert profile.commodity_instruments == ()
+        assert profile.commodity_eligible is True
+        assert profile.max_commodity_allocation_pct == 0.15
+        assert profile.commodity_instruments == ("GLD", "SLV", "PDBC", "COPX", "XLE")
+        assert "USO" not in profile.commodity_instruments
+        assert "UNG" not in profile.commodity_instruments
 
     def test_10k_commodity_eligible(self):
         from tradingagents.strategies.config import SIZE_PROFILES
@@ -391,8 +394,9 @@ class TestCohortIntegration:
         profile = SIZE_PROFILES["10k"]
         assert profile.commodity_eligible is True
         assert profile.max_commodity_allocation_pct == 0.10
-        assert "GLD" in profile.commodity_instruments
-        assert "SLV" in profile.commodity_instruments
+        assert profile.commodity_instruments == ("GLD", "SLV", "PDBC", "COPX", "XLE")
+        assert "USO" not in profile.commodity_instruments
+        assert "UNG" not in profile.commodity_instruments
 
     def test_1y_horizon_narrows_instruments(self):
         from tradingagents.strategies.config import HORIZON_PARAMS
