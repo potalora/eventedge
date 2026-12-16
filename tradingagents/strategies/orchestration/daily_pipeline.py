@@ -6,7 +6,7 @@ one ``DataAcquisitionService``, one thread-safe ``LLMAnalyzer``, and lightweight
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
@@ -2590,6 +2590,154 @@ class DailyRunner:
                 unresolved.discard(ticker)
         return unresolved
 
+    def _prior_signal_event_sets(
+        self,
+        book: CohortBook,
+        session: date,
+        epoch_id: str,
+        policy_id: str,
+        signals: Sequence[Mapping[str, Any]],
+    ) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+        """Return (prior_any, prior_timely_set) for ``signals`` persisted before ``session``.
+
+        Prior ``cutoff-late`` rows appear in ``prior_any`` (for distinct eligible-event
+        signal IDs on the next session) but NOT in ``prior_timely_set`` so carried-over
+        cutoff-late signals still undergo full candidate validation and committee staging.
+        """
+        prior_any: set[tuple[str, str]] = set()
+        prior_timely_set: set[tuple[str, str]] = set()
+        today_event_keys: set[str] = set()
+        for signal in signals:
+            tk = str(signal.get("ticker", "")).strip().upper()
+            st = str(signal.get("strategy", "")).strip()
+            raw_meta = signal.get("metadata")
+            meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+            if tk and st:
+                try:
+                    today_event_keys.add(_resolve_signal_event_key(st, tk, meta, session))
+                except (TypeError, ValueError):
+                    pass
+        if not today_event_keys:
+            return prior_any, prior_timely_set
+
+        conn = getattr(book.ledger, "connection", None)
+        if conn is not None and policy_id is not None:
+            sorted_keys = sorted(today_event_keys)
+            session_iso = session.isoformat()
+            for offset in range(0, len(sorted_keys), 500):
+                chunk = sorted_keys[offset : offset + 500]
+                ph = ",".join("?" for _ in chunk)
+                for r_ek, r_strat, r_ctx_json in conn.execute(
+                    f"""SELECT s.event_key, s.strategy, c.payload_json
+                        FROM signals s
+                        LEFT JOIN signal_candidate_contexts c ON c.signal_id = s.signal_id
+                        WHERE s.epoch_id = ? AND s.policy_id = ? AND s.reference_session < ?
+                          AND s.event_key IN ({ph})""",
+                    (epoch_id, policy_id, session_iso, *chunk),
+                ).fetchall():
+                    key = (str(r_ek), str(r_strat))
+                    prior_any.add(key)
+                    _, jrn = _unpack_signal_context(r_ctx_json)
+                    if jrn is None or jrn.get("status", "timely") != "cutoff-late":
+                        prior_timely_set.add(key)
+        else:
+            owned_prior_signal_ids = book.ledger.cohort_signal_ids(
+                epoch_id=epoch_id, policy_id=policy_id, end_session=session
+            )
+            for row, _ctx, jrn in book.ledger.read_signal_observations(
+                end_session=session, epoch_id=epoch_id, policy_id=policy_id
+            ):
+                if (
+                    row.signal_id in owned_prior_signal_ids
+                    and row.reference_session < session
+                    and row.event_key in today_event_keys
+                ):
+                    key = (row.event_key, row.strategy)
+                    prior_any.add(key)
+                    if jrn is None or jrn.get("status", "timely") != "cutoff-late":
+                        prior_timely_set.add(key)
+        return prior_any, prior_timely_set
+
+    def _universal_prior_timely_pairs(
+        self,
+        books: Sequence[CohortBook],
+        session: date,
+        epoch_id: str,
+        signals: Sequence[Mapping[str, Any]],
+    ) -> set[tuple[str, str]]:
+        """Return (event_key, strategy) pairs already timely before ``session`` for ALL ``books``."""
+        if not books or not signals:
+            return set()
+        cache: dict[tuple[int, str], set[tuple[str, str]]] = {}
+        per_book: list[set[tuple[str, str]]] = []
+        for book in books:
+            conn = getattr(book.ledger, "connection", None)
+            cache_id = (
+                id(conn) if conn is not None and book.policy_id is not None else id(book.ledger),
+                book.policy_id,
+            )
+            timely_set = cache.get(cache_id)
+            if timely_set is None:
+                _, timely_set = self._prior_signal_event_sets(
+                    book, session, epoch_id, book.policy_id, signals
+                )
+                cache[cache_id] = timely_set
+            per_book.append(timely_set)
+            if not timely_set:
+                return set()
+        return set.intersection(*per_book)
+
+    @staticmethod
+    def _filter_out_event_pairs(
+        signals: Sequence[dict[str, Any]],
+        excluded_pairs: set[tuple[str, str]],
+        session: date,
+    ) -> list[dict[str, Any]]:
+        """Drop signals whose resolved (event_key, strategy) is in ``excluded_pairs``."""
+        if not excluded_pairs or not signals:
+            return list(signals)
+        kept: list[dict[str, Any]] = []
+        for sig in signals:
+            tk = str(sig.get("ticker", "")).strip().upper()
+            st = str(sig.get("strategy", "")).strip()
+            raw_meta = sig.get("metadata")
+            meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+            if tk and st:
+                try:
+                    ek = _resolve_signal_event_key(st, tk, meta, session)
+                except (TypeError, ValueError):
+                    kept.append(sig)
+                    continue
+                if (ek, st) in excluded_pairs:
+                    continue
+            kept.append(sig)
+        return kept
+
+    def _prune_prior_timely_horizon_signals(self, state: DailyRunState) -> None:
+        """Prune horizon signals already recorded as timely on an earlier session for every valid book.
+
+        Runs after strategy_health persistence and identity validation, and before
+        candidate reference-bar/volatility validation, enrichment, and horizon committee
+        synthesis, so rolling-window re-admissions of already-evaluated events cannot
+        falsely quarantine non-held tickers or pollute committee prompts.
+        """
+        if state.epoch_id is None or not state.valid or not state.horizon_signals:
+            return
+        valid_by_horizon: dict[str, list[CohortBook]] = {}
+        for book in state.valid:
+            valid_by_horizon.setdefault(book.config.horizon, []).append(book)
+        for horizon, (sigs, regime, health) in list(state.horizon_signals.items()):
+            h_books = valid_by_horizon.get(horizon)
+            if not sigs or not h_books:
+                continue
+            universal_prior_timely = self._universal_prior_timely_pairs(
+                h_books, state.session, state.epoch_id, sigs
+            )
+            if not universal_prior_timely:
+                continue
+            kept = self._filter_out_event_pairs(sigs, universal_prior_timely, state.session)
+            state.horizon_signals[horizon] = (kept, regime, health)
+
     def _run_candidate_reference_validation(self, state: DailyRunState) -> dict[str, Any] | None:
         # Detect stored candidate-vs-governed classification conflicts BEFORE subtracting governed tickers,
         # and fail closed cleanly if any persisted candidate_input_issues row was tampered with.
@@ -2616,6 +2764,7 @@ class DailyRunner:
                             f"candidate/governed classification conflict: {tk}",
                             degraded=False,
                         )
+            self._prune_prior_timely_horizon_signals(state)
         except Exception as error:
             _log_boundary_failure("candidate_reference_resolution", state.session, error)
             return state.fail_candidates("candidate reference-bar validation failed", degraded=True)
@@ -3329,9 +3478,13 @@ class DailyRunner:
             sectors=sectors,
             require_borrow=False,
         )
+        # Query prior rows ONLY for today's candidate event_keys (kills O(N^2) history scan).
+        prior_any, prior_timely_set = self._prior_signal_event_sets(
+            book, session, epoch_id, policy_id, shared_signals
+        )
         candidate_tickers = {
             str(s.get("ticker", "")).strip().upper()
-            for s in shared_signals
+            for s in self._filter_out_event_pairs(shared_signals, prior_timely_set, session)
             if str(s.get("ticker", "")).strip()
         }
         missing_candidates = sorted(candidate_tickers - set(risk_context.annualized_volatility))
@@ -3345,56 +3498,6 @@ class DailyRunner:
         timely: list[tuple[dict[str, Any], SignalRecord]] = []
         late_ids: list[str] = []
         seen_signal_ids: set[str] = set()
-        # Query prior rows ONLY for today's candidate event_keys (kills O(N^2) history scan).
-        prior_any: set[tuple[str, str]] = set()
-        prior_timely_set: set[tuple[str, str]] = set()
-        today_event_keys: set[str] = set()
-        for signal in shared_signals:
-            tk = str(signal.get("ticker", "")).strip().upper()
-            st = str(signal.get("strategy", "")).strip()
-            meta = signal.get("metadata") if isinstance(signal.get("metadata"), dict) else {}
-            if tk and st:
-                try:
-                    today_event_keys.add(_resolve_signal_event_key(st, tk, meta, session))
-                except (TypeError, ValueError):
-                    pass
-        if today_event_keys:
-            conn = getattr(book.ledger, "connection", None)
-            if conn is not None and policy_id is not None:
-                sorted_keys = sorted(today_event_keys)
-                session_iso = session.isoformat()
-                for offset in range(0, len(sorted_keys), 500):
-                    chunk = sorted_keys[offset : offset + 500]
-                    ph = ",".join("?" for _ in chunk)
-                    for r_ek, r_strat, r_ctx_json in conn.execute(
-                        f"""SELECT s.event_key, s.strategy, c.payload_json
-                            FROM signals s
-                            LEFT JOIN signal_candidate_contexts c ON c.signal_id = s.signal_id
-                            WHERE s.epoch_id = ? AND s.policy_id = ? AND s.reference_session < ?
-                              AND s.event_key IN ({ph})""",
-                        (epoch_id, policy_id, session_iso, *chunk),
-                    ).fetchall():
-                        key = (str(r_ek), str(r_strat))
-                        prior_any.add(key)
-                        _, jrn = _unpack_signal_context(r_ctx_json)
-                        if jrn is None or jrn.get("status", "timely") != "cutoff-late":
-                            prior_timely_set.add(key)
-            else:
-                owned_prior_signal_ids = book.ledger.cohort_signal_ids(
-                    epoch_id=epoch_id, policy_id=policy_id, end_session=session
-                )
-                for row, _ctx, jrn in book.ledger.read_signal_observations(
-                    end_session=session, epoch_id=epoch_id, policy_id=policy_id
-                ):
-                    if (
-                        row.signal_id in owned_prior_signal_ids
-                        and row.reference_session < session
-                        and row.event_key in today_event_keys
-                    ):
-                        key = (row.event_key, row.strategy)
-                        prior_any.add(key)
-                        if jrn is None or jrn.get("status", "timely") != "cutoff-late":
-                            prior_timely_set.add(key)
 
         for signal in shared_signals:
             ticker = str(signal.get("ticker", "")).strip().upper()
@@ -3402,6 +3505,12 @@ class DailyRunner:
             direction = str(signal.get("direction", "")).strip()
             if not ticker or not strategy or direction not in {"long", "short", "neutral"}:
                 raise ValueError("candidate identity is incomplete")
+            raw_meta = signal.get("metadata")
+            metadata: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
+            event_key = _resolve_signal_event_key(strategy, ticker, metadata, session)
+            event_pair = (event_key, strategy)
+            if event_pair in prior_timely_set:
+                continue
             bar = reference_bars.get(ticker)
             if (
                 bar is None
@@ -3411,12 +3520,7 @@ class DailyRunner:
                 or bar.fetched_at < cutoff
             ):
                 raise ValueError(f"missing exact raw reference bar for {ticker}/{session}")
-            metadata = signal.get("metadata") if isinstance(signal.get("metadata"), dict) else {}
-            event_key = _resolve_signal_event_key(strategy, ticker, metadata, session)
             sig_id = metric_signal_id(epoch_id, strategy, policy_id, direction, event_key)
-            event_pair = (event_key, strategy)
-            if event_pair in prior_timely_set:
-                continue
             if event_pair in prior_any:
                 sig_id = metric_signal_id(
                     epoch_id,
@@ -3786,6 +3890,9 @@ class DailyRunner:
             if _has_yfinance_price_outage(yf_payload) or leaked_signal or leaked_scope:
                 return state.fail_candidates("unproven candidate exclusion", degraded=False)
 
+        self._prune_prior_timely_horizon_signals(state)
+        all_signals = [s for sigs, _, _ in state.horizon_signals.values() for s in sigs]
+
         non_ipo_degraded = bool(state.candidate_issue_references) and not _short_history_only(
             state.candidate_issue_references
         )
@@ -3933,6 +4040,14 @@ class DailyRunner:
                     for sig in scoped_signals
                     if str(sig.get("strategy", "")).strip() in allowed_set
                 ]
+            if state.epoch_id is not None and key_books and scoped_signals:
+                key_prior_timely = self._universal_prior_timely_pairs(
+                    key_books, state.session, state.epoch_id, scoped_signals
+                )
+                if key_prior_timely:
+                    scoped_signals = self._filter_out_event_pairs(
+                        scoped_signals, key_prior_timely, state.session
+                    )
             strip_llm = _should_strip_llm_signal(
                 use_llm=use_llm,
                 committee_mode=committee_mode,
