@@ -75,7 +75,7 @@ class SignalRecord:
     event_at: datetime | None
     observed_at: datetime
     reference_session: date
-    reference_close: Decimal
+    reference_close: Decimal | None
     decision_at: datetime
     evidence_hash: str
 

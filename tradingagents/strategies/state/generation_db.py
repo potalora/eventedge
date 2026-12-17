@@ -138,7 +138,7 @@ DDL_STATEMENTS: tuple[str, ...] = (
         event_at TEXT,
         observed_at TEXT NOT NULL,
         reference_session TEXT NOT NULL,
-        reference_close TEXT NOT NULL,
+        reference_close TEXT,
         decision_at TEXT NOT NULL,
         evidence_hash TEXT NOT NULL
     )""",
@@ -699,25 +699,125 @@ class GenerationDB:
                 if conn.in_transaction:
                     conn.execute("COMMIT")
 
+    @staticmethod
+    def _validate_writable_schema_version(conn: sqlite3.Connection) -> None:
+        meta_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_metadata'"
+        ).fetchone()
+        if meta_exists is not None:
+            row = conn.execute(
+                "SELECT metadata_value FROM schema_metadata WHERE metadata_key = 'schema_version'"
+            ).fetchone()
+            if row is not None and int(row["metadata_value"]) != SCHEMA_VERSION:
+                raise ValueError(
+                    f"cannot open schema v{row['metadata_value']} generation database "
+                    f"for write (expected schema v{SCHEMA_VERSION}); "
+                    "use open_readonly() for historical generations"
+                )
+
+    @staticmethod
+    def _signals_reference_close_notnull(conn: sqlite3.Connection) -> bool:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'signals'"
+        ).fetchone()
+        if table_exists is None:
+            return False
+        for col in conn.execute("PRAGMA table_info(signals)").fetchall():
+            if str(col["name"]) == "reference_close":
+                return int(col["notnull"]) == 1
+        return False
+
     def initialize(self) -> None:
         """Idempotently create all 28 v3 tables, 1 view, indexes, and schema_metadata."""
         if self.readonly:
             raise PermissionError("cannot initialize readonly GenerationDB")
         created_at = _utc_now_iso()
-        with self.transaction(immediate=True) as conn:
-            meta_exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_metadata'"
-            ).fetchone()
-            if meta_exists is not None:
-                row = conn.execute(
-                    "SELECT metadata_value FROM schema_metadata WHERE metadata_key = 'schema_version'"
-                ).fetchone()
-                if row is not None and int(row["metadata_value"]) != SCHEMA_VERSION:
-                    raise ValueError(
-                        f"cannot open schema v{row['metadata_value']} generation database "
-                        f"for write (expected schema v{SCHEMA_VERSION}); "
-                        "use open_readonly() for historical generations"
+        with self.connect(readonly=False) as conn:
+            self._validate_writable_schema_version(conn)
+            if self._signals_reference_close_notnull(conn):
+                if conn.in_transaction:
+                    raise RuntimeError(
+                        "cannot migrate signals table inside an active transaction"
                     )
+                conn.execute("PRAGMA foreign_keys = OFF")
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    self._validate_writable_schema_version(conn)
+                    if self._signals_reference_close_notnull(conn):
+                        conn.execute("DROP TABLE IF EXISTS signals__migrated")
+                        conn.execute(
+                            """CREATE TABLE signals__migrated (
+                                signal_id TEXT PRIMARY KEY,
+                                epoch_id TEXT NOT NULL,
+                                policy_id TEXT NOT NULL,
+                                event_key TEXT NOT NULL,
+                                strategy TEXT NOT NULL,
+                                ticker TEXT NOT NULL,
+                                direction TEXT NOT NULL,
+                                event_at TEXT,
+                                observed_at TEXT NOT NULL,
+                                reference_session TEXT NOT NULL,
+                                reference_close TEXT,
+                                decision_at TEXT NOT NULL,
+                                evidence_hash TEXT NOT NULL
+                            )"""
+                        )
+                        conn.execute(
+                            """INSERT INTO signals__migrated (
+                                signal_id,
+                                epoch_id,
+                                policy_id,
+                                event_key,
+                                strategy,
+                                ticker,
+                                direction,
+                                event_at,
+                                observed_at,
+                                reference_session,
+                                reference_close,
+                                decision_at,
+                                evidence_hash
+                            )
+                            SELECT
+                                signal_id,
+                                epoch_id,
+                                policy_id,
+                                event_key,
+                                strategy,
+                                ticker,
+                                direction,
+                                event_at,
+                                observed_at,
+                                reference_session,
+                                reference_close,
+                                decision_at,
+                                evidence_hash
+                            FROM signals"""
+                        )
+                        conn.execute("DROP TABLE signals")
+                        conn.execute(
+                            "ALTER TABLE signals__migrated RENAME TO signals"
+                        )
+                        conn.execute(
+                            """CREATE INDEX IF NOT EXISTS ix_signals_session_strategy
+                                ON signals(reference_session, strategy, ticker)"""
+                        )
+                        conn.execute(
+                            """CREATE INDEX IF NOT EXISTS ix_signals_epoch_policy
+                                ON signals(epoch_id, policy_id, reference_session)"""
+                        )
+                        if conn.execute("PRAGMA foreign_key_check").fetchall():
+                            raise RuntimeError(
+                                "signals migration failed foreign_key_check"
+                            )
+                    conn.execute("COMMIT")
+                finally:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    conn.execute("PRAGMA foreign_keys = ON")
+
+        with self.transaction(immediate=True) as conn:
+            self._validate_writable_schema_version(conn)
             for statement in DDL_STATEMENTS:
                 conn.execute(statement)
             conn.execute(

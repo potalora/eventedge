@@ -167,6 +167,8 @@ class ExecutionBridge:
             raise ValueError("intent signals must share one ticker")
         if len({signal.reference_session for signal in signals}) != 1:
             raise ValueError("intent signals must share one reference session")
+        if any(signal.reference_close is None for signal in signals):
+            raise ValueError("traded signals require non-null reference_close")
         if len({signal.reference_close for signal in signals}) != 1:
             raise ValueError("intent signals must share one reference close")
         if recommendation.ticker != signals[0].ticker:
@@ -213,6 +215,7 @@ class ExecutionBridge:
             not approved_pct.is_finite()
             or approved_pct <= 0
             or approved_pct > 1
+            or reference_price is None
             or not reference_price.is_finite()
             or reference_price <= 0
         ):
@@ -432,6 +435,8 @@ class ExecutionBridge:
                 if base_policy_context is not None
                 else self._max_open_chase_pct
             )
+            if any(signal.reference_close is None for signal in signals):
+                raise ValueError("traded signals require non-null reference_close")
             signal_ref_close = resolve_split_adjusted_reference_close(
                 signals[0].reference_close,
                 self.ledger.intent_meta(intent.intent_id),

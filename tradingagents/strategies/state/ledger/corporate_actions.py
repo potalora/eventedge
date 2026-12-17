@@ -26,6 +26,7 @@ from tradingagents.strategies.orchestration.trading_calendar import (
 )
 
 from .connection import (
+    LedgerConflictError,
     _canonical_json,
     _date,
     _decimal,
@@ -1188,8 +1189,20 @@ class CorporateActionsMixin:
             new_ratio = (prev_ratio * action.ratio).normalize()
             meta["split_adjustment_ratio"] = _encode(new_ratio)
             ref_closes = {sig.reference_close for sig in intent_signals}
+            if None in ref_closes:
+                raise LedgerConflictError(
+                    f"pending intent {intent_id} has null reference_close"
+                )
             if len(ref_closes) == 1:
                 base_ref_close = next(iter(ref_closes))
+                if (
+                    base_ref_close is None
+                    or not base_ref_close.is_finite()
+                    or base_ref_close <= 0
+                ):
+                    raise LedgerConflictError(
+                        f"pending intent {intent_id} has invalid reference_close"
+                    )
                 meta["signal_ref_close"] = _encode(
                     (base_ref_close / new_ratio).normalize()
                 )
