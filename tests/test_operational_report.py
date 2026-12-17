@@ -345,3 +345,51 @@ def test_distinct_fill_ids_count_entries_and_exits_separately(native_evidence):
             )
     report = build_operational_report(repo, GENERATION, SESSION)
     assert report["cohorts"][COHORTS[0]]["fills"] == {"total": 3, "entries": 2, "exits": 1}
+
+
+@pytest.mark.parametrize(
+    ("dep_kind", "reason_code", "payload_extra", "expected_severity", "expected_outcome", "expected_staging_valid"),
+    [
+        ("reference_bar", "missing_data", {"severity": "isolated"}, "isolated", "clean", True),
+        ("volatility_history", "invalid_data", {"severity": "isolated"}, "isolated", "clean", True),
+        ("reference_bar", "missing_data", {"severity": "provider_outage"}, "provider_outage", "degraded", False),
+        ("volatility_history", "insufficient_history", {"severity": "provider_outage"}, "provider_outage", "degraded", False),
+        ("volatility_history", "insufficient_history", {}, "isolated", "clean", True),
+        ("reference_bar", "missing_data", {}, "provider_outage", "degraded", False),
+        ("volatility_history", "insufficient_history", {"severity": "bogus"}, "provider_outage", "degraded", False),
+    ],
+)
+def test_candidate_issue_severity_governs_staging_valid_and_legacy_backcompat(
+    native_evidence,
+    dep_kind: str,
+    reason_code: str,
+    payload_extra: dict[str, object],
+    expected_severity: str,
+    expected_outcome: str,
+    expected_staging_valid: bool,
+):
+    repo, state = native_evidence
+    payload = {
+        "reason_code": reason_code,
+        "detail": "fixture",
+        "affected_cohorts": list(COHORTS),
+        **payload_extra,
+    }
+    with sqlite3.connect(state / GENERATION_DB_FILENAME) as connection:
+        _insert(
+            connection,
+            "candidate_input_issues",
+            issue_id="candidate_input_issue_" + "e" * 32,
+            epoch_id=EPOCH,
+            session=SESSION,
+            dependency_kind=dep_kind,
+            ticker="PFX",
+            payload_json=json.dumps(payload),
+            created_at=f"{SESSION}T20:00:00+00:00",
+        )
+
+    report = build_operational_report(repo, GENERATION, SESSION)
+    assert report["outcome"] == expected_outcome
+    assert report["staging_valid"] is expected_staging_valid
+    assert len(report["candidate_input_issues"]) == 1
+    assert report["candidate_input_issues"][0]["severity"] == expected_severity

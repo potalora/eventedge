@@ -23,10 +23,13 @@ from tradingagents.strategies.state.generation_db import (
 
 from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
 from .models import (
+    VALID_CANDIDATE_ISSUE_SEVERITIES,
     CandidateInputIssue,
+    CandidateIssueSeverity,
     MetricEpoch,
     OutcomeRecord,
     StrategyHealthRecord,
+    infer_legacy_candidate_issue_severity,
 )
 
 
@@ -400,12 +403,24 @@ class MetricStore:
         payload = json.loads(payload_json) if payload_json else {}
         if (
             not isinstance(payload, dict)
-            or not (set(payload) <= {"reason_code", "detail"})
+            or not (set(payload) <= {"reason_code", "detail", "severity"})
             or not isinstance(payload.get("reason_code"), str)
             or not payload["reason_code"]
             or not isinstance(payload.get("detail", ""), str)
         ):
             raise ValueError("tampered candidate_input_issues payload")
+        if "severity" in payload:
+            raw_severity = payload["severity"]
+            if (
+                not isinstance(raw_severity, str)
+                or raw_severity not in VALID_CANDIDATE_ISSUE_SEVERITIES
+            ):
+                raise ValueError("tampered candidate_input_issues payload")
+            severity: CandidateIssueSeverity = raw_severity  # type: ignore[assignment]
+        else:
+            severity = infer_legacy_candidate_issue_severity(
+                str(dep_kind), str(payload["reason_code"])
+            )
         return CandidateInputIssue(
             issue_id=str(issue_id),
             epoch_id=str(epoch_id),
@@ -415,6 +430,7 @@ class MetricStore:
             reason_code=str(payload["reason_code"]),
             created_at=str(created_at),
             detail=str(payload.get("detail") or ""),
+            severity=severity,
         )
 
     def record_candidate_input_issue(
@@ -427,9 +443,15 @@ class MetricStore:
         reason_code: str,
         detail: str = "",
         created_at: str | None = None,
+        severity: CandidateIssueSeverity = "provider_outage",
     ) -> CandidateInputIssue:
         """Idempotently persist one skipped non-held candidate input issue."""
         self._require_writable()
+        if (
+            not isinstance(severity, str)
+            or severity not in VALID_CANDIDATE_ISSUE_SEVERITIES
+        ):
+            raise ValueError(f"invalid candidate input issue severity: {severity!r}")
         norm_ticker = str(ticker).strip().upper()
         stamp = created_at or datetime.now(timezone.utc).isoformat()
         issue_id = stable_id(
@@ -448,14 +470,26 @@ class MetricStore:
             reason_code=reason_code,
             created_at=stamp,
             detail=detail[:256],
+            severity=severity,
         )
         self.save_candidate_input_issue(record)
         return record
 
     def save_candidate_input_issue(self, record: CandidateInputIssue) -> None:
         self._require_writable()
+        if (
+            not isinstance(record.severity, str)
+            or record.severity not in VALID_CANDIDATE_ISSUE_SEVERITIES
+        ):
+            raise ValueError(
+                f"invalid candidate input issue severity: {record.severity!r}"
+            )
         payload = json.dumps(
-            {"reason_code": record.reason_code, "detail": record.detail},
+            {
+                "reason_code": record.reason_code,
+                "detail": record.detail,
+                "severity": record.severity,
+            },
             sort_keys=True,
             separators=(",", ":"),
         )

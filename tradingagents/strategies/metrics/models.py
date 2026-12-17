@@ -3,11 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from types import MappingProxyType
-from typing import Literal, Mapping
+from typing import Any, Literal
 
 Direction = Literal["long", "short", "neutral"]
 OutcomeStatus = Literal["pending", "valid", "invalid"]
@@ -15,6 +16,11 @@ EpochStatus = Literal["open", "closed", "invalid"]
 HealthStatus = Literal[
     "signals", "legitimate_no_event", "data_failure", "strategy_defect", "disabled_by_policy"
 ]
+CandidateIssueSeverity = Literal["isolated", "provider_outage"]
+
+VALID_CANDIDATE_ISSUE_SEVERITIES: frozenset[str] = frozenset(
+    {"isolated", "provider_outage"}
+)
 
 METRIC_SCHEMA_VERSION = 2
 OUTCOME_WINDOWS = (5, 10, 20, 30)
@@ -123,6 +129,56 @@ class CandidateInputIssue:
     reason_code: str
     created_at: str
     detail: str = ""
+    severity: CandidateIssueSeverity = "provider_outage"
+
+
+def infer_legacy_candidate_issue_severity(
+    dependency_kind: str, reason_code: str
+) -> CandidateIssueSeverity:
+    """Infer severity for legacy rows/dicts persisted before ``severity`` existed."""
+    if dependency_kind == "volatility_history" and reason_code == "insufficient_history":
+        return "isolated"
+    return "provider_outage"
+
+
+def is_blocking_candidate_issue(issue: Any) -> bool:
+    """Return True when a candidate input issue blocks clean staging/session health.
+
+    Reads ``severity`` from a mapping key or object attribute. Valid explicit
+    values return ``severity != "isolated"``; invalid explicit values fail
+    closed (return ``True``). Absent ``severity`` (legacy DB rows/dicts) falls
+    back to ``infer_legacy_candidate_issue_severity``.
+    """
+    if isinstance(issue, Mapping):
+        if "severity" in issue:
+            raw_severity = issue["severity"]
+            if (
+                isinstance(raw_severity, str)
+                and raw_severity in VALID_CANDIDATE_ISSUE_SEVERITIES
+            ):
+                return raw_severity != "isolated"
+            return True
+        dep_kind = str(issue.get("dependency_kind") or "")
+        reason_code = str(issue.get("reason_code") or "")
+        return infer_legacy_candidate_issue_severity(dep_kind, reason_code) != "isolated"
+
+    if hasattr(issue, "severity"):
+        raw_severity = getattr(issue, "severity")
+        if (
+            isinstance(raw_severity, str)
+            and raw_severity in VALID_CANDIDATE_ISSUE_SEVERITIES
+        ):
+            return raw_severity != "isolated"
+        return True
+
+    dep_kind = str(getattr(issue, "dependency_kind", "") or "")
+    reason_code = str(getattr(issue, "reason_code", "") or "")
+    return infer_legacy_candidate_issue_severity(dep_kind, reason_code) != "isolated"
+
+
+def has_blocking_candidate_issues(issues: Iterable[Any]) -> bool:
+    """Return True if any candidate input issue in ``issues`` is blocking."""
+    return any(is_blocking_candidate_issue(issue) for issue in issues)
 
 
 @dataclass(frozen=True)
