@@ -6,6 +6,7 @@ The manifest is a pre-analysis snapshot and must be saved even at budget zero.
 """
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
 from copy import deepcopy
 from datetime import date
 import hashlib
@@ -53,11 +54,33 @@ def admit_candidates(
     *,
     rank_key: Callable[[Candidate], tuple] | None = None,
     policy: str = "score_desc_ticker_source_identity_v1",
+    prior_event_keys: Collection[str] | None = None,
+    blocked_tickers: Collection[str] | None = None,
+    excluded_tickers: Mapping[str, str] | None = None,
 ) -> CandidatePopulation:
     """Snapshot every discovered hypothesis, then admit a deterministic budget."""
     limits = budget.values() if isinstance(budget, dict) else (() if budget is None else (budget,))
     if any(type(limit) is not int or limit < 0 for limit in limits):
         raise ValueError("analysis admission budget must be a nonnegative integer")
+    prior_set = (
+        {str(key) for key in prior_event_keys if key}
+        if prior_event_keys
+        else frozenset()
+    )
+    blocked_set = (
+        {str(ticker).strip().upper() for ticker in blocked_tickers if str(ticker).strip()}
+        if blocked_tickers
+        else frozenset()
+    )
+    excluded_map = (
+        {
+            str(ticker).strip().upper(): str(reason).strip()
+            for ticker, reason in excluded_tickers.items()
+            if str(ticker).strip() and str(reason).strip()
+        }
+        if excluded_tickers
+        else {}
+    )
     entries = []
     for candidate in candidates:
         source_id = _source_identity(strategy, candidate)
@@ -89,11 +112,22 @@ def admit_candidates(
     admitted, discovered, excluded, selected = [], [], [], []
     direction_counts: dict[str, int] = {}
     for _, candidate, row, valid_score in entries:
+        source_id = row["event_key"]
+        norm_ticker = str(candidate.ticker or "").strip().upper()
         limit = budget.get(candidate.direction, 0) if isinstance(budget, dict) else budget
         used = direction_counts.get(candidate.direction, 0) if isinstance(budget, dict) else len(selected)
-        reason = "admitted" if limit is None or used < limit else "analysis_budget"
         if not valid_score:
             reason = "invalid_score"
+        elif norm_ticker and norm_ticker in blocked_set:
+            reason = "blocked_ticker"
+        elif source_id in prior_set:
+            reason = "prior_evaluated"
+        elif norm_ticker and norm_ticker in excluded_map:
+            reason = excluded_map[norm_ticker]
+        elif limit is not None and used >= limit:
+            reason = "analysis_budget"
+        else:
+            reason = "admitted"
         snapshot = dict(row, reason=reason)
         discovered.append(snapshot)
         if reason == "admitted":

@@ -14,6 +14,7 @@ from typing import Any
 import math
 import pandas as pd
 
+from .admission import admit_candidates
 from .base import Candidate
 
 logger = logging.getLogger(__name__)
@@ -153,7 +154,14 @@ class CommodityMacroStrategy:
                 )
             )
 
-        return candidates
+        return admit_candidates(
+            self.name,
+            candidates,
+            params.get("analysis_budget"),
+            prior_event_keys=params.get("prior_event_keys"),
+            blocked_tickers=params.get("blocked_tickers"),
+            excluded_tickers=params.get("excluded_tickers"),
+        )
 
     def check_exit(
         self, ticker, entry_price, current_price, holding_days, params, data, direction="long"

@@ -7,7 +7,7 @@ import logging
 import math
 from pathlib import Path
 import re
-from typing import Any, Iterable, Mapping
+from typing import Any, Collection, Iterable, Mapping
 
 from tradingagents.strategies.data_sources.award_identity import (
     CROSSWALK_SHA256,
@@ -293,6 +293,9 @@ def apply_cap_normalization(
     min_award_to_mcap: float = DEFAULT_MIN_AWARD_TO_MCAP,
     full_score_ratio: float = DEFAULT_FULL_SCORE_RATIO,
     budget: int | dict[str, int] | None = None,
+    prior_event_keys: Collection[str] | None = None,
+    blocked_tickers: Collection[str] | None = None,
+    excluded_tickers: Mapping[str, str] | None = None,
 ) -> CandidatePopulation:
     """Pure helper applying pre-session market-cap normalization and admission.
 
@@ -322,7 +325,14 @@ def apply_cap_normalization(
         is not None
     ]
     return admit_candidates(
-        "govt_contracts", normalized, budget, rank_key=_cap_norm_rank_key, policy=_LEGACY_ADMISSION_POLICY,
+        "govt_contracts",
+        normalized,
+        budget,
+        rank_key=_cap_norm_rank_key,
+        policy=_LEGACY_ADMISSION_POLICY,
+        prior_event_keys=prior_event_keys,
+        blocked_tickers=blocked_tickers,
+        excluded_tickers=excluded_tickers,
     )
 
 
@@ -596,9 +606,19 @@ class GovtContractsStrategy:
                     candidates.append(candidate)
 
         budget = params.get("analysis_budget", params.get("max_positions", 3))
+        prior_event_keys = params.get("prior_event_keys")
+        blocked_tickers = params.get("blocked_tickers")
+        excluded_tickers = params.get("excluded_tickers")
         if is_cap_norm:
             return admit_candidates(
-                self.name, candidates, budget, rank_key=_cap_norm_rank_key, policy=_LEGACY_ADMISSION_POLICY,
+                self.name,
+                candidates,
+                budget,
+                rank_key=_cap_norm_rank_key,
+                policy=_LEGACY_ADMISSION_POLICY,
+                prior_event_keys=prior_event_keys,
+                blocked_tickers=blocked_tickers,
+                excluded_tickers=excluded_tickers,
             )
 
         # Unknown issuers stay in discovery and may use remaining journal slots,
@@ -609,6 +629,9 @@ class GovtContractsStrategy:
             budget,
             rank_key=lambda candidate: (candidate.journal_only, -float(candidate.score), candidate.ticker),
             policy=_LEGACY_ADMISSION_POLICY,
+            prior_event_keys=prior_event_keys,
+            blocked_tickers=blocked_tickers,
+            excluded_tickers=excluded_tickers,
         )
         return population
 
