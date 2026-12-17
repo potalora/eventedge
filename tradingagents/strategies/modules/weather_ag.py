@@ -14,12 +14,14 @@ Signal logic:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import logging
 import math
 from typing import Any
 
 import pandas as pd
 
+from .admission import admit_candidates
 from .base import Candidate
 
 logger = logging.getLogger(__name__)
@@ -244,26 +246,54 @@ class WeatherAgStrategy:
 
         candidates = []
         for name, ticker, ret, window_end in ag_returns:
-            source_ids = [f"YFINANCE:{ticker}:{window_end}"]
-            source_dates = [window_end]
-            for key in ("observation_date", "start_date", "end_date"):
-                if noaa_data.get(key):
-                    source_ids.append(f"NOAA:{key}:{noaa_data[key]}")
-                    source_dates.append(str(noaa_data[key]))
-            crop_progress = usda_data.get("crop_progress", {})
-            for crop, weeks in sorted(crop_progress.items()):
-                if isinstance(weeks, list) and weeks and weeks[-1].get("week_ending"):
-                    source_ids.append(f"USDA:{crop}:{weeks[-1]['week_ending']}")
-                    source_dates.append(str(weeks[-1]["week_ending"]))
-            for key in ("report_date", "week_ending", "valid_start", "date"):
-                if drought_data.get(key):
-                    source_ids.append(f"DROUGHT:{key}:{drought_data[key]}")
-                    source_dates.append(str(drought_data[key]))
+            source_ids: list[str] = []
+            source_dates: list[str] = []
+            if isinstance(noaa_data, Mapping):
+                for key in ("observation_date", "start_date", "end_date"):
+                    if noaa_data.get(key):
+                        source_ids.append(f"NOAA:{key}:{noaa_data[key]}")
+                        source_dates.append(str(noaa_data[key]))
+            crop_progress = (
+                usda_data.get("crop_progress", {})
+                if isinstance(usda_data, Mapping)
+                else {}
+            )
+            if isinstance(crop_progress, Mapping):
+                for crop, weeks in sorted(crop_progress.items()):
+                    if (
+                        isinstance(weeks, list)
+                        and weeks
+                        and isinstance(weeks[-1], Mapping)
+                        and weeks[-1].get("week_ending")
+                    ):
+                        source_ids.append(f"USDA:{crop}:{weeks[-1]['week_ending']}")
+                        source_dates.append(str(weeks[-1]["week_ending"]))
+            if isinstance(drought_data, Mapping):
+                for key in ("report_date", "week_ending", "valid_start", "date"):
+                    if drought_data.get(key):
+                        source_ids.append(f"DROUGHT:{key}:{drought_data[key]}")
+                        source_dates.append(str(drought_data[key]))
+                states = drought_data.get("states")
+                if isinstance(states, Mapping):
+                    for state_code, state_val in sorted(states.items()):
+                        if isinstance(state_val, Mapping) and state_val.get("observation_date"):
+                            obs_date = str(state_val["observation_date"])
+                            source_ids.append(f"DROUGHT:{state_code}:{obs_date}")
+                            source_dates.append(obs_date)
             parsed_dates = [
                 pd.Timestamp(value).date()
                 for value in source_dates
                 if not pd.isna(pd.to_datetime(value, errors="coerce"))
             ]
+            if not source_ids:
+                source_ids.append(f"YFINANCE:{ticker}:{window_end}")
+            if not parsed_dates:
+                fallback_parsed = pd.to_datetime(window_end, errors="coerce")
+                parsed_dates = [
+                    fallback_parsed.date()
+                    if not pd.isna(fallback_parsed)
+                    else pd.Timestamp(date).date()
+                ]
             event_window_end = max(parsed_dates).isoformat()
             candidates.append(
                 Candidate(
@@ -288,10 +318,16 @@ class WeatherAgStrategy:
                 )
             )
 
-        from .admission import admit_candidates
-        return admit_candidates(self.name, candidates, budget=3,
+        return admit_candidates(
+            self.name,
+            candidates,
+            budget=params.get("analysis_budget", 3),
             rank_key=lambda candidate: (-candidate.metadata["trailing_return"], candidate.ticker),
-            policy="trailing_return_desc_ticker_source_identity_v1")
+            policy="trailing_return_desc_ticker_source_identity_v1",
+            prior_event_keys=params.get("prior_event_keys"),
+            blocked_tickers=params.get("blocked_tickers"),
+            excluded_tickers=params.get("excluded_tickers"),
+        )
 
     def check_exit(
         self,
