@@ -141,13 +141,12 @@ def infer_legacy_candidate_issue_severity(
     return "provider_outage"
 
 
-def is_blocking_candidate_issue(issue: Any) -> bool:
-    """Return True when a candidate input issue blocks clean staging/session health.
+def resolve_candidate_issue_severity(issue: Any) -> CandidateIssueSeverity:
+    """Resolve canonical severity for a candidate input issue (fail-closed on invalid explicit values).
 
-    Reads ``severity`` from a mapping key or object attribute. Valid explicit
-    values return ``severity != "isolated"``; invalid explicit values fail
-    closed (return ``True``). Absent ``severity`` (legacy DB rows/dicts) falls
-    back to ``infer_legacy_candidate_issue_severity``.
+    Valid explicit ``severity`` values return verbatim; invalid explicit values
+    fail closed as ``"provider_outage"``. Absent ``severity`` (legacy rows/dicts)
+    falls back to ``infer_legacy_candidate_issue_severity``.
     """
     if isinstance(issue, Mapping):
         if "severity" in issue:
@@ -156,11 +155,11 @@ def is_blocking_candidate_issue(issue: Any) -> bool:
                 isinstance(raw_severity, str)
                 and raw_severity in VALID_CANDIDATE_ISSUE_SEVERITIES
             ):
-                return raw_severity != "isolated"
-            return True
+                return raw_severity  # type: ignore[return-value]
+            return "provider_outage"
         dep_kind = str(issue.get("dependency_kind") or "")
         reason_code = str(issue.get("reason_code") or "")
-        return infer_legacy_candidate_issue_severity(dep_kind, reason_code) != "isolated"
+        return infer_legacy_candidate_issue_severity(dep_kind, reason_code)
 
     if hasattr(issue, "severity"):
         raw_severity = getattr(issue, "severity")
@@ -168,12 +167,17 @@ def is_blocking_candidate_issue(issue: Any) -> bool:
             isinstance(raw_severity, str)
             and raw_severity in VALID_CANDIDATE_ISSUE_SEVERITIES
         ):
-            return raw_severity != "isolated"
-        return True
+            return raw_severity  # type: ignore[return-value]
+        return "provider_outage"
 
     dep_kind = str(getattr(issue, "dependency_kind", "") or "")
     reason_code = str(getattr(issue, "reason_code", "") or "")
-    return infer_legacy_candidate_issue_severity(dep_kind, reason_code) != "isolated"
+    return infer_legacy_candidate_issue_severity(dep_kind, reason_code)
+
+
+def is_blocking_candidate_issue(issue: Any) -> bool:
+    """Return True when a candidate input issue blocks clean staging/session health."""
+    return resolve_candidate_issue_severity(issue) != "isolated"
 
 
 def has_blocking_candidate_issues(issues: Iterable[Any]) -> bool:

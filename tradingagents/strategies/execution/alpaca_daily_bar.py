@@ -163,6 +163,15 @@ def _validate_activity(row: dict) -> None:
 from tradingagents.strategies.http_client import httpx_request
 
 
+def _unique_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for field, value in pairs:
+        if field in result:
+            raise ValueError("duplicate response field")
+        result[field] = value
+    return result
+
+
 class AlpacaHistoricalSIPSource:
     """Validated historical observations; credentials come from env."""
 
@@ -226,14 +235,6 @@ class AlpacaHistoricalSIPSource:
         token = None
         total_bytes = total_rows = 0
 
-        def unique_fields(pairs):
-            result = {}
-            for field, value in pairs:
-                if field in result:
-                    raise ValueError("duplicate response field")
-                result[field] = value
-            return result
-
         for _ in range(MAX_BATCH_PAGES):
             response = None
             try:
@@ -257,7 +258,7 @@ class AlpacaHistoricalSIPSource:
                 )
                 total_bytes += len(content)
                 provider_timeout("alpaca")
-                payload = json.loads(content, parse_float=Decimal, object_pairs_hook=unique_fields)
+                payload = json.loads(content, parse_float=Decimal, object_pairs_hook=_unique_json_fields)
                 provider_timeout("alpaca")
                 if (
                     not isinstance(payload, dict) or not isinstance(payload.get("bars"), dict)
@@ -432,14 +433,6 @@ class AlpacaHistoricalSIPSource:
         if not key or not secret:
             return LiquidityCheckResult(metrics={}, provider_outage=True)
 
-        def unique_fields(pairs):
-            result = {}
-            for field, value in pairs:
-                if field in result:
-                    raise ValueError("duplicate response field")
-                result[field] = value
-            return result
-
         for offset in range(0, len(valid_symbols), MAX_BATCH_SYMBOLS):
             chunk = valid_symbols[offset : offset + MAX_BATCH_SYMBOLS]
             params = {
@@ -491,7 +484,7 @@ class AlpacaHistoricalSIPSource:
                     total_bytes += len(content)
                     provider_timeout("alpaca")
                     payload = json.loads(
-                        content, parse_float=Decimal, object_pairs_hook=unique_fields
+                        content, parse_float=Decimal, object_pairs_hook=_unique_json_fields
                     )
                     provider_timeout("alpaca")
                     if (
@@ -521,15 +514,6 @@ class AlpacaHistoricalSIPSource:
                         break
                     seen_tokens.add(next_token)
                     token = next_token
-                except (
-                    SourceFetchError,
-                    ValueError,
-                    TypeError,
-                    KeyError,
-                    OverflowError,
-                    RecursionError,
-                ):
-                    return LiquidityCheckResult(metrics={}, provider_outage=True)
                 except Exception:
                     return LiquidityCheckResult(metrics={}, provider_outage=True)
                 finally:

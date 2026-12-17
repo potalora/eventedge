@@ -767,3 +767,78 @@ def test_e2e_deferred_govt_contracts_preserves_prior_and_blocked_manifest(
                     "LMT": "prior_evaluated",
                     "GD": "blocked_ticker",
                 }
+
+
+@pytest.mark.parametrize(
+    "tampered_payload",
+    [
+        {"reason_code": "insufficient_history", "extra": "tamper"},
+        {"reason_code": "insufficient_history", "severity": "bogus"},
+    ],
+)
+def test_tampered_isolated_candidate_issue_fails_closed_on_completed_replay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tampered_payload: dict[str, Any],
+) -> None:
+    """Tampered volatility_history/insufficient_history must never fail open to isolated on replay."""
+    from types import SimpleNamespace
+    from tradingagents.strategies.modules.commodity_macro import CommodityMacroStrategy
+    from tradingagents.strategies.orchestration.daily_pipeline import _issue_reference
+
+    # Direct _issue_reference guard: explicit invalid severity fails closed as provider_outage.
+    bad_obj = SimpleNamespace(
+        issue_id="candidate_input_issue_" + "a" * 32,
+        epoch_id="epoch-1",
+        session=DAY1,
+        dependency_kind="volatility_history",
+        reason_code="insufficient_history",
+        severity="bogus",
+        ticker="IPO",
+    )
+    assert _issue_reference(bad_obj, ["c1"])["severity"] == "provider_outage"
+
+    now_d1 = _after_close(DAY1)
+    _patch_pipeline_clock(monkeypatch, now_d1)
+    cfg = replace(DEFAULT_GENERATION_CONFIG, enabled_strategies=("commodity_macro",))
+    with RealWireReplay(session_date=DAY1.isoformat(), now=now_d1):
+        with DailyRunner(
+            _two_horizon_cohorts(tmp_path, use_llm=False),
+            cfg,
+            generation_id="gen-pra-tamper",
+            generation_commit="pra-e2e-commit",
+            state_dir=tmp_path,
+            price_source=_real_price_source(now_d1),
+            strategies=[CommodityMacroStrategy()],
+        ) as runner:
+            res = runner.run_daily(DAY1.isoformat())
+            assert all(not r["error"] and r["staging_valid"] for r in res.values())
+            assert runner._epoch_id is not None
+
+            # Insert a tampered volatility_history/insufficient_history row directly in SQLite.
+            with runner._metric_store.db.transaction(immediate=True) as conn:
+                conn.execute(
+                    """INSERT INTO candidate_input_issues (
+                           issue_id, epoch_id, session, dependency_kind, ticker, payload_json, created_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        "candidate_input_issue_" + "b" * 32,
+                        runner._epoch_id,
+                        DAY1.isoformat(),
+                        "volatility_history",
+                        "IPO",
+                        json.dumps(tampered_payload),
+                        now_d1.isoformat(),
+                    ),
+                )
+
+            # Replaying the completed session must fail closed (staging_valid=False, severity=provider_outage).
+            replay_res = runner.run_daily(DAY1.isoformat())
+            assert len(replay_res) == 2
+            for row in replay_res.values():
+                assert row["staging_valid"] is False
+                assert row["degraded"] is True
+                issues = row.get("candidate_input_issues") or []
+                ipo_issues = [i for i in issues if i["ticker"] == "IPO"]
+                assert len(ipo_issues) == 1
+                assert ipo_issues[0]["severity"] == "provider_outage"

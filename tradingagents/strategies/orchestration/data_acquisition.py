@@ -1093,7 +1093,11 @@ class DataAcquisitionService:
                     raise empty_error from None
                 except Exception:
                     raise empty_error from None
-                probe_prices = _extract_prices_by_ticker(probe_df, [target, canary])
+                probe_prices = (
+                    _extract_prices_by_ticker(probe_df, [target, canary])
+                    if isinstance(probe_df, pd.DataFrame)
+                    else {}
+                )
                 canary_ok = _has_usable_close_history(probe_prices.get(canary))
                 target_ok = _has_usable_close_history(probe_prices.get(target))
                 if canary_ok and target_ok:

@@ -22,10 +22,9 @@ from tradingagents.strategies.config import (
     read_generation_config_bytes,
 )
 from tradingagents.strategies.metrics.models import (
-    VALID_CANDIDATE_ISSUE_SEVERITIES,
     has_blocking_candidate_issues,
-    infer_legacy_candidate_issue_severity,
     is_blocking_candidate_issue,
+    resolve_candidate_issue_severity,
 )
 from tradingagents.strategies.orchestration._io import (
     CANONICAL_COHORTS,
@@ -1913,15 +1912,13 @@ def build_operational_report(
             payload = _safe_json_map(r["payload_json"])
             dep_kind = str(r["dependency_kind"])
             reason_code = str(payload.get("reason_code", "unknown"))
-            if "severity" in payload:
-                raw_sev = payload["severity"]
-                severity = (
-                    raw_sev
-                    if isinstance(raw_sev, str) and raw_sev in VALID_CANDIDATE_ISSUE_SEVERITIES
-                    else "provider_outage"
-                )
-            else:
-                severity = infer_legacy_candidate_issue_severity(dep_kind, reason_code)
+            severity = resolve_candidate_issue_severity(
+                {
+                    "dependency_kind": dep_kind,
+                    "reason_code": reason_code,
+                    **({"severity": payload["severity"]} if "severity" in payload else {}),
+                }
+            )
             raw_affected = payload.get("affected_cohorts")
             candidate_issues.append(
                 {

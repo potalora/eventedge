@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import yfinance as yf
 
+from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.data_sources.yfinance_source import normalize_tickers
 from tradingagents.strategies.execution.alpaca_daily_bar import (
     ADJUSTMENT as SIP_ADJUSTMENT,
@@ -966,13 +967,16 @@ class AlpacaSIPPriceSource:
         if acquired_at.tzinfo is None or acquired_at.utcoffset() is None:
             raise BarValidationError("now must return a timezone-aware datetime")
         try:
-            return fetch_fn(
+            result = fetch_fn(
                 tickers,
                 end_session,
                 lookback_sessions=lookback_sessions,
                 now=acquired_at,
             )
-        except (TimeoutError, ConnectionError):
+            if not isinstance(result, LiquidityCheckResult):
+                return LiquidityCheckResult(metrics={}, provider_outage=True)
+            return result
+        except (TimeoutError, ConnectionError, SourceFetchError):
             return LiquidityCheckResult(metrics={}, provider_outage=True)
 
     def get_corporate_actions(

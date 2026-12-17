@@ -68,8 +68,8 @@ from tradingagents.strategies.metrics.models import (
     CandidateIssueSeverity,
     StrategyHealthRecord,
     has_blocking_candidate_issues,
-    infer_legacy_candidate_issue_severity,
     is_blocking_candidate_issue,
+    resolve_candidate_issue_severity,
 )
 from tradingagents.strategies.metrics.store import MetricStore
 from tradingagents.strategies.modules import get_paper_trade_strategies
@@ -389,11 +389,7 @@ def _resolve_signal_event_key(
 def _issue_reference(issue: Any, affected_cohorts: Iterable[str]) -> dict[str, object]:
     dep_kind = str(issue.dependency_kind)
     reason_code = str(issue.reason_code)
-    raw_severity = getattr(issue, "severity", None)
-    if isinstance(raw_severity, str) and raw_severity in VALID_CANDIDATE_ISSUE_SEVERITIES:
-        severity = raw_severity
-    else:
-        severity = infer_legacy_candidate_issue_severity(dep_kind, reason_code)
+    severity = resolve_candidate_issue_severity(issue)
     return {
         "issue_id": str(issue.issue_id),
         "epoch_id": str(issue.epoch_id),
@@ -1453,17 +1449,35 @@ class DailyRunner:
                         raw = json.loads(r_json) if r_json else {}
                     except ValueError:
                         raw = {}
+                    raw_is_valid_schema = (
+                        isinstance(raw, dict)
+                        and set(raw) <= {"reason_code", "detail", "severity"}
+                        and isinstance(raw.get("reason_code"), str)
+                        and raw["reason_code"] in _CANDIDATE_REASON_CODES
+                        and isinstance(raw.get("detail", ""), str)
+                        and (
+                            "severity" not in raw
+                            or (
+                                isinstance(raw["severity"], str)
+                                and raw["severity"] in VALID_CANDIDATE_ISSUE_SEVERITIES
+                            )
+                        )
+                    )
                     r_code = (
                         raw.get("reason_code")
                         if isinstance(raw, dict) and raw.get("reason_code") in _CANDIDATE_REASON_CODES
                         else "invalid_data"
                     )
-                    raw_sev = raw.get("severity") if isinstance(raw, dict) else None
-                    r_sev = (
-                        raw_sev
-                        if isinstance(raw_sev, str) and raw_sev in VALID_CANDIDATE_ISSUE_SEVERITIES
-                        else infer_legacy_candidate_issue_severity(str(r_dep), str(r_code))
-                    )
+                    if raw_is_valid_schema:
+                        r_sev = resolve_candidate_issue_severity(
+                            {
+                                "dependency_kind": str(r_dep),
+                                "reason_code": str(r_code),
+                                **({"severity": raw["severity"]} if "severity" in raw else {}),
+                            }
+                        )
+                    else:
+                        r_sev = "provider_outage"
                     state.candidate_issue_references.append(
                         {
                             "issue_id": str(r_id),
@@ -2544,7 +2558,13 @@ class DailyRunner:
         if conn is not None:
             session_iso = state.session.isoformat()
             for r_pid, r_ek, r_strat, r_ctx_json in conn.execute(
-                """SELECT s.policy_id, s.event_key, s.strategy, c.payload_json
+                """SELECT s.policy_id, s.event_key, s.strategy,
+                          CASE WHEN c.payload_json IS NOT NULL
+                                AND (c.payload_json LIKE '%"cutoff-late"%'
+                                     OR json_valid(c.payload_json) = 0)
+                               THEN c.payload_json
+                               ELSE NULL
+                          END
                    FROM signals s
                    LEFT JOIN signal_candidate_contexts c ON c.signal_id = s.signal_id
                    WHERE s.epoch_id = ? AND s.reference_session < ?""",
@@ -2553,9 +2573,12 @@ class DailyRunner:
                 pid = str(r_pid)
                 key = (str(r_ek), str(r_strat))
                 prior_any.setdefault(pid, set()).add(key)
-                _, jrn = _unpack_signal_context(r_ctx_json)
-                if jrn is None or jrn.get("status", "timely") != "cutoff-late":
+                if r_ctx_json is None:
                     prior_timely.setdefault(pid, set()).add(key)
+                else:
+                    _, jrn = _unpack_signal_context(r_ctx_json)
+                    if jrn is None or jrn.get("status", "timely") != "cutoff-late":
+                        prior_timely.setdefault(pid, set()).add(key)
         else:
             seen_pids: set[str] = set()
             for book in books_list:
