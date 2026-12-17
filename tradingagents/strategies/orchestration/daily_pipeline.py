@@ -6,16 +6,18 @@ one ``DataAcquisitionService``, one thread-safe ``LLMAnalyzer``, and lightweight
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+import inspect
 import json
 import logging
 import math
 from pathlib import Path
 import re
+import sqlite3
 import time
 import traceback
 from typing import Any
@@ -50,6 +52,7 @@ from tradingagents.strategies.execution.price_source import (
     CandidateBarAttempt,
     CandidateBarResolution,
     GovernedMarketDataError,
+    LiquidityCheckResult,
     build_price_source,
 )
 from tradingagents.strategies.learning.llm_analyzer import AnalysisResult, LLMAnalyzer
@@ -60,7 +63,14 @@ from tradingagents.strategies.metrics.identity import (
     _stable_id as metric_stable_id,
     signal_id as metric_signal_id,
 )
-from tradingagents.strategies.metrics.models import StrategyHealthRecord
+from tradingagents.strategies.metrics.models import (
+    VALID_CANDIDATE_ISSUE_SEVERITIES,
+    CandidateIssueSeverity,
+    StrategyHealthRecord,
+    has_blocking_candidate_issues,
+    infer_legacy_candidate_issue_severity,
+    is_blocking_candidate_issue,
+)
 from tradingagents.strategies.metrics.store import MetricStore
 from tradingagents.strategies.modules import get_paper_trade_strategies
 from tradingagents.strategies.modules.admission import admit_candidates
@@ -331,20 +341,28 @@ def qualifying_short_history(
     )
 
 
-def _is_short_history_issue(issue: Any) -> bool:
-    """True when a candidate input issue is strictly a recent-IPO short history gap."""
-    if isinstance(issue, Mapping):
-        dep = issue.get("dependency_kind")
-        code = issue.get("reason_code")
-    else:
-        dep = getattr(issue, "dependency_kind", None)
-        code = getattr(issue, "reason_code", None)
-    return dep == "volatility_history" and code == "insufficient_history"
+def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
 
 
-def _short_history_only(references: Iterable[dict[str, object]]) -> bool:
-    refs = list(references)
-    return bool(refs) and all(_is_short_history_issue(ref) for ref in refs)
+def _intersect_prior_event_keys(
+    prior_timely_by_policy: Mapping[str, set[tuple[str, str]]] | None,
+    policy_ids: Collection[str],
+    strategy_name: str,
+) -> set[str]:
+    if not prior_timely_by_policy or not policy_ids:
+        return set()
+    per_policy = [
+        {ek for ek, st in prior_timely_by_policy.get(pid, ()) if st == strategy_name}
+        for pid in policy_ids
+    ]
+    return set.intersection(*per_policy) if per_policy else set()
 
 
 _OPTIONAL_LLM_ANALYSIS_TYPES = frozenset({"commodity_macro", "ag_weather"})
@@ -369,12 +387,20 @@ def _resolve_signal_event_key(
 
 
 def _issue_reference(issue: Any, affected_cohorts: Iterable[str]) -> dict[str, object]:
+    dep_kind = str(issue.dependency_kind)
+    reason_code = str(issue.reason_code)
+    raw_severity = getattr(issue, "severity", None)
+    if isinstance(raw_severity, str) and raw_severity in VALID_CANDIDATE_ISSUE_SEVERITIES:
+        severity = raw_severity
+    else:
+        severity = infer_legacy_candidate_issue_severity(dep_kind, reason_code)
     return {
         "issue_id": str(issue.issue_id),
         "epoch_id": str(issue.epoch_id),
         "session": issue.session.isoformat() if isinstance(issue.session, date) else str(issue.session),
-        "dependency_kind": str(issue.dependency_kind),
-        "reason_code": str(issue.reason_code),
+        "dependency_kind": dep_kind,
+        "reason_code": reason_code,
+        "severity": severity,
         "ticker": str(issue.ticker),
         "affected_cohorts": sorted({str(c) for c in affected_cohorts}),
     }
@@ -732,11 +758,47 @@ def _rebuild_deferred_govt_health(
         and enr_errors.get("yfinance_profile")
     ):
         provider_errors.setdefault("yfinance_profile", "unavailable")
+    rebuilt_manifest = (
+        deepcopy(pop.admission_manifest)
+        if isinstance(getattr(pop, "admission_manifest", None), Mapping)
+        else None
+    )
+    prev_manifest = prev_ev.get("admission_manifest")
+    if isinstance(rebuilt_manifest, dict) and isinstance(prev_manifest, Mapping):
+        prev_excluded = prev_manifest.get("excluded")
+        if isinstance(prev_excluded, list):
+            existing_disc_ids = {
+                str(row.get("discovery_id"))
+                for row in rebuilt_manifest.get("discovered", [])
+                if isinstance(row, Mapping) and row.get("discovery_id")
+            }
+            existing_excl_ids = {
+                str(row.get("discovery_id"))
+                for row in rebuilt_manifest.get("excluded", [])
+                if isinstance(row, Mapping) and row.get("discovery_id")
+            }
+            for row in prev_excluded:
+                if not isinstance(row, Mapping) or row.get("reason") not in {
+                    "prior_evaluated",
+                    "blocked_ticker",
+                }:
+                    continue
+                disc_id = str(row.get("discovery_id") or "")
+                if not disc_id or disc_id not in existing_disc_ids:
+                    rebuilt_manifest.setdefault("discovered", []).append(deepcopy(row))
+                    if disc_id:
+                        existing_disc_ids.add(disc_id)
+                if not disc_id or disc_id not in existing_excl_ids:
+                    rebuilt_manifest.setdefault("excluded", []).append(deepcopy(row))
+                    if disc_id:
+                        existing_excl_ids.add(disc_id)
+        if hasattr(pop, "admission_manifest"):
+            pop.admission_manifest = rebuilt_manifest
     rebuilt = classify_strategy_run(
         epoch_id=prev.epoch_id, session=prev.session, policy_id=prev.policy_id,
         strategy=prev.strategy, data_sources=tuple(prev_ev.get("data_sources") or ("usaspending",)),
         candidates=pop, provider_errors=provider_errors, exception=None,
-        admission_manifest=pop.admission_manifest,
+        admission_manifest=rebuilt_manifest,
     )
     incomplete_model = deadline_exhausted or (
         isinstance(prev_ev.get("model_coverage"), Mapping)
@@ -1105,7 +1167,6 @@ class DailyRunState:
     candidate_reference_bars: dict[str, Any] = field(default_factory=dict)
     quarantined_tickers: set[str] = field(default_factory=set)
     volatility_quarantines: set[str] = field(default_factory=set)
-    uncontained_reference_issue: bool = False
     candidate_bar_quarantines: list[str] = field(default_factory=list)
     shared_volatility_evidence: dict[str, float] | None = None
     model_deadline: float | None = None
@@ -1113,6 +1174,9 @@ class DailyRunState:
     prefetched_profiles: dict[str, Any] = field(default_factory=dict)
     prefetched_profile_errors: dict[str, Any] = field(default_factory=dict)
     govt_cap_norm_applied: set[str] = field(default_factory=set)
+    prior_timely_by_policy: dict[str, set[tuple[str, str]]] | None = None
+    prior_any_by_policy: dict[str, set[tuple[str, str]]] | None = None
+    earnings_liquidity_exclusions: dict[str, str] | None = None
 
     def assign_failures(
         self, books: Iterable[CohortBook | str], reason: str, **optional: object
@@ -1394,6 +1458,12 @@ class DailyRunner:
                         if isinstance(raw, dict) and raw.get("reason_code") in _CANDIDATE_REASON_CODES
                         else "invalid_data"
                     )
+                    raw_sev = raw.get("severity") if isinstance(raw, dict) else None
+                    r_sev = (
+                        raw_sev
+                        if isinstance(raw_sev, str) and raw_sev in VALID_CANDIDATE_ISSUE_SEVERITIES
+                        else infer_legacy_candidate_issue_severity(str(r_dep), str(r_code))
+                    )
                     state.candidate_issue_references.append(
                         {
                             "issue_id": str(r_id),
@@ -1401,6 +1471,7 @@ class DailyRunner:
                             "session": str(r_sess),
                             "dependency_kind": str(r_dep),
                             "reason_code": str(r_code),
+                            "severity": r_sev,
                             "ticker": str(r_tk),
                             "affected_cohorts": all_cohort_names,
                         }
@@ -1410,8 +1481,8 @@ class DailyRunner:
         ref_bar_quarantines = sorted(
             issue.ticker for issue in existing_issues if issue.dependency_kind == "reference_bar"
         )
-        non_ipo_issues = [
-            issue for issue in existing_issues if not _is_short_history_issue(issue)
+        blocking_issues = [
+            issue for issue in existing_issues if is_blocking_candidate_issue(issue)
         ]
 
         for book in self.cohorts:
@@ -1443,9 +1514,9 @@ class DailyRunner:
                     "trades_closed": [f.fill_id for f in fills if f.side in {"sell", "cover"}],
                     "replayed": True,
                     "error": False,
-                    "degraded": bool(non_ipo_issues),
+                    "degraded": bool(blocking_issues),
                     "execution_valid": True,
-                    "staging_valid": not non_ipo_issues,
+                    "staging_valid": not blocking_issues,
                     "candidate_bar_quarantines": ref_bar_quarantines,
                     "governed_failure_map": {},
                     **(
@@ -1813,11 +1884,22 @@ class DailyRunner:
         return needed
 
     def _screen_for_horizon(
-        self, data: Mapping[str, Any], trading_date: str, horizon: str
+        self,
+        data: Mapping[str, Any],
+        trading_date: str,
+        horizon: str,
+        *,
+        prior_timely_by_policy: Mapping[str, set[tuple[str, str]]] | None = None,
+        earnings_liquidity_exclusions: Mapping[str, str] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any], list[StrategyHealthRecord]]:
         if self._epoch_id is None:
             raise RuntimeError("metric epoch must exist before strategy screening")
         policy_id = self._policy_id_for_horizon(horizon)
+        horizon_policy_ids = {
+            b.policy_id
+            for b in getattr(self, "cohorts", ())
+            if b.config.horizon == horizon
+        }
         session_date = date.fromisoformat(trading_date)
         signal_data = dict(data)
         regime_model = _build_regime_model(signal_data, self.config)
@@ -1890,7 +1972,20 @@ class DailyRunner:
 
             deferred_cap_norm = False
             try:
-                params = strategy.get_default_params(horizon=horizon)
+                params = dict(strategy.get_default_params(horizon=horizon) or {})
+                prior_event_keys = _intersect_prior_event_keys(
+                    prior_timely_by_policy, horizon_policy_ids, strategy.name
+                )
+                params["prior_event_keys"] = prior_event_keys
+                params["blocked_tickers"] = self.config.blocked_tickers
+                excluded_for_strategy = (
+                    earnings_liquidity_exclusions
+                    if strategy.name == "earnings_call"
+                    and earnings_liquidity_exclusions is not None
+                    else None
+                )
+                if excluded_for_strategy is not None:
+                    params["excluded_tickers"] = excluded_for_strategy
                 if strategy.name == "govt_contracts":
                     usa_cfg = self.config.usaspending
                     if usa_cfg.crosswalk_path is not None:
@@ -1908,7 +2003,14 @@ class DailyRunner:
                             params["analysis_budget"] = None
                 candidates = strategy.screen(signal_data, trading_date, params)
                 if not hasattr(candidates, "admission_manifest"):
-                    candidates = admit_candidates(strategy.name, candidates, budget=None)
+                    candidates = admit_candidates(
+                        strategy.name,
+                        candidates,
+                        budget=None,
+                        prior_event_keys=prior_event_keys,
+                        blocked_tickers=self.config.blocked_tickers,
+                        excluded_tickers=excluded_for_strategy,
+                    )
                 admission_manifest = candidates.admission_manifest
                 error: Exception | None = None
             except Exception as exc:
@@ -2415,12 +2517,174 @@ class DailyRunner:
                         )
         return None
 
+    def _load_prior_evaluated_events(
+        self,
+        state: DailyRunState,
+        *,
+        epoch_id: str | None = None,
+        books: Iterable[CohortBook] | None = None,
+    ) -> None:
+        """Load prior-session evaluated (event_key, strategy) sets once per session."""
+        resolved_epoch = epoch_id if epoch_id is not None else state.epoch_id
+        prior_any: dict[str, set[tuple[str, str]]] = {}
+        prior_timely: dict[str, set[tuple[str, str]]] = {}
+        if resolved_epoch is None:
+            state.prior_any_by_policy = prior_any
+            state.prior_timely_by_policy = prior_timely
+            return
+
+        books_list = list(books) if books is not None else list(getattr(self, "cohorts", ()))
+        conn: sqlite3.Connection | None = None
+        for book in books_list:
+            candidate_conn = getattr(book.ledger, "connection", None)
+            if isinstance(candidate_conn, sqlite3.Connection):
+                conn = candidate_conn
+                break
+
+        if conn is not None:
+            session_iso = state.session.isoformat()
+            for r_pid, r_ek, r_strat, r_ctx_json in conn.execute(
+                """SELECT s.policy_id, s.event_key, s.strategy, c.payload_json
+                   FROM signals s
+                   LEFT JOIN signal_candidate_contexts c ON c.signal_id = s.signal_id
+                   WHERE s.epoch_id = ? AND s.reference_session < ?""",
+                (resolved_epoch, session_iso),
+            ).fetchall():
+                pid = str(r_pid)
+                key = (str(r_ek), str(r_strat))
+                prior_any.setdefault(pid, set()).add(key)
+                _, jrn = _unpack_signal_context(r_ctx_json)
+                if jrn is None or jrn.get("status", "timely") != "cutoff-late":
+                    prior_timely.setdefault(pid, set()).add(key)
+        else:
+            seen_pids: set[str] = set()
+            for book in books_list:
+                pid = book.policy_id
+                if pid is None or pid in seen_pids:
+                    continue
+                seen_pids.add(pid)
+                reader = getattr(book.ledger, "read_signal_observations", None)
+                if not callable(reader):
+                    continue
+                for row, _ctx, jrn in reader(
+                    end_session=state.session, epoch_id=resolved_epoch, policy_id=pid
+                ):
+                    row_session = (
+                        date.fromisoformat(row.reference_session)
+                        if isinstance(row.reference_session, str)
+                        else row.reference_session
+                    )
+                    if row_session < state.session:
+                        key = (str(row.event_key), str(row.strategy))
+                        prior_any.setdefault(pid, set()).add(key)
+                        if jrn is None or jrn.get("status", "timely") != "cutoff-late":
+                            prior_timely.setdefault(pid, set()).add(key)
+
+        state.prior_any_by_policy = prior_any
+        state.prior_timely_by_policy = prior_timely
+
+    def _prefilter_earnings_liquidity(
+        self,
+        state: DailyRunState,
+        prior_earnings_event_keys: Collection[str],
+    ) -> None:
+        """Batch-check 20-session SIP liquidity/tradability for fresh earnings symbols."""
+        if (
+            "earnings_call" not in self._active_strategy_names
+            or "earnings_call" in self._disabled_strategies
+        ):
+            state.earnings_liquidity_exclusions = None
+            return
+        finnhub = (
+            state.shared_data.get("finnhub")
+            if isinstance(state.shared_data, Mapping)
+            else None
+        )
+        if not isinstance(finnhub, Mapping):
+            state.earnings_liquidity_exclusions = {}
+            return
+
+        blocked = {
+            str(tk).strip().upper()
+            for tk in self.config.blocked_tickers
+            if str(tk).strip()
+        }
+        prior_set = {str(k) for k in prior_earnings_event_keys if k}
+        tickers: set[str] = set()
+        for key in ("transcripts", "earnings_calendar", "earnings"):
+            entries = finnhub.get(key)
+            if not isinstance(entries, Iterable) or isinstance(entries, (str, bytes, Mapping)):
+                continue
+            for entry in entries:
+                if not isinstance(entry, Mapping):
+                    continue
+                sym = str(entry.get("symbol") or "").strip().upper()
+                if not sym or sym in blocked:
+                    continue
+                yr = entry.get("year")
+                qtr = entry.get("quarter")
+                if prior_set and yr not in (None, "") and qtr not in (None, ""):
+                    try:
+                        ek = canonical_event_key(
+                            "earnings_call",
+                            sym,
+                            {"year": yr, "quarter": qtr},
+                            state.session,
+                        )
+                        if ek in prior_set:
+                            continue
+                    except ValueError:
+                        pass
+                tickers.add(sym)
+
+        if not tickers:
+            state.earnings_liquidity_exclusions = {}
+            return
+
+        fetch_fn = getattr(self._price_source, "fetch_liquidity_metrics", None)
+        if not callable(fetch_fn):
+            state.earnings_liquidity_exclusions = None
+            return
+
+        res = fetch_fn(
+            sorted(tickers),
+            state.session,
+            lookback_sessions=20,
+            now=state.processed_at,
+        )
+        if not isinstance(res, LiquidityCheckResult):
+            state.earnings_liquidity_exclusions = None
+            return
+        if res.provider_outage:
+            logger.warning(
+                "Alpaca SIP liquidity pre-filter encountered provider outage on %s; "
+                "deferring tradability validation to Phase 3A",
+                state.trading_date,
+            )
+            state.earnings_liquidity_exclusions = {}
+            return
+        state.earnings_liquidity_exclusions = {
+            str(tk).strip().upper(): "illiquid_or_untradable"
+            for tk, metrics in res.metrics.items()
+            if not metrics.passes_liquidity_gate()
+        }
+
     def _run_horizon_screening(self, state: DailyRunState) -> dict[str, Any] | None:
+        self._load_prior_evaluated_events(state)
+        all_policy_ids = {b.policy_id for b in getattr(self, "cohorts", ())}
+        prior_earnings_event_keys = _intersect_prior_event_keys(
+            state.prior_timely_by_policy, all_policy_ids, "earnings_call"
+        )
         lookback_start = (
             datetime.strptime(state.trading_date, "%Y-%m-%d") - timedelta(days=90)
         ).strftime("%Y-%m-%d")
+        fetch_kwargs: dict[str, Any] = {"needed_sources": self._needed_sources()}
+        if _accepts_kwarg(
+            self.data_acquisition.fetch_all_data, "prior_earnings_event_keys"
+        ):
+            fetch_kwargs["prior_earnings_event_keys"] = prior_earnings_event_keys
         state.shared_data = self.data_acquisition.fetch_all_data(
-            lookback_start, state.trading_date, needed_sources=self._needed_sources()
+            lookback_start, state.trading_date, **fetch_kwargs
         )
         if not isinstance(state.shared_data, dict):
             return state.fail_candidates("shared_source_bundle_invalid")
@@ -2428,6 +2692,8 @@ class DailyRunner:
         shared_prices = yf_inputs.get("prices", {}) if isinstance(yf_inputs, dict) else {}
         if isinstance(shared_prices, dict):
             self.data_acquisition.price_cache.update(shared_prices)
+
+        self._prefilter_earnings_liquidity(state, prior_earnings_event_keys)
 
         logger.info("Shared data fetched: %s", list(state.shared_data.keys()))
         allowance = model_phase_budget_seconds(self.config)
@@ -2439,11 +2705,18 @@ class DailyRunner:
         )
 
         horizons = tuple(sorted({b.config.horizon for b in state.valid}))
+        screen_kwargs: dict[str, Any] = {}
+        if _accepts_kwarg(self._screen_for_horizon, "prior_timely_by_policy"):
+            screen_kwargs["prior_timely_by_policy"] = state.prior_timely_by_policy
+        if _accepts_kwarg(self._screen_for_horizon, "earnings_liquidity_exclusions"):
+            screen_kwargs["earnings_liquidity_exclusions"] = (
+                state.earnings_liquidity_exclusions
+            )
         with response_memo_scope():
             for horizon in horizons:
                 with model_budget(state.model_deadline):
                     signals, regime, health = self._screen_for_horizon(
-                        state.shared_data, state.trading_date, horizon
+                        state.shared_data, state.trading_date, horizon, **screen_kwargs
                     )
                 state.horizon_signals[horizon] = (signals, regime, health)
 
@@ -2550,6 +2823,7 @@ class DailyRunner:
         ticker: str,
         reason_code: str,
         detail: str = "",
+        severity: CandidateIssueSeverity = "provider_outage",
     ) -> None:
         issue = self._metric_store.record_candidate_input_issue(
             epoch_id=state.epoch_id,
@@ -2558,6 +2832,7 @@ class DailyRunner:
             ticker=ticker,
             reason_code=reason_code,
             detail=detail,
+            severity=severity,
         )
         ref = _issue_reference(issue, self._affected_cohorts_for_ticker(state, ticker))
         if not any(r["issue_id"] == ref["issue_id"] for r in state.candidate_issue_references):
@@ -2575,8 +2850,6 @@ class DailyRunner:
         ):
             if issue.dependency_kind == "reference_bar" and issue.ticker in unresolved:
                 state.quarantined_tickers.add(issue.ticker)
-                if not issue.detail or "local_proven" not in issue.detail:
-                    state.uncontained_reference_issue = True
                 ref = _issue_reference(issue, self._affected_cohorts_for_ticker(state, issue.ticker))
                 if not any(r["issue_id"] == ref["issue_id"] for r in state.candidate_issue_references):
                     state.candidate_issue_references.append(ref)
@@ -2727,16 +3000,21 @@ class DailyRunner:
                     self._resolved_candidate_bars[(state.epoch_id, state.session, ticker)] = bar
 
             local_failures = getattr(resolution, "local_failures", None) or {}
+            has_sip_peer = bool(resolution.bars) or bool(state.governed_reference_bars)
             for ticker in sorted(quarantined):
                 state.quarantined_tickers.add(ticker)
                 attempt = attempts_by_ticker.get(ticker)
                 err_text = str(attempt.validation_error or "") if attempt else ""
                 local_reason = local_failures.get(ticker)
-                if local_reason in _CANDIDATE_REASON_CODES:
+                if local_reason in {"missing_data", "stale_data"} and has_sip_peer:
                     reason_code = local_reason
                     detail = f"local_proven:{local_reason}"
+                    severity: CandidateIssueSeverity = "isolated"
+                elif local_reason in _CANDIDATE_REASON_CODES:
+                    reason_code = local_reason
+                    detail = f"local_proven:{local_reason}"
+                    severity = "provider_outage"
                 else:
-                    state.uncontained_reference_issue = True
                     if err_text.startswith("missing "):
                         reason_code = "missing_data"
                     elif err_text.startswith("provider_error "):
@@ -2746,12 +3024,14 @@ class DailyRunner:
                     else:
                         reason_code = "invalid_data"
                     detail = err_text
+                    severity = "provider_outage"
                 self._record_skipped_candidate(
                     state,
                     dependency_kind="reference_bar",
                     ticker=ticker,
                     reason_code=reason_code,
                     detail=detail,
+                    severity=severity,
                 )
         except Exception as error:
             _log_boundary_failure("candidate_reference_resolution", state.session, error)
@@ -2840,13 +3120,47 @@ class DailyRunner:
                 and not _has_yfinance_price_outage(yf_payload)
                 else set()
             )
+            refetch_fn = self.data_acquisition.fetch_missing_prices
+            accepts_canary = _accepts_kwarg(refetch_fn, "canary_ticker")
+            canary_ticker: str | None = None
+            if accepts_canary and not _has_yfinance_price_outage(yf_payload):
+                invalid_set = set(candidate_refetch) | known_failed_core
+                canary_order: list[str] = []
+                if "SPY" in price_cache and "SPY" not in invalid_set:
+                    canary_order.append("SPY")
+                canary_order.extend(
+                    sorted(set(price_cache) - candidate_tickers - invalid_set - {"SPY"})
+                )
+                canary_order.extend(
+                    sorted((set(price_cache) & candidate_tickers) - invalid_set - {"SPY"})
+                )
+                for peer in canary_order:
+                    if not _invalid_volatility_tickers(
+                        price_cache,
+                        [peer],
+                        lookback=lookback,
+                        floor=floor,
+                        expected_sessions=expected_sessions,
+                    ):
+                        canary_ticker = peer
+                        break
+
             fetch_errors: dict[str, str] = {}
             for ticker in candidate_refetch:
                 price_cache.pop(ticker, None)
                 try:
-                    self.data_acquisition.fetch_missing_prices(
-                        [ticker], volatility_start, state.trading_date, strict=True
-                    )
+                    if accepts_canary and canary_ticker is not None and canary_ticker != ticker:
+                        refetch_fn(
+                            [ticker],
+                            volatility_start,
+                            state.trading_date,
+                            strict=True,
+                            canary_ticker=canary_ticker,
+                        )
+                    else:
+                        refetch_fn(
+                            [ticker], volatility_start, state.trading_date, strict=True
+                        )
                 except SourceFetchError as exc:
                     failed_ops = getattr(exc, "failed_operations", None) or {}
                     if exc.reason_code == "invalid_response" and (
@@ -2897,6 +3211,7 @@ class DailyRunner:
                     dependency_kind="volatility_history",
                     ticker=ticker,
                     reason_code=reason,
+                    severity="isolated",
                 )
                 state.volatility_quarantines.add(ticker)
 
@@ -2918,7 +3233,7 @@ class DailyRunner:
             state.assign_failures(
                 state.valid,
                 f"shared staging volatility evidence failed: {reason_code}",
-                degraded=bool(state.candidate_bar_quarantines),
+                degraded=has_blocking_candidate_issues(state.candidate_issue_references),
                 execution_valid=True,
                 staging_valid=False,
                 candidate_bar_quarantines=state.candidate_bar_quarantines,
@@ -3147,6 +3462,14 @@ class DailyRunner:
                 )
                 for s in all_govt_sigs
             ]
+            horizon_policy_ids = {
+                b.policy_id
+                for b in getattr(self, "cohorts", ())
+                if b.config.horizon == horizon
+            }
+            horizon_prior_govt = _intersect_prior_event_keys(
+                state.prior_timely_by_policy, horizon_policy_ids, "govt_contracts"
+            )
             pop = apply_cap_normalization(
                 cands,
                 market_caps,
@@ -3154,6 +3477,8 @@ class DailyRunner:
                 min_award_to_mcap=usa_cfg.min_award_to_mcap,
                 full_score_ratio=usa_cfg.full_score_ratio,
                 budget=budget,
+                prior_event_keys=horizon_prior_govt,
+                blocked_tickers=self.config.blocked_tickers,
             )
             new_health = [
                 _rebuild_deferred_govt_health(rec, pop, pre_enrichment)
@@ -3345,56 +3670,11 @@ class DailyRunner:
         timely: list[tuple[dict[str, Any], SignalRecord]] = []
         late_ids: list[str] = []
         seen_signal_ids: set[str] = set()
-        # Query prior rows ONLY for today's candidate event_keys (kills O(N^2) history scan).
-        prior_any: set[tuple[str, str]] = set()
-        prior_timely_set: set[tuple[str, str]] = set()
-        today_event_keys: set[str] = set()
-        for signal in shared_signals:
-            tk = str(signal.get("ticker", "")).strip().upper()
-            st = str(signal.get("strategy", "")).strip()
-            meta = signal.get("metadata") if isinstance(signal.get("metadata"), dict) else {}
-            if tk and st:
-                try:
-                    today_event_keys.add(_resolve_signal_event_key(st, tk, meta, session))
-                except (TypeError, ValueError):
-                    pass
-        if today_event_keys:
-            conn = getattr(book.ledger, "connection", None)
-            if conn is not None and policy_id is not None:
-                sorted_keys = sorted(today_event_keys)
-                session_iso = session.isoformat()
-                for offset in range(0, len(sorted_keys), 500):
-                    chunk = sorted_keys[offset : offset + 500]
-                    ph = ",".join("?" for _ in chunk)
-                    for r_ek, r_strat, r_ctx_json in conn.execute(
-                        f"""SELECT s.event_key, s.strategy, c.payload_json
-                            FROM signals s
-                            LEFT JOIN signal_candidate_contexts c ON c.signal_id = s.signal_id
-                            WHERE s.epoch_id = ? AND s.policy_id = ? AND s.reference_session < ?
-                              AND s.event_key IN ({ph})""",
-                        (epoch_id, policy_id, session_iso, *chunk),
-                    ).fetchall():
-                        key = (str(r_ek), str(r_strat))
-                        prior_any.add(key)
-                        _, jrn = _unpack_signal_context(r_ctx_json)
-                        if jrn is None or jrn.get("status", "timely") != "cutoff-late":
-                            prior_timely_set.add(key)
-            else:
-                owned_prior_signal_ids = book.ledger.cohort_signal_ids(
-                    epoch_id=epoch_id, policy_id=policy_id, end_session=session
-                )
-                for row, _ctx, jrn in book.ledger.read_signal_observations(
-                    end_session=session, epoch_id=epoch_id, policy_id=policy_id
-                ):
-                    if (
-                        row.signal_id in owned_prior_signal_ids
-                        and row.reference_session < session
-                        and row.event_key in today_event_keys
-                    ):
-                        key = (row.event_key, row.strategy)
-                        prior_any.add(key)
-                        if jrn is None or jrn.get("status", "timely") != "cutoff-late":
-                            prior_timely_set.add(key)
+        if state.prior_timely_by_policy is None or state.prior_any_by_policy is None:
+            load_books = self.cohorts if book in self.cohorts else (*self.cohorts, book)
+            self._load_prior_evaluated_events(state, epoch_id=epoch_id, books=load_books)
+        prior_any = (state.prior_any_by_policy or {}).get(policy_id, set())
+        prior_timely_set = (state.prior_timely_by_policy or {}).get(policy_id, set())
 
         for signal in shared_signals:
             ticker = str(signal.get("ticker", "")).strip().upper()
@@ -3786,10 +4066,8 @@ class DailyRunner:
             if _has_yfinance_price_outage(yf_payload) or leaked_signal or leaked_scope:
                 return state.fail_candidates("unproven candidate exclusion", degraded=False)
 
-        non_ipo_degraded = bool(state.candidate_issue_references) and not _short_history_only(
-            state.candidate_issue_references
-        )
-        staging_valid = not non_ipo_degraded and not state.uncontained_reference_issue
+        blocking_degraded = has_blocking_candidate_issues(state.candidate_issue_references)
+        staging_valid = not blocking_degraded
         snap_staging_valid = staging_valid
         snap_quarantines = set(state.candidate_bar_quarantines)
         if state.epoch_id is not None:
@@ -3798,7 +4076,7 @@ class DailyRunner:
             ):
                 if persisted_issue.dependency_kind == "reference_bar":
                     snap_quarantines.add(persisted_issue.ticker)
-                if not _is_short_history_issue(persisted_issue):
+                if is_blocking_candidate_issue(persisted_issue):
                     snap_staging_valid = False
 
         if state.horizon_signals:
@@ -3987,7 +4265,7 @@ class DailyRunner:
                     trades_opened=[f.fill_id for f in fills if f.side in {"buy", "short"}],
                     trades_closed=[f.fill_id for f in fills if f.side in {"sell", "cover"}],
                     error=False,
-                    degraded=non_ipo_degraded,
+                    degraded=blocking_degraded,
                     execution_valid=True,
                     staging_valid=staging_valid,
                     candidate_bar_quarantines=state.candidate_bar_quarantines,
@@ -3998,7 +4276,7 @@ class DailyRunner:
                 logger.error("Cohort %s staging failed", book.config.name, exc_info=True)
                 state.results[book.config.name] = failure_result(
                     str(error),
-                    degraded=bool(state.candidate_bar_quarantines),
+                    degraded=has_blocking_candidate_issues(state.candidate_issue_references),
                     execution_valid=True,
                     staging_valid=False,
                     candidate_bar_quarantines=state.candidate_bar_quarantines,
@@ -4040,10 +4318,6 @@ class DailyRunner:
                 except ValueError:
                     persisted_issues = ()
                 for issue in persisted_issues:
-                    if issue.dependency_kind == "reference_bar" and "local_proven" not in (
-                        issue.detail or ""
-                    ):
-                        state.uncontained_reference_issue = True
                     if issue.issue_id not in by_id:
                         by_id[issue.issue_id] = _issue_reference(issue, all_cohort_names)
                     elif state.completed:
@@ -4081,7 +4355,7 @@ class DailyRunner:
             ]
             if references:
                 result["candidate_input_issues"] = references
-                if not _short_history_only(references):
+                if has_blocking_candidate_issues(references):
                     result["degraded"] = True
                     result["staging_valid"] = False
                 result["candidate_bar_quarantines"] = sorted(

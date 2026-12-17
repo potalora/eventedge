@@ -54,19 +54,29 @@ def test_retained_five_session_path_enters_holds_stops_and_replays_sixteen_books
             return fixture.response(response.text.replace("NVDA", "KTOS").replace("NVIDIA", "Kratos"), response.status_code)
         if "data.alpaca.markets" not in url:
             return response
-        requested = params["start"][:10]
-        assert date.fromisoformat(requested) <= fixture.session, "future bar requested"
+        start_day = params["start"][:10]
+        end_day = (params.get("end") or params["start"])[:10]
+        assert date.fromisoformat(end_day) <= fixture.session, "future bar requested"
         payload = response.json()
         symbols = params.get("symbols", "").split(",") if "symbols" in params else [url.split("/")[-2]]
         if "KTOS" in symbols:
-            assert requested in HISTORICAL, "unfrozen historical execution session"
-            op, high, low, close, volume = HISTORICAL[requested]
-            row = {"t": requested + "T04:00:00Z", "o": op, "h": high, "l": low, "c": close, "v": volume, "n": 1}
-            if isinstance(payload["bars"], dict):
-                payload["bars"]["KTOS"] = [row]
+            if start_day == end_day:
+                assert start_day in HISTORICAL, "unfrozen historical execution session"
+                op, high, low, close, volume = HISTORICAL[start_day]
+                row = {"t": start_day + "T04:00:00Z", "o": op, "h": high, "l": low, "c": close, "v": volume, "n": 1}
+                if isinstance(payload["bars"], dict):
+                    payload["bars"]["KTOS"] = [row]
+                else:
+                    payload["bars"] = [row]
+                historical_requests.append((start_day, fixture.session.isoformat()))
             else:
-                payload["bars"] = [row]
-            historical_requests.append((requested, fixture.session.isoformat()))
+                target_rows = payload["bars"].get("KTOS", []) if isinstance(payload["bars"], dict) else payload["bars"]
+                for row in target_rows:
+                    r_day = str(row["t"])[:10]
+                    assert date.fromisoformat(r_day) <= fixture.session, "future bar exposed"
+                    if r_day in HISTORICAL:
+                        op, high, low, close, volume = HISTORICAL[r_day]
+                        row.update({"o": op, "h": high, "l": low, "c": close, "v": volume, "n": 1})
         return fixture.response(payload)
 
     def yahoo(tickers, **kwargs):
@@ -134,5 +144,6 @@ def test_retained_five_session_path_enters_holds_stops_and_replays_sixteen_books
         assert repeated["outcome"] == "clean"
         assert fixture.calls == calls and fixture.model_calls == models and not fixture.blocked_calls
         assert {c.config.name: (tuple(c.ledger.read_fills()), tuple(c.ledger.read_snapshots())) for c in owner.cohorts} == before
-    assert {day for day, _ in historical_requests} == set(HISTORICAL)
+    # Day 5 (2026-10-08): KTOS stopped out on 2026-10-07 and its Day-1 earnings event is upstream-deduped.
+    assert {day for day, _ in historical_requests} == set(HISTORICAL) - {"2026-10-08"}
     assert all(day <= asof for day, asof in historical_requests)

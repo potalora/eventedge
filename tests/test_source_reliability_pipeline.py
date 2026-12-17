@@ -122,19 +122,59 @@ class TransportFixture:
             ]
             return self.response(rows)
         if "data.alpaca.markets" in url:
-            requested = params["start"][:10]
-            opening = 184 if requested == "2026-10-05" else 182
+            from datetime import time as day_time
+            from zoneinfo import ZoneInfo
+            from tradingagents.strategies.orchestration.trading_calendar import is_session
+
+            et = ZoneInfo("America/New_York")
+            start_day = date.fromisoformat(params["start"][:10])
+            end_day = date.fromisoformat((params.get("end") or params["start"])[:10])
+            req_days = []
+            cur = start_day
+            while cur <= end_day:
+                if is_session(cur):
+                    req_days.append(cur)
+                cur += timedelta(days=1)
+            if not req_days:
+                req_days = [start_day]
+
             def bars(ticker):
-                values = [{"t": f"{requested}T04:00:00Z", "o": opening,
-                           "h": opening + 4, "l": opening - 2, "c": opening + 2,
-                           "v": 1_000_000, "n": 45_000, "vw": opening + 1}]
-                if self.fault == "sip_incoherent" and ticker == "NVDA":
-                    values[0]["l"] = opening + 1
+                values = []
+                for day in req_days:
+                    if self.fault == "sip_unsupported" and ticker == "NVDA" and day == self.session:
+                        continue
+                    day_iso = day.isoformat()
+                    opening = 184 if day_iso == "2026-10-05" else 182
+                    stamp = (
+                        datetime.combine(day, day_time.min, et)
+                        .astimezone(timezone.utc)
+                        .isoformat()
+                        .replace("+00:00", "Z")
+                    )
+                    row = {
+                        "t": stamp,
+                        "o": opening,
+                        "h": opening + 4,
+                        "l": opening - 2,
+                        "c": opening + 2,
+                        "v": 1_000_000,
+                        "n": 45_000,
+                        "vw": opening + 1,
+                    }
+                    if self.fault == "sip_incoherent" and ticker == "NVDA" and day == self.session:
+                        row["l"] = opening + 1
+                    values.append(row)
                 return values
+
             if url == "https://data.alpaca.markets/v2/stocks/bars":
-                payload = {"bars": {ticker: bars(ticker) for ticker in params["symbols"].split(",")
-                                    if not (self.fault == "sip_unsupported" and ticker == "NVDA")},
-                           "next_page_token": None}
+                payload = {
+                    "bars": {
+                        ticker: rows
+                        for ticker in params["symbols"].split(",")
+                        if (rows := bars(ticker))
+                    },
+                    "next_page_token": None,
+                }
             else:
                 ticker = url.split("/")[-2]
                 if self.fault == "sip_unsupported" and ticker == "NVDA":
@@ -604,13 +644,31 @@ def test_transport_faults_agree_across_health_accounting_wire_and_report(pipelin
         failed = [row for row in records if row.status == "data_failure"]
         assert len(failed) == 4
         assert {row.strategy for row in failed} == {"govt_contracts"}
+    elif fault == "sip_unsupported":
+        # Proven local SIP missing_data with healthy governed SIP peers (SPY/BIL) isolates cleanly.
+        assert result["outcome"] == "clean"
+        assert result["input_coverage_valid"] is True
+        assert not result["source_health_failures"]
+        assert result["candidate_bar_quarantines"] == ["NVDA"]
+        assert all(row["staging_valid"] and not row["degraded"] and not row["intents_staged"] for row in wire.values())
+        assert all(
+            issue["ticker"] == "NVDA"
+            and issue["dependency_kind"] == "reference_bar"
+            and issue["severity"] == "isolated"
+            for issue in result["candidate_input_issues"]
+        )
     else:
         assert result["outcome"] == "degraded"
         assert result["input_coverage_valid"] is True
         assert not result["source_health_failures"]
         assert result["candidate_bar_quarantines"] == ["NVDA"]
         assert all(not row["staging_valid"] and not row["intents_staged"] for row in wire.values())
-        assert all(issue["ticker"] == "NVDA" and issue["dependency_kind"] == "reference_bar" for issue in result["candidate_input_issues"])
+        assert all(
+            issue["ticker"] == "NVDA"
+            and issue["dependency_kind"] == "reference_bar"
+            and issue["severity"] == "provider_outage"
+            for issue in result["candidate_input_issues"]
+        )
 
 
 def test_frozen_duplicate_and_next_session_fill_are_deterministic(pipeline):

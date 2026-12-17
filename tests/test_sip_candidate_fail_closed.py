@@ -52,7 +52,9 @@ def test_unproven_sip_failure_cannot_stage_or_accept(tmp_path, monkeypatch, case
             assert all(row['error'] for row in results.values())
             assert not issues
         else:
-            assert [(issue.ticker, issue.dependency_kind) for issue in issues] == [('UI', 'reference_bar')]
+            assert [(issue.ticker, issue.dependency_kind, issue.severity) for issue in issues] == [
+                ('UI', 'reference_bar', 'provider_outage')
+            ]
             assert set(staged) == set(results)
             for name, observation in staged.items():
                 assert observation['signals'] == (() if case == 'no_peer' else ('NCL',))

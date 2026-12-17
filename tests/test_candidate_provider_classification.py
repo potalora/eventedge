@@ -82,8 +82,9 @@ def test_proven_local_miss_with_healthy_peer_remains_isolated(tmp_path, monkeypa
     try:
         issues = owner._metric_store.read_candidate_input_issues(owner._epoch_id, SESSION)
         assert len(issues) == 1 and issues[0].ticker == "UI"
+        assert issues[0].severity == "isolated"
         assert len(staged) == 16
-        assert all(not row["error"] and row["degraded"] and not row["staging_valid"] for row in results.values())
+        assert all(not row["error"] and not row["degraded"] and row["staging_valid"] for row in results.values())
     finally:
         owner.close()
 
@@ -123,7 +124,7 @@ def test_strict_acquisition_preserves_failure_while_legacy_stays_best_effort(mon
         service.fetch_missing_prices(["UI"], "2026-01-01", "2026-07-31", strict=True)
 
 
-@pytest.mark.parametrize("response", ["full", "short", "unknown_empty"])
+@pytest.mark.parametrize("response", ["full", "short", "unknown_empty", "day1_ipo"])
 def test_invalid_cached_candidate_history_reaches_strict_yahoo_acquisition(
     tmp_path, monkeypatch, response
 ):
@@ -131,11 +132,16 @@ def test_invalid_cached_candidate_history_reaches_strict_yahoo_acquisition(
 
     full = _history(.031)
     short = full.tail(12)
+    ncl_full = _history(.033)
     source = YFinanceSource()
     requests = []
 
     def fetch_prices(tickers, start, end):
-        requests.append((tickers, start, end))
+        requests.append((list(tickers), start, end))
+        if response == "day1_ipo":
+            if list(tickers) == ["UI"]:
+                return full.iloc[:0]
+            return pd.concat({"NCL": ncl_full}, axis=1).swaplevel(0, 1, axis=1)
         return {"full": full, "short": short, "unknown_empty": full.iloc[:0]}[response]
 
     monkeypatch.setattr(source, "fetch_prices", fetch_prices)
@@ -150,15 +156,18 @@ def test_invalid_cached_candidate_history_reaches_strict_yahoo_acquisition(
     monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", validate)
     staged = {}
     owner, results, _ = _run_staging_matrix(
-        tmp_path, monkeypatch, {"UI": short, "NCL": _history(.033)},
+        tmp_path, monkeypatch, {"UI": short, "NCL": ncl_full},
         signal_tickers=("UI", "NCL"), open_tickers=(), pending_tickers=(),
         stage_observations=staged,
     )
     try:
-        assert len(requests) == 1, "invalid cache must not satisfy the strict history refresh"
+        expected_calls = 2 if response in {"unknown_empty", "day1_ipo"} else 1
+        assert len(requests) == expected_calls, "invalid cache must not satisfy the strict history refresh"
         tickers, start, end = requests[0]
         assert tickers == ["UI"] and start <= full.index[-61].date().isoformat()
         assert end == SESSION.isoformat()
+        if expected_calls == 2:
+            assert requests[1][0] == ["UI", "NCL"]
         assert len(results) == 16
         issues = owner._metric_store.read_candidate_input_issues(owner._epoch_id, SESSION)
         if response == "full":
@@ -168,7 +177,15 @@ def test_invalid_cached_candidate_history_reaches_strict_yahoo_acquisition(
         elif response == "short":
             assert len(staged) == 16 and all("UI" not in row["signals"] for row in staged.values())
             assert all(row["staging_valid"] and not row["degraded"] for row in results.values())
-            assert [(issue.ticker, issue.reason_code) for issue in issues] == [("UI", "insufficient_history")]
+            assert [(issue.ticker, issue.reason_code, issue.severity) for issue in issues] == [
+                ("UI", "insufficient_history", "isolated")
+            ]
+        elif response == "day1_ipo":
+            assert len(staged) == 16 and all(row["signals"] == ("NCL",) for row in staged.values())
+            assert all(row["staging_valid"] and not row["degraded"] for row in results.values())
+            assert [(issue.ticker, issue.reason_code, issue.severity) for issue in issues] == [
+                ("UI", "invalid_data", "isolated")
+            ]
         else:
             assert not staged and not issues
             assert all(row["error"] and not row["staging_valid"] for row in results.values())
