@@ -518,7 +518,8 @@ def test_filtered_timeout_horizon_holds_earlier_and_retained_late_samples(tmp_pa
         assert engine._run_horizon_screening(state) is None
         assert state.model_coverage == {"complete":False,"reason":"model_deadline_exhausted"}
         assert persisted
-        all_signals = [s for signals, _, _ in state.horizon_signals.values() for s in signals]
+        assert all(not signals for signals, _, _ in state.horizon_signals.values())
+        all_signals = [s for signals in state.horizon_non_actionable.values() for s in signals]
         assert {s["ticker"] for s in all_signals} == {"DAL","UAL"}
         assert all(s["journal_only"] for s in all_signals)
         assert all(s["metadata"]["analysis_failure_reason"] == "model_deadline_exhausted" for s in all_signals)

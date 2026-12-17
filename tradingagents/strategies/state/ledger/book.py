@@ -108,13 +108,21 @@ def _decode_intent_meta(raw_json: object) -> IntentMeta:
 
 
 def resolve_split_adjusted_reference_close(
-    base_ref_close: Decimal, meta: Mapping[str, object]
+    base_ref_close: Decimal | None, meta: Mapping[str, object]
 ) -> Decimal:
     """Adjust *base_ref_close* by canonical ``split_adjustment_ratio``.
 
     Falls back to legacy ``signal_ref_close`` only when ``split_adjustment_ratio``
-    is absent. Raises ``ValueError`` on invalid or non-positive metadata.
+    is absent. Raises ``ValueError`` on missing/invalid ``base_ref_close`` or
+    invalid/non-positive metadata.
     """
+    if (
+        base_ref_close is None
+        or not isinstance(base_ref_close, Decimal)
+        or not base_ref_close.is_finite()
+        or base_ref_close <= 0
+    ):
+        raise ValueError("invalid reference_close")
     raw_split_ratio = meta.get("split_adjustment_ratio")
     if raw_split_ratio is not None:
         try:
@@ -744,7 +752,7 @@ class LedgerBookMixin:
                     f"ambiguous signal provenance for pending intent {intent.intent_id}"
                 )
             ref_close = next(iter(ref_closes))
-            if not ref_close.is_finite() or ref_close <= 0:
+            if ref_close is None or not ref_close.is_finite() or ref_close <= 0:
                 raise LedgerConflictError(
                     f"pending intent {intent.intent_id} has invalid reference_close"
                 )
@@ -2493,7 +2501,9 @@ class LedgerBookMixin:
             _datetime(row["event_at"]) if row["event_at"] is not None else None,
             _datetime(row["observed_at"]),
             _date(row["reference_session"]),
-            _decimal(row["reference_close"]),
+            _decimal(row["reference_close"])
+            if row["reference_close"] is not None
+            else None,
             _datetime(row["decision_at"]),
             row["evidence_hash"],
         )

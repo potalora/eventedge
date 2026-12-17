@@ -41,7 +41,6 @@ LEGACY_BOUNDARY_MOCK_LIMITS: dict[str, int] = {
     "tests/test_cohort_lifecycle.py": 5,
     "tests/test_cohort_signal_membership.py": 1,
     "tests/test_enrichment_deadline.py": 1,
-    "tests/test_experiment_cli.py": 4,
     "tests/test_full_year_lifecycle.py": 2,
     "tests/test_multi_cohort_shared_db_lifecycle.py": 2,
     "tests/test_outcome_availability.py": 1,

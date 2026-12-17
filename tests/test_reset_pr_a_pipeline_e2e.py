@@ -707,7 +707,7 @@ def test_e2e_deferred_govt_contracts_preserves_prior_and_blocked_manifest(
             for rec in health_d1:
                 assert rec.strategy == "govt_contracts"
                 assert rec.status == "signals"
-                assert rec.evidence["cap_normalization_deferred"] is False
+                assert "cap_normalization_deferred" not in rec.evidence
                 assert rec.evidence["discovered_count"] == 2
                 assert rec.evidence["admitted_count"] == 1
                 assert rec.evidence["excluded_count"] == 1
@@ -757,7 +757,7 @@ def test_e2e_deferred_govt_contracts_preserves_prior_and_blocked_manifest(
                 assert rec.strategy == "govt_contracts"
                 assert rec.status == "legitimate_no_event"
                 assert rec.signal_count == 0
-                assert rec.evidence["cap_normalization_deferred"] is False
+                assert "cap_normalization_deferred" not in rec.evidence
                 assert rec.evidence["discovered_count"] == 2
                 assert rec.evidence["admitted_count"] == 0
                 assert rec.evidence["excluded_count"] == 2
