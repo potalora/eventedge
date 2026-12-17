@@ -25,11 +25,13 @@ from test_shared_policy_volatility_evidence import (
     _run_staging_matrix,
 )
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
-from tradingagents.strategies.metrics.models import CandidateInputIssue
+from tradingagents.strategies.metrics.models import (
+    CandidateInputIssue,
+    has_blocking_candidate_issues,
+)
 from tradingagents.strategies.orchestration.daily_pipeline import (
     DailyRunner,
     _issue_reference,
-    _short_history_only,
     count_degraded_cohorts,
     count_failed_cohorts,
 )
@@ -52,17 +54,22 @@ def _block_network_sockets(monkeypatch):
 @pytest.mark.parametrize(
     ("case", "expect_clean"),
     [
-        ("single_short_history", True),
-        ("two_short_history", True),
-        ("missing_data", False),
-        ("provider_error", False),
-        ("stale_data", False),
-        ("invalid_data", False),
-        ("reference_bar", False),
-        ("mixed_short_and_provider", False),
+        ("empty", True),
+        ("single_short_history_legacy", True),
+        ("two_short_history_legacy", True),
+        ("explicit_isolated_missing_data", True),
+        ("explicit_isolated_reference_bar", True),
+        ("legacy_missing_data", False),
+        ("legacy_provider_error", False),
+        ("legacy_stale_data", False),
+        ("legacy_invalid_data", False),
+        ("legacy_reference_bar", False),
+        ("explicit_provider_outage", False),
+        ("mixed_isolated_and_provider_outage", False),
+        ("invalid_severity_fails_closed", False),
     ],
 )
-def test_short_history_only_distinguishes_clean_from_degraded(case, expect_clean):
+def test_has_blocking_candidate_issues_distinguishes_clean_from_degraded(case, expect_clean):
     first = {
         "issue_id": "candidate_input_issue_" + "0" * 32,
         "epoch_id": EPOCH,
@@ -72,24 +79,40 @@ def test_short_history_only_distinguishes_clean_from_degraded(case, expect_clean
         "ticker": "T000",
         "affected_cohorts": list(REPORT_COHORTS),
     }
-    issues = [first]
-    if case == "two_short_history":
+    if case == "empty":
+        issues: list[dict[str, object]] = []
+    else:
+        issues = [first]
+    if case == "two_short_history_legacy":
         issues.append({**first, "issue_id": "candidate_input_issue_" + "1" * 32, "ticker": "T001"})
-    elif case in {"missing_data", "provider_error", "stale_data", "invalid_data"}:
-        first["reason_code"] = case
-    elif case == "reference_bar":
+    elif case == "explicit_isolated_missing_data":
+        first["reason_code"] = "missing_data"
+        first["severity"] = "isolated"
+    elif case == "explicit_isolated_reference_bar":
         first["dependency_kind"] = "reference_bar"
         first["reason_code"] = "missing_data"
-    elif case == "mixed_short_and_provider":
+        first["severity"] = "isolated"
+    elif case in {"legacy_missing_data", "legacy_provider_error", "legacy_stale_data", "legacy_invalid_data"}:
+        first["reason_code"] = case.removeprefix("legacy_")
+    elif case == "legacy_reference_bar":
+        first["dependency_kind"] = "reference_bar"
+        first["reason_code"] = "missing_data"
+    elif case == "explicit_provider_outage":
+        first["severity"] = "provider_outage"
+    elif case == "mixed_isolated_and_provider_outage":
+        first["severity"] = "isolated"
         issues.append(
             {
                 **first,
                 "issue_id": "candidate_input_issue_" + "1" * 32,
                 "ticker": "T001",
                 "reason_code": "provider_error",
+                "severity": "provider_outage",
             }
         )
-    assert _short_history_only(issues) is expect_clean
+    elif case == "invalid_severity_fails_closed":
+        first["severity"] = "bogus"
+    assert (not has_blocking_candidate_issues(issues)) is expect_clean
 
 
 @pytest.mark.parametrize("short_tickers", [("UI",), ("UI", "ZKH")])
@@ -118,12 +141,12 @@ def test_short_history_candidates_stay_clean_across_16_books_and_replay(
         issues = orchestrator._metric_store.read_candidate_input_issues(
             orchestrator._epoch_id, STAGE_SESSION
         )
-        assert [(issue.ticker, issue.dependency_kind, issue.reason_code) for issue in issues] == [
-            (ticker, "volatility_history", "insufficient_history")
+        assert [(issue.ticker, issue.dependency_kind, issue.reason_code, issue.severity) for issue in issues] == [
+            (ticker, "volatility_history", "insufficient_history", "isolated")
             for ticker in sorted(short_tickers)
         ]
         expected_refs = [_issue_reference(issue, sorted(results)) for issue in issues]
-        assert _short_history_only(expected_refs)
+        assert not has_blocking_candidate_issues(expected_refs)
         assert all(
             not row["error"]
             and row["execution_valid"]
@@ -243,7 +266,7 @@ def test_mixed_short_history_and_genuine_fault_fails_closed(tmp_path, monkeypatc
         issues = orchestrator._metric_store.read_candidate_input_issues(
             orchestrator._epoch_id, STAGE_SESSION
         )
-        by_ticker = {issue.ticker: issue.reason_code for issue in issues}
+        by_ticker = {issue.ticker: (issue.reason_code, issue.severity) for issue in issues}
         expected_fault_reason = (
             "missing_data"
             if fault == "mid_series_gap"
@@ -251,8 +274,75 @@ def test_mixed_short_history_and_genuine_fault_fails_closed(tmp_path, monkeypatc
             if fault == "provider_error"
             else fault
         )
-        assert by_ticker == {"UI": "insufficient_history", "ZKH": expected_fault_reason}
+        assert by_ticker == {
+            "UI": ("insufficient_history", "isolated"),
+            "ZKH": (expected_fault_reason, "isolated"),
+        }
         assert len(results) == 16
+        assert all(
+            not row["error"] and row["degraded"] is False and row["staging_valid"] is True
+            for row in results.values()
+        )
+        assert count_failed_cohorts(results)[0] == 0
+        assert count_degraded_cohorts(results)[0] == 0
+        assert orchestrator.generation_db.load_latest_regime()["staging_valid"] is True
+        assert all(
+            "UI" not in row["signals"] and "ZKH" not in row["signals"]
+            for row in staged.values()
+        )
+    finally:
+        orchestrator.close()
+
+
+def test_mixed_short_history_and_blocking_provider_outage_fails_closed(tmp_path, monkeypatch):
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from tradingagents.strategies.execution.models import MarketBar
+    from tradingagents.strategies.execution.price_source import CandidateBarAttempt, CandidateBarResolution
+
+    def resolve(tickers, session, processed_at, max_age):
+        now = datetime(2026, 7, 31, 20, tzinfo=timezone.utc)
+        bars, attempts = {}, []
+        for ticker in tickers:
+            prices = (None,) * 4 if ticker == "ZKH" else tuple(map(Decimal, ("100", "101", "99", "100")))
+            attempts.append(
+                CandidateBarAttempt(
+                    ticker,
+                    session,
+                    1,
+                    "alpaca_sip",
+                    now,
+                    *prices,
+                    "provider_error upstream 500" if ticker == "ZKH" else None,
+                )
+            )
+            if ticker != "ZKH":
+                bars[(ticker, session)] = MarketBar(ticker, session, *prices, "alpaca_sip", now, False)
+        return CandidateBarResolution(bars, tuple(attempts), frozenset(), frozenset({"ZKH"}))
+
+    staged = {}
+    orchestrator, results, _ = _run_staging_matrix(
+        tmp_path,
+        monkeypatch,
+        {
+            "OPEN": _history(0.021),
+            "PENDING": _history(0.027),
+            "NCL": _history(0.033),
+            "UI": _history(0.031).tail(12),
+            "ZKH": _history(0.035),
+        },
+        signal_tickers=("NCL", "UI", "ZKH"),
+        stage_observations=staged,
+        price_source=SimpleNamespace(resolve_candidate_daily_bars=resolve),
+    )
+    try:
+        issues = orchestrator._metric_store.read_candidate_input_issues(
+            orchestrator._epoch_id, STAGE_SESSION
+        )
+        assert {(i.ticker, i.dependency_kind, i.severity) for i in issues} == {
+            ("UI", "volatility_history", "isolated"),
+            ("ZKH", "reference_bar", "provider_outage"),
+        }
         assert all(
             not row["error"] and row["degraded"] is True and row["staging_valid"] is False
             for row in results.values()
@@ -260,10 +350,6 @@ def test_mixed_short_history_and_genuine_fault_fails_closed(tmp_path, monkeypatc
         assert count_failed_cohorts(results)[0] == 0
         assert count_degraded_cohorts(results)[0] == 16
         assert orchestrator.generation_db.load_latest_regime()["staging_valid"] is False
-        assert all(
-            "UI" not in row["signals"] and "ZKH" not in row["signals"]
-            for row in staged.values()
-        )
     finally:
         orchestrator.close()
 
@@ -287,10 +373,11 @@ def _make_short_history_issue(
 
 @pytest.mark.parametrize(
     "mode",
-    ["single_short", "two_short", "mixed_short_and_missing"],
+    ["single_short", "two_short", "mixed_short_and_missing_legacy", "mixed_short_and_missing_isolated"],
 )
 def test_operational_report_handles_short_history_cleanly(native_evidence, mode):
     repo, state = native_evidence
+    include_severity = mode == "mixed_short_and_missing_isolated"
     if mode == "single_short":
         issues = [_make_short_history_issue("UI", "d")]
     elif mode == "two_short":
@@ -306,6 +393,9 @@ def test_operational_report_handles_short_history_cleanly(native_evidence, mode)
     db_path = state / GENERATION_DB_FILENAME
     with sqlite3.connect(db_path) as connection:
         for issue in issues:
+            payload = {"reason_code": issue.reason_code, "detail": "", "affected_cohorts": list(REPORT_COHORTS)}
+            if include_severity:
+                payload["severity"] = "isolated"
             _insert(
                 connection,
                 "candidate_input_issues",
@@ -314,9 +404,7 @@ def test_operational_report_handles_short_history_cleanly(native_evidence, mode)
                 session=REPORT_SESSION,
                 dependency_kind=issue.dependency_kind,
                 ticker=issue.ticker,
-                payload_json=json.dumps(
-                    {"reason_code": issue.reason_code, "detail": "", "affected_cohorts": list(REPORT_COHORTS)}
-                ),
+                payload_json=json.dumps(payload),
                 created_at=issue.created_at,
             )
         connection.commit()
@@ -324,7 +412,7 @@ def test_operational_report_handles_short_history_cleanly(native_evidence, mode)
     report = build_operational_report(repo, GENERATION, REPORT_SESSION)
     markdown = render_operational_report(report)
 
-    if mode in {"single_short", "two_short"}:
+    if mode in {"single_short", "two_short", "mixed_short_and_missing_isolated"}:
         assert report["accounting_valid"] is True
         assert report["staging_valid"] is True
         assert report["outcome"] == "clean"
@@ -335,7 +423,7 @@ def test_operational_report_handles_short_history_cleanly(native_evidence, mode)
         assert "Outcome: **clean**" in markdown
         for issue in issues:
             assert issue.ticker in markdown
-            assert "insufficient_history" in markdown
+            assert issue.reason_code in markdown
     else:
         assert report["outcome"] == "degraded"
         assert report["staging_valid"] is False

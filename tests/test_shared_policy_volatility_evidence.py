@@ -568,9 +568,10 @@ def test_short_history_with_another_issue_is_not_isolated(tmp_path, monkeypatch,
     try:
         issues = orchestrator._metric_store.read_candidate_input_issues(orchestrator._epoch_id, SESSION)
         assert len(issues) == 2 and issues[0].reason_code == 'insufficient_history'
-        assert all(not row['error'] and row['staging_valid'] is other_short
-                   and row['degraded'] is not other_short for row in results.values())
-        assert orchestrator.generation_db.load_latest_regime()['staging_valid'] is other_short
+        assert all(issue.severity == 'isolated' for issue in issues)
+        assert all(not row['error'] and row['staging_valid'] is True
+                   and row['degraded'] is False for row in results.values())
+        assert orchestrator.generation_db.load_latest_regime()['staging_valid'] is True
     finally:
         orchestrator.close()
 
@@ -601,17 +602,17 @@ def test_candidate_only_invalid_volatility_is_persisted_filtered_and_not_fabrica
             orchestrator._epoch_id, SESSION
         )
         assert [
-            (issue.ticker, issue.dependency_kind, issue.reason_code)
+            (issue.ticker, issue.dependency_kind, issue.reason_code, issue.severity)
             for issue in issues
         ] == [
-            ("UI", "volatility_history", "missing_data"),
-            ("ZKH", "volatility_history", "invalid_data"),
+            ("UI", "volatility_history", "missing_data", "isolated"),
+            ("ZKH", "volatility_history", "invalid_data", "isolated"),
         ]
         assert all(
             result["error"] is False
-            and result["degraded"] is True
+            and result["degraded"] is False
             and result["execution_valid"] is True
-            and result["staging_valid"] is False
+            and result["staging_valid"] is True
             and result["candidate_bar_quarantines"] == []
             and result["candidate_input_issues"]
             for result in results.values()
@@ -626,7 +627,7 @@ def test_candidate_only_invalid_volatility_is_persisted_filtered_and_not_fabrica
         )
         regime = orchestrator.generation_db.load_latest_regime()
         assert regime["execution_valid"] is True
-        assert regime["staging_valid"] is False
+        assert regime["staging_valid"] is True
         assert regime["candidate_bar_quarantines"] == []
         assert "candidate_input_issues" not in regime
         for cohort in orchestrator.cohorts:
@@ -771,8 +772,8 @@ def test_candidate_provider_error_quarantines_even_after_valid_cache_mutation(
         issues = orchestrator._metric_store.read_candidate_input_issues(
             orchestrator._epoch_id, SESSION
         )
-        assert [(issue.ticker, issue.reason_code) for issue in issues] == [
-            ("UI", "invalid_data")
+        assert [(issue.ticker, issue.reason_code, issue.severity) for issue in issues] == [
+            ("UI", "invalid_data", "isolated")
         ]
         assert all(
             observation == {"signals": (), "reference_bars": ()}
@@ -781,8 +782,8 @@ def test_candidate_provider_error_quarantines_even_after_valid_cache_mutation(
         expected_ref = _issue_reference(issues[0], sorted(results))
         assert all(
             result["error"] is False
-            and result["degraded"] is True
-            and result["staging_valid"] is False
+            and result["degraded"] is False
+            and result["staging_valid"] is True
             and result["candidate_input_issues"] == [expected_ref]
             for result in results.values()
         )
@@ -967,8 +968,8 @@ def test_candidate_volatility_retry_recovers_one_ticker_and_isolates_another(
         issues = orchestrator._metric_store.read_candidate_input_issues(
             orchestrator._epoch_id, SESSION
         )
-        assert [(issue.ticker, issue.reason_code) for issue in issues] == [
-            ("ZKH", "missing_data")
+        assert [(issue.ticker, issue.reason_code, issue.severity) for issue in issues] == [
+            ("ZKH", "missing_data", "isolated")
         ]
         assert all(
             observation["signals"] == ("NCL", "UI")
@@ -978,8 +979,8 @@ def test_candidate_volatility_retry_recovers_one_ticker_and_isolates_another(
         expected_ref = _issue_reference(issues[0], sorted(results))
         assert all(
             result["error"] is False
-            and result["degraded"] is True
-            and result["staging_valid"] is False
+            and result["degraded"] is False
+            and result["staging_valid"] is True
             and result["candidate_input_issues"] == [expected_ref]
             for result in results.values()
         )
