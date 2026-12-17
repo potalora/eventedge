@@ -21,6 +21,10 @@ from tradingagents.strategies.config import (
     build_cohorts_for_config,
     read_generation_config_bytes,
 )
+from tradingagents.strategies.metrics.models import (
+    has_blocking_candidate_issues,
+    parse_candidate_issue_payload,
+)
 from tradingagents.strategies.orchestration._io import (
     CANONICAL_COHORTS,
     atomic_write_text,
@@ -60,6 +64,7 @@ _TIER_MIN_VALUE_REJECTION_MIN = 2
 _TIER_MIN_VALUE_REJECTION_RATIO_NUM = 1
 _TIER_MIN_VALUE_REJECTION_RATIO_DEN = 2
 _DEGRADED_STREAK = 3
+_CANDIDATE_EXCLUSION_SPIKE_MIN = 2
 _COHORT_SIZE_TIER_RE = re.compile(r"^horizon_[A-Za-z0-9-]+_size_([A-Za-z0-9]+)$")
 _TIER_SORT_ORDER: dict[str, int] = {"5k": 0, "10k": 1, "50k": 2, "100k": 3}
 _SNAPSHOT_DEC_FIELDS = (
@@ -140,14 +145,6 @@ def _build_tier_execution_summary(
         }
         for tier, tier_cohorts in cohorts_by_tier.items()
     }
-
-
-def _short_history_only(issues: Sequence[Mapping[str, Any]]) -> bool:
-    return bool(issues) and all(
-        row.get("dependency_kind") == "volatility_history"
-        and row.get("reason_code") == "insufficient_history"
-        for row in issues
-    )
 
 
 def _parse_dec(raw: Any) -> Decimal | None:
@@ -1196,10 +1193,17 @@ def detect_quiet_anomalies(
                 rc = payload.get("signal_count", 0)
                 cnt = rc if isinstance(rc, int) and not isinstance(rc, bool) else -1
                 ev = payload.get("evidence")
-                off_season = _is_off_season_skipped(ev if isinstance(ev, Mapping) else {})
+                ev_map = ev if isinstance(ev, Mapping) else {}
+                off_season = _is_off_season_skipped(ev_map)
+                raw_disc = ev_map.get("discovered_count")
+                feed_active = (
+                    isinstance(raw_disc, int)
+                    and not isinstance(raw_disc, bool)
+                    and raw_disc > 0
+                )
             else:
-                cnt, off_season = -1, False
-            by_ss.setdefault((sess, strat), []).append((st, cnt, off_season))
+                cnt, off_season, feed_active = -1, False, False
+            by_ss.setdefault((sess, strat), []).append((st, cnt, off_season or feed_active))
         for strat in sorted(active_strats - disabled_strats):
             zero_dates: list[str] = []
             for sess in valid_streak:
@@ -1302,7 +1306,7 @@ def detect_quiet_anomalies(
                 )
 
     # (d) degraded_session_streak: >= 3 consecutive sessions with unhealthy strategy_health,
-    # blocking candidate_input_issues (non-IPO), or committee_decisions degraded status.
+    # blocking candidate_input_issues (non-isolated), or committee_decisions degraded status.
     unhealthy_strats: dict[str, set[str]] = {}
     for r_sess, r_strat in conn.execute(
         """SELECT DISTINCT session, strategy FROM strategy_health
@@ -1311,15 +1315,17 @@ def detect_quiet_anomalies(
         (session, epoch_id, epoch_id),
     ):
         unhealthy_strats.setdefault(str(r_sess), set()).add(str(r_strat))
-    issue_degraded_sessions = {
-        str(r[0])
-        for r in conn.execute(
-            """SELECT session, dependency_kind, payload_json FROM candidate_input_issues
-               WHERE session <= ? AND (? IS NULL OR epoch_id = ?)""",
-            (session, epoch_id, epoch_id),
+    issue_degraded_sessions: set[str] = set()
+    for r_sess, r_dep_kind, r_payload in conn.execute(
+        """SELECT session, dependency_kind, payload_json FROM candidate_input_issues
+           WHERE session <= ? AND (? IS NULL OR epoch_id = ?)""",
+        (session, epoch_id, epoch_id),
+    ):
+        _, _, _, severity, _ = parse_candidate_issue_payload(
+            r_payload, str(r_dep_kind), allow_affected_cohorts=True
         )
-        if not (str(r[1]) == "volatility_history" and _safe_json_map(r[2]).get("reason_code") == "insufficient_history")
-    }
+        if severity != "isolated":
+            issue_degraded_sessions.add(str(r_sess))
     committee_degraded_sessions = {
         str(r[0])
         for r in conn.execute(
@@ -1442,6 +1448,42 @@ def detect_quiet_anomalies(
         if unreviewed_award_ids:
             entry["award_ids"] = sorted(unreviewed_award_ids)
         anomalies.append(entry)
+
+    # (f) candidate_exclusion_spike: purely informational notice when isolated candidate
+    # exclusions on the target session exceed 50% of (isolated + surviving directional).
+    isolated_ticker_set: set[str] = set()
+    for r_ticker, r_dep_kind, r_payload in conn.execute(
+        """SELECT ticker, dependency_kind, payload_json FROM candidate_input_issues
+           WHERE session = ? AND (? IS NULL OR epoch_id = ?)""",
+        (session, epoch_id, epoch_id),
+    ):
+        _, _, _, severity, _ = parse_candidate_issue_payload(
+            r_payload, str(r_dep_kind), allow_affected_cohorts=True
+        )
+        if severity == "isolated":
+            tkr = str(r_ticker).strip().upper()
+            if tkr:
+                isolated_ticker_set.add(tkr)
+    isolated_tickers = len(isolated_ticker_set)
+    if isolated_tickers >= _CANDIDATE_EXCLUSION_SPIKE_MIN:
+        surviving_directional_tickers = int(
+            conn.execute(
+                """SELECT COUNT(DISTINCT UPPER(TRIM(ticker))) FROM signals
+                   WHERE reference_session = ? AND (? IS NULL OR epoch_id = ?)
+                     AND direction IN ('long', 'short') AND TRIM(ticker) != ''""",
+                (session, epoch_id, epoch_id),
+            ).fetchone()[0]
+        )
+        if isolated_tickers > surviving_directional_tickers:
+            anomalies.append(
+                {
+                    "code": "candidate_exclusion_spike",
+                    "session": session,
+                    "isolated_tickers": isolated_tickers,
+                    "surviving_directional_tickers": surviving_directional_tickers,
+                    "threshold_ratio": "0.50",
+                }
+            )
 
     anomalies.sort(
         key=lambda item: (
@@ -1858,16 +1900,19 @@ def build_operational_report(
         default_affected = sorted(set(session_runs) | staging_cohorts) or list(cohorts)
         candidate_issues: list[dict[str, Any]] = []
         for r in issue_rows:
-            payload = _safe_json_map(r["payload_json"])
-            raw_affected = payload.get("affected_cohorts")
+            dep_kind = str(r["dependency_kind"])
+            _, reason_code, detail, severity, affected = parse_candidate_issue_payload(
+                r["payload_json"], dep_kind, allow_affected_cohorts=True
+            )
             candidate_issues.append(
                 {
                     "issue_id": str(r["issue_id"]),
-                    "dependency_kind": str(r["dependency_kind"]),
-                    "reason_code": str(payload.get("reason_code", "unknown")),
+                    "dependency_kind": dep_kind,
+                    "reason_code": reason_code,
+                    "severity": severity,
                     "ticker": str(r["ticker"]),
-                    "detail": str(payload.get("detail", "")),
-                    "affected_cohorts": sorted(str(c) for c in raw_affected) if raw_affected else list(default_affected),
+                    "detail": detail,
+                    "affected_cohorts": affected if affected is not None else list(default_affected),
                 }
             )
         report["candidate_input_issues"] = candidate_issues
@@ -1875,7 +1920,7 @@ def build_operational_report(
         cohorts_out: dict[str, dict[str, Any]] = {}
         has_any_run = False
         has_explicit_failure = False
-        staging_issues_ok = not candidate_issues or _short_history_only(candidate_issues)
+        staging_issues_ok = not has_blocking_candidate_issues(candidate_issues)
         for name in cohorts:
             srun = session_runs.get(name)
             snap = snapshots.get(name)

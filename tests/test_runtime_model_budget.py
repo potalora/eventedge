@@ -450,7 +450,7 @@ def test_committee_failed_later_call_cannot_reuse_previous_response_identity(mon
     assert committee.last_decision_status["model_provenance"]["response_id"] is None
 
 
-@pytest.mark.parametrize("filtered_kind", ["unresolved", "blocked"])
+@pytest.mark.parametrize("filtered_kind", ["unresolved", "post_llm_blocked", "blocked_pre_llm"])
 def test_filtered_timeout_horizon_holds_earlier_and_retained_late_samples(tmp_path, monkeypatch, filtered_kind):
     from dataclasses import replace
     from datetime import date, datetime, timezone
@@ -458,6 +458,7 @@ def test_filtered_timeout_horizon_holds_earlier_and_retained_late_samples(tmp_pa
     from tradingagents.strategies.config import CohortConfig
     from tradingagents.strategies.data_sources.registry import DataSourceRegistry
     from tradingagents.strategies.metrics.models import StrategyHealthRecord
+    from tradingagents.strategies.modules.admission import admit_candidates
     from tradingagents.strategies.modules.base import Candidate
     from tradingagents.strategies.orchestration import daily_pipeline
     from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner, DailyRunState
@@ -483,12 +484,25 @@ def test_filtered_timeout_horizon_holds_earlier_and_retained_late_samples(tmp_pa
         engine._epoch_id = "epoch"
         candidate = Candidate(ticker="" if filtered_kind == "unresolved" else "BLOCKED", date=str(session), direction="long", score=.5,
                               metadata={"needs_llm_analysis":True,"analysis_type":"litigation","case_name":"Retained case"})
-        engine.strategies = [SimpleNamespace(name="litigation",data_sources=[],get_default_params=lambda **kw:{},screen=lambda *a:[candidate])]
+        if filtered_kind == "post_llm_blocked":
+            screen_fn = lambda *a: admit_candidates("litigation", [candidate], budget=None)
+        else:
+            screen_fn = lambda *a: [candidate]
+        engine.strategies = [SimpleNamespace(name="litigation",data_sources=[],get_default_params=lambda **kw:{},screen=screen_fn)]
         engine._active_strategy_names = frozenset({"litigation"})
         monkeypatch.setattr(daily_pipeline, "_build_regime_model", lambda *_a: {})
         with model_budget(time.monotonic()-1):
             failed = engine._screen_for_horizon({}, str(session), "30d")
         assert failed[0] == []
+        if filtered_kind == "blocked_pre_llm":
+            # Blocked tickers are excluded in admit_candidates BEFORE LLM enrichment (zero budget spent).
+            ev = failed[2][0].evidence
+            assert ev["discovered_count"] == 1
+            assert ev["admitted_count"] == 0
+            assert ev["excluded_count"] == 1
+            assert ev["admission_manifest"]["excluded"][0]["reason"] == "blocked_ticker"
+            assert "model_coverage" not in ev
+            return
         assert failed[2][0].evidence["model_coverage"]["complete"] is False
         earlier = {"ticker":"DAL","strategy":"fixture_strategy","journal_only":False,"metadata":{"event_key":"earlier","analysis_status":"validated"}}
         retained = {"ticker":"UAL","strategy":"fixture_strategy","journal_only":False,"metadata":{"event_key":"retained","analysis_status":"validated","retained_from_signal_id":"previous"}}

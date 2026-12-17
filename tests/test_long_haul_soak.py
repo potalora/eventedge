@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stdout
 from datetime import date
+from decimal import Decimal
 import io
 import json
 import math
@@ -30,11 +31,16 @@ from tests.long_haul import (
     FaultEvent,
     FaultSchedule,
     HIGH_VOL_TICKER,
+    QUARANTINE_TICKER,
     REVERSE_SPLIT_TICKER,
     SessionOracle,
     SoakConfig,
     SoakReport,
     SyntheticMarket,
+    VirtualClock,
+    VirtualDataAcquisition,
+    VirtualPriceSource,
+    build_soak_generation_config,
     normalized_db_state_hash,
     run_pipeline_closure,
     run_soak,
@@ -592,6 +598,99 @@ def test_session_oracle_fails_closed_on_hardened_defects(tmp_path: Path) -> None
         assert {"committee_decision_degraded", "outcome_consistency", "unexpected_degraded_session"}.issubset(rules5)
     finally:
         c5.close()
+
+    # 6. Isolated candidate_input_issues pass require_clean_outcome=True; provider_outage fails closed
+    ro_conn = sqlite3.connect(f"file:{report.db_path}?mode=ro", uri=True)
+    try:
+        v_isolated = oracle.verify_session(
+            ro_conn,
+            last_day,
+            epoch_id=epoch_id,
+            operational_report={
+                **op_rep,
+                "candidate_input_issues": [
+                    {
+                        "ticker": QUARANTINE_TICKER,
+                        "dependency_kind": "candidate_daily_bar",
+                        "reason_code": "missing_data",
+                        "severity": "isolated",
+                    }
+                ],
+            },
+            require_clean_outcome=True,
+        )
+        assert v_isolated == [], f"isolated issue should pass require_clean_outcome: {v_isolated}"
+
+        v_outage = oracle.verify_session(
+            ro_conn,
+            last_day,
+            epoch_id=epoch_id,
+            operational_report={
+                **op_rep,
+                "candidate_input_issues": [
+                    {
+                        "ticker": QUARANTINE_TICKER,
+                        "dependency_kind": "candidate_daily_bar",
+                        "reason_code": "provider_error",
+                        "severity": "provider_outage",
+                    }
+                ],
+            },
+            require_clean_outcome=True,
+        )
+        assert "unexpected_degraded_session" in {v.rule for v in v_outage}
+    finally:
+        ro_conn.close()
+
+
+def test_virtual_price_source_liquidity_metrics_and_finnhub_dedup_arg() -> None:
+    """Verify VirtualPriceSource.fetch_liquidity_metrics (19/20 QRTN on fault) and Finnhub prior-key kwarg."""
+    market = SyntheticMarket.generate(seed=2026, session_count=10, start_date=DEFAULT_START_DATE)
+    faults = FaultSchedule.from_events(
+        [FaultEvent(session_index=4, kind="missing_candidate_bar", target=QUARANTINE_TICKER)]
+    )
+    clock = VirtualClock()
+    fault_day = market.sessions[4]
+    clock.advance_to_session(fault_day)
+
+    vps = VirtualPriceSource(market, clock, faults)
+    res = vps.fetch_liquidity_metrics(
+        [HIGH_VOL_TICKER, REVERSE_SPLIT_TICKER, "AAPL", QUARANTINE_TICKER, "NOPE", " aapl "],
+        fault_day,
+        lookback_sessions=20,
+        now=clock.utc_now(),
+    )
+    assert res.provider_outage is False
+    assert set(res.metrics.keys()) == {HIGH_VOL_TICKER, REVERSE_SPLIT_TICKER, "AAPL", QUARANTINE_TICKER, "NOPE"}
+
+    for healthy_tk in (HIGH_VOL_TICKER, REVERSE_SPLIT_TICKER, "AAPL"):
+        m = res.metrics[healthy_tk]
+        assert m.active_bars == 20
+        assert m.window_sessions == 20
+        assert isinstance(m.latest_close, Decimal)
+        assert isinstance(m.median_dollar_volume, Decimal)
+        assert m.passes_liquidity_gate() is True
+
+    qrtn = res.metrics[QUARANTINE_TICKER]
+    assert qrtn.active_bars == 19
+    assert qrtn.window_sessions == 20
+    assert qrtn.latest_close == market.bars[(QUARANTINE_TICKER, market.sessions[3])].close
+    assert isinstance(qrtn.median_dollar_volume, Decimal)
+    assert qrtn.passes_liquidity_gate() is True
+
+    nope = res.metrics["NOPE"]
+    assert nope.active_bars == 0
+    assert nope.latest_close is None
+    assert nope.median_dollar_volume is None
+    assert nope.passes_liquidity_gate() is False
+
+    gen_cfg = build_soak_generation_config("isolated")
+    vda = VirtualDataAcquisition(gen_cfg, market, clock, faults, use_llm=False)
+    fh = vda.fetch_finnhub_data(
+        fault_day.isoformat(),
+        prior_earnings_event_keys={"earnings_call:AAPL:2026:1"},
+    )
+    assert any(row.get("symbol") == QUARANTINE_TICKER for row in fh["earnings_calendar"])
 
 
 def test_hvol_ticker_isolation_and_matrix_size_tier_health_gate() -> None:

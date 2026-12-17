@@ -194,6 +194,9 @@ class SupplyChainStrategy:
             self.name,
             candidates,
             params.get("analysis_budget", params.get("max_positions", 4)),
+            prior_event_keys=params.get("prior_event_keys"),
+            blocked_tickers=params.get("blocked_tickers"),
+            excluded_tickers=params.get("excluded_tickers"),
         )
 
     def check_exit(

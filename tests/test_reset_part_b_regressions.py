@@ -292,8 +292,9 @@ def test_isolated_invalid_response_records_invalid_data_reason_code(tmp_path, mo
         assert issues[0].ticker == "UI"
         assert issues[0].dependency_kind == "volatility_history"
         assert issues[0].reason_code == "invalid_data"
+        assert issues[0].severity == "isolated"
         assert len(staged) == 16
-        assert all(not row["error"] and row["degraded"] and not row["staging_valid"] for row in results.values())
+        assert all(not row["error"] and not row["degraded"] and row["staging_valid"] for row in results.values())
     finally:
         orchestrator.close()
 

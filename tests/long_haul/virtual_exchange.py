@@ -8,7 +8,7 @@ boundaries while exercising real ``DailyRunner``, ``SessionExecutor``,
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -44,6 +44,8 @@ from tradingagents.strategies.execution.price_source import (
     AdjustedClose,
     CandidateBarAttempt,
     CandidateBarResolution,
+    LiquidityCheckResult,
+    LiquidityMetrics,
 )
 from tradingagents.strategies.modules.commodity_macro import COMMODITY_ETFS
 from tradingagents.strategies.modules.weather_ag import AG_TICKERS_FULL
@@ -981,6 +983,65 @@ class VirtualPriceSource:
             attempts.append(CandidateBarAttempt(raw_t, session, 1, bar.source, bar.fetched_at, bar.open, bar.high, bar.low, bar.close, None))
         return CandidateBarResolution(bars, tuple(attempts), frozenset(), frozenset(quarantined), local_failures or None)
 
+    def fetch_liquidity_metrics(
+        self,
+        tickers: list[str],
+        end_session: date,
+        *,
+        lookback_sessions: int = 20,
+        now: datetime | None = None,
+    ) -> LiquidityCheckResult:
+        _ = now
+        if type(lookback_sessions) is not int or lookback_sessions <= 0:
+            raise ValueError("lookback_sessions must be a positive int")
+        sessions_list = [end_session]
+        cur = end_session
+        for _ in range(lookback_sessions - 1):
+            cur = previous_session(cur)
+            sessions_list.append(cur)
+        expected_sessions = tuple(reversed(sessions_list))
+
+        idx = self._session_idx_map.get(end_session, -1)
+        missing_fault = self.faults.missing_candidate_tickers(idx) if idx >= 0 else frozenset()
+
+        metrics: dict[str, LiquidityMetrics] = {}
+        for raw_t in tickers:
+            if raw_t is None:
+                continue
+            tk = str(raw_t).strip().upper()
+            if not tk or tk in metrics:
+                continue
+            dollar_vols: list[Decimal] = []
+            latest_close: Decimal | None = None
+            for day in expected_sessions:
+                if day == end_session and tk in missing_fault:
+                    continue
+                spec = self.market.bars.get((tk, day))
+                if spec is None or spec.volume <= 0 or spec.close <= 0:
+                    continue
+                latest_close = spec.close
+                dollar_vols.append(spec.close * Decimal(spec.volume))
+            if not dollar_vols:
+                metrics[tk] = LiquidityMetrics(
+                    ticker=tk,
+                    active_bars=0,
+                    window_sessions=lookback_sessions,
+                    latest_close=None,
+                    median_dollar_volume=None,
+                )
+            else:
+                median_dv = statistics.median(dollar_vols)
+                if not isinstance(median_dv, Decimal):
+                    median_dv = Decimal(str(median_dv))
+                metrics[tk] = LiquidityMetrics(
+                    ticker=tk,
+                    active_bars=len(dollar_vols),
+                    window_sessions=lookback_sessions,
+                    latest_close=latest_close,
+                    median_dollar_volume=median_dv,
+                )
+        return LiquidityCheckResult(metrics=metrics, provider_outage=False)
+
 
 class _VirtualYFinanceSource(YFinanceSource):
     """In-memory ``YFinanceSource`` subclass with real yfinance half-open ``[start, end)`` semantics."""
@@ -1089,7 +1150,13 @@ class VirtualDataAcquisition(DataAcquisitionService):
         vix = self.market.vix_frame.loc[(self.market.vix_frame.index >= start_ts) & (self.market.vix_frame.index < end_ts)]
         return {"prices": prices, "vix": vix, "prices_failed_tickers": [], "coverage": {"complete": True, "status": "ok"}}
 
-    def fetch_finnhub_data(self, end_date: str) -> dict[str, Any]:
+    def fetch_finnhub_data(
+        self,
+        end_date: str,
+        *,
+        prior_earnings_event_keys: Collection[str] | None = None,
+    ) -> dict[str, Any]:
+        _ = prior_earnings_event_keys
         day, idx = date.fromisoformat(end_date), self._session_idx(end_date)
         if idx >= 0 and self.faults.is_source_down(idx, "finnhub"):
             self.injected_faults.append({"session": end_date, "kind": "tier2_outage", "target": "finnhub"})
@@ -1530,7 +1597,7 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
                 )
                 has_degrading_fault = any(
                     schedule.has_kind(idx, k)
-                    for k in ("tier2_outage", "partial_rate_limit", "missing_candidate_bar")
+                    for k in ("tier2_outage", "partial_rate_limit")
                 )
                 need_report_for_oracle = cfg.verify_every_session
                 should_write = cfg.write_operational_reports or idx == len(syn_market.sessions) - 1

@@ -11,9 +11,10 @@ sibling strategies or invalidates clean Tier-1 accounting.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
+import inspect
 import logging
 import math
 import os
@@ -26,6 +27,7 @@ from tradingagents.strategies.config import ConfigValidationError, USASpendingCo
 from tradingagents.strategies.data_sources.fetch_errors import (
     SourceFetchError,
     source_fetch_error,
+    source_number,
 )
 from tradingagents.strategies.data_sources.registry import (
     DataSourceRegistry,
@@ -187,6 +189,26 @@ def _extract_prices_by_ticker(
     elif len(tickers) == 1:
         prices[tickers[0]] = prices_df
     return prices
+
+
+def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return kwarg in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+def _has_usable_close_history(frame: pd.DataFrame | None) -> bool:
+    if not isinstance(frame, pd.DataFrame) or frame.empty or "Close" not in frame.columns:
+        return False
+    close = frame["Close"]
+    if isinstance(close, pd.DataFrame):
+        return False
+    usable = close.map(lambda value: source_number(value, minimum=0) and value > 0)
+    return bool(usable.any() and not (close.notna() & ~usable).any() and usable.iloc[-1])
 
 
 def is_source_available(payload: Any) -> bool:
@@ -839,6 +861,7 @@ class DataAcquisitionService:
         acquisition_deadline: float | None = None,
         acquisition_purpose: str = "decision",
         fetcher_overrides: Mapping[str, Any] | None = None,
+        prior_earnings_event_keys: Collection[str] | None = None,
     ) -> dict[str, Any]:
         """Fetch all Tier-2 research data once per session with circuit-breaker isolation."""
         acquisition_start = time.monotonic()
@@ -873,7 +896,12 @@ class DataAcquisitionService:
         def _fn(name: str, default_fn: Any) -> Any:
             return overrides.get(name, default_fn)
 
-        def _acquire(name: str, fetcher: Any, args: tuple[Any, ...]) -> dict[str, Any]:
+        def _acquire(
+            name: str,
+            fetcher: Any,
+            args: tuple[Any, ...],
+            kwargs: Mapping[str, Any] | None = None,
+        ) -> dict[str, Any]:
             canonical = canonical_taxonomy_source(name)
             if canonical in SOURCE_TAXONOMY.accounting_sources:
                 raise ValueError(f"Tier-1 accounting source {name!r} cannot be acquired via Tier-2 service")
@@ -885,7 +913,7 @@ class DataAcquisitionService:
             diagnostics: list[dict[str, Any]] = []
             try:
                 with provider_budget(name, deadline=effective_deadline, diagnostics=diagnostics):
-                    payload = fetcher(*args)
+                    payload = fetcher(*args, **(kwargs or {}))
                     if not isinstance(payload, dict):
                         payload = {"data": payload}
                     if diagnostics:
@@ -912,9 +940,15 @@ class DataAcquisitionService:
         # Parallel Tier-2 strategy API sources
         api_tasks: dict[str, tuple[Any, tuple[Any, ...]]] = {}
         if "finnhub" in requested and ("finnhub" in available or "finnhub" in overrides):
+            finnhub_fetcher = _fn("finnhub", self.fetch_finnhub_data)
+            finnhub_kwargs: dict[str, Any] = {}
+            if prior_earnings_event_keys is not None and _accepts_kwarg(
+                finnhub_fetcher, "prior_earnings_event_keys"
+            ):
+                finnhub_kwargs["prior_earnings_event_keys"] = prior_earnings_event_keys
             api_tasks["finnhub"] = (
                 _acquire,
-                ("finnhub", _fn("finnhub", self.fetch_finnhub_data), (end_date,)),
+                ("finnhub", finnhub_fetcher, (end_date,), finnhub_kwargs),
             )
         if "fred" in requested and ("fred" in available or "fred" in overrides):
             api_tasks["fred"] = (
@@ -982,12 +1016,22 @@ class DataAcquisitionService:
         return data
 
     def fetch_missing_prices(
-        self, tickers: list[str], start_date: str, end_date: str, *, strict: bool = False
+        self,
+        tickers: list[str],
+        start_date: str,
+        end_date: str,
+        *,
+        strict: bool = False,
+        canary_ticker: str | None = None,
     ) -> dict[str, pd.DataFrame]:
         """Fetch missing research prices; candidate validation opts into explicit failures.
 
         Legacy research acquisition remains best-effort. Strict callers must classify
         source failures themselves rather than interpreting an empty cache as absence.
+        When ``strict=True``, a single missing symbol returns an empty/unclassified
+        ``invalid_response``, and a distinct ``canary_ticker`` is supplied, perform
+        one live ``[target, canary_ticker]`` probe to distinguish a Day-1 zero-row
+        symbol from a mid-session Yahoo outage.
         """
         from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
 
@@ -999,17 +1043,74 @@ class DataAcquisitionService:
             if strict:
                 raise SourceFetchError("Yahoo research source unavailable")
             return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
+
+        empty_error: SourceFetchError | None = None
+        prices_df: pd.DataFrame = pd.DataFrame()
         try:
             prices_df = source.fetch_prices(missing, start_date, end_date)
             if strict and (not isinstance(prices_df, pd.DataFrame) or prices_df.empty):
                 # An empty download can be a swallowed HTTP/provider failure;
                 # do not manufacture per-symbol evidence from request cardinality.
-                raise SourceFetchError("Yahoo research history unavailable", reason_code="invalid_response")
+                empty_error = SourceFetchError(
+                    "Yahoo research history unavailable", reason_code="invalid_response"
+                )
+        except SourceFetchError as exc:
+            if not strict:
+                logger.warning("Tier-2 missing-price fetch failed for %s: %s", missing, exc)
+                return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
+            if exc.reason_code == "invalid_response" and not exc.failed_operations:
+                empty_error = exc
+            else:
+                raise
         except Exception as exc:
             if strict:
                 raise
             logger.warning("Tier-2 missing-price fetch failed for %s: %s", missing, exc)
             return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
+
+        if empty_error is not None:
+            target = missing[0] if len(missing) == 1 else ""
+            canary = (
+                canary_ticker.strip()
+                if isinstance(canary_ticker, str) and canary_ticker.strip()
+                else ""
+            )
+            if target and canary and canary.upper() != target.upper():
+                try:
+                    probe_df = source.fetch_prices([target, canary], start_date, end_date)
+                except SourceFetchError as probe_exc:
+                    probe_failed = getattr(probe_exc, "failed_operations", None) or {}
+                    if (
+                        probe_exc.reason_code == "invalid_response"
+                        and probe_failed.get(target) == "invalid_response"
+                        and canary not in probe_failed
+                    ):
+                        raise SourceFetchError(
+                            "Yahoo symbol history incomplete",
+                            reason_code="invalid_response",
+                            failed_operations={target: "invalid_response"},
+                        ) from None
+                    raise empty_error from None
+                except Exception:
+                    raise empty_error from None
+                probe_prices = (
+                    _extract_prices_by_ticker(probe_df, [target, canary])
+                    if isinstance(probe_df, pd.DataFrame)
+                    else {}
+                )
+                canary_ok = _has_usable_close_history(probe_prices.get(canary))
+                target_ok = _has_usable_close_history(probe_prices.get(target))
+                if canary_ok and target_ok:
+                    self.price_cache[target] = probe_prices[target]
+                    return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
+                if canary_ok and not target_ok:
+                    raise SourceFetchError(
+                        "Yahoo symbol history incomplete",
+                        reason_code="invalid_response",
+                        failed_operations={target: "invalid_response"},
+                    ) from None
+            raise empty_error
+
         self.price_cache.update(_extract_prices_by_ticker(prices_df, missing))
         return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
 
@@ -1085,6 +1186,8 @@ class DataAcquisitionService:
         self,
         trading_date: str,
         max_workflow_budget_s: float | None = None,
+        *,
+        prior_earnings_event_keys: Collection[str] | None = None,
     ) -> dict[str, Any]:
         """Fetch Finnhub earnings + supply-chain news/peers.
 
@@ -1154,20 +1257,54 @@ class DataAcquisitionService:
             valid_earnings.append(dict(rec, symbol=sym, date=edate))
 
         ranked_earnings = sorted(valid_earnings, key=earnings_priority_key)
-        news_candidates = ranked_earnings[:earnings_news_budget]
 
         from tradingagents.strategies.orchestration.event_identity import (
+            canonical_event_key,
             earnings_calendar_observed_at,
         )
 
+        prior_set = (
+            {str(k) for k in prior_earnings_event_keys if k}
+            if prior_earnings_event_keys
+            else frozenset()
+        )
+        session_date = date.fromisoformat(trading_date)
+        fresh_ranked_earnings: list[dict[str, Any]] = []
+        for rec in ranked_earnings:
+            is_prior = False
+            if prior_set:
+                yr = rec.get("year")
+                qtr = rec.get("quarter")
+                if yr not in (None, "") and qtr not in (None, ""):
+                    try:
+                        event_key = canonical_event_key(
+                            "earnings_call",
+                            rec["symbol"],
+                            {"year": yr, "quarter": qtr},
+                            session_date,
+                        )
+                        is_prior = event_key in prior_set
+                    except ValueError:
+                        is_prior = False
+            if not is_prior:
+                fresh_ranked_earnings.append(rec)
+
+        earnings_news_skipped_prior = len(ranked_earnings) - len(fresh_ranked_earnings)
+        news_candidates = fresh_ranked_earnings[:earnings_news_budget]
+        news_candidate_keys = {
+            (r["symbol"], r["date"], r.get("year"), r.get("quarter"))
+            for r in news_candidates
+        }
+
         transcripts: list[dict[str, Any]] = []
-        for idx, rec in enumerate(ranked_earnings):
+        for rec in ranked_earnings:
             symbol = rec["symbol"]
             edate = rec["date"]
+            rec_key = (symbol, edate, rec.get("year"), rec.get("quarter"))
             hour = str(rec.get("hour") or "").strip().lower()
             cal_observed = earnings_calendar_observed_at(edate, hour).isoformat()
             selected_articles: list[dict[str, Any]] = []
-            if idx < len(news_candidates):
+            if rec_key in news_candidate_keys:
                 news = _acquire(
                     "earnings_news",
                     source.fetch_earnings_news,
@@ -1281,6 +1418,7 @@ class DataAcquisitionService:
             "supply_chain_query_universe": sc_symbols,
             "earnings_discovered": len(valid_earnings),
             "earnings_news_queried": len(news_candidates),
+            "earnings_news_skipped_prior": earnings_news_skipped_prior,
             "earnings_emitted": len(transcripts),
         }
         return result

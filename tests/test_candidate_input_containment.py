@@ -60,10 +60,11 @@ def test_isolated_disposable_history_miss_does_not_hold_16_books(tmp_path, monke
         assert len(issues) == 1 and issues[0].ticker == "UI"
         assert issues[0].dependency_kind == "volatility_history"
         assert issues[0].reason_code != "insufficient_history"
+        assert issues[0].severity == "isolated"
         assert [call[0] for call in calls] == [("UI",)]
         assert len(results) == len(staged) == 16
-        assert all(not row["error"] and row["execution_valid"] and not row["staging_valid"]
-                   and row["degraded"] and row["candidate_input_issues"] == [_issue_reference(issues[0], sorted(results))]
+        assert all(not row["error"] and row["execution_valid"] and row["staging_valid"]
+                   and not row["degraded"] and row["candidate_input_issues"] == [_issue_reference(issues[0], sorted(results))]
                    for row in results.values())
         assert all(row == {"signals": ("NCL",), "reference_bars": ("NCL",)} for row in staged.values())
         for cohort in orchestrator.cohorts:
@@ -78,7 +79,7 @@ def test_isolated_disposable_history_miss_does_not_hold_16_books(tmp_path, monke
         before = list(calls)
         replay = orchestrator.run_daily(SESSION.isoformat())
         assert calls == before
-        assert all(not row["error"] and row["degraded"] and not row["staging_valid"] for row in replay.values())
+        assert all(not row["error"] and not row["degraded"] and row["staging_valid"] for row in replay.values())
     finally:
         orchestrator.close()
 
@@ -153,14 +154,15 @@ def test_isolated_reference_miss_is_recorded_excluded_and_staging_valid(tmp_path
     try:
         issues = orchestrator._metric_store.read_candidate_input_issues(orchestrator._epoch_id, SESSION)
         assert len(issues) == 1 and issues[0].dependency_kind == "reference_bar"
+        assert issues[0].severity == "isolated"
         assert len(results) == len(staged) == 16
-        assert all(not row["error"] and row["execution_valid"] and not row["staging_valid"]
-                   and row["degraded"] and row["candidate_bar_quarantines"] == ["UI"]
+        assert all(not row["error"] and row["execution_valid"] and row["staging_valid"]
+                   and not row["degraded"] and row["candidate_bar_quarantines"] == ["UI"]
                    and row["candidate_input_issues"] == [_issue_reference(issues[0], sorted(results))] for row in results.values())
         assert all(row == {"signals": ("NCL",), "reference_bars": ("NCL",)} for row in staged.values())
         failed_count, total_cohorts, _ = count_failed_cohorts(results)
         degraded_count, _, _ = count_degraded_cohorts(results)
-        assert (failed_count, degraded_count, total_cohorts) == (0, 16, 16)
+        assert (failed_count, degraded_count, total_cohorts) == (0, 0, 16)
         if peer_scope == "governed":
             assert calls == [("UI",)]  # No extra request for the healthy governed peer.
         for cohort in orchestrator.cohorts:
@@ -174,6 +176,6 @@ def test_isolated_reference_miss_is_recorded_excluded_and_staging_valid(tmp_path
         before = list(calls)
         replay = orchestrator.run_daily(SESSION.isoformat())
         assert calls == before
-        assert all(not row["error"] and row["degraded"] and not row["staging_valid"] for row in replay.values())
+        assert all(not row["error"] and not row["degraded"] and row["staging_valid"] for row in replay.values())
     finally:
         orchestrator.close()

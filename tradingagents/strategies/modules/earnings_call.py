@@ -44,7 +44,7 @@ def _eps_surprise_magnitude(item: Mapping[str, Any]) -> float | None:
     """Return fractional absolute EPS surprise magnitude, or None if unavailable."""
     eps_actual, eps_estimate = _eps_pair(item)
     if eps_actual is not None and eps_estimate is not None:
-        denom = max(abs(eps_estimate), 0.10) if "epsActual" in item else abs(eps_estimate)
+        denom = max(abs(eps_estimate), 0.10)
         if denom > 0.0:
             return abs(eps_actual - eps_estimate) / denom
     pct = _finite_float(item.get("eps_surprise_pct"))
@@ -260,7 +260,7 @@ class EarningsCallStrategy:
             score = 0.5
             if has_numeric_surprise:
                 assert eps_actual is not None and eps_estimate is not None
-                surprise = (eps_actual - eps_estimate) / abs(eps_estimate)
+                surprise = (eps_actual - eps_estimate) / max(abs(eps_estimate), 0.10)
                 metadata.update(
                     {
                         "eps_actual": eps_actual,
@@ -327,6 +327,9 @@ class EarningsCallStrategy:
             params.get("analysis_budget", params.get("max_positions", 4)),
             rank_key=_candidate_rank_key,
             policy="eps_surprise_liquidity_hash_v1",
+            prior_event_keys=params.get("prior_event_keys"),
+            blocked_tickers=params.get("blocked_tickers"),
+            excluded_tickers=params.get("excluded_tickers"),
         )
 
     def check_exit(

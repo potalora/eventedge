@@ -200,12 +200,15 @@ def test_known_failed_core_candidate_solo_empty_refetch_quarantines_cleanly(tmp_
         assert len(staged) == 16
         assert all(obs["signals"] == ("NCL",) for obs in staged.values())
         assert all(
-            row["error"] is False and row["execution_valid"] is True and row["degraded"] is True
+            row["error"] is False
+            and row["execution_valid"] is True
+            and row["staging_valid"] is True
+            and row["degraded"] is False
             for row in results.values()
         )
         issues = owner._metric_store.read_candidate_input_issues(owner._epoch_id, SESSION)
-        assert [(i.ticker, i.dependency_kind, i.reason_code) for i in issues] == [
-            ("FMC", "volatility_history", "invalid_data")
+        assert [(i.ticker, i.dependency_kind, i.reason_code, i.severity) for i in issues] == [
+            ("FMC", "volatility_history", "invalid_data", "isolated")
         ]
     finally:
         owner.close()

@@ -3,11 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 from types import MappingProxyType
-from typing import Literal, Mapping
+from typing import Any, Literal
 
 Direction = Literal["long", "short", "neutral"]
 OutcomeStatus = Literal["pending", "valid", "invalid"]
@@ -15,6 +16,14 @@ EpochStatus = Literal["open", "closed", "invalid"]
 HealthStatus = Literal[
     "signals", "legitimate_no_event", "data_failure", "strategy_defect", "disabled_by_policy"
 ]
+CandidateIssueSeverity = Literal["isolated", "provider_outage"]
+
+VALID_CANDIDATE_ISSUE_SEVERITIES: frozenset[str] = frozenset(
+    {"isolated", "provider_outage"}
+)
+VALID_CANDIDATE_REASON_CODES: frozenset[str] = frozenset(
+    {"provider_error", "missing_data", "stale_data", "invalid_data", "insufficient_history"}
+)
 
 METRIC_SCHEMA_VERSION = 2
 OUTCOME_WINDOWS = (5, 10, 20, 30)
@@ -123,6 +132,132 @@ class CandidateInputIssue:
     reason_code: str
     created_at: str
     detail: str = ""
+    severity: CandidateIssueSeverity = "provider_outage"
+
+
+def infer_legacy_candidate_issue_severity(
+    dependency_kind: str, reason_code: str
+) -> CandidateIssueSeverity:
+    """Infer severity for legacy rows/dicts persisted before ``severity`` existed."""
+    if dependency_kind == "volatility_history" and reason_code == "insufficient_history":
+        return "isolated"
+    return "provider_outage"
+
+
+def parse_candidate_issue_payload(
+    payload_json: Any,
+    dependency_kind: str,
+    *,
+    allow_affected_cohorts: bool = False,
+) -> tuple[bool, str, str, CandidateIssueSeverity, list[str] | None]:
+    """Validate and decode raw ``candidate_input_issues.payload_json`` fail-closed.
+
+    Returns ``(is_valid, reason_code, detail, severity, affected_cohorts)``.
+    Any schema violation (corrupt JSON, unknown key, unknown ``reason_code``,
+    non-string ``detail``, invalid ``severity``, or malformed ``affected_cohorts``)
+    returns ``is_valid=False`` and fails closed with ``severity="provider_outage"``
+    and ``affected_cohorts=None``.
+    """
+    try:
+        raw = json.loads(payload_json) if payload_json else {}
+    except (ValueError, TypeError):
+        raw = None
+
+    allowed_keys = {"reason_code", "detail", "severity"}
+    if allow_affected_cohorts:
+        allowed_keys.add("affected_cohorts")
+
+    valid_dict = isinstance(raw, dict)
+    raw_code = raw.get("reason_code") if valid_dict else None
+    code_valid = isinstance(raw_code, str) and raw_code in VALID_CANDIDATE_REASON_CODES
+    safe_code = raw_code if code_valid else "invalid_data"
+    raw_detail = raw.get("detail", "") if valid_dict else ""
+    detail_valid = isinstance(raw_detail, str)
+    safe_detail = raw_detail if detail_valid else ""
+
+    sev_present = valid_dict and "severity" in raw
+    sev_valid = (
+        not sev_present
+        or (
+            isinstance(raw["severity"], str)
+            and raw["severity"] in VALID_CANDIDATE_ISSUE_SEVERITIES
+        )
+    )
+
+    affected_valid = True
+    affected: list[str] | None = None
+    if valid_dict and "affected_cohorts" in raw:
+        raw_affected = raw["affected_cohorts"]
+        if (
+            allow_affected_cohorts
+            and isinstance(raw_affected, list)
+            and all(isinstance(c, str) and bool(c.strip()) for c in raw_affected)
+        ):
+            affected = sorted(str(c) for c in raw_affected) if raw_affected else None
+        else:
+            affected_valid = False
+
+    is_valid = (
+        valid_dict
+        and set(raw) <= allowed_keys
+        and code_valid
+        and detail_valid
+        and sev_valid
+        and affected_valid
+    )
+    if not is_valid:
+        return False, safe_code, safe_detail, "provider_outage", None
+
+    severity: CandidateIssueSeverity = (
+        raw["severity"]
+        if sev_present
+        else infer_legacy_candidate_issue_severity(dependency_kind, safe_code)
+    )
+    return True, safe_code, safe_detail, severity, affected
+
+
+def resolve_candidate_issue_severity(issue: Any) -> CandidateIssueSeverity:
+    """Resolve canonical severity for a candidate input issue (fail-closed on invalid explicit values).
+
+    Valid explicit ``severity`` values return verbatim; invalid explicit values
+    fail closed as ``"provider_outage"``. Absent ``severity`` (legacy rows/dicts)
+    falls back to ``infer_legacy_candidate_issue_severity``.
+    """
+    if isinstance(issue, Mapping):
+        if "severity" in issue:
+            raw_severity = issue["severity"]
+            if (
+                isinstance(raw_severity, str)
+                and raw_severity in VALID_CANDIDATE_ISSUE_SEVERITIES
+            ):
+                return raw_severity  # type: ignore[return-value]
+            return "provider_outage"
+        dep_kind = str(issue.get("dependency_kind") or "")
+        reason_code = str(issue.get("reason_code") or "")
+        return infer_legacy_candidate_issue_severity(dep_kind, reason_code)
+
+    if hasattr(issue, "severity"):
+        raw_severity = getattr(issue, "severity")
+        if (
+            isinstance(raw_severity, str)
+            and raw_severity in VALID_CANDIDATE_ISSUE_SEVERITIES
+        ):
+            return raw_severity  # type: ignore[return-value]
+        return "provider_outage"
+
+    dep_kind = str(getattr(issue, "dependency_kind", "") or "")
+    reason_code = str(getattr(issue, "reason_code", "") or "")
+    return infer_legacy_candidate_issue_severity(dep_kind, reason_code)
+
+
+def is_blocking_candidate_issue(issue: Any) -> bool:
+    """Return True when a candidate input issue blocks clean staging/session health."""
+    return resolve_candidate_issue_severity(issue) != "isolated"
+
+
+def has_blocking_candidate_issues(issues: Iterable[Any]) -> bool:
+    """Return True if any candidate input issue in ``issues`` is blocking."""
+    return any(is_blocking_candidate_issue(issue) for issue in issues)
 
 
 @dataclass(frozen=True)

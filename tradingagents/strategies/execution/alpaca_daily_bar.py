@@ -14,7 +14,9 @@ from __future__ import annotations
 import os
 import re
 import json
+import statistics
 import time as clock_time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -29,7 +31,10 @@ from tradingagents.strategies.data_sources.request_policy import (
     provider_timeout, read_bounded_response,
 )
 from tradingagents.strategies.execution.models import MarketBar
-from tradingagents.strategies.orchestration.trading_calendar import session_close
+from tradingagents.strategies.orchestration.trading_calendar import (
+    previous_session,
+    session_close,
+)
 
 SOURCE = "alpaca-sip-1d-raw"
 FEED = "sip"
@@ -43,6 +48,10 @@ MAX_BATCH_SYMBOLS = 100
 MAX_BATCH_PAGES = 128
 MAX_BATCH_ROWS = 10000
 MAX_BATCH_BYTES = 8 * 1024 * 1024
+MIN_EARNINGS_PRICE = Decimal("5.00")
+MIN_EARNINGS_MEDIAN_20D_DOLLAR_VOL = Decimal("1000000")
+MIN_EARNINGS_ACTIVE_BARS = 19
+LIQUIDITY_LOOKBACK_SESSIONS = 20
 _DIAGNOSTIC_REASONS = frozenset({
     "timeout", "transport_error", "http_error", "provider_error", "invalid_response",
     "missing_data", "invalid_request", "missing_credentials", "session_not_ready",
@@ -92,6 +101,42 @@ class AlpacaDailyBarResult:
             raise ValueError("invalid safe SIP attempt count")
 
 
+@dataclass(frozen=True)
+class LiquidityMetrics:
+    """Trailing-window SIP liquidity summary for one normalized symbol."""
+
+    ticker: str
+    active_bars: int
+    window_sessions: int
+    latest_close: Decimal | None
+    median_dollar_volume: Decimal | None
+
+    def passes_liquidity_gate(
+        self,
+        *,
+        min_price: Decimal = MIN_EARNINGS_PRICE,
+        min_median_dollar_volume: Decimal = MIN_EARNINGS_MEDIAN_20D_DOLLAR_VOL,
+        min_active_bars: int = MIN_EARNINGS_ACTIVE_BARS,
+    ) -> bool:
+        return (
+            self.active_bars >= min_active_bars
+            and self.latest_close is not None
+            and self.latest_close.is_finite()
+            and self.latest_close >= min_price
+            and self.median_dollar_volume is not None
+            and self.median_dollar_volume.is_finite()
+            and self.median_dollar_volume >= min_median_dollar_volume
+        )
+
+
+@dataclass(frozen=True)
+class LiquidityCheckResult:
+    """Batched SIP liquidity pre-filter output with explicit outage state."""
+
+    metrics: Mapping[str, LiquidityMetrics]
+    provider_outage: bool = False
+
+
 def _price(value: object) -> Decimal:
     if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
         raise ValueError("invalid price")
@@ -116,6 +161,15 @@ def _validate_activity(row: dict) -> None:
 
 
 from tradingagents.strategies.http_client import httpx_request
+
+
+def _unique_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for field, value in pairs:
+        if field in result:
+            raise ValueError("duplicate response field")
+        result[field] = value
+    return result
 
 
 class AlpacaHistoricalSIPSource:
@@ -181,14 +235,6 @@ class AlpacaHistoricalSIPSource:
         token = None
         total_bytes = total_rows = 0
 
-        def unique_fields(pairs):
-            result = {}
-            for field, value in pairs:
-                if field in result:
-                    raise ValueError("duplicate response field")
-                result[field] = value
-            return result
-
         for _ in range(MAX_BATCH_PAGES):
             response = None
             try:
@@ -212,7 +258,7 @@ class AlpacaHistoricalSIPSource:
                 )
                 total_bytes += len(content)
                 provider_timeout("alpaca")
-                payload = json.loads(content, parse_float=Decimal, object_pairs_hook=unique_fields)
+                payload = json.loads(content, parse_float=Decimal, object_pairs_hook=_unique_json_fields)
                 provider_timeout("alpaca")
                 if (
                     not isinstance(payload, dict) or not isinstance(payload.get("bars"), dict)
@@ -307,3 +353,250 @@ class AlpacaHistoricalSIPSource:
         if not isinstance(ticker, str):
             return AlpacaDailyBarResult(None, AlpacaBarFailure.INVALID_REQUEST, reason_code="invalid_request")
         return self.fetch_daily_bars([ticker], session, now=now)[ticker]
+
+    def fetch_liquidity_metrics(
+        self,
+        tickers: list[str],
+        end_session: date,
+        *,
+        lookback_sessions: int = LIQUIDITY_LOOKBACK_SESSIONS,
+        now: datetime | None = None,
+    ) -> LiquidityCheckResult:
+        """Fetch trailing XNYS-session SIP bars to compute liquidity metrics.
+
+        Malformed symbols are isolated immediately with zero active bars so
+        they never poison valid symbols in the same batch. Per-symbol malformed
+        or inactive rows isolate only that symbol when envelope and pagination
+        are valid. Transport/HTTP/auth/envelope/pagination/readiness failures
+        surface ``provider_outage=True``.
+        """
+        if current_provider_deadline("alpaca") is None:
+            with provider_budget("alpaca", clock_time.monotonic() + 300):
+                return self.fetch_liquidity_metrics(
+                    tickers,
+                    end_session,
+                    lookback_sessions=lookback_sessions,
+                    now=now,
+                )
+
+        fetched_at = now if now is not None else datetime.now(timezone.utc)
+        try:
+            if (
+                type(lookback_sessions) is not int
+                or lookback_sessions <= 0
+                or type(end_session) is not date
+                or not isinstance(fetched_at, datetime)
+                or fetched_at.tzinfo is None
+                or fetched_at.utcoffset() is None
+            ):
+                raise ValueError("invalid liquidity request")
+            close_at = session_close(end_session)
+            sessions_list = [end_session]
+            cur = end_session
+            for _ in range(lookback_sessions - 1):
+                cur = previous_session(cur)
+                sessions_list.append(cur)
+            expected_sessions = frozenset(sessions_list)
+            start_session = min(expected_sessions)
+            start = datetime.combine(start_session, time.min, _ET)
+            next_midnight = datetime.combine(end_session + timedelta(days=1), time.min, _ET)
+            end = min(
+                fetched_at - HISTORICAL_DELAY,
+                next_midnight - timedelta(microseconds=1),
+            ).astimezone(_ET)
+        except (ValueError, TypeError, OverflowError):
+            return LiquidityCheckResult(metrics={}, provider_outage=True)
+
+        metrics: dict[str, LiquidityMetrics] = {}
+        valid_symbols: list[str] = []
+        seen_valid: set[str] = set()
+        for raw in tickers:
+            if raw is None:
+                continue
+            sym = str(raw).strip().upper()
+            if not sym:
+                continue
+            if _SYMBOL.fullmatch(sym) is None:
+                metrics[sym] = LiquidityMetrics(sym, 0, lookback_sessions, None, None)
+                continue
+            if sym not in seen_valid:
+                seen_valid.add(sym)
+                valid_symbols.append(sym)
+
+        if not valid_symbols:
+            return LiquidityCheckResult(metrics=metrics, provider_outage=False)
+
+        if fetched_at < close_at + HISTORICAL_DELAY:
+            return LiquidityCheckResult(metrics={}, provider_outage=True)
+        key = os.environ.get("ALPACA_API_KEY", "").strip()
+        secret = os.environ.get("ALPACA_SECRET_KEY", "").strip()
+        if not key or not secret:
+            return LiquidityCheckResult(metrics={}, provider_outage=True)
+
+        for offset in range(0, len(valid_symbols), MAX_BATCH_SYMBOLS):
+            chunk = valid_symbols[offset : offset + MAX_BATCH_SYMBOLS]
+            params = {
+                "symbols": ",".join(chunk),
+                "feed": FEED,
+                "adjustment": ADJUSTMENT,
+                "timeframe": TIMEFRAME,
+                "start": start.isoformat(),
+                "end": end.isoformat(),
+                "asof": "-",
+                "currency": "USD",
+                "sort": "asc",
+                "limit": MAX_BATCH_ROWS,
+            }
+            rows: dict[str, list[object]] = {symbol: [] for symbol in chunk}
+            invalid_symbols: set[str] = set()
+            seen_tokens: set[str] = set()
+            token: str | None = None
+            total_bytes = 0
+            total_rows = 0
+            row_limit = max(MAX_BATCH_ROWS, len(chunk) * lookback_sessions * 2)
+
+            for _ in range(MAX_BATCH_PAGES):
+                response = None
+                try:
+                    response = provider_request(
+                        "alpaca",
+                        "GET",
+                        "https://data.alpaca.markets/v2/stocks/bars",
+                        operation="liquidity_bars",
+                        transport=self._get,
+                        params={
+                            **params,
+                            **({"page_token": token} if token is not None else {}),
+                        },
+                        headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret},
+                        timeout=REQUEST_TIMEOUT,
+                        allow_redirects=False,
+                        stream=True,
+                    )
+                    provider_timeout("alpaca")
+                    if response.status_code != 200:
+                        return LiquidityCheckResult(metrics={}, provider_outage=True)
+                    content = read_bounded_response(
+                        response,
+                        provider="alpaca",
+                        max_bytes=MAX_BATCH_BYTES - total_bytes,
+                    )
+                    total_bytes += len(content)
+                    provider_timeout("alpaca")
+                    payload = json.loads(
+                        content, parse_float=Decimal, object_pairs_hook=_unique_json_fields
+                    )
+                    provider_timeout("alpaca")
+                    if (
+                        not isinstance(payload, dict)
+                        or not isinstance(payload.get("bars"), dict)
+                        or "next_page_token" not in payload
+                        or any(symbol not in rows for symbol in payload["bars"])
+                    ):
+                        raise ValueError("invalid batch envelope")
+                    next_token = payload["next_page_token"]
+                    if next_token is not None and (
+                        not isinstance(next_token, str)
+                        or not next_token
+                        or len(next_token) > 1024
+                        or next_token in seen_tokens
+                    ):
+                        raise ValueError("invalid pagination")
+                    for symbol, page_rows in payload["bars"].items():
+                        if not isinstance(page_rows, list):
+                            invalid_symbols.add(symbol)
+                            continue
+                        total_rows += len(page_rows)
+                        if total_rows > row_limit:
+                            raise ValueError("batch row limit")
+                        rows[symbol].extend(page_rows)
+                    if next_token is None:
+                        break
+                    seen_tokens.add(next_token)
+                    token = next_token
+                except Exception:
+                    return LiquidityCheckResult(metrics={}, provider_outage=True)
+                finally:
+                    if response is not None:
+                        try:
+                            response.close()
+                        except Exception:
+                            pass
+            else:
+                return LiquidityCheckResult(metrics={}, provider_outage=True)
+
+            try:
+                provider_timeout("alpaca")
+            except SourceFetchError:
+                return LiquidityCheckResult(metrics={}, provider_outage=True)
+
+            for symbol in chunk:
+                if symbol in invalid_symbols or not rows[symbol]:
+                    metrics[symbol] = LiquidityMetrics(
+                        symbol, 0, lookback_sessions, None, None
+                    )
+                    continue
+                per_session: dict[date, tuple[Decimal, Decimal]] = {}
+                symbol_corrupt = False
+                for row in rows[symbol]:
+                    try:
+                        if not isinstance(row, dict) or not isinstance(row.get("t"), str):
+                            raise ValueError("invalid row")
+                        stamp = datetime.fromisoformat(row["t"].replace("Z", "+00:00"))
+                        if stamp.tzinfo is None or stamp.utcoffset() is None:
+                            raise ValueError("naive timestamp")
+                        local_stamp = stamp.astimezone(_ET)
+                        bar_session = local_stamp.date()
+                        if local_stamp != datetime.combine(bar_session, time.min, _ET):
+                            raise ValueError("invalid bar timestamp")
+                        if bar_session not in expected_sessions:
+                            continue
+                        if bar_session in per_session:
+                            continue
+                        raw_v = row.get("v")
+                        raw_n = row.get("n")
+                        if (
+                            (not isinstance(raw_v, bool) and raw_v == 0)
+                            or (not isinstance(raw_n, bool) and raw_n == 0)
+                        ):
+                            continue
+                        _validate_activity(row)
+                        close = _price(row["c"])
+                        vol = _price(row["v"])
+                        dollar_vol = close * vol
+                        if not dollar_vol.is_finite() or dollar_vol <= 0:
+                            raise ValueError("invalid dollar volume")
+                        per_session[bar_session] = (close, dollar_vol)
+                    except (
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        InvalidOperation,
+                        OverflowError,
+                    ):
+                        symbol_corrupt = True
+                        break
+                if symbol_corrupt or not per_session:
+                    metrics[symbol] = LiquidityMetrics(
+                        symbol, 0, lookback_sessions, None, None
+                    )
+                else:
+                    latest_session = max(per_session)
+                    latest_close = per_session[latest_session][0]
+                    dollar_vols = [dv for _, dv in per_session.values()]
+                    median_dv = statistics.median(dollar_vols)
+                    if not isinstance(median_dv, Decimal):
+                        median_dv = Decimal(str(median_dv))
+                    metrics[symbol] = LiquidityMetrics(
+                        ticker=symbol,
+                        active_bars=len(per_session),
+                        window_sessions=lookback_sessions,
+                        latest_close=latest_close,
+                        median_dollar_volume=median_dv,
+                    )
+
+        try:
+            provider_timeout("alpaca")
+        except SourceFetchError:
+            return LiquidityCheckResult(metrics={}, provider_outage=True)
+        return LiquidityCheckResult(metrics=metrics, provider_outage=False)

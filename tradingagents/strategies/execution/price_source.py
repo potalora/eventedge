@@ -19,17 +19,21 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import yfinance as yf
 
+from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.data_sources.yfinance_source import normalize_tickers
 from tradingagents.strategies.execution.alpaca_daily_bar import (
     ADJUSTMENT as SIP_ADJUSTMENT,
     FEED as SIP_FEED,
     HISTORICAL_DELAY,
+    LIQUIDITY_LOOKBACK_SESSIONS,
     MAX_BATCH_SYMBOLS,
     SOURCE as SIP_SOURCE,
     TIMEFRAME as SIP_TIMEFRAME,
     AlpacaBarFailure,
     AlpacaDailyBarResult,
     AlpacaHistoricalSIPSource,
+    LiquidityCheckResult,
+    LiquidityMetrics,
 )
 from tradingagents.strategies.execution.ids import stable_id
 from tradingagents.strategies.execution.models import CorporateAction, MarketBar
@@ -946,6 +950,34 @@ class AlpacaSIPPriceSource:
             frozenset(failures),
             local_failures,
         )
+
+    @_sip_acquisition
+    def fetch_liquidity_metrics(
+        self,
+        tickers: list[str],
+        end_session: date,
+        *,
+        lookback_sessions: int = LIQUIDITY_LOOKBACK_SESSIONS,
+        now: datetime | None = None,
+    ) -> LiquidityCheckResult | None:
+        fetch_fn = getattr(self._sip_source, "fetch_liquidity_metrics", None)
+        if not callable(fetch_fn):
+            return None
+        acquired_at = now if now is not None else self._now()
+        if acquired_at.tzinfo is None or acquired_at.utcoffset() is None:
+            raise BarValidationError("now must return a timezone-aware datetime")
+        try:
+            result = fetch_fn(
+                tickers,
+                end_session,
+                lookback_sessions=lookback_sessions,
+                now=acquired_at,
+            )
+            if not isinstance(result, LiquidityCheckResult):
+                return LiquidityCheckResult(metrics={}, provider_outage=True)
+            return result
+        except (TimeoutError, ConnectionError, SourceFetchError):
+            return LiquidityCheckResult(metrics={}, provider_outage=True)
 
     def get_corporate_actions(
         self, tickers: list[str], session: date

@@ -1396,3 +1396,240 @@ def test_tier_execution_summary_json_and_markdown_counts_and_ordering(tmp_path: 
     md = render_operational_report(rep)
     assert "| 5k | 2 | 1 | 3 | 2 | 1 | 1 | 1 |" in md
     assert md.index("| 5k |") < md.index("| 10k |") < md.index("| 50k |") < md.index("| 100k |") < md.index("| 250k |") < md.index("| 25k |")
+
+
+@pytest.mark.parametrize(
+    ("mode", "issues_spec", "expect_streak", "expect_outcome"),
+    [
+        (
+            "isolated_reference_bar_and_volatility",
+            [
+                ("reference_bar", "PFX", {"reason_code": "missing_data", "severity": "isolated"}),
+                ("volatility_history", "UI", {"reason_code": "invalid_data", "severity": "isolated"}),
+                ("reference_bar", "ZKH", {"reason_code": "stale_data", "severity": "isolated"}),
+            ],
+            False,
+            "clean",
+        ),
+        (
+            "provider_outage_trips_streak",
+            [
+                ("reference_bar", "PFX", {"reason_code": "missing_data", "severity": "provider_outage"}),
+                ("volatility_history", "UI", {"reason_code": "insufficient_history", "severity": "provider_outage"}),
+                ("reference_bar", "ZKH", {"reason_code": "provider_error", "severity": "provider_outage"}),
+            ],
+            True,
+            "degraded",
+        ),
+        (
+            "legacy_without_severity_missing_data_trips_streak",
+            [
+                ("reference_bar", "PFX", {"reason_code": "missing_data"}),
+                ("reference_bar", "UI", {"reason_code": "missing_data"}),
+                ("reference_bar", "ZKH", {"reason_code": "missing_data"}),
+            ],
+            True,
+            "degraded",
+        ),
+        (
+            "tampered_severity_fails_closed_and_trips_streak",
+            [
+                ("volatility_history", "PFX", {"reason_code": "insufficient_history", "severity": "bogus"}),
+                ("volatility_history", "UI", {"reason_code": "insufficient_history", "severity": None}),
+                ("volatility_history", "ZKH", {"reason_code": "insufficient_history", "severity": "unknown"}),
+            ],
+            True,
+            "degraded",
+        ),
+    ],
+)
+def test_degraded_session_streak_respects_candidate_issue_severity(
+    tmp_path: Path,
+    mode: str,
+    issues_spec: list[tuple[str, str, dict[str, Any]]],
+    expect_streak: bool,
+    expect_outcome: str,
+) -> None:
+    sessions = _xnys_sessions("2026-10-05", 3)
+    overrides = {(s, st): {"status": "signals", "signal_count": 1} for s in sessions for st in STRATEGIES}
+    repo, db_path = _seed_db(tmp_path / mode, sessions, health_overrides=overrides)
+    with sqlite3.connect(db_path) as conn:
+        for idx, (sess, (dep_kind, ticker, payload)) in enumerate(zip(sessions, issues_spec)):
+            _insert(
+                conn,
+                "candidate_input_issues",
+                issue_id=f"iss-{idx}",
+                epoch_id=EPOCH,
+                session=sess,
+                dependency_kind=dep_kind,
+                ticker=ticker,
+                payload_json=json.dumps(payload),
+                created_at=f"{sess}T20:00:00+00:00",
+            )
+
+    rep = build_operational_report(repo, GEN_ID, sessions[-1], expected_cohorts=COHORTS)
+    assert rep["outcome"] == expect_outcome
+    assert rep["staging_valid"] is (expect_outcome == "clean")
+    streaks = [a for a in rep["quiet_anomalies"] if a["code"] == "degraded_session_streak"]
+    if expect_streak:
+        assert len(streaks) == 1
+        assert streaks[0]["causes"] == ["candidate_input_issues"]
+    else:
+        assert streaks == []
+
+
+def test_strategy_zero_signal_streak_stays_quiet_when_discovered_count_positive(tmp_path: Path) -> None:
+    sessions = _xnys_sessions("2026-01-05", 5)
+    overrides: dict[tuple[str, str], dict[str, Any]] = {}
+    for s in sessions:
+        # Active feed (all candidates deduped/filtered pre-LLM) -> must NOT trip streak.
+        overrides[(s, "earnings_call")] = {"evidence": {"data_sources": ["finnhub"], "discovered_count": 3}}
+        # Explicitly zero discovered -> still trips streak.
+        overrides[(s, "supply_chain")] = {"evidence": {"data_sources": ["sec"], "discovered_count": 0}}
+        # Non-int bool True must NOT be treated as int > 0 -> still trips streak.
+        overrides[(s, "govt_contracts")] = {"evidence": {"data_sources": ["usaspending"], "discovered_count": True}}
+        # Legacy row with discovered_count omitted -> still trips streak.
+        overrides[(s, "commodity_macro")] = {"evidence": {"data_sources": ["cftc"]}}
+        # discovered_count None -> still trips streak.
+        overrides[(s, "weather_ag")] = {"evidence": {"data_sources": ["noaa"], "discovered_count": None}}
+
+    repo, _ = _seed_db(tmp_path, sessions, health_overrides=overrides)
+    rep = build_operational_report(repo, GEN_ID, sessions[-1], expected_cohorts=COHORTS)
+    assert rep["outcome"] == "clean"
+    flagged = [a["strategy"] for a in rep["quiet_anomalies"] if a["code"] == "strategy_zero_signal_streak"]
+    assert flagged == ["commodity_macro", "govt_contracts", "supply_chain", "weather_ag"]
+
+
+@pytest.mark.parametrize(
+    ("label", "issues", "signals", "expect_fire", "expected_isolated", "expected_surviving"),
+    [
+        (
+            "single_isolated_below_min_silent",
+            [("PFX", "reference_bar", {"reason_code": "missing_data", "severity": "isolated"})],
+            [],
+            False,
+            1,
+            0,
+        ),
+        (
+            "two_isolated_vs_two_surviving_exact_half_silent",
+            [
+                ("PFX", "reference_bar", {"reason_code": "missing_data", "severity": "isolated"}),
+                ("UI", "volatility_history", {"reason_code": "invalid_data", "severity": "isolated"}),
+            ],
+            [("AAPL", "long", "foundation-30d"), ("MSFT", "short", "foundation-30d")],
+            False,
+            2,
+            2,
+        ),
+        (
+            "two_isolated_vs_one_surviving_fires",
+            [
+                ("PFX", "reference_bar", {"reason_code": "missing_data", "severity": "isolated"}),
+                ("UI", "volatility_history", {"reason_code": "invalid_data", "severity": "isolated"}),
+            ],
+            [
+                ("AAPL", "long", "foundation-30d"),
+                ("AAPL", "long", "foundation-3m"),  # duplicate ticker across horizons counts once
+                ("GOOG", "neutral", "foundation-30d"),  # neutral does NOT count as directional
+            ],
+            True,
+            2,
+            1,
+        ),
+        (
+            "two_isolated_vs_zero_surviving_fires",
+            [
+                ("PFX", "reference_bar", {"reason_code": "missing_data", "severity": "isolated"}),
+                ("UI", "volatility_history", {"reason_code": "insufficient_history"}),  # legacy inferred isolated
+            ],
+            [],
+            True,
+            2,
+            0,
+        ),
+        (
+            "duplicate_ticker_isolated_counts_once_silent",
+            [
+                ("PFX", "reference_bar", {"reason_code": "missing_data", "severity": "isolated"}),
+                ("PFX", "volatility_history", {"reason_code": "invalid_data", "severity": "isolated"}),
+            ],
+            [],
+            False,
+            1,
+            0,
+        ),
+        (
+            "provider_outage_not_counted_as_isolated",
+            [
+                ("PFX", "reference_bar", {"reason_code": "missing_data", "severity": "isolated"}),
+                ("NVDA", "reference_bar", {"reason_code": "provider_error", "severity": "provider_outage"}),
+            ],
+            [],
+            False,
+            1,
+            0,
+        ),
+    ],
+)
+def test_candidate_exclusion_spike_boundaries_and_informational_semantics(
+    tmp_path: Path,
+    label: str,
+    issues: list[tuple[str, str, dict[str, Any]]],
+    signals: list[tuple[str, str, str]],
+    expect_fire: bool,
+    expected_isolated: int,
+    expected_surviving: int,
+) -> None:
+    sess = "2026-10-06"
+    overrides = {(sess, st): {"status": "signals", "signal_count": 1} for st in STRATEGIES}
+    repo, db_path = _seed_db(tmp_path / label, [sess], health_overrides=overrides)
+    with sqlite3.connect(db_path) as conn:
+        for idx, (ticker, dep_kind, payload) in enumerate(issues):
+            _insert(
+                conn,
+                "candidate_input_issues",
+                issue_id=f"iss-{idx}",
+                epoch_id=EPOCH,
+                session=sess,
+                dependency_kind=dep_kind,
+                ticker=ticker,
+                payload_json=json.dumps(payload),
+                created_at=f"{sess}T20:00:00+00:00",
+            )
+        for idx, (ticker, direction, policy_id) in enumerate(signals):
+            _insert(
+                conn,
+                "signals",
+                signal_id=f"sig-{idx}",
+                epoch_id=EPOCH,
+                policy_id=policy_id,
+                event_key=f"ev-{idx}",
+                strategy="earnings_call",
+                ticker=ticker,
+                direction=direction,
+                observed_at=f"{sess}T15:00:00+00:00",
+                reference_session=sess,
+                reference_close="100",
+                decision_at=f"{sess}T20:00:00+00:00",
+                evidence_hash=f"eh-{idx}",
+            )
+
+    rep = build_operational_report(repo, GEN_ID, sess, expected_cohorts=COHORTS)
+    has_outage = any(item["severity"] != "isolated" for item in rep["candidate_input_issues"])
+    assert rep["outcome"] == ("degraded" if has_outage else "clean"), label
+    assert rep["staging_valid"] is (not has_outage), label
+    spikes = [a for a in rep["quiet_anomalies"] if a["code"] == "candidate_exclusion_spike"]
+    if expect_fire:
+        assert spikes == [
+            {
+                "code": "candidate_exclusion_spike",
+                "session": sess,
+                "isolated_tickers": expected_isolated,
+                "surviving_directional_tickers": expected_surviving,
+                "threshold_ratio": "0.50",
+            }
+        ], label
+        assert "candidate_exclusion_spike" in render_operational_report(rep)
+    else:
+        assert spikes == [], label

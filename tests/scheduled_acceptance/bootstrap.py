@@ -271,18 +271,18 @@ def _install():
         if 'data.alpaca.markets' in url and '/bars' in url:
             from zoneinfo import ZoneInfo
 
-            requested = clock_module.date.fromisoformat(params['start'][:10])
-            stamp = (
-                REAL_DATETIME.combine(requested, clock_module.time.min, ZoneInfo('America/New_York'))
-                .astimezone(clock_module.timezone.utc)
-                .isoformat()
-                .replace('+00:00', 'Z')
-            )
+            et = ZoneInfo('America/New_York')
             body = result.json()
             groups = body['bars'].values() if isinstance(body['bars'], dict) else [body['bars']]
             for rows in groups:
                 for row in rows:
-                    row['t'] = stamp
+                    row_day = clock_module.date.fromisoformat(str(row['t'])[:10])
+                    row['t'] = (
+                        REAL_DATETIME.combine(row_day, clock_module.time.min, et)
+                        .astimezone(clock_module.timezone.utc)
+                        .isoformat()
+                        .replace('+00:00', 'Z')
+                    )
             result = fixture.response(body)
         result.url = url
         return result
