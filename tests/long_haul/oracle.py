@@ -13,6 +13,7 @@ import sqlite3
 from typing import Any, Iterable, Mapping, Sequence
 
 from tradingagents.strategies.execution.cost_model import quantize_cash
+from tradingagents.strategies.metrics.models import has_blocking_candidate_issues
 from tradingagents.strategies.orchestration.operational_report import check_session_invariants
 from tradingagents.strategies.state.generation_db import V3_TABLES
 
@@ -561,7 +562,7 @@ class SessionOracle:
                     or input_cov_valid is not True
                     or staging_valid is not True
                     or source_failures != []
-                    or cand_issues != []
+                    or has_blocking_candidate_issues(cand_issues or ())
                     or diagnostics != []
                 ):
                     violations.append(
