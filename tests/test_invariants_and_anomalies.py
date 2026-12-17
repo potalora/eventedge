@@ -875,7 +875,7 @@ def test_quiet_anomaly_govt_contracts_unreviewed_top_award_boundaries(
 def test_end_to_end_daily_runner_govt_contracts_clean_unverified_to_operational_report(
     tmp_path: Path,
 ) -> None:
-    """End-to-end: DailyRunner deferred cap-norm -> SQLite strategy_health -> build_operational_report."""
+    """End-to-end: DailyRunner single-pass cap-norm -> SQLite strategy_health -> build_operational_report."""
     from types import SimpleNamespace
     from tradingagents.strategies.config import USASpendingConfig
     from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
@@ -983,15 +983,21 @@ def test_end_to_end_daily_runner_govt_contracts_clean_unverified_to_operational_
             session=sess,
             processed_at=cutoff,
             epoch_id=epoch.epoch_id,
+            shared_data={
+                "usaspending": {
+                    "data": {"contracts": [verified_contract, unverified_contract]},
+                    "coverage": usa_cov,
+                }
+            },
         )
-        sigs, reg, health = runner._screen_for_horizon(
-            {"usaspending": {"data": {"contracts": [verified_contract, unverified_contract]}, "coverage": usa_cov}},
+        govt_profile_errors = runner._prefetch_govt_market_caps(state, ())
+        assert govt_profile_errors == {}
+        final_sigs, _, final_health = runner._screen_for_horizon(
+            state.shared_data,
             sess_str,
             "3m",
+            govt_profile_errors=govt_profile_errors,
         )
-        state.horizon_signals["3m"] = (sigs, reg, health)
-        runner._prefetch_and_apply_govt_cap_normalization(state)
-        final_sigs, _, final_health = state.horizon_signals["3m"]
         assert [s["ticker"] for s in final_sigs] == ["BA"]
         assert runner._persist_horizon_health(final_health, sess, runner._policy_id_for_horizon("3m"))
 

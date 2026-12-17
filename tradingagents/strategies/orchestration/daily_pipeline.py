@@ -6,7 +6,7 @@ one ``DataAcquisitionService``, one thread-safe ``LLMAnalyzer``, and lightweight
 """
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
@@ -651,7 +651,6 @@ def _classify_non_actionable_candidates(
     strategy_name: str,
     *,
     usaspending_coverage: Mapping[str, Any] | None = None,
-    ignore_missing_market_cap: bool = False,
 ) -> _NonActionableClassification:
     """Classify non-actionable screened candidates under fail-closed scope-skip rules."""
     validated_coverage = (
@@ -669,8 +668,6 @@ def _classify_non_actionable_candidates(
         if not reason:
             continue
         reason_str = str(reason)
-        if ignore_missing_market_cap and reason_str == "missing_market_cap":
-            continue
         reasons.add(reason_str)
         if not has_blocking:
             non_degrading, is_unverified_skip = _is_non_degrading_govt_scope_skip(
@@ -721,99 +718,6 @@ def _record_non_actionable_evidence(
                 evidence["unreviewed_award_ids"] = list(classification.unreviewed_award_ids)
     elif force_actionable_count:
         evidence["actionable_candidate_count"] = actionable_count
-
-
-def _rebuild_deferred_govt_health(
-    prev: StrategyHealthRecord, pop: Any, enrichment: Mapping[str, Any]
-) -> StrategyHealthRecord:
-    """Recompute finalized ``govt_contracts`` health after deferred cap normalization."""
-    prev_ev = prev.evidence if isinstance(prev.evidence, Mapping) else {}
-    raw_errs = prev_ev.get("provider_errors")
-    provider_errors = (
-        {
-            str(k): str(v)
-            for k, v in raw_errs.items()
-            if str(k) != "analysis" or str(v) == "model_deadline_exhausted"
-        }
-        if isinstance(raw_errs, Mapping)
-        else {}
-    )
-    deadline_exhausted = provider_errors.get("analysis") == "model_deadline_exhausted"
-    prev_sc = prev_ev.get("source_coverage")
-    usa_cov = prev_sc.get("usaspending") if isinstance(prev_sc, Mapping) else None
-    classification = _classify_non_actionable_candidates(
-        pop, prev.strategy, usaspending_coverage=usa_cov
-    )
-    if classification.has_blocking and not deadline_exhausted:
-        provider_errors["analysis"] = "required_evidence_unavailable"
-    enr_errors = enrichment.get("errors")
-    if (
-        "missing_market_cap" in classification.reasons
-        and isinstance(enr_errors, Mapping)
-        and enr_errors.get("yfinance_profile")
-    ):
-        provider_errors.setdefault("yfinance_profile", "unavailable")
-    rebuilt_manifest = (
-        deepcopy(pop.admission_manifest)
-        if isinstance(getattr(pop, "admission_manifest", None), Mapping)
-        else None
-    )
-    prev_manifest = prev_ev.get("admission_manifest")
-    if isinstance(rebuilt_manifest, dict) and isinstance(prev_manifest, Mapping):
-        prev_excluded = prev_manifest.get("excluded")
-        if isinstance(prev_excluded, list):
-            existing_disc_ids = {
-                str(row.get("discovery_id"))
-                for row in rebuilt_manifest.get("discovered", [])
-                if isinstance(row, Mapping) and row.get("discovery_id")
-            }
-            existing_excl_ids = {
-                str(row.get("discovery_id"))
-                for row in rebuilt_manifest.get("excluded", [])
-                if isinstance(row, Mapping) and row.get("discovery_id")
-            }
-            for row in prev_excluded:
-                if not isinstance(row, Mapping) or row.get("reason") not in {
-                    "prior_evaluated",
-                    "blocked_ticker",
-                }:
-                    continue
-                disc_id = str(row.get("discovery_id") or "")
-                if not disc_id or disc_id not in existing_disc_ids:
-                    rebuilt_manifest.setdefault("discovered", []).append(deepcopy(row))
-                    if disc_id:
-                        existing_disc_ids.add(disc_id)
-                if not disc_id or disc_id not in existing_excl_ids:
-                    rebuilt_manifest.setdefault("excluded", []).append(deepcopy(row))
-                    if disc_id:
-                        existing_excl_ids.add(disc_id)
-        if hasattr(pop, "admission_manifest"):
-            pop.admission_manifest = rebuilt_manifest
-    rebuilt = classify_strategy_run(
-        epoch_id=prev.epoch_id, session=prev.session, policy_id=prev.policy_id,
-        strategy=prev.strategy, data_sources=tuple(prev_ev.get("data_sources") or ("usaspending",)),
-        candidates=pop, provider_errors=provider_errors, exception=None,
-        admission_manifest=rebuilt_manifest,
-    )
-    incomplete_model = deadline_exhausted or (
-        isinstance(prev_ev.get("model_coverage"), Mapping)
-        and prev_ev["model_coverage"].get("complete") is False
-    )
-    _record_non_actionable_evidence(
-        rebuilt.evidence,
-        classification,
-        actionable_count=0 if incomplete_model else sum(not c.journal_only for c in pop),
-        clean_run=not provider_errors and not incomplete_model,
-        force_actionable_count=incomplete_model,
-    )
-    if "model_coverage" in prev_ev:
-        rebuilt.evidence["model_coverage"] = deepcopy(prev_ev["model_coverage"])
-    rebuilt.evidence["cap_normalization_deferred"] = False
-    if "source_coverage" in prev_ev:
-        rebuilt.evidence["source_coverage"] = deepcopy(prev_ev["source_coverage"])
-    if "retained_late_candidates" in prev_ev:
-        rebuilt.evidence["retained_late_candidates"] = deepcopy(prev_ev["retained_late_candidates"])
-    return rebuilt
 
 
 def _enrichment_failures(enrichment: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -1158,6 +1062,8 @@ class DailyRunState:
     horizon_signals: dict[str, tuple[list[dict[str, Any]], dict[str, Any], list[StrategyHealthRecord]]] = (
         field(default_factory=dict)
     )
+    horizon_non_actionable: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    signals_partitioned: bool = False
     governed_reference_bars: dict[str, Any] = field(default_factory=dict)
     candidate_reference_bars: dict[str, Any] = field(default_factory=dict)
     quarantined_tickers: set[str] = field(default_factory=set)
@@ -1168,7 +1074,6 @@ class DailyRunState:
     model_coverage: dict[str, Any] = field(default_factory=lambda: {"complete": True})
     prefetched_profiles: dict[str, Any] = field(default_factory=dict)
     prefetched_profile_errors: dict[str, Any] = field(default_factory=dict)
-    govt_cap_norm_applied: set[str] = field(default_factory=set)
     prior_timely_by_policy: dict[str, set[tuple[str, str]]] | None = None
     prior_any_by_policy: dict[str, set[tuple[str, str]]] | None = None
     earnings_liquidity_exclusions: dict[str, str] | None = None
@@ -1284,7 +1189,6 @@ class DailyRunner:
         self._resolved_candidate_bars: dict[tuple[str, date, str], Any] = {}
         self._active_processed_at: datetime | None = None
         self._prefetched_profiles: dict[str, Any] | None = None
-        self._deferred_unverified_govt_signals: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self._prefetched_profile_errors: dict[str, Any] | None = None
 
         self.cohorts: list[CohortBook] = []
@@ -1874,6 +1778,7 @@ class DailyRunner:
         *,
         prior_timely_by_policy: Mapping[str, set[tuple[str, str]]] | None = None,
         earnings_liquidity_exclusions: Mapping[str, str] | None = None,
+        govt_profile_errors: Mapping[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any], list[StrategyHealthRecord]]:
         if self._epoch_id is None:
             raise RuntimeError("metric epoch must exist before strategy screening")
@@ -1891,7 +1796,6 @@ class DailyRunner:
 
         all_signals: list[dict[str, Any]] = []
         health: list[StrategyHealthRecord] = []
-        govt_deferred_cap_norm = False
 
         for strategy in self.strategies:
             disabled_reason = self._disabled_strategies.get(strategy.name)
@@ -1953,7 +1857,6 @@ class DailyRunner:
                 )
                 continue
 
-            deferred_cap_norm = False
             try:
                 params = dict(strategy.get_default_params(horizon=horizon) or {})
                 prior_event_keys = _intersect_prior_event_keys(
@@ -1976,14 +1879,11 @@ class DailyRunner:
                         params["crosswalk_sha256"] = usa_cfg.crosswalk_sha256
                     params["min_award_amount"] = usa_cfg.min_award_amount
                     if usa_cfg.scoring_mode == "cap_normalized":
-                        deferred_cap_norm = signal_data.get("market_caps") is None
                         params.update(
                             scoring_mode="cap_normalized",
                             min_award_to_mcap=usa_cfg.min_award_to_mcap,
                             full_score_ratio=usa_cfg.full_score_ratio,
                         )
-                        if deferred_cap_norm:
-                            params["analysis_budget"] = None
                 candidates = strategy.screen(signal_data, trading_date, params)
                 if not hasattr(candidates, "admission_manifest"):
                     candidates = admit_candidates(
@@ -2018,10 +1918,16 @@ class DailyRunner:
                 candidates,
                 strategy.name,
                 usaspending_coverage=usa_cov,
-                ignore_missing_market_cap=deferred_cap_norm,
             )
             if classification.has_blocking:
                 provider_errors = dict(provider_errors, analysis="required_evidence_unavailable")
+            if (
+                strategy.name == "govt_contracts"
+                and "missing_market_cap" in classification.reasons
+                and govt_profile_errors
+            ):
+                provider_errors = dict(provider_errors)
+                provider_errors.setdefault("yfinance_profile", "unavailable")
             if error is None and any(
                 str(c.metadata.get("analysis_failure_reason", "")).startswith(
                     "unsupported_required_analysis:"
@@ -2047,9 +1953,6 @@ class DailyRunner:
                 actionable_count=sum(not c.journal_only for c in candidates),
                 clean_run=not provider_errors and error is None,
             )
-            if deferred_cap_norm and error is None:
-                health_record.evidence["cap_normalization_deferred"] = True
-                govt_deferred_cap_norm = True
             source_coverage = {
                 source: _deterministic_source_coverage(data[source]["coverage"])
                 for source in strategy.data_sources
@@ -2063,19 +1966,6 @@ class DailyRunner:
                 all_signals.append(_signal_dict_from_candidate(c, strategy.name))
 
         all_signals, health = hold_incomplete_model_sample(all_signals, health)
-        unverified_store = getattr(self, "_deferred_unverified_govt_signals", None)
-        if unverified_store is None:
-            unverified_store = {}
-            self._deferred_unverified_govt_signals = unverified_store
-        if govt_deferred_cap_norm:
-            unverified_store[(trading_date, horizon)] = [
-                deepcopy(s)
-                for s in all_signals
-                if s.get("strategy") == "govt_contracts"
-                and not str(s.get("ticker", "")).strip()
-            ]
-        else:
-            unverified_store.pop((trading_date, horizon), None)
         deduped = [s for s in all_signals if str(s.get("ticker", "")).strip()]
         # Intentionally strip blocked_tickers pre-enrichment to skip profile fetches on blocked tickers.
         blocked = {t.upper() for t in self.config.blocked_tickers}
@@ -2500,6 +2390,95 @@ class DailyRunner:
                         )
         return None
 
+    def _partition_horizon_signals(self, state: DailyRunState) -> None:
+        """Partition each horizon into timely actionable vs non-actionable signals before Phase 3."""
+        cutoff = session_close(state.session)
+        cohort_layout = getattr(self.config, "cohort_layout", "matrix")
+
+        for horizon, (signals, regime, health) in list(state.horizon_signals.items()):
+            if model_sample_incomplete(signals, health):
+                state.model_coverage = {
+                    "complete": False,
+                    "reason": "model_deadline_exhausted",
+                }
+            horizon_books = [b for b in self.cohorts if b.config.horizon == horizon]
+            book_specs: list[tuple[frozenset[str] | None, bool, bool, PortfolioSizeProfile]] = []
+            for book in horizon_books:
+                allowed_set = (
+                    frozenset(book.config.allowed_strategies)
+                    if book.config.allowed_strategies is not None
+                    else None
+                )
+                raw_long_only = book.cohort_config.risk_gate.long_only
+                policy_config = PortfolioPolicyConfig.from_size_profile(
+                    book.size_profile,
+                    book.cohort_config.portfolio_policy,
+                    margin_requirement=float(book.executor.cost_model.margin_requirement),
+                    force_long_only=True if raw_long_only is None else bool(raw_long_only),
+                )
+                strip_llm = _should_strip_llm_signal(
+                    use_llm=book.config.use_llm,
+                    committee_mode=book.config.committee_mode,
+                    cohort_layout=cohort_layout,
+                )
+                book_specs.append(
+                    (
+                        allowed_set,
+                        bool(policy_config.short_eligible),
+                        strip_llm,
+                        book.size_profile,
+                    )
+                )
+
+            actionable: list[dict[str, Any]] = []
+            non_actionable: list[dict[str, Any]] = []
+            for sig in signals:
+                ticker = str(sig.get("ticker", "")).strip().upper()
+                strategy = str(sig.get("strategy", "")).strip()
+                meta = (
+                    sig.get("metadata")
+                    if isinstance(sig.get("metadata"), Mapping)
+                    else {}
+                )
+                try:
+                    obs_at, ev_at = _signal_observation_times(strategy, meta)
+                except (TypeError, ValueError):
+                    actionable.append(sig)
+                    continue
+                if (obs_at is not None and obs_at > cutoff) or (
+                    ev_at is not None and ev_at > cutoff
+                ):
+                    non_actionable.append(sig)
+                    continue
+                if not book_specs:
+                    actionable.append(sig)
+                    continue
+                is_eligible = False
+                for allowed_set, short_eligible, strip_llm, size_profile in book_specs:
+                    if allowed_set is not None and strategy not in allowed_set:
+                        continue
+                    view = _project_signal_for_view(sig, strip_llm_signal=strip_llm)
+                    if view.get("journal_only", False):
+                        continue
+                    view_dir = str(view.get("direction", "")).strip()
+                    if view_dir not in {"long", "short"}:
+                        continue
+                    if view_dir == "short" and not short_eligible:
+                        continue
+                    if not _commodity_signal_eligible(strategy, ticker, size_profile):
+                        continue
+                    is_eligible = True
+                    break
+                if is_eligible:
+                    actionable.append(sig)
+                else:
+                    non_actionable.append(sig)
+
+            state.horizon_signals[horizon] = (actionable, regime, health)
+            state.horizon_non_actionable.setdefault(horizon, []).extend(non_actionable)
+
+        state.signals_partitioned = True
+
     def _load_prior_evaluated_events(
         self,
         state: DailyRunState,
@@ -2661,6 +2640,155 @@ class DailyRunner:
             if not metrics.passes_liquidity_gate()
         }
 
+    def _prefetch_govt_market_caps(
+        self,
+        state: DailyRunState,
+        prior_govt_event_keys: Collection[str],
+    ) -> dict[str, Any]:
+        """Prefetch causal market caps once for fresh verified USASpending tickers before screening."""
+        if (
+            "govt_contracts" not in self._active_strategy_names
+            or "govt_contracts" in self._disabled_strategies
+        ):
+            return {}
+        usa_cfg = self.config.usaspending
+        if usa_cfg.scoring_mode != "cap_normalized":
+            return {}
+        if not isinstance(state.shared_data, dict):
+            return {}
+        if state.shared_data.get("market_caps") is not None:
+            return {}
+        if _provider_errors(state.shared_data, ("usaspending",)):
+            return {}
+
+        from tradingagents.strategies.experiments._common import parse_utc_timestamp
+        from tradingagents.strategies.modules.govt_contracts import (
+            CAP_NORM_DEFAULT_MIN_AWARD_AMOUNT,
+            _resolve_crosswalk,
+            resolve_govt_contract_issuer,
+        )
+
+        min_award_amount = (
+            float(usa_cfg.min_award_amount)
+            if usa_cfg.min_award_amount is not None
+            else CAP_NORM_DEFAULT_MIN_AWARD_AMOUNT
+        )
+        blocked = {
+            str(tk).strip().upper()
+            for tk in self.config.blocked_tickers
+            if str(tk).strip()
+        }
+        prior_set = {str(k) for k in prior_govt_event_keys if k}
+        govt_tickers_set: set[str] = set()
+        try:
+            usaspending = state.shared_data.get("usaspending", {})
+            contracts = usaspending.get("data", {}).get("contracts", [])
+            if not isinstance(contracts, Iterable) or isinstance(
+                contracts, (str, bytes, Mapping)
+            ):
+                return {}
+            contracts_list = list(contracts)
+            if contracts_list:
+                crosswalk = _resolve_crosswalk(
+                    usa_cfg.crosswalk_path,
+                    usa_cfg.crosswalk_sha256,
+                )
+                recent = (state.session - timedelta(days=30)).isoformat()
+                for contract in contracts_list:
+                    if not isinstance(contract, Mapping):
+                        return {}
+                    amount = contract.get("amount", 0) or 0
+                    award_id = contract.get("award_id", "")
+                    base_date = contract.get("base_obligation_date", "")
+                    try:
+                        raw_observed = contract.get("observed_at")
+                        parse_utc_timestamp(raw_observed, field_name="observed_at")
+                        valid = (
+                            isinstance(raw_observed, str)
+                            and contract.get("award_scope") == "new_awards_only"
+                            and contract.get("amount_basis")
+                            == "cumulative_award_obligations"
+                            and bool(contract.get("award_key"))
+                            and recent
+                            <= date.fromisoformat(base_date).isoformat()
+                            <= state.trading_date
+                            and not isinstance(amount, bool)
+                            and isinstance(amount, (int, float))
+                            and math.isfinite(amount)
+                        )
+                    except (ValueError, TypeError):
+                        valid = False
+                    if not valid or not award_id or amount < min_award_amount:
+                        continue
+                    attribution = resolve_govt_contract_issuer(
+                        contract, crosswalk=crosswalk
+                    )
+                    if not attribution.get("verified"):
+                        continue
+                    ticker = str(attribution.get("ticker") or "").strip().upper()
+                    if not ticker or ticker in blocked:
+                        continue
+                    if prior_set:
+                        ek = canonical_event_key(
+                            "govt_contracts",
+                            ticker,
+                            {
+                                "source": "usaspending",
+                                "award_key": contract["award_key"],
+                                "award_id": award_id,
+                            },
+                            state.session,
+                        )
+                        if ek in prior_set:
+                            continue
+                    govt_tickers_set.add(ticker)
+        except Exception:
+            return {}
+
+        govt_tickers = sorted(govt_tickers_set)
+        if not govt_tickers:
+            state.shared_data["market_caps"] = {}
+            return {}
+
+        pre_enrichment: dict[str, Any] = {}
+        profile_errors: dict[str, Any] = {}
+        source = (
+            self.data_acquisition.registry.get("enrichment")
+            or self.data_acquisition.registry.get("openbb")
+        )
+        if source is not None and source.is_available():
+            try:
+                if state.model_deadline is not None:
+                    with provider_budget("enrichment", state.model_deadline):
+                        batch = source.fetch_profiles(govt_tickers)
+                else:
+                    batch = source.fetch_profiles(govt_tickers)
+                if isinstance(batch, Mapping):
+                    if isinstance(batch.get("profiles"), Mapping):
+                        state.prefetched_profiles.update(batch["profiles"])
+                        pre_enrichment["profiles"] = dict(batch["profiles"])
+                    if isinstance(batch.get("errors"), Mapping) and batch["errors"]:
+                        state.prefetched_profile_errors.update(batch["errors"])
+                        profile_errors.update(batch["errors"])
+            except Exception as exc:
+                reason = (
+                    exc.reason_code
+                    if isinstance(exc, SourceFetchError)
+                    else "provider_error"
+                )
+                err_map = {
+                    t: {"status": "unavailable", "reason_code": reason}
+                    for t in govt_tickers
+                }
+                state.prefetched_profile_errors.update(err_map)
+                profile_errors.update(err_map)
+
+        observed_date = exchange_date(state.processed_at).isoformat()
+        state.shared_data["market_caps"] = _causal_market_caps_from_enrichment(
+            pre_enrichment, observed_date=observed_date
+        )
+        return profile_errors
+
     def _run_horizon_screening(self, state: DailyRunState) -> dict[str, Any] | None:
         self._load_prior_evaluated_events(state)
         all_policy_ids = {b.policy_id for b in getattr(self, "cohorts", ())}
@@ -2696,6 +2824,13 @@ class DailyRunner:
             outer_deadline if outer_deadline is not None else float("inf"),
         )
 
+        prior_govt_event_keys = _intersect_prior_event_keys(
+            state.prior_timely_by_policy, all_policy_ids, "govt_contracts"
+        )
+        govt_profile_errors = self._prefetch_govt_market_caps(
+            state, prior_govt_event_keys
+        )
+
         horizons = tuple(sorted({b.config.horizon for b in state.valid}))
         screen_kwargs: dict[str, Any] = {}
         if _accepts_kwarg(self._screen_for_horizon, "prior_timely_by_policy"):
@@ -2704,6 +2839,8 @@ class DailyRunner:
             screen_kwargs["earnings_liquidity_exclusions"] = (
                 state.earnings_liquidity_exclusions
             )
+        if _accepts_kwarg(self._screen_for_horizon, "govt_profile_errors"):
+            screen_kwargs["govt_profile_errors"] = govt_profile_errors
         with response_memo_scope():
             for horizon in horizons:
                 with model_budget(state.model_deadline):
@@ -2711,8 +2848,6 @@ class DailyRunner:
                         state.shared_data, state.trading_date, horizon, **screen_kwargs
                     )
                 state.horizon_signals[horizon] = (signals, regime, health)
-
-        self._prefetch_and_apply_govt_cap_normalization(state)
 
         for horizon in horizons:
             signals, regime, health = state.horizon_signals[horizon]
@@ -2764,6 +2899,8 @@ class DailyRunner:
         identity_failure = self._validate_candidate_identities(state)
         if identity_failure is not None:
             return identity_failure
+
+        self._partition_horizon_signals(state)
 
         try:
             for book in [*state.valid, *state.completed]:
@@ -3348,144 +3485,6 @@ class DailyRunner:
             enrichment["errors"] = errors
         return enrichment
 
-    def _prefetch_and_apply_govt_cap_normalization(self, state: DailyRunState) -> None:
-        """Resolve deferred cap-normalized S3 awards and finalize health before persistence."""
-        usa_cfg = self.config.usaspending
-        if usa_cfg.scoring_mode != "cap_normalized":
-            return
-        from tradingagents.strategies.modules.govt_contracts import apply_cap_normalization
-
-        def _is_finalizable_govt_health(rec: StrategyHealthRecord) -> bool:
-            return (
-                rec.strategy == "govt_contracts"
-                and rec.status not in {"strategy_defect", "disabled_by_policy"}
-                and rec.evidence.get("circuit_breaker") is None
-                and "error_type" not in rec.evidence
-                and rec.evidence.get("cap_normalization_deferred") is True
-            )
-
-        def _is_fresh_govt_signal(sig: Mapping[str, Any]) -> bool:
-            if sig.get("strategy") != "govt_contracts":
-                return False
-            meta = sig.get("metadata")
-            return not (isinstance(meta, Mapping) and bool(meta.get("retained_from_signal_id")))
-
-        def _horizon_needs_cap_norm(
-            horizon: str,
-            h_sigs: list[dict[str, Any]],
-            h_health: list[StrategyHealthRecord],
-        ) -> bool:
-            if horizon in state.govt_cap_norm_applied:
-                return False
-            if any(_is_finalizable_govt_health(rec) for rec in h_health):
-                return True
-            has_govt_health = any(rec.strategy == "govt_contracts" for rec in h_health)
-            return (not has_govt_health) and any(
-                _is_fresh_govt_signal(s) for s in h_sigs
-            )
-
-        govt_tickers = sorted({
-            str(s.get("ticker", "")).strip().upper()
-            for horizon, (sigs, _, h_health) in state.horizon_signals.items()
-            if _horizon_needs_cap_norm(horizon, sigs, h_health)
-            for s in sigs
-            if _is_fresh_govt_signal(s) and str(s.get("ticker", "")).strip()
-        })
-        pre_enrichment: dict[str, Any] = {}
-        shared_caps = state.shared_data.get("market_caps") if isinstance(state.shared_data, Mapping) else None
-        source = self.data_acquisition.registry.get("enrichment") or self.data_acquisition.registry.get("openbb")
-        if govt_tickers and not isinstance(shared_caps, Mapping) and source is not None and source.is_available():
-            try:
-                if state.model_deadline is not None:
-                    with provider_budget("enrichment", state.model_deadline):
-                        batch = source.fetch_profiles(govt_tickers)
-                else:
-                    batch = source.fetch_profiles(govt_tickers)
-                if isinstance(batch, Mapping):
-                    if isinstance(batch.get("profiles"), Mapping):
-                        state.prefetched_profiles.update(batch["profiles"])
-                        pre_enrichment["profiles"] = dict(batch["profiles"])
-                    if isinstance(batch.get("errors"), Mapping) and batch["errors"]:
-                        state.prefetched_profile_errors.update(batch["errors"])
-                        pre_enrichment["errors"] = {"yfinance_profile": dict(batch["errors"])}
-            except Exception as exc:
-                reason = exc.reason_code if isinstance(exc, SourceFetchError) else "provider_error"
-                err_map = {t: {"status": "unavailable", "reason_code": reason} for t in govt_tickers}
-                state.prefetched_profile_errors.update(err_map)
-                pre_enrichment["errors"] = {"yfinance_profile": err_map}
-
-        observed_date = exchange_date(state.processed_at).isoformat()
-        market_caps: dict[str, Any] = _causal_market_caps_from_enrichment(
-            pre_enrichment, observed_date=observed_date
-        )
-        if isinstance(shared_caps, Mapping):
-            for raw_k, raw_v in shared_caps.items():
-                market_caps[str(raw_k).strip().upper()] = raw_v
-        govt_strat = next((s for s in self.strategies if s.name == "govt_contracts"), None)
-        unverified_store = getattr(self, "_deferred_unverified_govt_signals", None)
-
-        for horizon, (h_signals, h_regime, h_health) in list(state.horizon_signals.items()):
-            if not _horizon_needs_cap_norm(horizon, h_signals, h_health):
-                continue
-            govt_sigs = [s for s in h_signals if _is_fresh_govt_signal(s)]
-            unverified_sigs = (
-                unverified_store.pop((state.trading_date, horizon), [])
-                if isinstance(unverified_store, dict)
-                else []
-            )
-            all_govt_sigs = govt_sigs + unverified_sigs
-            other_sigs = [s for s in h_signals if not _is_fresh_govt_signal(s)]
-            default_params = govt_strat.get_default_params(horizon=horizon) if govt_strat else {}
-            budget = default_params.get("analysis_budget", default_params.get("max_positions", 3))
-            cands = [
-                Candidate(
-                    ticker=str(s.get("ticker", "")),
-                    date=state.trading_date,
-                    direction=str(s.get("direction", "long")),
-                    score=float(s.get("score", 0.0) or 0.0),
-                    raw_signal_score=s.get("raw_signal_score", s.get("score", 0.0)),
-                    llm_conviction=s.get("llm_conviction"),
-                    metadata=dict(s.get("metadata") or {}),
-                    event_key=str(s.get("event_key", "")),
-                    source_event_keys=tuple(s.get("source_event_keys") or ()),
-                    strategy_tags=tuple(s.get("strategy_tags") or ()),
-                    risk_tags=tuple(s.get("risk_tags") or ()),
-                    journal_only=bool(s.get("journal_only", False)),
-                )
-                for s in all_govt_sigs
-            ]
-            horizon_policy_ids = {
-                b.policy_id
-                for b in getattr(self, "cohorts", ())
-                if b.config.horizon == horizon
-            }
-            horizon_prior_govt = _intersect_prior_event_keys(
-                state.prior_timely_by_policy, horizon_policy_ids, "govt_contracts"
-            )
-            pop = apply_cap_normalization(
-                cands,
-                market_caps,
-                min_award_amount=usa_cfg.min_award_amount,
-                min_award_to_mcap=usa_cfg.min_award_to_mcap,
-                full_score_ratio=usa_cfg.full_score_ratio,
-                budget=budget,
-                prior_event_keys=horizon_prior_govt,
-                blocked_tickers=self.config.blocked_tickers,
-            )
-            new_health = [
-                _rebuild_deferred_govt_health(rec, pop, pre_enrichment)
-                if _is_finalizable_govt_health(rec)
-                else rec
-                for rec in h_health
-            ]
-            updated = other_sigs + [
-                _signal_dict_from_candidate(c, "govt_contracts")
-                for c in pop
-                if str(c.ticker).strip()
-            ]
-            state.horizon_signals[horizon] = (updated, h_regime, new_health)
-            state.govt_cap_norm_applied.add(horizon)
-
     def _build_exit_specs(
         self,
         book: CohortBook,
@@ -3584,6 +3583,8 @@ class DailyRunner:
         reference_bars: Mapping[str, Any],
         horizon_recommendations: list[TradeRecommendation],
         horizon_decision_status: Mapping[str, Any],
+        *,
+        non_actionable_signals: Sequence[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Persist cutoff-safe signals, committee decision, exits, and sized entry intents."""
         session = state.session
@@ -3667,22 +3668,32 @@ class DailyRunner:
             self._load_prior_evaluated_events(state, epoch_id=epoch_id, books=load_books)
         prior_any = (state.prior_any_by_policy or {}).get(policy_id, set())
         prior_timely_set = (state.prior_timely_by_policy or {}).get(policy_id, set())
+        non_actionable = (
+            state.horizon_non_actionable.get(book.config.horizon, ())
+            if non_actionable_signals is None
+            else non_actionable_signals
+        )
 
-        for signal in shared_signals:
+        for is_actionable, signal in (
+            *((True, s) for s in shared_signals),
+            *((False, s) for s in non_actionable),
+        ):
             ticker = str(signal.get("ticker", "")).strip().upper()
             strategy = str(signal.get("strategy", "")).strip()
             direction = str(signal.get("direction", "")).strip()
             if not ticker or not strategy or direction not in {"long", "short", "neutral"}:
                 raise ValueError("candidate identity is incomplete")
             bar = reference_bars.get(ticker)
-            if (
-                bar is None
-                or bar.ticker != ticker
-                or bar.session != session
-                or bar.adjusted
-                or bar.fetched_at < cutoff
-            ):
+            valid_raw_bar = (
+                bar is not None
+                and bar.ticker == ticker
+                and bar.session == session
+                and not bar.adjusted
+                and bar.fetched_at >= cutoff
+            )
+            if is_actionable and not valid_raw_bar:
                 raise ValueError(f"missing exact raw reference bar for {ticker}/{session}")
+            ref_close = bar.close if valid_raw_bar else None
             metadata = signal.get("metadata") if isinstance(signal.get("metadata"), dict) else {}
             event_key = _resolve_signal_event_key(strategy, ticker, metadata, session)
             sig_id = metric_signal_id(epoch_id, strategy, policy_id, direction, event_key)
@@ -3710,7 +3721,7 @@ class DailyRunner:
                 status = str(journal_payload.get("status", "timely"))
                 if status == "cutoff-late":
                     late_ids.append(sig_id)
-                else:
+                elif is_actionable:
                     stored_signal = candidate_context.get("signal")
                     if not isinstance(stored_signal, dict):
                         raise ValueError(f"signal {sig_id} lacks canonical committee context")
@@ -3746,7 +3757,7 @@ class DailyRunner:
                 event_at,
                 observed_at,
                 session,
-                bar.close,
+                ref_close,
                 decision_at,
                 stable_id("evidence", evidence),
             )
@@ -3756,11 +3767,12 @@ class DailyRunner:
                 late_ids.append(sig_id)
                 status = "cutoff-late"
             else:
-                enriched = dict(signal)
-                enriched["ticker"] = ticker
-                enriched["_signal_id"] = sig_id
-                enriched["event_key"] = event_key
-                timely.append((enriched, record))
+                if is_actionable:
+                    enriched = dict(signal)
+                    enriched["ticker"] = ticker
+                    enriched["_signal_id"] = sig_id
+                    enriched["event_key"] = event_key
+                    timely.append((enriched, record))
                 status = "timely"
 
             llm = metadata.get("llm_analysis")
@@ -3837,9 +3849,9 @@ class DailyRunner:
                 projected_timely.append((view_signal, record))
         timely = projected_timely
         committee_signals = [signal for signal, _ in timely]
-        incomplete_model_phase = model_sample_incomplete(shared_signals) or (
-            state.model_coverage.get("complete") is False
-        )
+        incomplete_model_phase = model_sample_incomplete(
+            [*shared_signals, *non_actionable]
+        ) or (state.model_coverage.get("complete") is False)
         phase_model_coverage: dict[str, Any] = {"complete": not incomplete_model_phase}
         if incomplete_model_phase:
             phase_model_coverage["reason"] = "model_deadline_exhausted"
@@ -3996,7 +4008,11 @@ class DailyRunner:
                         meta=intent_meta,
                     )
                 except (SubFloorIntentError, ZeroShareIntentError) as error:
-                    ref_close = float(contributor_records[0].reference_close)
+                    ref_close = (
+                        float(contributor_records[0].reference_close)
+                        if contributor_records[0].reference_close is not None
+                        else 0.0
+                    )
                     min_pos_val = float(bridge.risk_gate.config.min_position_value)
                     skip_kind = (
                         "sub_floor_notional"
@@ -4043,6 +4059,8 @@ class DailyRunner:
         }
 
     def _stage_daily_results(self, state: DailyRunState) -> dict[str, Any]:
+        if not state.signals_partitioned:
+            self._partition_horizon_signals(state)
         all_signals = [s for sigs, _, _ in state.horizon_signals.values() for s in sigs]
         if state.volatility_quarantines:
             yf_payload = state.shared_data.get("yfinance") if isinstance(state.shared_data, dict) else None
@@ -4121,33 +4139,16 @@ class DailyRunner:
             self._prefetched_profile_errors = None
 
         reference_bars = {**state.governed_reference_bars, **state.candidate_reference_bars}
-        cutoff = session_close(state.session)
 
         # Key committee synthesis by (horizon, use_llm, committee_mode, allowed_strategies).
         # Default matrix layout collapses to 1 key per horizon (unchanged 4 calls/day).
-        # Exclude post-cutoff (16:00 ET) late signals before synthesis to prevent causal lookahead;
-        # full h_signals still reach _stage_cohort so late signals persist for T+1 pending_late_signals.
+        # state.horizon_signals[h] already contains ONLY timely actionable signals from
+        # _partition_horizon_signals; non-actionable / cutoff-late rows persist via
+        # state.horizon_non_actionable inside _stage_cohort.
         horizon_committee_cache: dict[
             tuple[str, bool, str, tuple[str, ...] | None],
             tuple[list[TradeRecommendation], dict[str, Any]],
         ] = {}
-        timely_by_horizon: dict[str, list[dict[str, Any]]] = {}
-        for h in sorted({b.config.horizon for b in state.valid}):
-            h_signals, _, _ = state.horizon_signals[h]
-            timely_h_signals: list[dict[str, Any]] = []
-            for sig in h_signals:
-                sig_strategy = str(sig.get("strategy", "")).strip()
-                sig_meta = sig.get("metadata") if isinstance(sig.get("metadata"), Mapping) else {}
-                try:
-                    obs_at, ev_at = _signal_observation_times(sig_strategy, sig_meta)
-                except (TypeError, ValueError):
-                    continue
-                if (obs_at is not None and obs_at > cutoff) or (
-                    ev_at is not None and ev_at > cutoff
-                ):
-                    continue
-                timely_h_signals.append(sig)
-            timely_by_horizon[h] = timely_h_signals
 
         is_isolated_layout = getattr(self.config, "cohort_layout", "matrix") == "isolated"
         books_by_horizon: dict[str, list[CohortBook]] = {}
@@ -4194,8 +4195,7 @@ class DailyRunner:
             ):
                 horizon_committee_cache[cache_key] = ([], {"status": "replayed"})
                 continue
-            _, h_regime, _ = state.horizon_signals[h]
-            scoped_signals = timely_by_horizon[h]
+            scoped_signals, h_regime, _ = state.horizon_signals[h]
             if allowed_strategies is not None:
                 allowed_set = frozenset(allowed_strategies)
                 scoped_signals = [

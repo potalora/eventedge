@@ -43,7 +43,6 @@ from tradingagents.strategies.orchestration.daily_pipeline import (
     DailyRunner,
     _enrichment_failures,
     _pm_error_details,
-    _rebuild_deferred_govt_health,
     hold_incomplete_model_sample,
 )
 from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
@@ -604,11 +603,11 @@ def test_cli_report_and_status_emit_frozen_profile_invalid_on_tampered_sha(
 
 
 # ---------------------------------------------------------------------------
-# DailyRunner: cap_normalized deferred flow, health re-persistence, Phase 3
+# DailyRunner: single-pass cap_normalized prefetch, causal caps, health immutability
 # ---------------------------------------------------------------------------
 
 
-def test_daily_pipeline_cap_normalized_defers_budget_and_enforces_causal_caps(
+def test_daily_pipeline_cap_normalized_prefetches_causal_caps_single_pass(
     tmp_path: Path,
 ) -> None:
     tickers, contracts = _sample_verified_contracts(4, [200e6, 40e6, 30e6, 20e6])
@@ -622,12 +621,14 @@ def test_daily_pipeline_cap_normalized_defers_budget_and_enforces_causal_caps(
         ),
     )
     cohort = CohortConfig("c_3m_100k", str(tmp_path / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
+    fetch_calls: list[list[str]] = []
 
     class CausalProfileSource:
         def is_available(self) -> bool:
             return True
 
         def fetch_profiles(self, req_tickers: list[str]) -> dict[str, Any]:
+            fetch_calls.append(list(req_tickers))
             assert set(tickers) <= set(req_tickers)
             return {
                 "profiles": {
@@ -651,23 +652,26 @@ def test_daily_pipeline_cap_normalized_defers_budget_and_enforces_causal_caps(
         strategies=[strat], processed_at=session_close(SESSION),
     )
     try:
-        sigs, regime, health = runner._screen_for_horizon(
-            {"usaspending": {"data": {"contracts": contracts}}}, SESSION.isoformat(), "3m"
+        state.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
+        govt_errs = runner._prefetch_govt_market_caps(state, ())
+        assert govt_errs == {}
+        assert len(fetch_calls) == 1
+        final_sigs, final_regime, final_health = runner._screen_for_horizon(
+            state.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=govt_errs
         )
-        assert len(sigs) == 4
-        assert health[0].status == "signals" and health[0].evidence.get("cap_normalization_deferred") is True
-        state.horizon_signals["3m"] = (sigs, regime, health)
-        runner._prefetch_and_apply_govt_cap_normalization(state)
-        final_sigs, _final_regime, final_health = state.horizon_signals["3m"]
+        # Sub-threshold mega-cap tickers[0] dropped immediately in single pass.
         assert {s["ticker"] for s in final_sigs} == set(tickers[1:])
         assert all(not s["journal_only"] and s["metadata"]["cap_norm_status"] == "scored" for s in final_sigs)
-        assert final_health[0].evidence["cap_normalization_deferred"] is False
+        assert "cap_normalization_deferred" not in final_health[0].evidence
         assert final_health[0].evidence["admission_manifest"]["budget"] == 3
+        state.horizon_signals["3m"] = (final_sigs, final_regime, final_health)
         assert runner._persist_horizon_health(final_health, SESSION, runner._policy_id_for_horizon("3m"))
+        # Stage reuses cached prefetched profiles -> zero second fetch_profiles call!
         runner._stage_daily_results(state)
+        assert len(fetch_calls) == 1
         persisted = runner._metric_store.read_strategy_health(state.epoch_id, session=SESSION)
         assert len(persisted) == 1 and persisted[0].status == "signals"
-        assert persisted[0].evidence["cap_normalization_deferred"] is False
+        assert "cap_normalization_deferred" not in persisted[0].evidence
         assert persisted[0].evidence["admission_manifest"]["budget"] == 3
     finally:
         runner.close()
@@ -689,19 +693,23 @@ def test_daily_pipeline_cap_normalized_defers_budget_and_enforces_causal_caps(
         strategies=[strat], processed_at=datetime(2026, 8, 17, 21, 0, tzinfo=timezone.utc),
     )
     try:
+        state_h.shared_data = {"usaspending": {"data": {"contracts": contracts[1:]}}}
+        govt_errs_h = runner_h._prefetch_govt_market_caps(state_h, ())
         sigs_h, regime_h, health_h = runner_h._screen_for_horizon(
-            {"usaspending": {"data": {"contracts": contracts[1:]}}}, SESSION.isoformat(), "3m"
+            state_h.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=govt_errs_h
         )
         state_h.horizon_signals["3m"] = (sigs_h, regime_h, health_h)
-        runner_h._prefetch_and_apply_govt_cap_normalization(state_h)
         assert runner_h._persist_horizon_health(
-            state_h.horizon_signals["3m"][2], SESSION, runner_h._policy_id_for_horizon("3m")
+            health_h, SESSION, runner_h._policy_id_for_horizon("3m")
         )
         runner_h._stage_daily_results(state_h)
-        by_tkr = {s["ticker"]: s for s in state_h.horizon_signals["3m"][0]}
-        assert by_tkr[tickers[3]]["journal_only"] is False
+        # Actionable causal signal stays in horizon_signals; journal_only lookahead failures partition to horizon_non_actionable.
+        assert [s["ticker"] for s in state_h.horizon_signals["3m"][0]] == [tickers[3]]
+        assert state_h.horizon_signals["3m"][0][0]["journal_only"] is False
+        rejected_by_tkr = {s["ticker"]: s for s in state_h.horizon_non_actionable["3m"]}
+        assert set(rejected_by_tkr) == {tickers[1], tickers[2]}
         for rejected in (tickers[1], tickers[2]):
-            assert by_tkr[rejected]["journal_only"] is True and by_tkr[rejected]["score"] == 0.0
+            assert rejected_by_tkr[rejected]["journal_only"] is True and rejected_by_tkr[rejected]["score"] == 0.0
         persisted_h = runner_h._metric_store.read_strategy_health(state_h.epoch_id, session=SESSION)
         assert persisted_h[0].status == "data_failure"
         assert persisted_h[0].evidence["non_actionable_reasons"] == ["missing_market_cap"]
@@ -710,7 +718,7 @@ def test_daily_pipeline_cap_normalized_defers_budget_and_enforces_causal_caps(
         runner_h.close()
 
 
-def test_cap_normalized_finalizes_deferred_health_before_persist_and_enforces_immutability(
+def test_cap_normalized_missing_market_cap_and_profile_error_health_immutability(
     tmp_path: Path,
 ) -> None:
     tickers, contracts = _sample_verified_contracts(2, [25e6, 15e6])
@@ -720,102 +728,77 @@ def test_cap_normalized_finalizes_deferred_health_before_persist_and_enforces_im
     )
     cohort = CohortConfig("c_3m_100k", str(tmp_path / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
     runner, state = _seed_runner(
-        tmp_path, [cohort], cfg, {}, tickers,
+        tmp_path / "no_enr", [cohort], cfg, {}, tickers,
         registry=SimpleNamespace(get=lambda _n: None),
         strategies=[GovtContractsStrategy()],
         processed_at=session_close(SESSION),
     )
     try:
-        # Raw SQL UPDATE bypass is removed; strategy_health is strictly append-only.
+        # Retired 2-pass deferral helpers are completely removed; strategy_health is strictly append-only.
+        assert not hasattr(runner, "_prefetch_and_apply_govt_cap_normalization")
         assert not hasattr(runner, "_update_deferred_strategy_health")
         assert not hasattr(runner, "_apply_deferred_govt_cap_normalization")
 
+        state.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
+        govt_errs = runner._prefetch_govt_market_caps(state, ())
+        assert govt_errs == {}
         sigs, regime, health = runner._screen_for_horizon(
-            {"usaspending": {"data": {"contracts": contracts}}}, SESSION.isoformat(), "3m"
+            state.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=govt_errs
         )
-        assert health[0].status == "signals" and health[0].evidence["cap_normalization_deferred"] is True
-
         state.horizon_signals["3m"] = (sigs, regime, health)
-        runner._prefetch_and_apply_govt_cap_normalization(state)
-        final_health = state.horizon_signals["3m"][2]
-        assert runner._persist_horizon_health(final_health, SESSION, runner._policy_id_for_horizon("3m"))
+        assert runner._persist_horizon_health(health, SESSION, runner._policy_id_for_horizon("3m"))
         runner._stage_daily_results(state)
 
         after = runner._metric_store.read_strategy_health(state.epoch_id, session=SESSION)[0]
         assert after.status == "data_failure"
-        assert after.evidence["cap_normalization_deferred"] is False
+        assert "cap_normalization_deferred" not in after.evidence
         assert after.evidence["non_actionable_reasons"] == ["missing_market_cap"]
         assert after.evidence["actionable_candidate_count"] == 0
         assert after.evidence["admission_manifest"]["budget"] == 3
 
         rep = build_operational_report(
-            tmp_path, "gen_hook", SESSION.isoformat(),
-            state_dir=tmp_path / "state", expected_cohorts=("c_3m_100k",),
+            tmp_path / "no_enr", "gen_hook", SESSION.isoformat(),
+            state_dir=tmp_path / "no_enr" / "state", expected_cohorts=("c_3m_100k",),
         )
         assert rep["outcome"] == "degraded"
         assert rep["input_coverage_valid"] is False
 
         # Once persisted, immutability is strictly enforced by MetricStore.
+        from dataclasses import replace as _dc_replace
         with pytest.raises(ValueError, match="immutable health_id"):
-            runner._metric_store.save_strategy_health(health[0])
+            runner._metric_store.save_strategy_health(_dc_replace(health[0], status="signals"))
     finally:
         runner.close()
 
-
-def test_cap_normalized_prefetches_and_prunes_before_phase3_without_double_fetch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    tickers, contracts = _sample_verified_contracts(4, [200e6, 150e6, 30e6, 20e6])
-    cfg = GenerationConfig(
-        enabled_strategies=("govt_contracts",),
-        usaspending=USASpendingConfig(scoring_mode="cap_normalized"),
-    )
-    cohort = CohortConfig("c_3m_100k", str(tmp_path / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
-    fetch_calls: list[list[str]] = []
-
-    class TrackingProfiles:
+    # Profile fetch failure propagates yfinance_profile="unavailable" into single-pass health.
+    class FailingProfiles:
         def is_available(self) -> bool:
             return True
 
-        def fetch_profiles(self, req: list[str]) -> dict[str, Any]:
-            fetch_calls.append(list(req))
-            return {
-                "profiles": {
-                    tickers[0]: {"market_cap": 500e9, "sector": "Industrials", "as_of_date": "2026-08-12"},  # drop
-                    tickers[1]: {"market_cap": 500e9, "sector": "Industrials", "as_of_date": "2026-08-12"},  # drop
-                    tickers[2]: {"market_cap": 500e6, "sector": "Industrials", "as_of_date": "2026-08-12"},  # keep
-                    tickers[3]: {"market_cap": 400e6, "sector": "Industrials", "as_of_date": "2026-08-12"},  # keep
-                }
-            }
+        def fetch_profiles(self, _req: list[str]) -> dict[str, Any]:
+            raise SourceFetchError("yahoo profile 503", reason_code="http_error")
 
-        def fetch_short_interest(self, _req: list[str]) -> dict[str, Any]:
-            return {}
-
-        def fetch(self, _params: dict[str, Any]) -> dict[str, Any]:
-            return {"factors": {}}
-
-    runner, state = _seed_runner(
-        tmp_path, [cohort], cfg, {}, tickers[2:],
-        registry=SimpleNamespace(get=lambda n: TrackingProfiles() if n == "enrichment" else None),
+    runner_err, state_err = _seed_runner(
+        tmp_path / "err_enr", [cohort], cfg, {}, tickers,
+        registry=SimpleNamespace(get=lambda n: FailingProfiles() if n == "enrichment" else None),
         strategies=[GovtContractsStrategy()],
         processed_at=session_close(SESSION),
     )
     try:
-        monkeypatch.setattr(
-            runner.data_acquisition,
-            "fetch_all_data",
-            lambda *_a, **_kw: {"usaspending": {"data": {"contracts": contracts}}},
+        state_err.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
+        profile_errs = runner_err._prefetch_govt_market_caps(state_err, ())
+        assert set(profile_errs) == set(tickers)
+        _, _, h_err = runner_err._screen_for_horizon(
+            state_err.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=profile_errs
         )
-        assert runner._run_horizon_screening(state) is None
-        # Sub-threshold mega-caps dropped BEFORE Phase 3 & before persisting strategy_health!
-        surviving = {s["ticker"] for s in state.horizon_signals["3m"][0]}
-        assert surviving == set(tickers[2:])
-        assert len(fetch_calls) == 1
-        # Stage uses cached prefetched profiles -> zero second fetch_profiles HTTP call!
-        runner._stage_daily_results(state)
-        assert len(fetch_calls) == 1
+        assert h_err[0].status == "data_failure"
+        assert h_err[0].evidence["provider_errors"] == {
+            "analysis": "required_evidence_unavailable",
+            "yfinance_profile": "unavailable",
+        }
+        assert h_err[0].evidence["non_actionable_reasons"] == ["missing_market_cap"]
     finally:
-        runner.close()
+        runner_err.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1010,7 +993,7 @@ def test_prediction_markets_enrichment_passes_observed_at_and_handles_outages(
 # ---------------------------------------------------------------------------
 
 
-def test_rebuild_deferred_govt_health_preserves_model_deadline_exhausted_and_coverage(
+def test_cap_normalized_single_pass_preserves_model_deadline_exhausted_and_coverage(
     tmp_path: Path,
 ) -> None:
     tickers, contracts = _sample_verified_contracts(1, [20e6])
@@ -1043,50 +1026,32 @@ def test_rebuild_deferred_govt_health_preserves_model_deadline_exhausted_and_cov
             processed_at=session_close(SESSION),
         )
         try:
-            sigs, regime, health = runner._screen_for_horizon(
-                {"usaspending": {"data": {"contracts": contracts}}}, SESSION.isoformat(), "3m"
+            state.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
+            errs = runner._prefetch_govt_market_caps(state, ())
+            sigs, _regime, health = runner._screen_for_horizon(
+                state.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs
             )
             held_sigs, held_health = hold_incomplete_model_sample(sigs, health, incomplete=True)
-            assert held_health[0].status == "data_failure"
-            assert held_health[0].evidence["provider_errors"]["analysis"] == "model_deadline_exhausted"
-
-            state.horizon_signals["3m"] = (held_sigs, regime, held_health)
-            runner._prefetch_and_apply_govt_cap_normalization(state)
-            final_sigs, _, final_health = state.horizon_signals["3m"]
-            assert len(final_sigs) == expect_kept
+            assert len(held_sigs) == expect_kept
             if expect_kept:
-                assert final_sigs[0]["journal_only"] is True
-                assert final_sigs[0]["metadata"]["non_actionable_reason"] == "model_sample_incomplete"
-            rec = final_health[0]
+                assert held_sigs[0]["journal_only"] is True
+                assert held_sigs[0]["metadata"]["non_actionable_reason"] == "model_sample_incomplete"
+            rec = held_health[0]
             assert rec.status == "data_failure"
             assert rec.evidence["provider_errors"]["analysis"] == "model_deadline_exhausted"
             assert rec.evidence["model_coverage"] == {"complete": False, "reason": "model_deadline_exhausted"}
             assert rec.evidence["actionable_candidate_count"] == 0
-            assert rec.evidence["cap_normalization_deferred"] is False
+            assert "cap_normalization_deferred" not in rec.evidence
             assert rec.evidence["admission_manifest"]["budget"] == 3
         finally:
             runner.close()
 
-    # Direct helper check with empty population also preserves analysis + model_coverage.
-    from tradingagents.strategies.modules.admission import admit_candidates
-    from tradingagents.strategies.metrics.health import classify_strategy_run
 
-    base = classify_strategy_run(
-        epoch_id="ep", session=SESSION, policy_id="pol", strategy="govt_contracts",
-        data_sources=("usaspending",), candidates=[], provider_errors={}, exception=None,
-        admission_manifest=admit_candidates("govt_contracts", [], budget=None).admission_manifest,
-    )
-    _, held = hold_incomplete_model_sample([], [base], incomplete=True)
-    rebuilt = _rebuild_deferred_govt_health(held[0], admit_candidates("govt_contracts", [], budget=3), {})
-    assert rebuilt.status == "data_failure"
-    assert rebuilt.evidence["provider_errors"] == {"analysis": "model_deadline_exhausted"}
-    assert rebuilt.evidence["model_coverage"] == {"complete": False, "reason": "model_deadline_exhausted"}
-    assert rebuilt.evidence["cap_normalization_deferred"] is False
-
-
-def test_cap_normalized_finalizes_empty_unverified_and_blocked_only_paths(
+def test_cap_normalized_single_pass_empty_unverified_blocked_and_prior_zero_profile_fetches(
     tmp_path: Path,
 ) -> None:
+    from tradingagents.strategies.orchestration.event_identity import canonical_event_key
+
     tickers, verified_contracts = _sample_verified_contracts(1, [25e6])
     blocked_ticker = tickers[0]
     unverified_contract = {
@@ -1101,12 +1066,19 @@ def test_cap_normalized_finalizes_empty_unverified_and_blocked_only_paths(
         "recipient_identity_status": "missing_native_recipient",
         "amount": 30e6,
     }
+    prior_ek = canonical_event_key(
+        "govt_contracts",
+        blocked_ticker,
+        {"source": "usaspending", "award_key": verified_contracts[0]["award_key"], "award_id": verified_contracts[0]["award_id"]},
+        SESSION,
+    )
     cases = [
-        ("empty", [], "legitimate_no_event", None),
-        ("unverified_only", [unverified_contract], "data_failure", ["unverified_recipient_issuer"]),
-        ("blocked_only", verified_contracts, "legitimate_no_event", None),
+        ("empty", [], (blocked_ticker,), (), "legitimate_no_event", None),
+        ("unverified_only", [unverified_contract], (blocked_ticker,), (), "data_failure", ["unverified_recipient_issuer"]),
+        ("blocked_only", verified_contracts, (blocked_ticker,), (), "legitimate_no_event", None),
+        ("prior_evaluated_only", verified_contracts, (), (prior_ek,), "legitimate_no_event", None),
     ]
-    for label, contracts, expected_status, expected_reasons in cases:
+    for label, contracts, blocked_cfg, prior_eks, expected_status, expected_reasons in cases:
         profile_calls: list[list[str]] = []
 
         class CountingProfiles:
@@ -1119,7 +1091,7 @@ def test_cap_normalized_finalizes_empty_unverified_and_blocked_only_paths(
 
         cfg = GenerationConfig(
             enabled_strategies=("govt_contracts",),
-            blocked_tickers=(blocked_ticker,),
+            blocked_tickers=blocked_cfg,
             usaspending=USASpendingConfig(scoring_mode="cap_normalized"),
         )
         cohort = CohortConfig("c_3m_100k", str(tmp_path / label / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
@@ -1130,19 +1102,24 @@ def test_cap_normalized_finalizes_empty_unverified_and_blocked_only_paths(
             processed_at=session_close(SESSION),
         )
         try:
+            policy_id = runner._policy_id_for_horizon("3m")
+            prior_map = {policy_id: {(ek, "govt_contracts") for ek in prior_eks}} if prior_eks else None
+            state.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
+            errs = runner._prefetch_govt_market_caps(state, prior_eks)
+            assert profile_calls == [], label
+            assert state.shared_data["market_caps"] == {}, label
             sigs, regime, health = runner._screen_for_horizon(
-                {"usaspending": {"data": {"contracts": contracts}}}, SESSION.isoformat(), "3m"
+                state.shared_data,
+                SESSION.isoformat(),
+                "3m",
+                prior_timely_by_policy=prior_map,
+                govt_profile_errors=errs,
             )
-            assert sigs == []
-            assert health[0].evidence["cap_normalization_deferred"] is True
-            state.horizon_signals["3m"] = (sigs, regime, health)
-            runner._prefetch_and_apply_govt_cap_normalization(state)
-            assert profile_calls == []
-            final_health = state.horizon_signals["3m"][2]
-            assert runner._persist_horizon_health(final_health, SESSION, runner._policy_id_for_horizon("3m"))
+            assert sigs == [], label
+            assert runner._persist_horizon_health(health, SESSION, policy_id)
             persisted = runner._metric_store.read_strategy_health(state.epoch_id, session=SESSION)[0]
-            assert persisted.status == expected_status
-            assert persisted.evidence["cap_normalization_deferred"] is False
+            assert persisted.status == expected_status, label
+            assert "cap_normalization_deferred" not in persisted.evidence
             assert persisted.evidence["admission_manifest"]["budget"] == 3
             assert persisted.evidence.get("non_actionable_reasons") == expected_reasons
             if label == "unverified_only":
@@ -1150,7 +1127,6 @@ def test_cap_normalized_finalizes_empty_unverified_and_blocked_only_paths(
                 assert persisted.evidence["discovered_count"] == 1
                 assert persisted.evidence["admitted_count"] == 1
                 assert persisted.evidence["actionable_candidate_count"] == 0
-                assert state.horizon_signals["3m"][0] == []
         finally:
             runner.close()
 
@@ -1313,7 +1289,7 @@ def test_daily_pipeline_forwards_min_award_amount_in_absolute_legacy_mode(
 # ---------------------------------------------------------------------------
 
 
-def test_cap_normalized_preserves_strategy_defect_on_concurrent_deadline_and_uses_real_budget(
+def test_cap_normalized_preserves_strategy_defect_on_malformed_input_and_uses_real_budget(
     tmp_path: Path,
 ) -> None:
     cfg = GenerationConfig(
@@ -1333,26 +1309,24 @@ def test_cap_normalized_preserves_strategy_defect_on_concurrent_deadline_and_use
         processed_at=session_close(SESSION),
     )
     try:
-        sigs, regime, health = runner._screen_for_horizon(
-            {"usaspending": {"data": {"contracts": []}}}, SESSION.isoformat(), "3m"
+        state.shared_data = {"usaspending": {"data": {"contracts": ["not-a-mapping"]}}}
+        # Malformed contract payload returns {} without crashing or mutating market_caps,
+        # letting _screen_for_horizon isolate the defect cleanly.
+        assert runner._prefetch_govt_market_caps(state, ()) == {}
+        assert "market_caps" not in state.shared_data
+        sigs, _regime, health = runner._screen_for_horizon(
+            state.shared_data, SESSION.isoformat(), "3m"
         )
+        assert sigs == []
         assert health[0].status == "strategy_defect"
         assert health[0].evidence["error_type"] == "RuntimeError"
         assert health[0].evidence["error"] == "crosswalk boom"
         assert "cap_normalization_deferred" not in health[0].evidence
-
-        held_sigs, held_health = hold_incomplete_model_sample(sigs, health, incomplete=True)
-        state.horizon_signals["3m"] = (held_sigs, regime, held_health)
-        runner._prefetch_and_apply_govt_cap_normalization(state)
-        after = state.horizon_signals["3m"][2][0]
-        assert after.evidence["error_type"] == "RuntimeError"
-        assert after.evidence["error"] == "crosswalk boom"
-        assert "cap_normalization_deferred" not in after.evidence
-        assert "admission_manifest" not in after.evidence
+        assert "admission_manifest" not in health[0].evidence
     finally:
         runner.close()
 
-    # When market_caps is already supplied, screen() applies real budget=3 and skips Phase 2 rebuild.
+    # When market_caps is already supplied, prefetch skips profile fetches and screen() applies budget=3.
     tickers, contracts = _sample_verified_contracts(4, [40e6, 35e6, 30e6, 25e6])
     supplied_caps = {t: {"market_cap": 500e6, "as_of_date": SESSION.isoformat()} for t in tickers}
     profile_calls: list[list[str]] = []
@@ -1372,38 +1346,25 @@ def test_cap_normalized_preserves_strategy_defect_on_concurrent_deadline_and_use
         processed_at=session_close(SESSION),
     )
     try:
-        sigs_s, regime_s, health_s = runner_s._screen_for_horizon(
-            {"usaspending": {"data": {"contracts": contracts}}, "market_caps": supplied_caps},
-            SESSION.isoformat(),
-            "3m",
+        state_s.shared_data = {
+            "usaspending": {"data": {"contracts": contracts}},
+            "market_caps": supplied_caps,
+        }
+        assert runner_s._prefetch_govt_market_caps(state_s, ()) == {}
+        assert profile_calls == []
+        sigs_s, _regime_s, health_s = runner_s._screen_for_horizon(
+            state_s.shared_data, SESSION.isoformat(), "3m"
         )
         assert len(sigs_s) == 3
         assert health_s[0].evidence["admission_manifest"]["budget"] == 3
         assert "cap_normalization_deferred" not in health_s[0].evidence
-        state_s.horizon_signals["3m"] = (sigs_s, regime_s, health_s)
-        runner_s._prefetch_and_apply_govt_cap_normalization(state_s)
-        assert profile_calls == []
-        assert "cap_normalization_deferred" not in state_s.horizon_signals["3m"][2][0].evidence
     finally:
         runner_s.close()
 
 
-def test_deferred_govt_health_preserves_retained_late_and_matches_legacy_unverified_counts(
-    tmp_path: Path,
+def test_single_pass_cap_norm_matches_legacy_unverified_counts_and_retained_late(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from dataclasses import replace
-    from tradingagents.strategies.metrics.health import classify_strategy_run
-    from tradingagents.strategies.modules.admission import admit_candidates
-
-    base = classify_strategy_run(
-        epoch_id="ep", session=SESSION, policy_id="pol", strategy="govt_contracts",
-        data_sources=("usaspending",), candidates=[], provider_errors={}, exception=None,
-        admission_manifest=admit_candidates("govt_contracts", [], budget=None).admission_manifest,
-    )
-    with_late = replace(base, evidence={**base.evidence, "retained_late_candidates": 2, "cap_normalization_deferred": True})
-    rebuilt = _rebuild_deferred_govt_health(with_late, admit_candidates("govt_contracts", [], budget=3), {})
-    assert rebuilt.evidence.get("retained_late_candidates") == 2
-
     tickers, verified = _sample_verified_contracts(1, [30e6])
     unverified = {
         "award_id": "UNV-MIX-1",
@@ -1416,6 +1377,23 @@ def test_deferred_govt_health_preserves_retained_late_and_matches_legacy_unverif
         "recipient_uei": "",
         "recipient_identity_status": "missing_native_recipient",
         "amount": 30e6,
+    }
+    prev_day = (SESSION - timedelta(days=1)).isoformat()
+    retained_sig = {
+        "ticker": "LMT",
+        "strategy": "govt_contracts",
+        "direction": "long",
+        "score": 0.80,
+        "raw_signal_score": 0.80,
+        "journal_only": False,
+        "metadata": {
+            "source": "usaspending",
+            "award_id": "AWD-RET-1",
+            "award_key": "KEY-RET-1",
+            "base_obligation_date": prev_day,
+            "observed_at": f"{prev_day}T21:30:00Z",
+            "retained_from_signal_id": "sig-ret-1",
+        },
     }
 
     class StaticProfiles:
@@ -1441,11 +1419,11 @@ def test_deferred_govt_health_preserves_retained_late_and_matches_legacy_unverif
         )
         try:
             leg_sigs, _, leg_h = r_leg._screen_for_horizon({"usaspending": {"data": {"contracts": contracts}}}, SESSION.isoformat(), "3m")
-            cap_sigs, cap_reg, cap_h = r_cap._screen_for_horizon({"usaspending": {"data": {"contracts": contracts}}}, SESSION.isoformat(), "3m")
-            cap_h_late = [replace(cap_h[0], evidence={**cap_h[0].evidence, "retained_late_candidates": 2})]
-            s_cap.horizon_signals["3m"] = (cap_sigs, cap_reg, cap_h_late)
-            r_cap._prefetch_and_apply_govt_cap_normalization(s_cap)
-            final_sigs, _, final_h = s_cap.horizon_signals["3m"]
+            s_cap.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
+            errs = r_cap._prefetch_govt_market_caps(s_cap, ())
+            cap_sigs, cap_reg, cap_h = r_cap._screen_for_horizon(
+                s_cap.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs
+            )
 
             def _summary(rec: Any, sigs: list[dict[str, Any]]) -> tuple[Any, ...]:
                 return (
@@ -1459,8 +1437,11 @@ def test_deferred_govt_health_preserves_retained_late_and_matches_legacy_unverif
                 )
 
             assert _summary(leg_h[0], leg_sigs) == expected_tuple, label
-            assert _summary(final_h[0], final_sigs) == expected_tuple, label
-            assert final_h[0].evidence["retained_late_candidates"] == 2
+            assert _summary(cap_h[0], cap_sigs) == expected_tuple, label
+            monkeypatch.setattr(r_cap, "_pending_late_signals", lambda *_a: [json.loads(json.dumps(retained_sig))])
+            comb_sigs, comb_h = r_cap._include_retained_late_signals(s_cap, "3m", cap_sigs, cap_h)
+            assert comb_h[0].evidence["retained_late_candidates"] == 1
+            s_cap.horizon_signals["3m"] = (comb_sigs, cap_reg, comb_h)
             assert r_cap._validate_candidate_identities(s_cap) is None
         finally:
             r_leg.close()
@@ -1468,11 +1449,11 @@ def test_deferred_govt_health_preserves_retained_late_and_matches_legacy_unverif
 
 
 # ---------------------------------------------------------------------------
-# Round 4 regressions (#98 P1 #1, P1 #2, Material #2)
+# Single-pass cap-normalization admission & retained-late regressions
 # ---------------------------------------------------------------------------
 
 
-def test_deferred_cap_norm_excludes_unverified_above_budget_without_data_failure(
+def test_single_pass_cap_norm_excludes_unverified_above_budget_without_data_failure(
     tmp_path: Path,
 ) -> None:
     assert_worktree_import()
@@ -1518,28 +1499,28 @@ def test_deferred_cap_norm_excludes_unverified_above_budget_without_data_failure
 
     r_leg, _ = _seed_runner(tmp_path / "leg", [cohort], leg_cfg, {}, tickers, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
     r_inl, _ = _seed_runner(tmp_path / "inl", [cohort], cap_cfg, {}, tickers, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
-    r_def, s_def = _seed_runner(
-        tmp_path / "def", [cohort], cap_cfg, {}, tickers,
+    r_pre, s_pre = _seed_runner(
+        tmp_path / "pre", [cohort], cap_cfg, {}, tickers,
         registry=SimpleNamespace(get=lambda n: StaticProfiles() if n == "enrichment" else None),
         strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION),
     )
     try:
         leg_sigs, _, leg_h = r_leg._screen_for_horizon({"usaspending": {"data": {"contracts": contracts}}}, SESSION.isoformat(), "3m")
         inl_sigs, _, inl_h = r_inl._screen_for_horizon({"usaspending": {"data": {"contracts": contracts}}, "market_caps": caps}, SESSION.isoformat(), "3m")
-        def_sigs, def_reg, def_h = r_def._screen_for_horizon({"usaspending": {"data": {"contracts": contracts}}}, SESSION.isoformat(), "3m")
-        assert def_h[0].evidence["non_actionable_reasons"] == ["unverified_recipient_issuer"]
-        s_def.horizon_signals["3m"] = (def_sigs, def_reg, def_h)
-        r_def._prefetch_and_apply_govt_cap_normalization(s_def)
-        fin_sigs, _, fin_h = s_def.horizon_signals["3m"]
+        s_pre.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
+        errs = r_pre._prefetch_govt_market_caps(s_pre, ())
+        fin_sigs, _, fin_h = r_pre._screen_for_horizon(
+            s_pre.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs
+        )
 
         assert _snapshot(leg_h[0], leg_sigs) == expected
         assert _snapshot(inl_h[0], inl_sigs) == expected
         assert _snapshot(fin_h[0], fin_sigs) == expected
-        assert fin_h[0].evidence["cap_normalization_deferred"] is False
+        assert "cap_normalization_deferred" not in fin_h[0].evidence
     finally:
         r_leg.close()
         r_inl.close()
-        r_def.close()
+        r_pre.close()
 
     # unverified_only (admitted into pop) and model_deadline_exhausted still report data_failure.
     r_unv, s_unv = _seed_runner(
@@ -1553,28 +1534,30 @@ def test_deferred_cap_norm_excludes_unverified_above_budget_without_data_failure
         strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION),
     )
     try:
-        u_sigs, u_reg, u_h = r_unv._screen_for_horizon({"usaspending": {"data": {"contracts": [unverified]}}}, SESSION.isoformat(), "3m")
-        s_unv.horizon_signals["3m"] = (u_sigs, u_reg, u_h)
-        r_unv._prefetch_and_apply_govt_cap_normalization(s_unv)
-        u_fin = s_unv.horizon_signals["3m"][2][0]
-        assert u_fin.status == "data_failure"
-        assert u_fin.evidence["provider_errors"] == {"analysis": "required_evidence_unavailable"}
-        assert u_fin.evidence["non_actionable_reasons"] == ["unverified_recipient_issuer"]
+        s_unv.shared_data = {"usaspending": {"data": {"contracts": [unverified]}}}
+        u_errs = r_unv._prefetch_govt_market_caps(s_unv, ())
+        _, _, u_h = r_unv._screen_for_horizon(
+            s_unv.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=u_errs
+        )
+        assert u_h[0].status == "data_failure"
+        assert u_h[0].evidence["provider_errors"] == {"analysis": "required_evidence_unavailable"}
+        assert u_h[0].evidence["non_actionable_reasons"] == ["unverified_recipient_issuer"]
 
-        d_sigs, d_reg, d_h = r_dl._screen_for_horizon({"usaspending": {"data": {"contracts": contracts}}}, SESSION.isoformat(), "3m")
-        d_sigs, d_h = hold_incomplete_model_sample(d_sigs, d_h, incomplete=True)
-        s_dl.horizon_signals["3m"] = (d_sigs, d_reg, d_h)
-        r_dl._prefetch_and_apply_govt_cap_normalization(s_dl)
-        d_fin = s_dl.horizon_signals["3m"][2][0]
-        assert d_fin.status == "data_failure"
-        assert d_fin.evidence["provider_errors"] == {"analysis": "model_deadline_exhausted"}
-        assert d_fin.evidence["actionable_candidate_count"] == 0
+        s_dl.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
+        d_errs = r_dl._prefetch_govt_market_caps(s_dl, ())
+        d_sigs, _, d_h = r_dl._screen_for_horizon(
+            s_dl.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=d_errs
+        )
+        _, d_fin_h = hold_incomplete_model_sample(d_sigs, d_h, incomplete=True)
+        assert d_fin_h[0].status == "data_failure"
+        assert d_fin_h[0].evidence["provider_errors"] == {"analysis": "model_deadline_exhausted"}
+        assert d_fin_h[0].evidence["actionable_candidate_count"] == 0
     finally:
         r_unv.close()
         r_dl.close()
 
 
-def test_deferred_cap_norm_preserves_retained_late_signals_without_remcap_or_budget_displacement(
+def test_single_pass_cap_norm_preserves_retained_late_signals_without_remcap_or_budget_displacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert_worktree_import()
@@ -1616,129 +1599,58 @@ def test_deferred_cap_norm_preserves_retained_late_signals_without_remcap_or_bud
             ret_ticker: {"market_cap": ret_today_mcap, "as_of_date": SESSION.isoformat()},
             **{t: {"market_cap": 1e9, "as_of_date": SESSION.isoformat()} for t in fresh_tickers},
         }
-        for mode in ("run_horizon_screening", "direct_prefetch"):
-            fetched: list[list[str]] = []
+        fetched: list[list[str]] = []
 
-            class SpyProfiles:
-                def is_available(self) -> bool:
-                    return True
+        class SpyProfiles:
+            def is_available(self) -> bool:
+                return True
 
-                def fetch_profiles(self, req: list[str], pmap: dict[str, Any] = profiles_map) -> dict[str, Any]:
-                    fetched.append(list(req))
-                    return {"profiles": {t: pmap[t] for t in req if t in pmap}}
+            def fetch_profiles(self, req: list[str], pmap: dict[str, Any] = profiles_map) -> dict[str, Any]:
+                fetched.append(list(req))
+                return {"profiles": {t: pmap[t] for t in req if t in pmap}}
 
-            case_dir = tmp_path / label / mode
-            cohort = CohortConfig("c_3m_100k", str(case_dir / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
-            cfg = GenerationConfig(
-                enabled_strategies=("govt_contracts",),
-                usaspending=USASpendingConfig(scoring_mode="cap_normalized"),
-            )
-            runner, state = _seed_runner(
-                case_dir, [cohort], cfg, {}, tickers,
-                registry=SimpleNamespace(get=lambda n, sp=SpyProfiles(): sp if n == "enrichment" else None),
-                strategies=[GovtContractsStrategy()],
-                processed_at=session_close(SESSION),
-            )
-            try:
-                ret_copy = json.loads(json.dumps(retained_sig))
-                if mode == "run_horizon_screening":
-                    monkeypatch.setattr(
-                        runner.data_acquisition,
-                        "fetch_all_data",
-                        lambda *_a, **_kw: {"usaspending": {"data": {"contracts": fresh_contracts}}},
-                    )
-                    monkeypatch.setattr(runner, "_pending_late_signals", lambda *_a: [ret_copy])
-                    for book in runner.cohorts:
-                        book.executor.validated_execution_reference_bars = lambda *_a: {}
-                    assert runner._run_horizon_screening(state) is None
-                else:
-                    sigs, reg, health = runner._screen_for_horizon(
-                        {"usaspending": {"data": {"contracts": fresh_contracts}}}, SESSION.isoformat(), "3m"
-                    )
-                    # Inject retained directly to exercise explicit partition inside prefetch helper.
-                    from dataclasses import replace as _dc_replace
-                    h_with_late = [_dc_replace(health[0], evidence={**health[0].evidence, "retained_late_candidates": 1})]
-                    state.horizon_signals["3m"] = ([ret_copy, *sigs], reg, h_with_late)
-                    runner._prefetch_and_apply_govt_cap_normalization(state)
-
-                assert fetched == [sorted(fresh_tickers)], (label, mode, fetched)
-                final_sigs, _, final_health = state.horizon_signals["3m"]
-                by_ticker = {s["ticker"]: s for s in final_sigs}
-                assert set(by_ticker) == {ret_ticker, *fresh_tickers}, (label, mode)
-                assert by_ticker[ret_ticker] == retained_sig, (label, mode)
-                for ft in fresh_tickers:
-                    assert by_ticker[ft]["score"] == pytest.approx(0.40), (label, mode, ft)
-                    assert by_ticker[ft]["journal_only"] is False
-                rec = final_health[0]
-                assert rec.status == "signals"
-                assert rec.evidence["discovered_count"] == 3
-                assert rec.evidence["admitted_count"] == 3
-                assert rec.evidence["excluded_count"] == 0
-                assert rec.evidence["retained_late_candidates"] == 1
-                assert rec.evidence["cap_normalization_deferred"] is False
-                assert runner._validate_candidate_identities(state) is None
-            finally:
-                runner.close()
-
-    # Cross-horizon model_deadline_exhausted still holds both finalized deferred govt and retained late signals.
-    dl_dir = tmp_path / "cross_horizon_deadline"
-    cohorts = [
-        CohortConfig("c_3m_100k", str(dl_dir / "c3m"), "3m", "100k", use_llm=False, committee_mode="formula"),
-        CohortConfig("c_30d_100k", str(dl_dir / "c30d"), "30d", "100k", use_llm=False, committee_mode="formula"),
-    ]
-    cfg = GenerationConfig(
-        enabled_strategies=("govt_contracts",),
-        usaspending=USASpendingConfig(scoring_mode="cap_normalized"),
-    )
-
-    class OkProfiles:
-        def is_available(self) -> bool:
-            return True
-
-        def fetch_profiles(self, req: list[str]) -> dict[str, Any]:
-            return {"profiles": {t: {"market_cap": 1e9, "as_of_date": SESSION.isoformat()} for t in req}}
-
-    runner, state = _seed_runner(
-        dl_dir, cohorts, cfg, {}, tickers,
-        registry=SimpleNamespace(get=lambda n: OkProfiles() if n == "enrichment" else None),
-        strategies=[GovtContractsStrategy()],
-        processed_at=session_close(SESSION),
-    )
-    try:
-        orig_screen = runner._screen_for_horizon
-
-        def _screen_with_30d_timeout(data: dict[str, Any], dt: str, horizon: str):
-            sigs, reg, h = orig_screen(data, dt, horizon)
-            if horizon == "30d":
-                sigs, h = hold_incomplete_model_sample(sigs, h, incomplete=True)
-            return sigs, reg, h
-
-        monkeypatch.setattr(
-            runner.data_acquisition,
-            "fetch_all_data",
-            lambda *_a, **_kw: {"usaspending": {"data": {"contracts": fresh_contracts[:1]}}},
+        case_dir = tmp_path / label
+        cohort = CohortConfig("c_3m_100k", str(case_dir / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
+        cfg = GenerationConfig(
+            enabled_strategies=("govt_contracts",),
+            usaspending=USASpendingConfig(scoring_mode="cap_normalized"),
         )
-        monkeypatch.setattr(runner, "_screen_for_horizon", _screen_with_30d_timeout)
-        monkeypatch.setattr(
-            runner,
-            "_pending_late_signals",
-            lambda book, *_a: [json.loads(json.dumps(retained_sig))] if book.config.horizon == "3m" else [],
+        runner, state = _seed_runner(
+            case_dir, [cohort], cfg, {}, tickers,
+            registry=SimpleNamespace(get=lambda n, sp=SpyProfiles(): sp if n == "enrichment" else None),
+            strategies=[GovtContractsStrategy()],
+            processed_at=session_close(SESSION),
         )
-        for book in runner.cohorts:
-            book.executor.validated_execution_reference_bars = lambda *_a: {}
-        assert runner._run_horizon_screening(state) is None
-        assert state.model_coverage == {"complete": False, "reason": "model_deadline_exhausted"}
-        sigs_3m, _, health_3m = state.horizon_signals["3m"]
-        assert {s["ticker"] for s in sigs_3m} == {ret_ticker, fresh_tickers[0]}
-        assert all(s["journal_only"] is True for s in sigs_3m)
-        assert all(s["metadata"]["analysis_failure_reason"] == "model_deadline_exhausted" for s in sigs_3m)
-        assert health_3m[0].status == "data_failure"
-        assert health_3m[0].evidence["provider_errors"]["analysis"] == "model_deadline_exhausted"
-        assert health_3m[0].evidence["actionable_candidate_count"] == 0
-        assert health_3m[0].evidence["cap_normalization_deferred"] is False
-        assert health_3m[0].evidence["retained_late_candidates"] == 1
-    finally:
-        runner.close()
+        try:
+            ret_copy = json.loads(json.dumps(retained_sig))
+            state.shared_data = {"usaspending": {"data": {"contracts": fresh_contracts}}}
+            errs = runner._prefetch_govt_market_caps(state, ())
+            sigs, reg, health = runner._screen_for_horizon(
+                state.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs
+            )
+            monkeypatch.setattr(runner, "_pending_late_signals", lambda *_a: [ret_copy])
+            final_sigs, final_health = runner._include_retained_late_signals(
+                state, "3m", sigs, health
+            )
+            state.horizon_signals["3m"] = (final_sigs, reg, final_health)
+
+            assert fetched == [sorted(fresh_tickers)], (label, fetched)
+            by_ticker = {s["ticker"]: s for s in final_sigs}
+            assert set(by_ticker) == {ret_ticker, *fresh_tickers}, label
+            assert by_ticker[ret_ticker] == retained_sig, label
+            for ft in fresh_tickers:
+                assert by_ticker[ft]["score"] == pytest.approx(0.40), (label, ft)
+                assert by_ticker[ft]["journal_only"] is False
+            rec = final_health[0]
+            assert rec.status == "signals"
+            assert rec.evidence["discovered_count"] == 3
+            assert rec.evidence["admitted_count"] == 3
+            assert rec.evidence["excluded_count"] == 0
+            assert rec.evidence["retained_late_candidates"] == 1
+            assert "cap_normalization_deferred" not in rec.evidence
+            assert runner._validate_candidate_identities(state) is None
+        finally:
+            runner.close()
 
 
 def test_pm_error_details_invalid_dict_shape_and_multi_entry_same_venue(tmp_path: Path) -> None:
@@ -1898,14 +1810,12 @@ def test_govt_contracts_verified_no_listed_target_is_not_data_failure(
         assert "provider_errors" not in h_priv[0].evidence
         assert h_priv[0].evidence["actionable_candidate_count"] == 0
 
-        cap_sigs, cap_reg, cap_h = r_cap._screen_for_horizon(
-            {"usaspending": {"data": {"contracts": [*verified, private_award]}, "coverage": complete_cov}},
-            SESSION.isoformat(), "3m",
+        s_cap.shared_data = {"usaspending": {"data": {"contracts": [*verified, private_award]}, "coverage": complete_cov}}
+        errs_cap = r_cap._prefetch_govt_market_caps(s_cap, ())
+        _, _, fin_h_list = r_cap._screen_for_horizon(
+            s_cap.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs_cap
         )
-        assert cap_h[0].status == "signals"
-        s_cap.horizon_signals["3m"] = (cap_sigs, cap_reg, cap_h)
-        r_cap._prefetch_and_apply_govt_cap_normalization(s_cap)
-        fin_h = s_cap.horizon_signals["3m"][2][0]
+        fin_h = fin_h_list[0]
         assert fin_h.status == "signals"
         assert "provider_errors" not in fin_h.evidence
         assert fin_h.evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
@@ -2097,37 +2007,25 @@ def test_govt_contracts_partial_crosswalk_unresolved_does_not_degrade_verified_n
         assert h_leg[0].evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
         assert h_leg[0].evidence["actionable_candidate_count"] == 1
 
-        # 2. cap_normalized deferred: 1 verified + 2 reviewed private -> healthy before & after finalization
-        cap_sigs, cap_reg, cap_h = r_cap._screen_for_horizon(
-            {"usaspending": {"data": {"contracts": [*verified, priv_1, priv_2]}, "coverage": partial_cov}},
-            SESSION.isoformat(), "3m",
+        # 2. cap_normalized single-pass: 1 verified + 2 reviewed private -> healthy
+        s_cap.shared_data = {"usaspending": {"data": {"contracts": [*verified, priv_1, priv_2]}, "coverage": partial_cov}}
+        errs_cap = r_cap._prefetch_govt_market_caps(s_cap, ())
+        _, _, fin_h_list = r_cap._screen_for_horizon(
+            s_cap.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs_cap
         )
-        assert cap_h[0].status == "signals"
-        assert "provider_errors" not in cap_h[0].evidence
-        s_cap.horizon_signals["3m"] = (cap_sigs, cap_reg, cap_h)
-        r_cap._prefetch_and_apply_govt_cap_normalization(s_cap)
-        fin_h = s_cap.horizon_signals["3m"][2][0]
+        fin_h = fin_h_list[0]
         assert fin_h.status == "signals"
         assert "provider_errors" not in fin_h.evidence
         assert fin_h.evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
         assert fin_h.evidence["actionable_candidate_count"] == 1
 
-        # 3. cap_normalized deferred: smaller unresolved is clean scope-skip pre-finalization, then excluded by budget=3
-        ex_sigs, ex_reg, ex_h = r_cap_excl._screen_for_horizon(
-            {"usaspending": {"data": {"contracts": [*verified, priv_1, priv_2, small_unv]}, "coverage": partial_cov}},
-            SESSION.isoformat(), "3m",
+        # 3. cap_normalized single-pass: smaller unresolved excluded by budget=3 immediately
+        s_cap_excl.shared_data = {"usaspending": {"data": {"contracts": [*verified, priv_1, priv_2, small_unv]}, "coverage": partial_cov}}
+        errs_ex = r_cap_excl._prefetch_govt_market_caps(s_cap_excl, ())
+        _, _, fin_ex_h_list = r_cap_excl._screen_for_horizon(
+            s_cap_excl.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs_ex
         )
-        assert ex_h[0].status == "signals"
-        assert "provider_errors" not in ex_h[0].evidence
-        assert ex_h[0].evidence["non_actionable_reasons"] == [
-            "unverified_recipient_issuer",
-            "verified_no_listed_target",
-        ]
-        assert ex_h[0].evidence["unreviewed_award_count"] == 1
-        assert ex_h[0].evidence["unreviewed_award_ids"] == ["UNV-SMALL-1"]
-        s_cap_excl.horizon_signals["3m"] = (ex_sigs, ex_reg, ex_h)
-        r_cap_excl._prefetch_and_apply_govt_cap_normalization(s_cap_excl)
-        fin_ex_h = s_cap_excl.horizon_signals["3m"][2][0]
+        fin_ex_h = fin_ex_h_list[0]
         assert fin_ex_h.status == "signals"
         assert "provider_errors" not in fin_ex_h.evidence
         assert fin_ex_h.evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
@@ -2150,15 +2048,12 @@ def test_govt_contracts_partial_crosswalk_unresolved_does_not_degrade_verified_n
         assert h_leg_admit[0].evidence["unreviewed_award_count"] == 1
         assert h_leg_admit[0].evidence["unreviewed_award_ids"] == ["UNV-LARGE-1"]
 
-        ad_sigs, ad_reg, ad_h = r_cap_admit._screen_for_horizon(
-            {"usaspending": {"data": {"contracts": [*verified, priv_1, large_unv]}, "coverage": partial_cov}},
-            SESSION.isoformat(), "3m",
+        s_cap_admit.shared_data = {"usaspending": {"data": {"contracts": [*verified, priv_1, large_unv]}, "coverage": partial_cov}}
+        errs_ad = r_cap_admit._prefetch_govt_market_caps(s_cap_admit, ())
+        _, _, fin_ad_h_list = r_cap_admit._screen_for_horizon(
+            s_cap_admit.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs_ad
         )
-        assert ad_h[0].status == "signals"
-        assert "provider_errors" not in ad_h[0].evidence
-        s_cap_admit.horizon_signals["3m"] = (ad_sigs, ad_reg, ad_h)
-        r_cap_admit._prefetch_and_apply_govt_cap_normalization(s_cap_admit)
-        fin_ad_h = s_cap_admit.horizon_signals["3m"][2][0]
+        fin_ad_h = fin_ad_h_list[0]
         assert fin_ad_h.status == "signals"
         assert "provider_errors" not in fin_ad_h.evidence
         assert fin_ad_h.evidence["non_actionable_reasons"] == [
@@ -2179,14 +2074,12 @@ def test_govt_contracts_partial_crosswalk_unresolved_does_not_degrade_verified_n
         assert h_skip_leg[0].evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
         assert h_skip_leg[0].evidence["actionable_candidate_count"] == 1
 
-        sk_sigs, sk_reg, sk_h = r_skip_cap._screen_for_horizon(
-            {"usaspending": {"data": {"contracts": [*verified, priv_1, priv_2]}, "coverage": capped_partial_cov}},
-            SESSION.isoformat(), "3m",
+        s_skip_cap.shared_data = {"usaspending": {"data": {"contracts": [*verified, priv_1, priv_2]}, "coverage": capped_partial_cov}}
+        errs_sk = r_skip_cap._prefetch_govt_market_caps(s_skip_cap, ())
+        _, _, fin_sk_h_list = r_skip_cap._screen_for_horizon(
+            s_skip_cap.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs_sk
         )
-        assert sk_h[0].status == "signals"
-        s_skip_cap.horizon_signals["3m"] = (sk_sigs, sk_reg, sk_h)
-        r_skip_cap._prefetch_and_apply_govt_cap_normalization(s_skip_cap)
-        fin_sk_h = s_skip_cap.horizon_signals["3m"][2][0]
+        fin_sk_h = fin_sk_h_list[0]
         assert fin_sk_h.status == "signals"
         assert "provider_errors" not in fin_sk_h.evidence
         assert fin_sk_h.evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
@@ -2389,10 +2282,12 @@ def test_govt_contracts_verified_no_listed_target_coverage_fail_closed(
             registry=enr_registry, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION),
         )
         try:
-            sigs, reg, cap_h = r_cap._screen_for_horizon({"usaspending": usa_payload}, SESSION.isoformat(), "3m")
-            s_cap.horizon_signals["3m"] = (sigs, reg, cap_h)
-            r_cap._prefetch_and_apply_govt_cap_normalization(s_cap)
-            fin_h = s_cap.horizon_signals["3m"][2][0]
+            s_cap.shared_data = {"usaspending": usa_payload}
+            errs = r_cap._prefetch_govt_market_caps(s_cap, ())
+            _, _, fin_h_list = r_cap._screen_for_horizon(
+                s_cap.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs
+            )
+            fin_h = fin_h_list[0]
             assert fin_h.status == "data_failure", label
             assert fin_h.evidence["provider_errors"] == {"analysis": "required_evidence_unavailable"}, label
         finally:
@@ -2486,22 +2381,18 @@ def test_govt_contracts_clean_unverified_scope_skip_both_modes_and_quiet_anomaly
             assert leg_h[0].evidence["unreviewed_award_ids"] == ["UNV-CLEAN-1"]
             assert len(leg_sigs) == expected_actionable
 
-            cap_sigs, cap_reg, cap_h = r_cap._screen_for_horizon(
-                {"usaspending": {"data": {"contracts": contracts}, "coverage": cov}},
-                SESSION.isoformat(), "3m",
+            s_cap.shared_data = {"usaspending": {"data": {"contracts": contracts}, "coverage": cov}}
+            errs = r_cap._prefetch_govt_market_caps(s_cap, ())
+            fin_sigs, _, fin_h = r_cap._screen_for_horizon(
+                s_cap.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs
             )
-            assert cap_h[0].status == "signals"
-            assert "provider_errors" not in cap_h[0].evidence
-            s_cap.horizon_signals["3m"] = (cap_sigs, cap_reg, cap_h)
-            r_cap._prefetch_and_apply_govt_cap_normalization(s_cap)
-            fin_sigs, _, fin_h = s_cap.horizon_signals["3m"]
             assert fin_h[0].status == "signals"
             assert "provider_errors" not in fin_h[0].evidence
             assert fin_h[0].evidence["non_actionable_reasons"] == ["unverified_recipient_issuer"]
             assert fin_h[0].evidence["actionable_candidate_count"] == expected_actionable
             assert fin_h[0].evidence["unreviewed_award_count"] == 1
             assert fin_h[0].evidence["unreviewed_award_ids"] == ["UNV-CLEAN-1"]
-            assert fin_h[0].evidence["cap_normalization_deferred"] is False
+            assert "cap_normalization_deferred" not in fin_h[0].evidence
             assert len(fin_sigs) == expected_actionable
         finally:
             r_leg.close()
@@ -2644,10 +2535,12 @@ def test_govt_contracts_unverified_issuer_fail_closed_matrix(
         assert "unreviewed_award_ids" not in h_leg[0].evidence
         assert "unreviewed_award_count" not in h_leg[0].evidence
 
-        sigs, reg, cap_h = r_cap._screen_for_horizon({"usaspending": usa_payload}, SESSION.isoformat(), "3m")
-        s_cap.horizon_signals["3m"] = (sigs, reg, cap_h)
-        r_cap._prefetch_and_apply_govt_cap_normalization(s_cap)
-        fin_h = s_cap.horizon_signals["3m"][2][0]
+        s_cap.shared_data = {"usaspending": usa_payload}
+        errs = r_cap._prefetch_govt_market_caps(s_cap, ())
+        _, _, fin_h_list = r_cap._screen_for_horizon(
+            s_cap.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs
+        )
+        fin_h = fin_h_list[0]
         assert fin_h.status == "data_failure", label
         assert fin_h.evidence["provider_errors"] == {"analysis": "required_evidence_unavailable"}, label
         assert "unreviewed_award_ids" not in fin_h.evidence
