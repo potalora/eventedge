@@ -64,11 +64,12 @@ from tradingagents.strategies.metrics.identity import (
     signal_id as metric_signal_id,
 )
 from tradingagents.strategies.metrics.models import (
-    VALID_CANDIDATE_ISSUE_SEVERITIES,
+    VALID_CANDIDATE_REASON_CODES,
     CandidateIssueSeverity,
     StrategyHealthRecord,
     has_blocking_candidate_issues,
     is_blocking_candidate_issue,
+    parse_candidate_issue_payload,
     resolve_candidate_issue_severity,
 )
 from tradingagents.strategies.metrics.store import MetricStore
@@ -139,9 +140,7 @@ from tradingagents.strategies.trading.portfolio_policy import (
 logger = logging.getLogger(__name__)
 
 OPTIONAL_ENRICHMENT_SOURCES = frozenset({"openbb", "enrichment", "prediction_markets"})
-_CANDIDATE_REASON_CODES = frozenset(
-    {"provider_error", "missing_data", "stale_data", "invalid_data", "insufficient_history"}
-)
+_CANDIDATE_REASON_CODES = VALID_CANDIDATE_REASON_CODES
 _MUTABLE_EVIDENCE_KEYS = frozenset(
     {
         "llm_analysis",
@@ -1445,46 +1444,16 @@ class DailyRunner:
                         (state.epoch_id, session.isoformat()),
                     ).fetchall()
                 for r_id, r_ep, r_sess, r_dep, r_tk, r_json in rows:
-                    try:
-                        raw = json.loads(r_json) if r_json else {}
-                    except ValueError:
-                        raw = {}
-                    raw_is_valid_schema = (
-                        isinstance(raw, dict)
-                        and set(raw) <= {"reason_code", "detail", "severity"}
-                        and isinstance(raw.get("reason_code"), str)
-                        and raw["reason_code"] in _CANDIDATE_REASON_CODES
-                        and isinstance(raw.get("detail", ""), str)
-                        and (
-                            "severity" not in raw
-                            or (
-                                isinstance(raw["severity"], str)
-                                and raw["severity"] in VALID_CANDIDATE_ISSUE_SEVERITIES
-                            )
-                        )
+                    _, r_code, _, r_sev, _ = parse_candidate_issue_payload(
+                        r_json, str(r_dep), allow_affected_cohorts=False
                     )
-                    r_code = (
-                        raw.get("reason_code")
-                        if isinstance(raw, dict) and raw.get("reason_code") in _CANDIDATE_REASON_CODES
-                        else "invalid_data"
-                    )
-                    if raw_is_valid_schema:
-                        r_sev = resolve_candidate_issue_severity(
-                            {
-                                "dependency_kind": str(r_dep),
-                                "reason_code": str(r_code),
-                                **({"severity": raw["severity"]} if "severity" in raw else {}),
-                            }
-                        )
-                    else:
-                        r_sev = "provider_outage"
                     state.candidate_issue_references.append(
                         {
                             "issue_id": str(r_id),
                             "epoch_id": str(r_ep),
                             "session": str(r_sess),
                             "dependency_kind": str(r_dep),
-                            "reason_code": str(r_code),
+                            "reason_code": r_code,
                             "severity": r_sev,
                             "ticker": str(r_tk),
                             "affected_cohorts": all_cohort_names,
@@ -1528,9 +1497,9 @@ class DailyRunner:
                     "trades_closed": [f.fill_id for f in fills if f.side in {"sell", "cover"}],
                     "replayed": True,
                     "error": False,
-                    "degraded": bool(blocking_issues),
+                    "degraded": bool(blocking_issues) or tampered_issues,
                     "execution_valid": True,
-                    "staging_valid": not blocking_issues,
+                    "staging_valid": not blocking_issues and not tampered_issues,
                     "candidate_bar_quarantines": ref_bar_quarantines,
                     "governed_failure_map": {},
                     **(

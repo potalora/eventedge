@@ -23,8 +23,7 @@ from tradingagents.strategies.config import (
 )
 from tradingagents.strategies.metrics.models import (
     has_blocking_candidate_issues,
-    is_blocking_candidate_issue,
-    resolve_candidate_issue_severity,
+    parse_candidate_issue_payload,
 )
 from tradingagents.strategies.orchestration._io import (
     CANONICAL_COHORTS,
@@ -1322,14 +1321,10 @@ def detect_quiet_anomalies(
            WHERE session <= ? AND (? IS NULL OR epoch_id = ?)""",
         (session, epoch_id, epoch_id),
     ):
-        payload = _safe_json_map(r_payload)
-        issue_entry: dict[str, Any] = {
-            "dependency_kind": str(r_dep_kind),
-            "reason_code": str(payload.get("reason_code", "")),
-        }
-        if "severity" in payload:
-            issue_entry["severity"] = payload["severity"]
-        if is_blocking_candidate_issue(issue_entry):
+        _, _, _, severity, _ = parse_candidate_issue_payload(
+            r_payload, str(r_dep_kind), allow_affected_cohorts=True
+        )
+        if severity != "isolated":
             issue_degraded_sessions.add(str(r_sess))
     committee_degraded_sessions = {
         str(r[0])
@@ -1462,14 +1457,10 @@ def detect_quiet_anomalies(
            WHERE session = ? AND (? IS NULL OR epoch_id = ?)""",
         (session, epoch_id, epoch_id),
     ):
-        payload = _safe_json_map(r_payload)
-        issue_entry = {
-            "dependency_kind": str(r_dep_kind),
-            "reason_code": str(payload.get("reason_code", "")),
-        }
-        if "severity" in payload:
-            issue_entry["severity"] = payload["severity"]
-        if not is_blocking_candidate_issue(issue_entry):
+        _, _, _, severity, _ = parse_candidate_issue_payload(
+            r_payload, str(r_dep_kind), allow_affected_cohorts=True
+        )
+        if severity == "isolated":
             tkr = str(r_ticker).strip().upper()
             if tkr:
                 isolated_ticker_set.add(tkr)
@@ -1909,17 +1900,10 @@ def build_operational_report(
         default_affected = sorted(set(session_runs) | staging_cohorts) or list(cohorts)
         candidate_issues: list[dict[str, Any]] = []
         for r in issue_rows:
-            payload = _safe_json_map(r["payload_json"])
             dep_kind = str(r["dependency_kind"])
-            reason_code = str(payload.get("reason_code", "unknown"))
-            severity = resolve_candidate_issue_severity(
-                {
-                    "dependency_kind": dep_kind,
-                    "reason_code": reason_code,
-                    **({"severity": payload["severity"]} if "severity" in payload else {}),
-                }
+            _, reason_code, detail, severity, affected = parse_candidate_issue_payload(
+                r["payload_json"], dep_kind, allow_affected_cohorts=True
             )
-            raw_affected = payload.get("affected_cohorts")
             candidate_issues.append(
                 {
                     "issue_id": str(r["issue_id"]),
@@ -1927,8 +1911,8 @@ def build_operational_report(
                     "reason_code": reason_code,
                     "severity": severity,
                     "ticker": str(r["ticker"]),
-                    "detail": str(payload.get("detail", "")),
-                    "affected_cohorts": sorted(str(c) for c in raw_affected) if raw_affected else list(default_affected),
+                    "detail": detail,
+                    "affected_cohorts": affected if affected is not None else list(default_affected),
                 }
             )
         report["candidate_input_issues"] = candidate_issues

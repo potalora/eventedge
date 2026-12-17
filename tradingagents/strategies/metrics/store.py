@@ -24,12 +24,13 @@ from tradingagents.strategies.state.generation_db import (
 from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
 from .models import (
     VALID_CANDIDATE_ISSUE_SEVERITIES,
+    VALID_CANDIDATE_REASON_CODES,
     CandidateInputIssue,
     CandidateIssueSeverity,
     MetricEpoch,
     OutcomeRecord,
     StrategyHealthRecord,
-    infer_legacy_candidate_issue_severity,
+    parse_candidate_issue_payload,
 )
 
 
@@ -400,36 +401,20 @@ class MetricStore:
     @staticmethod
     def _decode_issue(row: tuple) -> CandidateInputIssue:
         issue_id, epoch_id, session_str, dep_kind, ticker, payload_json, created_at = row
-        payload = json.loads(payload_json) if payload_json else {}
-        if (
-            not isinstance(payload, dict)
-            or not (set(payload) <= {"reason_code", "detail", "severity"})
-            or not isinstance(payload.get("reason_code"), str)
-            or not payload["reason_code"]
-            or not isinstance(payload.get("detail", ""), str)
-        ):
+        is_valid, reason_code, detail, severity, _ = parse_candidate_issue_payload(
+            payload_json, str(dep_kind), allow_affected_cohorts=False
+        )
+        if not is_valid:
             raise ValueError("tampered candidate_input_issues payload")
-        if "severity" in payload:
-            raw_severity = payload["severity"]
-            if (
-                not isinstance(raw_severity, str)
-                or raw_severity not in VALID_CANDIDATE_ISSUE_SEVERITIES
-            ):
-                raise ValueError("tampered candidate_input_issues payload")
-            severity: CandidateIssueSeverity = raw_severity  # type: ignore[assignment]
-        else:
-            severity = infer_legacy_candidate_issue_severity(
-                str(dep_kind), str(payload["reason_code"])
-            )
         return CandidateInputIssue(
             issue_id=str(issue_id),
             epoch_id=str(epoch_id),
             session=date.fromisoformat(str(session_str)),
             dependency_kind=str(dep_kind),
             ticker=str(ticker),
-            reason_code=str(payload["reason_code"]),
+            reason_code=reason_code,
             created_at=str(created_at),
-            detail=str(payload.get("detail") or ""),
+            detail=detail,
             severity=severity,
         )
 
@@ -477,6 +462,13 @@ class MetricStore:
 
     def save_candidate_input_issue(self, record: CandidateInputIssue) -> None:
         self._require_writable()
+        if (
+            not isinstance(record.reason_code, str)
+            or record.reason_code not in VALID_CANDIDATE_REASON_CODES
+        ):
+            raise ValueError(
+                f"invalid candidate input issue reason_code: {record.reason_code!r}"
+            )
         if (
             not isinstance(record.severity, str)
             or record.severity not in VALID_CANDIDATE_ISSUE_SEVERITIES

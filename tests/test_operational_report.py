@@ -297,6 +297,44 @@ def test_candidate_issues_distinguish_short_history_from_real_degradation(native
     assert "NVDA" in render_operational_report(degraded_report)
 
 
+@pytest.mark.parametrize(
+    ("dep_kind", "tampered_payload"),
+    [
+        ("volatility_history", {"reason_code": "insufficient_history", "extra": "tamper"}),
+        ("reference_bar", {"reason_code": "missing_data", "severity": "isolated", "extra": "tamper"}),
+        ("reference_bar", {"severity": "isolated"}),
+        ("volatility_history", {"reason_code": "insufficient_history", "detail": 123}),
+        ("reference_bar", {"reason_code": "bogus_code", "severity": "isolated"}),
+        ("reference_bar", {"reason_code": "missing_data", "severity": "isolated", "affected_cohorts": 123}),
+    ],
+)
+def test_operational_report_fails_closed_on_tampered_candidate_issue_payloads(
+    native_evidence, dep_kind: str, tampered_payload: dict
+):
+    repo, state = native_evidence
+    with sqlite3.connect(state / GENERATION_DB_FILENAME) as connection:
+        _insert(
+            connection,
+            "candidate_input_issues",
+            issue_id="candidate_input_issue_" + "f" * 32,
+            epoch_id=EPOCH,
+            session=SESSION,
+            dependency_kind=dep_kind,
+            ticker="BAD",
+            payload_json=json.dumps(tampered_payload),
+            created_at=f"{SESSION}T20:00:00+00:00",
+        )
+    report = build_operational_report(repo, GENERATION, SESSION)
+    assert report["outcome"] == "degraded"
+    assert report["staging_valid"] is False
+    assert len(report["candidate_input_issues"]) == 1
+    issue = report["candidate_input_issues"][0]
+    assert issue["ticker"] == "BAD"
+    assert issue["severity"] == "provider_outage"
+    assert issue["affected_cohorts"] == sorted(COHORTS)
+    assert not any(a["code"] == "candidate_exclusion_spike" for a in report["quiet_anomalies"])
+
+
 def test_distinct_fill_ids_count_entries_and_exits_separately(native_evidence):
     repo, state = native_evidence
     db_path = state / GENERATION_DB_FILENAME

@@ -774,6 +774,7 @@ def test_e2e_deferred_govt_contracts_preserves_prior_and_blocked_manifest(
     [
         {"reason_code": "insufficient_history", "extra": "tamper"},
         {"reason_code": "insufficient_history", "severity": "bogus"},
+        {"reason_code": "bogus_code", "severity": "isolated"},
     ],
 )
 def test_tampered_isolated_candidate_issue_fails_closed_on_completed_replay(
