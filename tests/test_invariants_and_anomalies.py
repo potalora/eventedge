@@ -21,7 +21,7 @@ from tradingagents.strategies.orchestration.daily_pipeline import (
     DailyRunState,
     _deterministic_source_coverage,
 )
-from tradingagents.strategies.orchestration.event_identity import ACTIVE_STRATEGY_NAMES
+from tradingagents.strategies.event_identity import ACTIVE_STRATEGY_NAMES
 from tradingagents.strategies.orchestration.operational_report import (
     EXPECTED_COHORTS,
     build_operational_report,
@@ -32,7 +32,7 @@ from tradingagents.strategies.orchestration.operational_report import (
     render_operational_report,
     write_operational_report,
 )
-from tradingagents.strategies.orchestration.trading_calendar import next_session
+from tradingagents.strategies.trading_calendar import next_session
 from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME, GenerationDB
 
 GEN_ID = "gen_inv"
@@ -617,8 +617,8 @@ def test_stage_cohort_persists_lowercase_exit_reason_in_order_intents_meta_json(
         runner.close()
 
 
-def test_v2_order_intents_without_terminal_at_or_meta_json_is_read_only_safe(tmp_path: Path) -> None:
-    """Legacy v2 DBs lacking order_intents.terminal_at / meta_json must not raise OperationalError."""
+def test_v3_reentry_cooldown_and_non_positive_lot_qty_invariants(tmp_path: Path) -> None:
+    """Verify check_session_invariants catches reentry_cooldown_violation and non_positive_original_qty on v3 DB."""
     s1, s2 = _xnys_sessions("2026-10-05", 2)
     repo, db_path = _seed_db(tmp_path, [s1, s2])
     c0 = COHORTS[0]
@@ -631,30 +631,7 @@ def test_v2_order_intents_without_terminal_at_or_meta_json_is_read_only_safe(tmp
         _insert(conn, "order_intents", intent_id="i-re", cohort_id=c0, side="buy", requested_qty=5, created_at=f"{s2}T14:00:00+00:00", eligible_session=s2, price_rule="next_session_open", status="filled")
         _insert(conn, "intent_signals", intent_id="i-re", cohort_id=c0, signal_id="s-re")
         _insert(conn, "fills", fill_id="f-re", cohort_id=c0, intent_id="i-re", side="buy", session=s2, quantity=5)
-        # Rebuild order_intents without v3 terminal_at / meta_json columns (v2 schema).
-        conn.execute("PRAGMA foreign_keys = OFF")
-        conn.execute(
-            """CREATE TABLE order_intents_v2 (
-                intent_id TEXT PRIMARY KEY,
-                cohort_id TEXT NOT NULL,
-                side TEXT NOT NULL,
-                requested_qty INTEGER NOT NULL,
-                created_at TEXT NOT NULL,
-                eligible_session TEXT NOT NULL,
-                price_rule TEXT NOT NULL,
-                status TEXT NOT NULL,
-                stop_price TEXT
-            )"""
-        )
-        conn.execute(
-            """INSERT INTO order_intents_v2
-               SELECT intent_id, cohort_id, side, requested_qty, created_at,
-                      eligible_session, price_rule, status, stop_price
-               FROM order_intents"""
-        )
-        conn.execute("DROP TABLE order_intents")
-        conn.execute("ALTER TABLE order_intents_v2 RENAME TO order_intents")
-        # Also verify original_qty == 0 is rejected by check_session_invariants.
+        # Verify original_qty == 0 is rejected by check_session_invariants.
         _insert(conn, "lots", lot_id="lot-zero", cohort_id=c0, ticker="AAPL", direction="long", opened_session=s2, original_qty=0, open_qty=0)
 
     rep = build_operational_report(repo, GEN_ID, s2, expected_cohorts=COHORTS)
@@ -879,7 +856,7 @@ def test_end_to_end_daily_runner_govt_contracts_clean_unverified_to_operational_
     from types import SimpleNamespace
     from tradingagents.strategies.config import USASpendingConfig
     from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
-    from tradingagents.strategies.orchestration.trading_calendar import session_close
+    from tradingagents.strategies.trading_calendar import session_close
 
     sess = date(2026, 10, 9)
     sess_str = sess.isoformat()

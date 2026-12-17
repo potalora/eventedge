@@ -16,7 +16,7 @@ from tradingagents.strategies.config import GenerationConfig, SIZE_PROFILES
 from tradingagents.strategies.execution import Fill, MarketBar, OrderIntent, SignalRecord, stable_id
 from tradingagents.strategies.execution.price_source import AdjustedClose
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor
-from tradingagents.strategies.orchestration.trading_calendar import session_close
+from tradingagents.strategies.trading_calendar import session_close
 from tradingagents.strategies.state.portfolio_ledger import (
     LedgerConflictError,
     MissingMarkError,

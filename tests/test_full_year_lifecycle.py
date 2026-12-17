@@ -45,7 +45,7 @@ import yfinance
 
 from tests.conftest import deny_live_sockets
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
-from tradingagents.strategies import http_client
+from tradingagents.strategies.data_sources import http_client
 from tradingagents.strategies.config import CohortConfig, HORIZON_PARAMS, RiskDisciplineConfig, RiskGateSettings
 from tradingagents.strategies.data_sources import request_policy
 from tradingagents.strategies.data_sources.cftc_source import COMMODITY_CODES, _report_freshness_scope
@@ -63,9 +63,9 @@ from tradingagents.strategies.modules.earnings_call import EarningsCallStrategy
 from tradingagents.strategies.modules.weather_ag import AG_TICKERS_FULL, AG_TICKERS_WINTER, WeatherAgStrategy
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
-from tradingagents.strategies.orchestration.event_identity import earnings_calendar_observed_at
+from tradingagents.strategies.event_identity import earnings_calendar_observed_at
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     exchange_date, held_session, is_session, next_session, previous_session, session_close, session_open,
 )
 from tradingagents.strategies.trading.portfolio_committee import TradeRecommendation

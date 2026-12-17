@@ -32,7 +32,7 @@ from tradingagents.strategies.modules.govt_contracts import GovtContractsStrateg
 from tradingagents.strategies.orchestration import daily_pipeline
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.operational_report import build_operational_report
-from tradingagents.strategies.orchestration.trading_calendar import previous_session
+from tradingagents.strategies.trading_calendar import previous_session
 
 _ET = ZoneInfo("America/New_York")
 DAY0 = date(2026, 12, 4)
@@ -674,8 +674,6 @@ def test_e2e_use_llm_false_isolated_view_projection_keeps_raw_long_actionable(
     gen_id = "gen-prb-view-proj"
     cfg = replace(
         DEFAULT_GENERATION_CONFIG,
-        cohort_layout="isolated",
-        isolated_horizon="3m",
         enabled_strategies=("earnings_call",),
         risk_gate=RiskGateSettings(long_only=True),
         paper_ledger=replace(

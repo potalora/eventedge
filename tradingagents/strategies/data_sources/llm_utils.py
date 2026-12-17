@@ -15,10 +15,10 @@ from typing import Any
 
 import httpx
 
-from .data_sources.fetch_errors import SourceFetchError
-from .data_sources.request_policy import read_bounded_response
+from .fetch_errors import SourceFetchError
 from .http_client import build_timeout, get_http_client
-from .runtime_deadline import (
+from .request_policy import read_bounded_response
+from ..runtime_deadline import (
     ModelDeadlineExceeded,
     ModelTransportError,
     extract_error_metadata,

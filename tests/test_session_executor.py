@@ -46,7 +46,7 @@ from tradingagents.strategies.trading.portfolio_committee import (
     PortfolioCommittee,
     TradeRecommendation,
 )
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     next_session,
     previous_session,
     session_close,
@@ -2090,7 +2090,7 @@ def test_production_usaspending_availability_stages_real_candidate(tmp_path):
     }
     source = USASpendingSource()
     with patch(
-        "tradingagents.strategies.http_client.httpx_request",
+        "tradingagents.strategies.data_sources.http_client.httpx_request",
         side_effect=lambda *a, **kw: httpx.Response(200, json=payload),
     ):
         contracts = source.search_contracts(
@@ -2963,7 +2963,7 @@ def test_screen_and_stage_reuses_first_observation_context_across_retry_and_repe
 
 
 def test_active_strategy_ignores_caller_event_key_and_requires_source_timing(tmp_path):
-    from tradingagents.strategies.orchestration.event_identity import (
+    from tradingagents.strategies.event_identity import (
         canonical_event_key,
     )
 

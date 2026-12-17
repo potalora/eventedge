@@ -8,7 +8,7 @@ from tradingagents.strategies.execution.contracts import (
     EXECUTION_CLOCK_VERSION,
     PRICING_VERSION,
 )
-from tradingagents.strategies.execution.ids import stable_id
+from tradingagents.strategies.ids import stable_id
 from tradingagents.strategies.metrics.epochs import EpochContext
 
 

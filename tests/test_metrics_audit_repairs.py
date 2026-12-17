@@ -11,9 +11,8 @@ import pytest
 
 from tradingagents.strategies.execution import CorporateAction
 from tradingagents.strategies.metrics.models import OutcomeRecord, SignalMetricRecord
-from tradingagents.strategies.metrics.outcomes import OutcomeCalculator
+from tradingagents.strategies.metrics.outcomes import OutcomeCalculator, directional_accuracy
 from tradingagents.strategies.metrics.store import MetricStore
-from tradingagents.strategies.metrics.service import MetricsService
 from test_execution_audit_repairs import bar, at
 
 @pytest.mark.parametrize('direction,expected',[('long',D('.02')),('short',D('-.02'))])
@@ -35,14 +34,12 @@ def test_reporting_reads_all_mature_scoped_outcomes(tmp_path):
         store.upsert_outcome(record);records.append(record)
     read=store.read_outcomes('epoch')
     assert len(read)==1001
-    signals=tuple(SignalMetricRecord(r.event_key, r.signal_id, r.epoch_id, r.policy_id,
-        r.strategy, r.ticker, r.direction, at(date(2026,7,31)), date(2026,7,31)) for r in records)
-    assert MetricsService._directional_accuracy_5d(signals,read)==1000/1001
-    assert MetricsService._directional_accuracy_5d((signals[-1],),read)==0
+    assert directional_accuracy(read).rate == 1000 / 1001
+    assert directional_accuracy((read[-1],)).rate == 0
 
 
 def sessions():
-    from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
+    from tradingagents.strategies.trading_calendar import XNYSCalendar
     cal=XNYSCalendar(); current=date(2024,1,2); out=[]
     for _ in range(400):
         out.append(current.isoformat()); current=cal.next_session(current)
@@ -52,9 +49,8 @@ def sessions():
 def test_native_benchmark_pairs_chain_distribution_without_rewriting_history(tmp_path):
     from tradingagents.strategies.execution.price_source import YahooActionsBenchmarksSource
     from tradingagents.strategies.orchestration.session_executor import SessionExecutor
-    from tradingagents.strategies.orchestration.trading_calendar import previous_session
+    from tradingagents.strategies.trading_calendar import previous_session
     from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
-    from tradingagents.strategies.metrics.portfolio import matched_benchmark_returns
     from test_execution_audit_repairs import cfg
     l=PortfolioLedger(tmp_path/'p.db','cohort',D(10000)); ex=SessionExecutor(l,cfg())
     observed=[]
@@ -72,25 +68,7 @@ def test_native_benchmark_pairs_chain_distribution_without_rewriting_history(tmp
     records=l.read_benchmark_observations()
     assert {r.return_basis for r in records}=={'paired_total_return_index_v2'}
     assert {r.close for r in records}=={D(100)}
-    assert matched_benchmark_returns(l.read_snapshots(),records)[0].value==pytest.approx(0)
     l.close()
-
-@pytest.mark.parametrize('count,reason',[(30,'insufficient_return_count'),(31,'zero_variance')])
-def test_ratio_availability_distinguishes_count_from_zero_variance(count,reason):
-    from dataclasses import asdict
-    from test_portfolio_metrics_v2 import _snapshot, _observation, COHORT, EPOCH
-    from tradingagents.strategies.metrics.portfolio import portfolio_metrics
-    from tradingagents.dashboard.email_export import SHARPE_LABEL, _book_rows
-    from tradingagents.strategies.metrics.availability import ratio_display
-    dates=[date.fromisoformat(s) for s in sessions()[:count]]
-    report=portfolio_metrics(cohort_id=COHORT,epoch_id=EPOCH,snapshots=[_snapshot(s,'100') for s in dates],benchmark_observations=[_observation(s,symbol,'100') for s in dates for symbol in ('SPY','BIL')],signals=[],fills=[])
-    assert report.sharpe_unavailable_reason==reason
-    assert report.information_ratio_unavailable_reason==reason
-    assert report.max_drawdown==0 and report.closed_trades==0
-    book=asdict(report)
-    text=ratio_display(book,'annualized_daily_net_sharpe')
-    assert ('zero variance' in text) if count==31 else ('29/30 returns' in text)
-    assert SHARPE_LABEL and text in _book_rows({'book':book})
 
 
 @pytest.mark.parametrize('direction,expected',[('long',D('.02')),('short',D('-.02'))])
@@ -121,7 +99,7 @@ def test_native_untraded_outcome_has_continuous_action_coverage(tmp_path,directi
 def test_benchmark_pair_evidence_fails_closed(kind):
     from datetime import timedelta
     from tradingagents.strategies.execution.price_source import AdjustedClose, paired_adjusted_closes, BarValidationError
-    from tradingagents.strategies.orchestration.trading_calendar import previous_session
+    from tradingagents.strategies.trading_calendar import previous_session
     current=date(2026,8,4); prior=previous_session(current)
     row=AdjustedClose('SPY',current,D(99),'fixture',at(current))
     rows={('SPY',current):row,('SPY',prior):replace(row,session=prior)}
@@ -129,19 +107,3 @@ def test_benchmark_pair_evidence_fails_closed(kind):
     elif kind=='wrong_session': rows['SPY',prior]=replace(row,session=current)
     else: rows['SPY',prior]=replace(rows['SPY',prior],fetched_at=at(current)-timedelta(days=1))
     with pytest.raises(BarValidationError): paired_adjusted_closes(rows,('SPY',),current)
-
-
-def test_legacy_unpaired_benchmark_report_is_explicitly_unavailable(tmp_path):
-    from test_metrics_service import _epoch, _record_window, SESSIONS
-    from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
-    cohort='horizon_3m_size_100k'; l=PortfolioLedger(tmp_path/cohort/'portfolio.db',cohort,D(100000))
-    _record_window(l,'epoch-1',SESSIONS[:2])
-    # This database models an existing v1 ledger, not a production migration.
-    l.connection.execute("UPDATE benchmark_observations SET return_basis='total_return_adjusted'")
-    service=MetricsService(tmp_path,{cohort:l}); service.store.save_epoch(_epoch())
-    report=service.generation_report('epoch-1')
-    book=report['headline_books'][cohort]
-    assert not book['metrics_available'] and book['unavailable_reason']=='legacy_unpaired_benchmark_basis'
-    assert report['cohort_series'][cohort]['matched_benchmark_returns']==[]
-    assert {r.return_basis for r in l.read_benchmark_observations()}=={'total_return_adjusted'}
-    l.close()

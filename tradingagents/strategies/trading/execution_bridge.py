@@ -20,7 +20,7 @@ from tradingagents.strategies.execution import (
 from tradingagents.strategies.execution.cost_model import PaperCostModel
 from tradingagents.strategies.execution.price_source import validate_required_bars
 from tradingagents.strategies.execution.stop_execution import stop_reference
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     next_session,
     session_close,
     session_open,

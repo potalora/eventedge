@@ -19,8 +19,8 @@ from tradingagents.strategies.execution import (
 )
 from tradingagents.strategies.execution.cost_model import PaperCostModel
 from tradingagents.strategies.metrics.outcomes import OutcomeCalculator
-from tradingagents.strategies.metrics.service import MetricsService
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.orchestration.session_executor import SessionExecutor
+from tradingagents.strategies.trading_calendar import (
     held_session,
     next_session,
     session_close,
@@ -483,10 +483,9 @@ def test_legacy_v2_db_opened_writable_raises_value_error_without_mutating_signal
             GenerationDB(db_path, shared_connection=shared_connection)
 
     assert db_path.read_bytes() == before_bytes
-    with GenerationDB.open_readonly(db_path) as ro_db:
-        assert ro_db.schema_version() == 2
-        with ro_db.connect(readonly=True) as conn:
-            assert _signals_notnull_flag(conn) == 1
+    with pytest.raises(ValueError, match="schema_version: 2"):
+        GenerationDB.open_readonly(db_path)
+    assert db_path.read_bytes() == before_bytes
 
 
 def test_traded_intents_and_projections_fail_closed_on_null_reference_close(
@@ -727,9 +726,7 @@ def test_outcome_calculator_scores_cleanly_when_signal_reference_close_is_none(
         stored_sig, candidate_ctx, journal_payload = obs
         assert stored_sig.reference_close is None
 
-        metric_sig = MetricsService._metric_signal(
-            stored_sig, candidate_ctx, journal_payload
-        )
+        metric_sig = SessionExecutor(ledger, {"autoresearch": {}})._metric_signal(stored_sig)
         entry_session = next_session(stored_sig.reference_session)
         exit_session = held_session(entry_session, 5)
         bars = {

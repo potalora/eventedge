@@ -131,7 +131,7 @@ def test_swallowed_individual_transport_timeout_is_an_explicit_failure():
 
 def test_parallel_native_transport_keeps_exact_client_settings_and_provenance(monkeypatch):
     from tradingagents.strategies.learning.llm_analyzer import LLMAnalyzer
-    from tradingagents.strategies.llm_utils import GeminiClient
+    from tradingagents.strategies.data_sources.llm_utils import GeminiClient
 
     parent = LLMAnalyzer({"autoresearch": {"autoresearch_model": "gemini-4-hydrogen", "thesis_model": "gemini-4-neon"}})
     assert not hasattr(parent, "last_call_provenance")
@@ -149,7 +149,7 @@ def test_parallel_native_transport_keeps_exact_client_settings_and_provenance(mo
             provenance["response_id"] = prompt
         return prompt
 
-    monkeypatch.setattr("tradingagents.strategies.llm_utils._call_gemini_direct", direct)
+    monkeypatch.setattr("tradingagents.strategies.data_sources.llm_utils._call_gemini_direct", direct)
 
     def analyze(candidate, analyzer):
         result = analyzer._call_llm("same system", candidate["id"])

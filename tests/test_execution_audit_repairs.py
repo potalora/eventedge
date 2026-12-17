@@ -8,7 +8,7 @@ import pytest
 from tradingagents.strategies.execution import SignalRecord, OrderIntent, Fill, MarketBar, CorporateAction
 from tradingagents.strategies.execution.price_source import AdjustedClose, YahooActionsBenchmarksSource, CorporateActionValidationError
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor, SessionInputBundle
-from tradingagents.strategies.orchestration.trading_calendar import session_close, session_open, previous_session
+from tradingagents.strategies.trading_calendar import session_close, session_open, previous_session
 from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
 FRI=date(2026,7,31); MON=date(2026,8,3); THU=date(2026,7,30)
 def at(s): return session_close(s)+timedelta(hours=2)
@@ -173,7 +173,7 @@ def test_intraday_stop_cannot_fund_unrelated_open_entry(tmp_path):
 
 
 def test_cooldown_counts_exchange_sessions_and_uses_persisted_stops(ledger):
-    from tradingagents.strategies.orchestration.trading_calendar import next_session
+    from tradingagents.strategies.trading_calendar import next_session
     seed(ledger); intent(ledger,'stop',side='sell',stop='95')
     SessionExecutor(ledger,cfg()).execute_open_and_mark(MON,'epoch',bundle({'AAPL':bar('AAPL',p='90')}),{},at(MON))
     cursor=MON

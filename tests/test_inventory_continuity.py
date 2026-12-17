@@ -11,7 +11,7 @@ from test_execution_audit_repairs import seed, intent, cfg, bar, at, FRI, MON
 from tradingagents.strategies.execution import CorporateAction
 from tradingagents.strategies.execution.price_source import AdjustedClose
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor, SessionInputBundle
-from tradingagents.strategies.orchestration.trading_calendar import previous_session, next_session
+from tradingagents.strategies.trading_calendar import previous_session, next_session
 from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
 
 class Source:
@@ -185,7 +185,7 @@ def test_native_orchestrator_recovers_gap_inventory_and_protection(kind,gap):
 def _native_gap(skip, action_kind='split'):
     from test_30day_simulation import _authoritative_orchestrator, AuthoritativePriceSource, CohortConfig
     from tradingagents.strategies.execution import SignalRecord, OrderIntent, Fill
-    from tradingagents.strategies.orchestration.trading_calendar import session_close,session_open
+    from tradingagents.strategies.trading_calendar import session_close,session_open
     from datetime import datetime, timezone
     with tempfile.TemporaryDirectory(prefix='blindspot-native-gap-') as temp:
         p=Path(temp); source=AuthoritativePriceSource()
@@ -229,15 +229,10 @@ def _native_gap(skip, action_kind='split'):
             l.close(); return out
 
 
-def test_legacy_ledger_remains_readable_without_schema_writes(tmp_path):
+def test_readonly_ledger_remains_readable_without_schema_writes_and_rejects_v2(tmp_path):
     import sqlite3
     path=tmp_path/'p.db'
     ledger=PortfolioLedger(path,'cohort',D(10000));seed(ledger);ledger.close()
-    connection=sqlite3.connect(path)
-    connection.execute("UPDATE schema_metadata SET metadata_value = '2' WHERE metadata_key = 'schema_version'")
-    connection.execute("CREATE TABLE IF NOT EXISTS policy_audit_records (audit_id TEXT PRIMARY KEY)")
-    connection.execute("CREATE TABLE IF NOT EXISTS dividend_events (event_id TEXT PRIMARY KEY)")
-    connection.commit();connection.close()
     before=path.read_bytes()
     ledger=PortfolioLedger.open_existing(path, immutable=True)
     assert ledger.read_snapshots(FRI,FRI)[0].dividend_receivable==0
@@ -245,6 +240,12 @@ def test_legacy_ledger_remains_readable_without_schema_writes(tmp_path):
     assert ledger.dividend_receivable()==0
     ledger.close()
     assert path.read_bytes()==before
+
+    connection=sqlite3.connect(path)
+    connection.execute("UPDATE schema_metadata SET metadata_value = '2' WHERE metadata_key = 'schema_version'")
+    connection.commit();connection.close()
+    with pytest.raises(ValueError, match="schema_version: 2"):
+        PortfolioLedger.open_existing(path, immutable=True)
 
 
 def test_ambiguous_gap_dividends_invalidate_before_cost_or_inventory_changes(tmp_path):

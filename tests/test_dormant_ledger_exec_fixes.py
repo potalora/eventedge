@@ -47,7 +47,7 @@ from tradingagents.strategies.orchestration.session_executor import (
     SessionInputBundle,
     ensure_reference_bars,
 )
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     next_session,
     previous_session,
     session_close,
@@ -1461,7 +1461,7 @@ def test_bug14_historical_replay_benchmarks_and_reference_bars_respect_processed
 def test_bug15_trading_calendar_lru_cache_and_oct_2027_lookahead_cliff(
     tmp_path: Path,
 ) -> None:
-    from tradingagents.strategies.orchestration import trading_calendar as tc
+    from tradingagents.strategies import trading_calendar as tc
 
     for fn in (
         tc.is_session,

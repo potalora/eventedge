@@ -10,7 +10,7 @@ import subprocess
 
 import pytest
 
-from tradingagents.strategies.orchestration._io import CANONICAL_COHORTS
+from tradingagents.strategies._io import CANONICAL_COHORTS
 from tradingagents.strategies.orchestration.generation_manager import (
     CircuitBreakerError,
     GenerationManager,
@@ -263,23 +263,21 @@ class TestCircuitBreakerAndHistory:
         assert tripped is True and reason is not None
         assert "gen_002=1" in reason
 
-    def test_complete_db_sessions_survive_truncated_run_history_and_isolated_layout(self, manager, tmp_path):
-        """Complete SQLite sessions older than max_entries stay counted, honoring isolated 8-cohort configs."""
+    def test_complete_db_sessions_survive_truncated_run_history(self, manager, tmp_path):
+        """Complete SQLite sessions older than max_entries stay counted when run_history is truncated."""
         from tradingagents.strategies.config import build_cohorts_for_config, read_generation_config_bytes
 
-        iso_cfg = json.loads(GEMINI4_PROFILE.read_text(encoding="utf-8"))
-        iso_cfg["cohort_layout"] = "isolated"
-        iso_path = tmp_path / "isolated.json"
-        iso_path.write_text(json.dumps(iso_cfg), encoding="utf-8")
-        _, loaded, _ = read_generation_config_bytes(iso_path)
-        iso_cohorts = tuple(c.name for c in build_cohorts_for_config(loaded))
-        assert len(iso_cohorts) == 8
+        cfg_path = tmp_path / "matrix.json"
+        cfg_path.write_bytes(GEMINI4_PROFILE.read_bytes())
+        _, loaded, _ = read_generation_config_bytes(cfg_path)
+        cohorts = tuple(c.name for c in build_cohorts_for_config(loaded))
+        assert len(cohorts) == 16
 
-        g1 = manager.start_generation("g1", config_file=iso_path)
-        g2 = manager.start_generation("g2", config_file=iso_path)
-        _seed_db_session(g1.state_dir, "2026-11-27", cohorts=iso_cohorts)
-        _seed_db_session(g2.state_dir, "2026-11-30", cohorts=iso_cohorts)
-        _seed_db_session(g2.state_dir, "2026-12-01", cohorts=iso_cohorts)
+        g1 = manager.start_generation("g1", config_file=cfg_path)
+        g2 = manager.start_generation("g2", config_file=cfg_path)
+        _seed_db_session(g1.state_dir, "2026-11-27", cohorts=cohorts)
+        _seed_db_session(g2.state_dir, "2026-11-30", cohorts=cohorts)
+        _seed_db_session(g2.state_dir, "2026-12-01", cohorts=cohorts)
         manager.record_run_history(g2.gen_id, {"date": "2026-11-30", "outcome": "clean"}, max_entries=1)
         manager.record_run_history(g2.gen_id, {"date": "2026-12-01", "outcome": "clean"}, max_entries=1)
 

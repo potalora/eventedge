@@ -2,7 +2,7 @@
 
 Wraps ``GenerationDB`` (WAL mode, ``PRAGMA busy_timeout=10000``,
 ``PRAGMA foreign_keys=ON``, ``PRAGMA synchronous=FULL``) via shared
-``orchestration._io.connect_sqlite`` and enforces ``contextlib.closing``.
+``strategies._io.connect_sqlite`` and enforces ``contextlib.closing``.
 """
 
 from __future__ import annotations
@@ -15,13 +15,13 @@ from pathlib import Path
 import sqlite3
 from typing import Iterator, Mapping, TypeVar
 
-from tradingagents.strategies.execution.ids import (
+from tradingagents.strategies._io import connect_sqlite
+from tradingagents.strategies.ids import (
     canonical_json as _canonical_json,
     canonical_json_value as _canonical_json_value,
     stable_id,
 )
-from tradingagents.strategies.orchestration._io import connect_sqlite
-from tradingagents.strategies.orchestration.trading_calendar import session_close
+from tradingagents.strategies.trading_calendar import session_close
 from tradingagents.strategies.state.generation_db import (
     DDL_STATEMENTS,
     DEFAULT_BUSY_TIMEOUT_MS,

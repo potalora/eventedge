@@ -28,7 +28,7 @@ from tradingagents.strategies.orchestration.daily_pipeline import (
     _commodity_signal_eligible,
 )
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     next_session,
     session_close,
 )

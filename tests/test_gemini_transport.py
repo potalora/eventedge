@@ -14,10 +14,10 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from tradingagents.strategies import llm_utils
+from tradingagents.strategies.data_sources import llm_utils
 from tradingagents.strategies.config import GenerationConfig, missing_gemini_credentials
 from tradingagents.strategies.learning.llm_analyzer import LLMAnalyzer
-from tradingagents.strategies.llm_utils import (
+from tradingagents.strategies.data_sources.llm_utils import (
     GEMINI_DEFAULT_BASE_URL,
     GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
     GeminiClient,
@@ -601,7 +601,7 @@ def test_analyzer_gemini_fork_and_role_routing(monkeypatch):
 
     seen_clients = []
     monkeypatch.setattr(
-        "tradingagents.strategies.llm_utils.call_analysis_model",
+        "tradingagents.strategies.data_sources.llm_utils.call_analysis_model",
         lambda c, **kw: (seen_clients.append((type(c).__name__, kw["model"])), "{}")[1],
     )
     bounded = parent._call_llm("sys", "u", role="bounded")
@@ -627,8 +627,8 @@ def test_portfolio_committee_retries_on_503_for_gemini(monkeypatch):
             raise GeminiTransportError("provider_error", status_code=503)
         return "[]"
 
-    monkeypatch.setattr("tradingagents.strategies.llm_utils._call_gemini_direct", flaky)
-    monkeypatch.setattr("tradingagents.strategies.llm_utils.model_backoff", lambda delay: None)
+    monkeypatch.setattr("tradingagents.strategies.data_sources.llm_utils._call_gemini_direct", flaky)
+    monkeypatch.setattr("tradingagents.strategies.data_sources.llm_utils.model_backoff", lambda delay: None)
     assert committee._call_llm(system="sys", prompt="prompt") == "[]"
     assert attempts == ["gemini-4-neon", "gemini-4-neon"]
 

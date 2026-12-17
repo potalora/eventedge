@@ -237,7 +237,7 @@ class TestMultiDaySimulation:
             _authoritative_committee,
             _authoritative_orchestrator,
         )
-        from tradingagents.strategies.orchestration.trading_calendar import (
+        from tradingagents.strategies.trading_calendar import (
             next_session,
         )
 
@@ -501,7 +501,7 @@ def _candidate_lifecycle_orchestrator(tmp_path, source, *, overlap_only=False):
     )
 
     def _offline_missing_prices(tickers, start, end, strict=False):
-        from tradingagents.strategies.orchestration.trading_calendar import previous_session
+        from tradingagents.strategies.trading_calendar import previous_session
 
         sessions = [previous_session(date.fromisoformat(end))]
         for _ in range(70):
@@ -520,7 +520,7 @@ def _candidate_lifecycle_orchestrator(tmp_path, source, *, overlap_only=False):
 class TestCandidateBarLifecycle:
     def test_ncl_ui_zkh_reference_issue_filters_only_ui(self, tmp_path):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource(
             "quarantined", failure_ticker="UI"
@@ -573,7 +573,7 @@ class TestCandidateBarLifecycle:
         self, tmp_path
     ):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("quarantined")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -686,7 +686,7 @@ class TestCandidateBarLifecycle:
 
     def test_recovered_candidate_reaches_staging(self, tmp_path):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("recovered")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -715,7 +715,7 @@ class TestCandidateBarLifecycle:
 
     def test_governed_bar_failure_retains_critical_gap_path(self, tmp_path):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("valid")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -743,7 +743,7 @@ class TestCandidateBarLifecycle:
 
     def test_governed_overlap_reuses_p0_bar_without_candidate_fetch(self, tmp_path):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("valid")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -765,7 +765,7 @@ class TestCandidateBarLifecycle:
 
     def test_candidate_resolution_cannot_merge_an_extra_governed_bar(self, tmp_path):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("valid")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -833,7 +833,7 @@ class TestCandidateBarLifecycle:
         self, tmp_path, contradiction_kind
     ):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("valid")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -897,7 +897,7 @@ class TestCandidateBarLifecycle:
         self, tmp_path, mismatch_kind
     ):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("valid")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -1049,7 +1049,7 @@ class TestCandidateBarLifecycle:
         self, tmp_path
     ):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("quarantined")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -1117,7 +1117,7 @@ class TestCandidateBarLifecycle:
         self, tmp_path, overlap_ticker
     ):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("quarantined")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -1202,7 +1202,7 @@ class TestCandidateBarLifecycle:
         self, tmp_path, caplog
     ):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         sentinel = "credential=SECRET-CANDIDATE-TOKEN"
         source = _CandidateRecoveryPriceSource("valid")
@@ -1248,7 +1248,7 @@ class TestCandidateBarLifecycle:
         self, tmp_path
     ):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("quarantined")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -1306,7 +1306,7 @@ class TestCandidateBarLifecycle:
         self, tmp_path
     ):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("valid")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -1359,7 +1359,7 @@ class TestCandidateBarLifecycle:
         self, tmp_path
     ):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("quarantined")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -1413,7 +1413,7 @@ class TestCandidateBarLifecycle:
         self, tmp_path
     ):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("valid")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -1463,7 +1463,7 @@ class TestCandidateBarLifecycle:
         self, tmp_path
     ):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("valid")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -1517,7 +1517,7 @@ class TestCandidateBarLifecycle:
         from dataclasses import replace
 
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("valid")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -1570,7 +1570,7 @@ class TestCandidateBarLifecycle:
 
     def test_post_quarantine_volatility_failure_preserves_both_statuses(self, tmp_path):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("quarantined")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -1608,7 +1608,7 @@ class TestCandidateBarLifecycle:
 
     def test_staging_exception_without_quarantine_is_not_degraded(self, tmp_path):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("valid")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -1642,7 +1642,7 @@ class TestCandidateBarLifecycle:
         self, tmp_path
     ):
         from test_30day_simulation import _authoritative_committee
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("valid")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -1686,7 +1686,7 @@ class TestCandidateBarLifecycle:
         from tradingagents.strategies.orchestration.daily_pipeline import (
             count_failed_cohorts,
         )
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("quarantined")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(
@@ -1770,7 +1770,7 @@ class TestCandidateBarLifecycle:
         from tradingagents.strategies.orchestration.daily_pipeline import (
             count_failed_cohorts,
         )
-        from tradingagents.strategies.orchestration.trading_calendar import next_session
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("quarantined")
         orchestrator, first_session = _candidate_lifecycle_orchestrator(

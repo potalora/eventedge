@@ -48,11 +48,10 @@ from tradingagents.strategies.execution.price_source import (
     CandidateBarResolution,
     GovernedMarketDataError,
 )
-from tradingagents.strategies.metrics.service import MetricsService
 from tradingagents.strategies.metrics.store import MetricStore
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     previous_session,
     session_close,
     session_open,
@@ -621,15 +620,7 @@ def _cohort_state_fingerprint(
         )
         for s in ledger.read_snapshots()
     ]
-    service = MetricsService(
-        ledger.path.parent,
-        {cid: ledger},
-        read_only=False,
-        store=metric_store,
-    )
-    policy_audit = service._policy_audit_for_cohort(cid, epoch_id)
-    # Remove volatile epoch_id string when comparing across separate DB epochs.
-    normalized_audit = {k: v for k, v in policy_audit.items() if k != "metric_epoch_id"}
+    del metric_store
     return {
         "account_state": ledger.account_state(max_mark_session=final_session),
         "fills": fills,
@@ -638,7 +629,7 @@ def _cohort_state_fingerprint(
         "receivables": receivables,
         "snapshots": snapshots,
         "pending_late_signals": owner._pending_late_signals(book, final_session, epoch_id),
-        "policy_audit": normalized_audit,
+        "cohort_signal_ids": ledger.cohort_signal_ids(),
     }
 
 
@@ -752,24 +743,6 @@ def test_16_cohort_three_session_heterogeneous_unified_vs_isolated_parity(
             assert snap_3m_s4.dividend_receivable == Decimal("0")
             assert snap_30d_s4.dividend_cash == Decimal("0")
             assert snap_30d_s4.dividend_receivable == Decimal("0")
-
-            # --- Cross-Horizon MetricsService Policy Audit (Bug #8) ---
-            ro_ledgers = {
-                c.config.name: PortfolioLedger.open_existing(
-                    unified_dir / GENERATION_DB_FILENAME,
-                    cohort_id=c.config.name,
-                )
-                for c in owner.cohorts
-            }
-            try:
-                service = MetricsService(unified_dir, ro_ledgers, read_only=True)
-                for cid in sorted(ro_ledgers):
-                    audit = service._policy_audit_for_cohort(cid, epoch_id)
-                    assert audit["available"] is True, f"{cid} policy audit failed: {audit}"
-                    assert audit["status"] == "available"
-            finally:
-                for ro in ro_ledgers.values():
-                    ro.close()
         finally:
             conn.set_trace_callback(None)
 

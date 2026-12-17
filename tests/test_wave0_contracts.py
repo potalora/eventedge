@@ -23,7 +23,7 @@ from tradingagents.strategies.config import (
     ShortSellingConfig,
     read_generation_config_bytes,
 )
-from tradingagents.strategies.orchestration._io import (
+from tradingagents.strategies._io import (
     CANONICAL_COHORTS,
     COHORT_HORIZONS,
     COHORT_SIZES,
@@ -357,22 +357,23 @@ class TestOrchestrationIO:
                 "fred",
             }
         )
-        assert SOURCE_TAXONOMY.optional_enrichment == frozenset(
-            {
-                "yfinance_profile",
-                "finra_short_interest",
-                "ken_french",
-                "prediction_markets",
-            }
-        )
+        assert SOURCE_TAXONOMY.optional_enrichment == frozenset({"yfinance_profile"})
         assert SOURCE_TAXONOMY.tier_for("alpaca_sip") == "tier1_accounting"
         assert SOURCE_TAXONOMY.tier_for("finnhub") == "tier2_strategy"
-        assert SOURCE_TAXONOMY.tier_for("finra_short_interest") == "tier2_optional_enrichment"
-        assert SOURCE_TAXONOMY.tier_for("prediction_markets") == "tier2_optional_enrichment"
+        assert SOURCE_TAXONOMY.tier_for("yfinance_profile") == "tier2_optional_enrichment"
         assert SOURCE_TAXONOMY.is_tier1("alpaca_sip") is True
         assert SOURCE_TAXONOMY.is_tier2("finnhub") is True
 
-        for retired in ("openbb", "courtlistener", "congress", "regulations", "edgar"):
+        for retired in (
+            "openbb",
+            "courtlistener",
+            "congress",
+            "regulations",
+            "edgar",
+            "finra_short_interest",
+            "ken_french",
+            "prediction_markets",
+        ):
             assert retired not in SOURCE_TAXONOMY.all_sources
             with pytest.raises(KeyError):
                 SOURCE_TAXONOMY.tier_for(retired)

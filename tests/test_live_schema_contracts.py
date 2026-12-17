@@ -25,9 +25,7 @@ from tradingagents.strategies.data_sources import (
     drought_monitor_source,
     enrichment_source,
     finnhub_source,
-    finra_query,
     fred_source,
-    prediction_markets,
     sec_issuer_crosswalk,
     usaspending_source,
 )
@@ -36,7 +34,7 @@ from tradingagents.strategies.orchestration.data_acquisition import (
     DataAcquisitionService,
     probe_live_sources,
 )
-from tradingagents.strategies.orchestration.trading_calendar import latest_completed_session
+from tradingagents.strategies.trading_calendar import latest_completed_session
 
 pytestmark = pytest.mark.live
 
@@ -184,59 +182,6 @@ def test_live_usaspending_search_schema_contract() -> None:
     assert isinstance(contracts, list)
 
 
-def test_live_finra_short_interest_schema_contract() -> None:
-    """Verify live FINRA consolidated short-interest headers, row schema, and adapter."""
-    fixture = _load_fixture_json("finra_short_interest_post.json")
-    expected_headers = {k.lower() for k in ("Record-Total", "Record-Offset", "Record-Limit")}
-    expected_row_keys = {
-        "symbolCode",
-        "settlementDate",
-        "accountingYearMonthNumber",
-        "currentShortPositionQuantity",
-        "averageDailyVolumeQuantity",
-    }
-    assert expected_row_keys <= set(fixture["rows"][0].keys())
-
-    cutoff = (date.today() - timedelta(days=60)).isoformat()
-    req_body = {
-        "limit": 5,
-        "compareFilters": [{"fieldName": "settlementDate", "fieldValue": cutoff, "compareType": "GTE"}],
-        "domainFilters": [{"fieldName": "symbolCode", "values": ["AAPL"]}],
-    }
-    with httpx.Client(timeout=15.0) as client:
-        resp = client.post(
-            finra_query.ENDPOINT,
-            json=req_body,
-            headers={"Accept": "application/json", "User-Agent": "EventEdge-FINRA-query/1"},
-        )
-    assert resp.status_code == 200
-    lower_headers = {k.lower(): v for k, v in resp.headers.items()}
-    assert expected_headers <= set(lower_headers.keys())
-    rows = resp.json()
-    assert isinstance(rows, list) and rows
-    assert expected_row_keys <= set(rows[0].keys())
-    assert isinstance(rows[0]["accountingYearMonthNumber"], int)
-
-    batch = enrichment_source.EnrichmentSource().fetch_short_interest(["AAPL", "MSFT"])
-    assert batch["errors"] == {}, batch
-    for sym in ("AAPL", "MSFT"):
-        entry = batch["short_interest"][sym]
-        assert isinstance(entry["short_interest"], float) and entry["short_interest"] >= 0.0
-        assert isinstance(entry["date"], str)
-
-
-def test_live_ken_french_factors_schema_contract() -> None:
-    """Verify live Dartmouth Ken French 3-factor ZIP parses cleanly without sentinels."""
-    res = enrichment_source.EnrichmentSource().fetch_fama_french("3")
-    assert "error" not in res and res.get("status") != "unavailable", res
-    factors = res["factors"]
-    for col in ("Mkt-RF", "SMB", "HML", "RF"):
-        assert isinstance(factors[col], float) and math.isfinite(factors[col])
-    assert factors["frequency"] == "monthly"
-    assert isinstance(factors["observation_date"], str)
-    assert isinstance(res["history"], dict) and len(res["history"]) >= 1
-
-
 def test_live_sec_company_tickers_schema_contract() -> None:
     """Verify live SEC ``company_tickers.json`` returns expected cik_str/ticker/title records."""
     ua = os.environ.get("EVENTEDGE_SEC_USER_AGENT") or "EventEdge-LiveSchemaCheck/1.0 (schema-check@eventedge.invalid)"
@@ -248,49 +193,6 @@ def test_live_sec_company_tickers_schema_contract() -> None:
     assert isinstance(sample["ticker"], str) and isinstance(sample["title"], str)
     tickers = {str(row.get("ticker", "")).upper() for row in payload.values() if isinstance(row, dict)}
     assert {"AAPL", "NVDA"} <= tickers
-
-
-def test_live_kalshi_markets_schema_contract() -> None:
-    """Verify live Kalshi public market endpoint keys and parser contract."""
-    fixture_market = _load_fixture_json("kalshi_markets_unfiltered.json")["markets"][2]
-    required_wire_keys = {"ticker", "status", "market_type", "title"}
-    assert required_wire_keys <= set(fixture_market.keys())
-
-    with httpx.Client(timeout=15.0) as client:
-        resp = client.get(prediction_markets.KALSHI_MARKETS_URL, params={"limit": "20", "status": "open"})
-    assert resp.status_code == 200
-    raw = resp.json()
-    assert isinstance(raw, dict) and isinstance(raw.get("markets"), list)
-    assert "cursor" in raw
-    if raw["markets"]:
-        assert required_wire_keys <= set(raw["markets"][0].keys())
-
-    batch = prediction_markets.fetch_kalshi_markets(max_pages=1)
-    assert batch.errors == (), batch.errors
-
-
-def test_live_polymarket_gamma_and_clob_schema_contract() -> None:
-    """Verify live Polymarket Gamma + CLOB public schemas and parser contract."""
-    fixture_pm = _load_fixture_json("polymarket_gamma_and_clob.json")
-    required_gamma_keys = {"id", "question", "outcomes", "outcomePrices", "clobTokenIds"}
-    assert required_gamma_keys <= set(fixture_pm["gamma_markets"][0].keys())
-
-    with httpx.Client(timeout=15.0) as client:
-        resp = client.get(
-            prediction_markets.POLYMARKET_GAMMA_MARKETS_URL,
-            params={"active": "true", "closed": "false", "limit": "10"},
-        )
-    assert resp.status_code == 200
-    markets = resp.json()
-    assert isinstance(markets, list) and markets
-    assert required_gamma_keys <= set(markets[0].keys())
-
-    batch = prediction_markets.fetch_polymarket_markets(max_pages=1, enrich_clob=True, filter_mapped_only=False)
-    assert batch.errors == (), batch.errors
-    assert len(batch.quotes) > 0
-    for quote in batch.quotes[:10]:
-        assert quote.venue == "polymarket"
-        assert 0.0 <= quote.yes_mid <= 1.0
 
 
 def test_live_alpaca_sip_bar_optional_contract() -> None:

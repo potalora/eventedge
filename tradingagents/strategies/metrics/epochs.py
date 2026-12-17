@@ -6,7 +6,7 @@ import hashlib
 import json
 import sqlite3
 
-from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
+from tradingagents.strategies.trading_calendar import XNYSCalendar
 from .models import METRIC_SCHEMA_VERSION, MetricEpoch
 from .store import MetricStore
 

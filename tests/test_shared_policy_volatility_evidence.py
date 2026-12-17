@@ -21,7 +21,7 @@ from tradingagents.strategies.orchestration.daily_pipeline import (
     count_failed_cohorts,
 )
 from tradingagents.strategies.orchestration.session_executor import SessionInputBundle
-from tradingagents.strategies.orchestration.trading_calendar import previous_session
+from tradingagents.strategies.trading_calendar import previous_session
 from tradingagents.strategies.trading.portfolio_policy import annualized_volatility
 
 

@@ -16,7 +16,6 @@ import socket
 import sys
 import time
 from types import ModuleType
-import zipfile
 
 REAL_DATETIME = clock_module.datetime
 SYMBOLS = ['SPY', 'BIL', 'SHY', 'TLT', 'VTI', 'VT', 'DBA', 'AAPL', 'MSFT', 'GOOGL', 'AMZN', 'META', 'NVDA', 'TSLA', 'JPM']
@@ -143,28 +142,6 @@ def _install():
             if getattr(module, 'datetime', None) is REAL_DATETIME:
                 module.datetime = FixedDatetime
 
-    def _ken_french_zip_bytes(url: str, *, acquired_ym: str) -> bytes:
-        csv_path = Path(__file__).resolve().parents[1] / 'fixtures' / 'real_payloads' / 'ken_french_factors.csv'
-        raw_lines = csv_path.read_text(encoding='utf-8').splitlines()
-        five_factor = '5_Factors' in url
-        out_lines = []
-        for line in raw_lines:
-            stripped = line.strip()
-            parts = [p.strip() for p in stripped.split(',')] if stripped else []
-            if parts and len(parts[0]) == 6 and parts[0].isdigit() and parts[0] >= acquired_ym:
-                continue
-            if five_factor and stripped == ',Mkt-RF,SMB,HML,RF':
-                out_lines.append(',Mkt-RF,SMB,HML,RMW,CMA,RF')
-            elif five_factor and len(parts) == 5 and parts[0].isdigit():
-                out_lines.append(','.join([*parts[:-1], '0.20', '0.10', parts[-1]]))
-            else:
-                out_lines.append(line)
-        member_name = 'F-F_Research_Data_5_Factors_2x3.csv' if five_factor else 'F-F_Research_Data_Factors.csv'
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(member_name, ('\n'.join(out_lines) + '\n').encode('utf-8'))
-        return buf.getvalue()
-
     def request(session, method, url, **kwargs):
         current = scenario()
         fault = current.get('fault')
@@ -178,36 +155,6 @@ def _install():
             return fixture.response({}, 503, headers={'Retry-After': '0'})
         if fault == 'midday_usaspending_503' and 'api.usaspending.gov' in url:
             return fixture.response({}, 503, headers={'Retry-After': '0'})
-        if 'mba.tuck.dartmouth.edu' in url and (
-            url.endswith('F-F_Research_Data_Factors_CSV.zip') or '5_Factors' in url
-        ):
-            acquired_ym = REAL_DATETIME.fromisoformat(current['now']).strftime('%Y%m')
-            zip_bytes = _ken_french_zip_bytes(url, acquired_ym=acquired_ym)
-            result = fixture.response(
-                zip_bytes,
-                headers={'Content-Length': str(len(zip_bytes)), 'Content-Type': 'application/zip'},
-            )
-            result.url = url
-            return result
-        if url == 'https://api.finra.org/data/group/otcMarket/name/consolidatedShortInterest':
-            assert method.lower() == 'post' and kwargs['stream'] is True and kwargs['allow_redirects'] is False
-            rows = [
-                {
-                    'symbolCode': symbol,
-                    'issueName': symbol + ' Corporation',
-                    'marketClassCode': 'N',
-                    'currentShortPositionQuantity': 1000,
-                    'previousShortPositionQuantity': 900,
-                    'averageDailyVolumeQuantity': 100000,
-                    'daysToCoverQuantity': 0.01,
-                    'changePercent': 11.1,
-                    'changePreviousNumber': 100,
-                    'settlementDate': '2026-09-30',
-                    'accountingYearMonthNumber': 20260930,
-                }
-                for symbol in SYMBOLS
-            ]
-            return fixture.finra_response(kwargs['json'], rows)
         if url.endswith('/v2/assets'):
             return fixture.response(
                 [{'class': 'us_equity', 'symbol': symbol, 'exchange': 'NASDAQ', 'status': 'active', 'tradable': True} for symbol in SYMBOLS]

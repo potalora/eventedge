@@ -20,7 +20,7 @@ from typing import Any
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 
-from tradingagents.strategies.http_client import strip_url_query
+from .http_client import strip_url_query
 
 from .fetch_errors import SourceFetchError, source_fetch_error
 from .request_policy import (
@@ -151,7 +151,7 @@ def _attach_diagnostics(exc: SourceFetchError, diag: dict[str, Any]) -> SourceFe
 
 def _yearly_http_get(url, *, stream=True, allow_redirects=False, timeout=(5, 15), headers=None):
     """Streaming in-process httpx GET hook for NOAA station CSV downloads."""
-    from tradingagents.strategies.http_client import httpx_request, strip_url_query
+    from .http_client import httpx_request, strip_url_query
 
     if allow_redirects:
         raise _invalid("NOAA redirects unsupported")

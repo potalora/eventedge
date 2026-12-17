@@ -1,29 +1,24 @@
-"""Wave 3 regression tests for data_sources, modules, learning, and dashboard fixes."""
+"""Wave 3 regression tests for data_sources, modules, and learning fixes."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
-import io
 import json
 import math
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-import zipfile
 
 import httpx
 import pandas as pd
 import pytest
 
-from tradingagents.dashboard import data_loaders, email_export
-from tradingagents.strategies import http_client
+from tradingagents.strategies.data_sources import http_client
 from tradingagents.strategies.data_sources import (
     award_identity,
     cftc_source,
     drought_monitor_source,
-    enrichment_source,
     finnhub_source,
-    finra_query,
     noaa_yearly_source,
     request_policy,
     usaspending_source,
@@ -59,141 +54,6 @@ class _Clock:
     def sleep(self, delay: float) -> None:
         self.waits.append(delay)
         self.now += delay
-
-
-def _ff_zip(csv_text: str, filename: str = "F-F_Research_Data_Factors.csv") -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(filename, csv_text)
-    return buf.getvalue()
-
-
-# ---------------------------------------------------------------------------
-# Bug #1 & #4: EnrichmentSource deadline inheritance, ZIP bomb, error classes
-# ---------------------------------------------------------------------------
-
-
-def test_enrichment_fama_french_inherits_outer_deadline_across_streaming_chunks(monkeypatch):
-    clock = _Clock(100.0)
-    observed_deadlines: list[float | None] = []
-    closed = []
-
-    def slow_chunks():
-        observed_deadlines.append(current_provider_deadline("enrichment"))
-        yield b"PK"
-        clock.now = 105.0  # Exhaust outer 5s deadline mid-stream
-        yield b"\x03\x04"
-
-    class _FakeResp:
-        status_code = 200
-        headers: dict[str, str] = {}
-
-        def iter_bytes(self, chunk_size=None):
-            return slow_chunks()
-
-        def close(self):
-            closed.append(True)
-
-    def fake_httpx(method, url, **kwargs):
-        observed_deadlines.append(current_provider_deadline("enrichment"))
-        return _FakeResp()
-
-    monkeypatch.setattr(http_client, "httpx_request", fake_httpx)
-    src = enrichment_source.EnrichmentSource()
-    with provider_budget("enrichment", 105.0, clock=clock, sleep=clock.sleep, limits=()):
-        result = src.fetch_fama_french("3")
-
-    assert result["status"] == "unavailable"
-    assert result["reason_code"] == "timeout"
-    assert observed_deadlines == [105.0, 105.0]
-    assert closed == [True]
-
-
-def test_enrichment_fama_french_standalone_wraps_request_and_stream_in_budget(monkeypatch):
-    monkeypatch.setattr(enrichment_source, "acquisition_time", lambda: "2026-10-22T00:00:00+00:00")
-    csv_body = ",Mkt-RF,SMB,HML,RF\n202608, 1.25, 0.10, -0.20, 0.40\n"
-    zip_bytes = _ff_zip(csv_body)
-    seen_deadlines: list[float | None] = []
-
-    class _FakeResp:
-        status_code = 200
-        headers = {"Content-Length": str(len(zip_bytes))}
-
-        def iter_bytes(self, chunk_size=None):
-            seen_deadlines.append(current_provider_deadline("enrichment"))
-            yield zip_bytes
-
-        def close(self):
-            pass
-
-    def fake_httpx(method, url, **kwargs):
-        seen_deadlines.append(current_provider_deadline("enrichment"))
-        return _FakeResp()
-
-    monkeypatch.setattr(http_client, "httpx_request", fake_httpx)
-    src = enrichment_source.EnrichmentSource()
-    res = src.fetch_fama_french("3")
-
-    assert "factors" in res
-    assert len(seen_deadlines) == 2
-    assert seen_deadlines[0] is not None
-    assert seen_deadlines[0] == seen_deadlines[1]
-
-
-def test_ken_french_zip_bomb_spoofing_header_file_size_rejected(monkeypatch):
-    monkeypatch.setattr(enrichment_source, "_MAX_FF_CSV_BYTES", 64)
-    payload = ",Mkt-RF,SMB,HML,RF\n" + ("202608,1.0,0.2,0.3,0.4\n" * 10)
-    assert len(payload.encode()) > 64
-    raw_zip = _ff_zip(payload)
-
-    real_zipfile = zipfile.ZipFile
-
-    class _SpoofedZipFile(real_zipfile):
-        def infolist(self):
-            infos = super().infolist()
-            for info in infos:
-                info.file_size = 10  # Spoof tiny uncompressed size in ZIP header
-            return infos
-
-    monkeypatch.setattr(enrichment_source.zipfile, "ZipFile", _SpoofedZipFile)
-    with pytest.raises(SourceFetchError) as exc:
-        enrichment_source._parse_ken_french_zip(
-            raw_zip, model="3", acquired_at="2026-10-22T00:00:00+00:00"
-        )
-    assert exc.value.reason_code == "invalid_response"
-
-
-@pytest.mark.parametrize(
-    "raw_bytes",
-    [
-        b"not-a-zip-at-all",
-        _ff_zip(",Mkt-RF,SMB,HML,RF\n202608,badnum,0.1,0.2,0.3\n"),
-    ],
-    ids=["bad_zip", "non_numeric_factor"],
-)
-def test_ken_french_parse_errors_classify_as_invalid_response(monkeypatch, raw_bytes):
-    monkeypatch.setattr(enrichment_source, "acquisition_time", lambda: "2026-10-22T00:00:00+00:00")
-    resp = SimpleNamespace(
-        status_code=200,
-        headers={},
-        iter_content=lambda chunk_size=65536: iter([raw_bytes]),
-        close=lambda: None,
-    )
-    monkeypatch.setattr(enrichment_source, "provider_request", lambda *a, **kw: resp)
-    res = enrichment_source.EnrichmentSource().fetch_fama_french("3")
-    assert res["status"] == "unavailable"
-    assert res["reason_code"] == "invalid_response"
-
-
-def test_ken_french_bad_utf8_classifies_as_invalid_response():
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("F-F_Research_Data_Factors.csv", b"\xff\xfe\xfd")
-    with pytest.raises(SourceFetchError) as exc:
-        enrichment_source._parse_ken_french_zip(
-            buf.getvalue(), model="3", acquired_at="2026-10-22T00:00:00+00:00"
-        )
-    assert exc.value.reason_code == "invalid_response"
 
 
 # ---------------------------------------------------------------------------
@@ -515,50 +375,8 @@ def test_weather_ag_skips_interior_nan_and_zero_close_without_leaking_nonfinite(
 
 
 # ---------------------------------------------------------------------------
-# Minor cleanups: dashboard, email_export, award_identity, finnhub, noaa,
-# earnings_call, finra_query, llm_analyzer
+# Minor cleanups: award_identity, finnhub, noaa, earnings_call, llm_analyzer
 # ---------------------------------------------------------------------------
-
-
-def test_dashboard_reads_uncheckpointed_wal_and_resolves_relative_state_dir(tmp_path, monkeypatch):
-    from tradingagents.strategies.state.generation_db import GenerationDB
-    from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
-
-    rel_dir = Path("rel_state")
-    abs_dir = tmp_path / rel_dir
-    abs_dir.mkdir()
-    db = GenerationDB.for_state_dir(abs_dir)
-    # Keep a live writer connection open so WAL frames are not checkpointed away
-    ledger = PortfolioLedger(db, cohort_id="horizon_30d_size_100k", initial_cash=Decimal("100000"))
-    try:
-        monkeypatch.setattr(data_loaders, "_REPO_ROOT", tmp_path)
-        other_cwd = tmp_path / "elsewhere"
-        other_cwd.mkdir()
-        monkeypatch.chdir(other_cwd)
-
-        service, ledgers = data_loaders._open_metrics_service(str(rel_dir))
-        assert service is not None
-        try:
-            report = service.generation_report()
-            assert report["metric_schema_version"] == 2
-        finally:
-            for item in ledgers:
-                item.close()
-    finally:
-        ledger.close()
-
-    assert not hasattr(data_loaders, "get_active_generations")
-    empty = data_loaders.load_generation_metrics("gen_empty", str(tmp_path / "missing"))
-    assert "candidate_bar_recoveries" not in empty
-
-
-def test_email_export_guards_nonfinite_and_invalid_numeric_values():
-    for bad in (None, float("nan"), float("inf"), float("-inf"), "bad", True):
-        assert email_export._pct(bad) == "—"
-        assert email_export._metric(bad) == "—"
-        assert email_export._metric(bad, insufficient=True) == email_export.INSUFFICIENT_HISTORY
-    assert email_export._pct(0.1234) == "+12.34%"
-    assert email_export._metric(1.5) == "1.50"
 
 
 def test_award_identity_shares_sha256_and_rejects_tampered_crosswalk(tmp_path):
@@ -659,53 +477,6 @@ def test_earnings_call_camelcase_fallback_and_consistent_surprise_scale():
     assert admitted[1].metadata["eps_actual"] == 1.20
     assert admitted[1].metadata["eps_estimate"] == 1.00
     assert admitted[1].metadata["eps_surprise_pct"] == 20.0
-
-
-def test_finra_query_multibatch_dynamic_mode_uses_global_latest_settlement(monkeypatch):
-    assert not hasattr(finra_query, "_symbols")
-    jan20_2027 = datetime(2027, 1, 20, 12, tzinfo=timezone.utc)
-    symbols = [f"S{i:03}" for i in range(101)]
-
-    def _row(sym: str, settlement: str) -> dict:
-        return {
-            "symbolCode": sym,
-            "settlementDate": settlement,
-            "accountingYearMonthNumber": int(settlement.replace("-", "")),
-            "currentShortPositionQuantity": 1000,
-            "averageDailyVolumeQuantity": 500,
-            "daysToCoverQuantity": 2.0,
-        }
-
-    # Batch 1 only has older 2026-12-31; Batch 2 has newer 2027-01-15
-    batch1_rows = [_row(s, "2026-12-31") for s in symbols[:100]]
-    batch2_rows = [_row(symbols[100], "2027-01-15")]
-
-    responses = [batch1_rows, batch2_rows]
-
-    def fake_httpx(method, url, **kwargs):
-        rows = responses.pop(0)
-        body = json.dumps(rows).encode()
-        return SimpleNamespace(
-            status_code=200,
-            headers={
-                "Content-Type": "application/json",
-                "record-total": str(len(rows)),
-                "record-offset": "0",
-                "record-limit": str(kwargs["json"]["limit"]),
-            },
-            iter_content=lambda chunk_size=65536: iter([body]),
-            close=lambda: None,
-        )
-
-    monkeypatch.setattr(finra_query, "httpx_request", fake_httpx)
-    attempt = finra_query.new_attempt()
-    with provider_budget("enrichment", 100.0, clock=lambda: 1.0, limits=()):
-        values, errors = finra_query.acquire(symbols, attempt, acquired_at=jan20_2027)
-
-    assert attempt["query_coverage"]["required_settlement_date"] == "2027-01-15"
-    assert list(values) == [symbols[100]]
-    assert values[symbols[100]]["date"] == "2027-01-15"
-    assert len(errors) == 100
 
 
 def test_llm_analyzer_removed_unused_commodity_macro_default_prompt():

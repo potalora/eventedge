@@ -23,23 +23,23 @@ from typing import Any
 
 import pandas as pd
 
+from tradingagents.strategies._io import SECRET_ENV_ALLOWLIST, SOURCE_TAXONOMY
 from tradingagents.strategies.config import ConfigValidationError, USASpendingConfig
 from tradingagents.strategies.data_sources.fetch_errors import (
     SourceFetchError,
     source_fetch_error,
     source_number,
 )
+from tradingagents.strategies.data_sources.http_client import get_http_client, strip_url_query
 from tradingagents.strategies.data_sources.registry import (
     DataSourceRegistry,
     build_default_registry,
 )
 from tradingagents.strategies.data_sources.request_policy import provider_budget
-from tradingagents.strategies.http_client import get_http_client, strip_url_query
 from tradingagents.strategies.modules.earnings_call import earnings_priority_key
 from tradingagents.strategies.modules.supply_chain import get_supply_chain_universe
 from tradingagents.strategies.modules.weather_ag import AG_TICKERS_FULL
-from tradingagents.strategies.orchestration._io import SOURCE_TAXONOMY
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     exchange_date,
     is_session,
     latest_completed_session,
@@ -71,8 +71,6 @@ _SOURCE_TAXONOMY_ALIASES: dict[str, str] = {
     "openbb": "yfinance_profile",
     "enrichment": "yfinance_profile",
     "yfinance_profile": "yfinance_profile",
-    "finra_short_interest": "finra_short_interest",
-    "ken_french": "ken_french",
     "alpaca_sip": "alpaca_sip",
     "yfinance_actions_benchmarks": "yfinance_actions_benchmarks",
 }
@@ -394,8 +392,6 @@ def _credential_status(config: Any, env: Mapping[str, str]) -> dict[str, bool]:
 
 def _sanitize_probe_error(text: Any) -> str:
     """Redact allowlisted secret values before stripping URL query strings and truncating."""
-    from tradingagents.cli import SECRET_ENV_ALLOWLIST
-
     cleaned = str(text or "")
     for key in SECRET_ENV_ALLOWLIST:
         if key == "GEMINI_BASE_URL":
@@ -479,7 +475,7 @@ def _probe_gemini_models(
 ) -> dict[str, dict[str, Any]]:
     """Run tiny 1-word read-only generateContent checks via ``_call_gemini_direct``."""
     from tradingagents.strategies.config import GenerationConfig
-    from tradingagents.strategies.llm_utils import (
+    from tradingagents.strategies.data_sources.llm_utils import (
         GEMINI_DEFAULT_BASE_URL,
         GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
         GeminiClient,
@@ -1258,7 +1254,7 @@ class DataAcquisitionService:
 
         ranked_earnings = sorted(valid_earnings, key=earnings_priority_key)
 
-        from tradingagents.strategies.orchestration.event_identity import (
+        from tradingagents.strategies.event_identity import (
             canonical_event_key,
             earnings_calendar_observed_at,
         )

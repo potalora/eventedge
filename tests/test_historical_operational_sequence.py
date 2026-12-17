@@ -100,7 +100,7 @@ def test_retained_five_session_path_enters_holds_stops_and_replays_sixteen_books
 
     monkeypatch.setattr(fixture, "http", http)
     monkeypatch.setattr(yfinance, "download", yahoo)
-    from tradingagents.strategies import llm_utils
+    from tradingagents.strategies.data_sources import llm_utils
     monkeypatch.setattr(llm_utils, "call_analysis_model", model)
     decisions = {}
     for index, (day, values) in enumerate(HISTORICAL.items()):

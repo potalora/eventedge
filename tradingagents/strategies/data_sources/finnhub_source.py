@@ -17,7 +17,7 @@ from typing import Any
 
 import httpx
 
-from tradingagents.strategies.http_client import httpx_request
+from .http_client import httpx_request
 
 from .fetch_errors import (
     SourceFetchError,

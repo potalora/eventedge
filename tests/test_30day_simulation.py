@@ -46,7 +46,7 @@ from tradingagents.strategies.orchestration.session_executor import (
     SessionExecutor,
     SessionInputBundle,
 )
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     next_session,
     previous_session,
     session_close,
@@ -315,7 +315,7 @@ class AuthoritativePriceSource:
         return []
 
     def get_total_return_closes(self, symbols, start_session, end_session_inclusive):
-        from tradingagents.strategies.orchestration.trading_calendar import previous_session
+        from tradingagents.strategies.trading_calendar import previous_session
         self.benchmark_calls.append(end_session_inclusive)
         fetched_at = self._benchmark_fetched_at.setdefault(
             end_session_inclusive,
@@ -394,7 +394,7 @@ def _authoritative_orchestrator(
     )
     orchestrator.strategies = active_strategies
     orchestrator._active_strategy_names = frozenset(s.name for s in active_strategies)
-    from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
+    from tradingagents.strategies.trading_calendar import XNYSCalendar
 
     _xnys = XNYSCalendar()
 

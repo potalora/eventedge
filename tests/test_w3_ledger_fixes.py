@@ -38,9 +38,8 @@ from tradingagents.strategies.metrics.models import (
     OutcomeRecord,
     StrategyHealthRecord,
 )
-from tradingagents.strategies.metrics.service import MetricsService
 from tradingagents.strategies.metrics.store import MetricStore
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     next_session,
     session_close,
     session_open,
@@ -932,43 +931,6 @@ def test_metric_store_open_existing_on_writable_db_blocks_all_writes_and_connect
                 )
     finally:
         db.close()
-
-
-# ---------------------------------------------------------------------------
-# Fix 8: MetricsService guarded ROLLBACK in finally
-# ---------------------------------------------------------------------------
-
-
-def test_metrics_service_guarded_rollback_does_not_mask_root_exception(
-    tmp_path, monkeypatch
-) -> None:
-    db = GenerationDB(tmp_path / "generation.sqlite3")
-    ledger = PortfolioLedger(db, COHORT, Decimal("10000"))
-    try:
-        service = MetricsService(db, {COHORT: ledger})
-        service.store.save_epoch(_epoch("epoch-1"))
-
-        def abort_and_fail(**_kwargs):
-            # Simulate SQLite auto-aborting the active transaction before raising.
-            if ledger.connection.in_transaction:
-                ledger.connection.execute("ROLLBACK")
-            raise RuntimeError("root_boom_from_inputs")
-
-        monkeypatch.setattr(ledger, "read_snapshots", abort_and_fail)
-        with pytest.raises(RuntimeError, match="root_boom_from_inputs"):
-            service._inputs(COHORT, "epoch-1")
-
-        def abort_policy_audit(**_kwargs):
-            if ledger.connection.in_transaction:
-                ledger.connection.execute("ROLLBACK")
-            raise sqlite3.OperationalError("root_sql_failure")
-
-        monkeypatch.setattr(ledger, "cohort_signal_ids", abort_policy_audit)
-        audit = service._policy_audit_for_cohort(COHORT, "epoch-1")
-        assert audit["available"] is False
-        assert audit["status"] == "provenance_read_failed"
-    finally:
-        ledger.close()
 
 
 # ---------------------------------------------------------------------------

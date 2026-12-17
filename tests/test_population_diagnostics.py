@@ -3,10 +3,9 @@ from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
+from tradingagents.strategies.execution.models import MarketBar, SignalRecord
 from tradingagents.strategies.metrics.models import SignalMetricRecord
 from tradingagents.strategies.metrics.outcomes import OutcomeCalculator, directional_accuracy
-from tradingagents.strategies.metrics.service import MetricsService
-from tradingagents.strategies.execution.models import MarketBar
 
 
 def signal():
@@ -30,7 +29,7 @@ def test_profitable_failed_required_analysis_is_not_actionable_accuracy():
     assert result.signed_return == Decimal('.1')
     assert result.analysis_valid is False and result.journal_only is True
     assert directional_accuracy([result]).actionable_count == 0
-    assert MetricsService._directional_accuracy_5d((failed,), (result,)) is None
+    assert directional_accuracy([result]).rate is None
 
 
 def test_immutable_journal_eligibility_and_optional_analysis_are_distinct():
@@ -48,20 +47,34 @@ def test_immutable_journal_eligibility_and_optional_analysis_are_distinct():
 
 
 def test_native_failed_analysis_journal_survives_executor_conversion(tmp_path):
-    from test_metrics_service import _signal, NOW
     from tradingagents.strategies.orchestration.session_executor import SessionExecutor
     from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
+    now = datetime(2026, 8, 3, 20, tzinfo=timezone.utc)
     ledger = PortfolioLedger(tmp_path/'ledger.db', 'cohort', Decimal('100000'))
     try:
-        record = _signal()
+        record = SignalRecord(
+            signal_id='signal-1',
+            epoch_id='epoch',
+            policy_id='policy',
+            event_key='event',
+            strategy='earnings_call',
+            ticker='AAPL',
+            direction='long',
+            event_at=now,
+            observed_at=now,
+            reference_session=date(2026, 8, 3),
+            reference_close=Decimal('100'),
+            decision_at=now,
+            evidence_hash='hash',
+        )
         journal = {'signal': {'journal_only': True, 'metadata': {
             'needs_llm_analysis': True, 'analysis_status': 'failed',
             'non_actionable_reason': 'required_analysis_failed', 'discovery_id': 'found'}}}
-        ledger.record_signal_with_journal(record, {'status': 'timely'}, NOW, journal)
+        ledger.record_signal_with_journal(record, {'status': 'timely'}, now, journal)
         metric = SessionExecutor(ledger, {'autoresearch': {}})._metric_signal(record)
         assert metric.analysis_valid is False and metric.journal_only is True
         assert metric.analysis_status == 'failed' and metric.discovery_id == 'found'
-        assert MetricsService._directional_accuracy_5d((metric,), (outcome(metric),)) is None
+        assert directional_accuracy([outcome(metric)]).rate is None
     finally:
         ledger.close()
 

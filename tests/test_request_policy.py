@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from tradingagents.strategies import http_client
+from tradingagents.strategies.data_sources import http_client
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 
 

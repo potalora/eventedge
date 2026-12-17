@@ -102,7 +102,7 @@ MOCK_NASS_RESPONSE = {
 
 class TestFetchCropProgress:
     def test_parses_condition_ratings(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_NASS_RESPONSE)) as mock_get:
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_NASS_RESPONSE)) as mock_get:
             result = source.fetch_crop_progress("CORN", 2025)
 
         assert len(result) == 1
@@ -122,7 +122,7 @@ class TestFetchCropProgress:
         assert call_kwargs[1]["params"]["key"] == "test-key-123"
 
     def test_caches_by_commodity_year(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_NASS_RESPONSE)) as mock_get:
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_NASS_RESPONSE)) as mock_get:
             result1 = source.fetch_crop_progress("CORN", 2025)
             result2 = source.fetch_crop_progress("CORN", 2025)
 
@@ -130,19 +130,19 @@ class TestFetchCropProgress:
         assert result1 == result2
 
     def test_different_commodity_not_cached(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_NASS_RESPONSE)) as mock_get:
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_NASS_RESPONSE)) as mock_get:
             source.fetch_crop_progress("CORN", 2025)
             source.fetch_crop_progress("SOYBEANS", 2025)
 
         assert mock_get.call_count == 2
 
     def test_graceful_degradation_on_api_failure(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(500)):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(500)):
             with pytest.raises(SourceFetchError):
                 source.fetch_crop_progress("CORN", 2025)
 
     def test_graceful_degradation_on_network_error(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=httpx.ReadTimeout("timeout")):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=httpx.ReadTimeout("timeout")):
             with pytest.raises(SourceFetchError):
                 source.fetch_crop_progress("CORN", 2025)
 
@@ -154,7 +154,7 @@ class TestFetchCropProgress:
             "unit_desc": "PCT EXCELLENT",
             "Value": " (D)",
         }]}
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, response)):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, response)):
             with pytest.raises(SourceFetchError) as exc:
                 source.fetch_crop_progress("CORN", 2025)
             result = exc.value.partial_data["crop_progress"]["CORN"]
@@ -173,7 +173,7 @@ class TestFetchCropProgress:
 
 class TestFetchDispatch:
     def test_dispatch_crop_progress(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_NASS_RESPONSE)):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_NASS_RESPONSE)):
             result = source.fetch({
                 "method": "crop_progress",
                 "commodity": "CORN",
@@ -187,7 +187,7 @@ class TestFetchDispatch:
 class TestIncidentRegression:
     def test_request_uses_repeated_states_and_condition_units(self, source):
         payload = {"data": MOCK_NASS_RESPONSE["data"] + [dict(row, state_alpha="IL") for row in MOCK_NASS_RESPONSE["data"]]}
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, payload)) as get:
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, payload)) as get:
             source.fetch_crop_progress("CORN", 2025, "IA,IL")
         params = get.call_args.kwargs["params"]
         assert params["state_alpha"] == ["IA", "IL"]
@@ -199,7 +199,7 @@ class TestIncidentRegression:
         def request(method, url, **kwargs):
             state = kwargs["params"]["state_alpha"][0]
             return _resp(200, {"data": [dict(row, state_alpha=state, week_ending="2026-06-15") for row in MOCK_NASS_RESPONSE["data"]]})
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=request) as get:
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=request) as get:
             source.fetch_crop_progress("CORN", 2026, "IA")
             source.fetch_crop_progress("CORN", 2026, "IL")
         assert get.call_count == 2
@@ -211,7 +211,7 @@ class TestIncidentRegression:
             dict(MOCK_NASS_RESPONSE["data"][1], class_desc="WINTER", Value="40"),
             dict(MOCK_NASS_RESPONSE["data"][1], class_desc="SPRING", Value="40"),
         ]}
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, payload)):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, payload)):
             rows = source.fetch_crop_progress("WHEAT", 2025, "IA")
         assert {(r["crop_class"], r["excellent_pct"]) for r in rows} == {("WINTER", 10), ("SPRING", 30)}
 
@@ -226,7 +226,7 @@ class TestIncidentRegression:
                 row("2026-09-20", "PCT EXCELLENT", "20")]
         if latest_good is not None:
             rows.append(row("2026-09-20", "PCT GOOD", latest_good))
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, {"data": rows})):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, {"data": rows})):
             with pytest.raises(SourceFetchError) as exc:
                 source.fetch_crop_progress("CORN", 2026, "IA")
             observations = exc.value.partial_data["crop_progress"]["CORN"]
@@ -246,7 +246,7 @@ class TestIncidentRegression:
             ("2026-09-20", "PCT GOOD", values[0]), ("2026-09-20", "PCT GOOD", values[1]),
         ]:
             rows.append(dict(MOCK_NASS_RESPONSE["data"][0], week_ending=week, unit_desc=unit, Value=value))
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, {"data": rows})):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, {"data": rows})):
             with pytest.raises(SourceFetchError) as exc:
                 source.fetch_crop_progress("CORN", 2026, "IA")
             observations = exc.value.partial_data["crop_progress"]["CORN"]
@@ -273,7 +273,7 @@ class TestIncidentRegression:
             dict(MOCK_NASS_RESPONSE["data"][0], week_ending=week, unit_desc=unit, Value=value)
             for week, unit, value in observations
         ]}
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, payload)):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, payload)):
             with pytest.raises(SourceFetchError) as exc:
                 source.fetch_crop_progress("CORN", 2026, "IA")
             rows = exc.value.partial_data["crop_progress"]["CORN"]

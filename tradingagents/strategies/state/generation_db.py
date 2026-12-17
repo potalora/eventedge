@@ -2,8 +2,7 @@
 
 Stores all shared once-per-session tables and cohort-scoped tables in a single
 WAL-mode ``generation.sqlite3`` (28 tables + 1 read-only ``accounting_state``
-VIEW). Read-only mode remains backward-compatible with historical v2
-(``gen_001..gen_007``) generation databases.
+VIEW).
 """
 
 from __future__ import annotations
@@ -19,12 +18,12 @@ import sqlite3
 import threading
 from typing import Any, Iterator, Mapping
 
-from tradingagents.strategies.execution.ids import sha256_canonical
-from tradingagents.strategies.orchestration._io import (
+from tradingagents.strategies._io import (
     connect_sqlite,
     open_sqlite,
     snapshot_sqlite,
 )
+from tradingagents.strategies.ids import sha256_canonical
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +31,7 @@ logger = logging.getLogger(__name__)
 GENERATION_DB_FILENAME: str = "generation.sqlite3"
 SCHEMA_VERSION: int = 3
 SCHEMA_NAME: str = "eventedge_generation_db_v3"
-SUPPORTED_READONLY_SCHEMA_VERSIONS: frozenset[int] = frozenset({2, 3})
+SUPPORTED_READONLY_SCHEMA_VERSIONS: frozenset[int] = frozenset({3})
 DEFAULT_BUSY_TIMEOUT_MS: int = 10000
 
 SHARED_TABLES: frozenset[str] = frozenset(
@@ -76,38 +75,6 @@ COHORT_TABLES: frozenset[str] = frozenset(
 V3_TABLES: frozenset[str] = SHARED_TABLES | COHORT_TABLES
 V3_VIEWS: frozenset[str] = frozenset({"accounting_state"})
 ALL_TABLES: frozenset[str] = V3_TABLES
-
-V2_TABLES: frozenset[str] = frozenset(
-    {
-        "schema_metadata",
-        "metric_epochs",
-        "signals",
-        "signal_candidate_contexts",
-        "marks",
-        "corporate_actions",
-        "dividend_events",
-        "benchmark_observations",
-        "strategy_health",
-        "regime_snapshots",
-        "outcomes",
-        "candidate_input_issues",
-        "accounting_state",
-        "session_runs",
-        "committee_decisions",
-        "order_intents",
-        "intent_signals",
-        "fills",
-        "lots",
-        "lot_closures",
-        "cash_events",
-        "borrow_accruals",
-        "financing_accruals",
-        "dividend_receivables",
-        "account_snapshots",
-        "staging_runs",
-        "policy_audit_records",
-    }
-)
 
 # Canonical v3 DDL: 11 shared tables + 17 cohort/ledger tables + 1 VIEW + indexes.
 DDL_STATEMENTS: tuple[str, ...] = (
@@ -504,7 +471,7 @@ def effective_immutable(path: Path, requested_immutable: bool) -> bool:
 class GenerationDB:
     """Unified single-SQLite-per-generation database handle.
 
-    Every connection is opened through ``orchestration._io`` with WAL mode,
+    Every connection is opened through ``strategies._io`` with WAL mode,
     ``PRAGMA busy_timeout=10000``, ``PRAGMA foreign_keys=ON``, and
     ``PRAGMA synchronous=FULL``.
     """
@@ -536,8 +503,7 @@ class GenerationDB:
                 )
             present_tables = self.table_names()
             present_relations = present_tables | self.view_names()
-            expected_tables = V2_TABLES if version == 2 else V3_TABLES
-            missing = (expected_tables - {"accounting_state"}) - present_tables
+            missing = V3_TABLES - present_tables
             if "accounting_state" not in present_relations:
                 missing = missing | {"accounting_state"}
             if missing:
@@ -611,7 +577,7 @@ class GenerationDB:
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         immutable: bool = False,
     ) -> GenerationDB:
-        """Open an existing v2 or v3 generation database in strict read-only mode."""
+        """Open an existing v3 generation database in strict read-only mode."""
         return cls(
             path,
             readonly=True,
@@ -1023,7 +989,6 @@ __all__ = [
     "DEFAULT_BUSY_TIMEOUT_MS",
     "SHARED_TABLES",
     "COHORT_TABLES",
-    "V2_TABLES",
     "V3_TABLES",
     "V3_VIEWS",
     "ALL_TABLES",

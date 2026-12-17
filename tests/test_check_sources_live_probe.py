@@ -17,7 +17,7 @@ import pytest
 
 from tradingagents import cli
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
-from tradingagents.strategies import http_client
+from tradingagents.strategies.data_sources import http_client
 from tradingagents.strategies.data_sources.cftc_source import (
     COMMODITY_CODES,
     _report_freshness_scope,
@@ -31,7 +31,7 @@ from tradingagents.strategies.data_sources.evidence import (
     current_session_date,
 )
 from tradingagents.strategies.orchestration.data_acquisition import probe_live_sources
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     exchange_date,
     latest_completed_session,
 )

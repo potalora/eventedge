@@ -61,7 +61,7 @@ from tradingagents.strategies.orchestration.operational_report import (
     history_entry_from_report,
     write_operational_report,
 )
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     is_session,
     next_session,
     previous_session,
@@ -273,7 +273,7 @@ class VirtualClock:
             ("tradingagents.strategies.orchestration.session_executor._utc_now", clock.utc_now),
             ("tradingagents.strategies.execution.price_source._utc_now", clock.utc_now),
             ("tradingagents.strategies.orchestration.data_acquisition.datetime", _FrozenDateTime),
-            ("tradingagents.strategies.orchestration.trading_calendar.datetime", _FrozenDateTime),
+            ("tradingagents.strategies.trading_calendar.datetime", _FrozenDateTime),
             ("tradingagents.strategies.state.generation_db.datetime", _FrozenDateTime),
             ("tradingagents.strategies.state.generation_db._utc_now_iso", clock.utc_now_iso),
             ("tradingagents.strategies.state.ledger.book.datetime", _FrozenDateTime),
@@ -1091,11 +1091,9 @@ class _VirtualEnrichmentSource:
             profiles[tk] = {"sector": sector, "market_cap": mcap, "pre_session_market_cap": mcap, "asset_type": asset_type, "as_of_date": as_of}
         return {"profiles": profiles, "errors": {}}
 
-    def fetch_short_interest(self, tickers: Sequence[str]) -> dict[str, Any]:
-        return {"short_interest": {str(t).upper(): {"short_pct_float": 0.03} for t in tickers}, "errors": {}}
-
     def fetch(self, params: dict[str, Any]) -> dict[str, Any]:
-        return {"factors": {"mkt_rf": 0.0005, "smb": 0.0001, "hml": -0.0001}} if params.get("method") == "factors_fama_french" else {}
+        del params
+        return {}
 
 
 class _VirtualStubSource:
@@ -1359,8 +1357,8 @@ class VirtualGeminiTransport:
         try:
             with ExitStack() as stack:
                 stack.enter_context(patch.dict(os.environ, {"GEMINI_API_KEY": "virtual-gemini-test-key"}))
-                stack.enter_context(patch("tradingagents.strategies.llm_utils.get_http_client", return_value=client))
-                stack.enter_context(patch("tradingagents.strategies.llm_utils.model_backoff", lambda *_a, **_kw: None))
+                stack.enter_context(patch("tradingagents.strategies.data_sources.llm_utils.get_http_client", return_value=client))
+                stack.enter_context(patch("tradingagents.strategies.data_sources.llm_utils.model_backoff", lambda *_a, **_kw: None))
                 yield self
         finally:
             client.close()
@@ -1435,12 +1433,11 @@ class SoakReport:
         return {"ok": self.ok, **asdict(self)}
 
 
-def build_soak_generation_config(layout: str, *, long_only: bool | None = None) -> GenerationConfig:
+def build_soak_generation_config(layout: str = "matrix", *, long_only: bool | None = None) -> GenerationConfig:
     """Build a typed ``GenerationConfig`` matching production defaults for ``layout``."""
+    if layout != "matrix":
+        raise ValueError(f"Unsupported soak layout {layout!r}; only 'matrix' is active")
     raw = DEFAULT_GENERATION_CONFIG.to_dict()
-    raw["cohort_layout"] = layout
-    if layout == "isolated":
-        raw["isolated_horizon"] = "3m"
     if long_only is not None:
         raw["risk_gate"]["long_only"] = bool(long_only)
     raw["candidate_analysis_workers"] = 4

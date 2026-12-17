@@ -19,7 +19,7 @@ from tradingagents.strategies.state.portfolio_ledger import (
     LedgerConflictError,
     PortfolioLedger,
 )
-from tradingagents.strategies.orchestration.trading_calendar import session_close
+from tradingagents.strategies.trading_calendar import session_close
 
 
 UTC = timezone.utc

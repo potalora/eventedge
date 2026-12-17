@@ -16,7 +16,7 @@ import httpx
 import pytest
 
 from tradingagents import cli
-from tradingagents.strategies import http_client, llm_utils
+from tradingagents.strategies.data_sources import http_client, llm_utils
 from tradingagents.strategies.config import CohortConfig, GenerationConfig, SIZE_PROFILES
 
 DEFAULT_GENERATION_CONFIG = GenerationConfig()
@@ -31,19 +31,19 @@ from tradingagents.strategies.execution import (
 )
 from tradingagents.strategies.execution.cost_model import PaperCostModel
 from tradingagents.strategies.execution.price_source import AdjustedClose
-from tradingagents.strategies.llm_utils import GeminiClient, GeminiTransportError, call_analysis_model
+from tradingagents.strategies.data_sources.llm_utils import GeminiClient, GeminiTransportError, call_analysis_model
 from tradingagents.strategies.metrics.models import CandidateInputIssue, StrategyHealthRecord
+from tradingagents.strategies import trading_calendar
 from tradingagents.strategies.orchestration import (
     daily_pipeline,
     data_acquisition,
-    trading_calendar,
 )
-from tradingagents.strategies.orchestration._io import CANONICAL_COHORTS
+from tradingagents.strategies._io import CANONICAL_COHORTS
 from tradingagents.strategies.orchestration.daily_pipeline import (
     DailyRunner,
     _enrichment_failures,
 )
-from tradingagents.strategies.orchestration.event_identity import ACTIVE_STRATEGY_NAMES
+from tradingagents.strategies.event_identity import ACTIVE_STRATEGY_NAMES
 from tradingagents.strategies.orchestration.generation_manager import GenerationManager
 from tradingagents.strategies.orchestration.operational_report import (
     build_operational_report,
@@ -54,7 +54,7 @@ from tradingagents.strategies.orchestration.session_executor import (
     SessionExecutor,
     SessionInputAcquisitionError,
 )
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     next_session,
     session_close,
     session_open,
@@ -975,15 +975,11 @@ def test_enrichment_failures_aligns_with_fetch_enrichment_keys() -> None:
     enrichment = {
         "errors": {
             "yfinance_profile": {"AAPL": {"reason_code": "timeout"}},
-            "finra_short_interest": {"MSFT": {"reason_code": "http_error"}},
-            "ken_french": {"status": "unavailable", "reason_code": "invalid_response"},
             "openbb": {"status": "unavailable", "reason_code": "transport_error"},
         }
     }
     failures = _enrichment_failures(enrichment)
     assert failures == [
-        {"operation": "finra_short_interest", "symbol": "MSFT", "reason_code": "http_error"},
-        {"operation": "ken_french", "symbol": None, "reason_code": "invalid_response"},
         {"operation": "openbb", "symbol": None, "reason_code": "transport_error"},
         {"operation": "yfinance_profile", "symbol": "AAPL", "reason_code": "timeout"},
     ]

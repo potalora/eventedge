@@ -22,7 +22,7 @@ from tradingagents.strategies.orchestration.operational_report import (
     check_session_invariants,
 )
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     session_close,
     session_open,
 )

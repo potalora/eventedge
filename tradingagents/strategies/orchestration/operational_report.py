@@ -25,16 +25,16 @@ from tradingagents.strategies.metrics.models import (
     has_blocking_candidate_issues,
     parse_candidate_issue_payload,
 )
-from tradingagents.strategies.orchestration._io import (
+from tradingagents.strategies._io import (
     CANONICAL_COHORTS,
     atomic_write_text,
 )
-from tradingagents.strategies.orchestration.event_identity import ACTIVE_STRATEGY_NAMES
+from tradingagents.strategies.event_identity import ACTIVE_STRATEGY_NAMES
 from tradingagents.strategies.orchestration.source_coverage import (
     canonical_source_scope_limits,
     source_scope_limits_from_health,
 )
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     exchange_date,
     previous_session,
 )
@@ -167,19 +167,6 @@ def _safe_json_map(raw: Any) -> Mapping[str, Any]:
     return parsed if isinstance(parsed, Mapping) else {}
 
 
-def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
-    return (
-        conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)
-        ).fetchone()
-        is not None
-    )
-
-
-def _column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
-    return any(str(r[1]) == column for r in conn.execute(f"PRAGMA table_info({table})"))
-
-
 def _iso_session_date(raw: Any) -> str | None:
     if not isinstance(raw, str):
         return None
@@ -280,23 +267,9 @@ def _collect_intent_telemetry_by_cohort(
     ph = ",".join("?" for _ in cohorts)
     # 23:59:59 EST is session+1 04:59:59Z, so substr(created_at,1,10) <= session+1 bounds ET <= session.
     utc_created_upper = (date.fromisoformat(session) + timedelta(days=1)).isoformat()
-    has_terminal_at = _column_exists(conn, "order_intents", "terminal_at")
-    has_terminal_reason = _column_exists(conn, "order_intents", "terminal_reason")
-    term_select = "i.terminal_at" if has_terminal_at else "NULL"
-    reason_select = "i.terminal_reason" if has_terminal_reason else "''"
-    term_pred = (
-        "OR i.terminal_at >= ? OR (i.eligible_session > ? AND i.terminal_at IS NULL AND f.session IS NULL)"
-        if has_terminal_at
-        else "OR (i.eligible_session > ? AND f.session IS NULL)"
-    )
-    params = (
-        (*cohorts, session, utc_created_upper, session, session, session)
-        if has_terminal_at
-        else (*cohorts, session, utc_created_upper, session, session)
-    )
     rows = conn.execute(
         f"""SELECT i.cohort_id, i.status, i.price_rule, i.created_at,
-                   i.eligible_session, {term_select}, {reason_select}, f.session
+                   i.eligible_session, i.terminal_at, i.terminal_reason, f.session
             FROM order_intents i
             LEFT JOIN fills f
               ON f.intent_id = i.intent_id AND f.cohort_id = i.cohort_id
@@ -308,11 +281,11 @@ def _collect_intent_telemetry_by_cohort(
                       (i.created_at = '0' OR substr(i.created_at, 1, 10) <= ?)
                       AND (
                           f.session >= ?
-                          {term_pred}
+                          OR i.terminal_at >= ? OR (i.eligible_session > ? AND i.terminal_at IS NULL AND f.session IS NULL)
                       )
                   )
               )""",
-        params,
+        (*cohorts, session, utc_created_upper, session, session, session),
     ).fetchall()
     out: dict[str, dict[str, int]] = {}
     min_value_rejected: dict[str, int] = {}
@@ -375,11 +348,7 @@ def _select_snapshots(
     if not cohorts:
         return {}
     ph = ",".join("?" for _ in cohorts)
-    div_expr = (
-        "dividend_receivable"
-        if _column_exists(conn, "account_snapshots", "dividend_receivable")
-        else "'0'"
-    )
+    div_expr = "dividend_receivable"
     cols = (
         "cohort_id",
         "valid",
@@ -791,29 +760,27 @@ def check_session_invariants(
         )
 
         # (b) Lot quantity bounds & exact split-adjusted closure conservation.
-        has_lot_actions = _table_exists(conn, "lot_action_applications")
         splits_by_lot: dict[str, list[tuple[str, str, Decimal, dict[str, Any] | None]]] = {}
         bad_split_detail_lots: set[str] = set()
-        if has_lot_actions:
-            for lid, split_sess, action_id, raw_ratio, raw_detail in conn.execute(
-                f"""SELECT a.lot_id, ca.session, ca.action_id, ca.ratio, a.detail
-                    FROM lot_action_applications a
-                    JOIN corporate_actions ca ON ca.action_id = a.action_id
-                    JOIN lots l ON l.lot_id = a.lot_id
-                    WHERE ca.action_type = 'split' AND l.cohort_id IN ({ph})
-                    ORDER BY ca.session, a.applied_at, ca.action_id""",
-                cohort_tuple,
-            ):
-                ratio = _parse_dec(raw_ratio)
-                if ratio is not None and ratio > _ZERO:
-                    try:
-                        parsed_detail = parse_split_application_detail(raw_detail)
-                    except (ValueError, TypeError, json.JSONDecodeError):
-                        bad_split_detail_lots.add(str(lid))
-                        continue
-                    splits_by_lot.setdefault(str(lid), []).append(
-                        (str(split_sess), str(action_id), ratio, parsed_detail)
-                    )
+        for lid, split_sess, action_id, raw_ratio, raw_detail in conn.execute(
+            f"""SELECT a.lot_id, ca.session, ca.action_id, ca.ratio, a.detail
+                FROM lot_action_applications a
+                JOIN corporate_actions ca ON ca.action_id = a.action_id
+                JOIN lots l ON l.lot_id = a.lot_id
+                WHERE ca.action_type = 'split' AND l.cohort_id IN ({ph})
+                ORDER BY ca.session, a.applied_at, ca.action_id""",
+            cohort_tuple,
+        ):
+            ratio = _parse_dec(raw_ratio)
+            if ratio is not None and ratio > _ZERO:
+                try:
+                    parsed_detail = parse_split_application_detail(raw_detail)
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    bad_split_detail_lots.add(str(lid))
+                    continue
+                splits_by_lot.setdefault(str(lid), []).append(
+                    (str(split_sess), str(action_id), ratio, parsed_detail)
+                )
         closures_by_lot: dict[str, list[tuple[int, str]]] = {}
         for lid, qty, fill_sess in conn.execute(
             f"""SELECT lc.lot_id, lc.quantity, f.session
@@ -840,7 +807,7 @@ def check_session_invariants(
             if lid in bad_split_detail_lots:
                 violations.append({**base, "reason": "invalid_split_application_detail"})
                 continue
-            if has_lot_actions and orig > 0:
+            if orig > 0:
                 closures = closures_by_lot.get(lid, ())
                 if any(q < 0 for q, _ in closures):
                     violations.append({**base, "reason": "negative_closed_qty"})
@@ -935,7 +902,7 @@ def check_session_invariants(
                 )
             }
         check_exit_cohorts = tuple(sorted(staged_set & latest_cohorts))
-        if check_exit_cohorts and _table_exists(conn, "exit_intent_lots"):
+        if check_exit_cohorts:
             cph = ",".join("?" for _ in check_exit_cohorts)
             covered_qty: dict[tuple[str, str, str], int] = {}
             for r_lot, r_cid, r_side, r_rule, r_stop, r_created, r_qty in conn.execute(
@@ -1035,14 +1002,9 @@ def check_session_invariants(
                     start_d = previous_session(start_d)
                 window_start = start_d.isoformat()
                 stops_by_ct: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
-                meta_select = (
-                    "i.meta_json"
-                    if _column_exists(conn, "order_intents", "meta_json")
-                    else "'{}'"
-                )
                 for r_cid, r_tkr, r_sess, r_iid, r_fid, r_rule, r_meta in conn.execute(
                     f"""SELECT DISTINCT f.cohort_id, s.ticker, f.session, f.intent_id,
-                               f.fill_id, i.price_rule, {meta_select}
+                               f.fill_id, i.price_rule, i.meta_json
                         FROM fills f
                         JOIN order_intents i ON i.intent_id = f.intent_id AND i.cohort_id = f.cohort_id
                         JOIN intent_signals isg ON isg.intent_id = f.intent_id AND isg.cohort_id = f.cohort_id
@@ -1760,7 +1722,6 @@ def build_operational_report(
         return report
 
     db = GenerationDB.open_readonly(db_path)
-    db_schema_version = db.schema_version()
     with db.connect(readonly=True) as conn:
         epoch_id = _select_epoch_id(conn, generation, session)
         report["epoch_id"] = epoch_id
@@ -1870,7 +1831,7 @@ def build_operational_report(
                         "sources": sorted(str(k) for k in errors) if isinstance(errors, Mapping) else [],
                     }
                 )
-        if epoch_id is not None and db_schema_version >= 3 and staging_policy_ids:
+        if epoch_id is not None and staging_policy_ids:
             expected_strats = configured_strategies or tuple(sorted(ACTIVE_STRATEGY_NAMES))
             for policy_id in staging_policy_ids:
                 for strategy in expected_strats:

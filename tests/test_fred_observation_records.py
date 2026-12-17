@@ -6,7 +6,7 @@ import httpx
 import pandas as pd
 import pytest
 
-from tradingagents.strategies import http_client
+from tradingagents.strategies.data_sources import http_client
 from tradingagents.strategies.data_sources.fred_source import FREDSource
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 

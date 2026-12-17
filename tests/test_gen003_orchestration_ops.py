@@ -97,8 +97,7 @@ def test_tier2_circuit_breaker_isolates_failed_source_to_dependent_strategy_only
             "drought_monitor": {"composite_score": 1.0, "states": {}},
             "yfinance": {"prices": {}, "vix": pd.DataFrame()},
             # Optional enrichment failure must NEVER break any strategy
-            "finra_short_interest": {"error": "timeout"},
-            "ken_french": {"error": "503"},
+            "yfinance_profile": {"error": "timeout"},
         }
         signals, regime, health = runner._screen_for_horizon(data, "2026-08-10", "30d")
 
@@ -117,11 +116,11 @@ def test_tier2_circuit_breaker_isolates_failed_source_to_dependent_strategy_only
 def test_tier1_accounting_source_rejected_by_tier2_acquisition_service():
     svc = DataAcquisitionService({"autoresearch": {}}, registry=SimpleNamespace(available_sources=lambda: [], get=lambda _: None))
     breaker = evaluate_strategy_circuit_breaker(
-        {"yfinance_profile": {"error": "down"}, "ken_french": {"error": "down"}},
+        {"yfinance_profile": {"error": "down"}},
         [SimpleNamespace(name="earnings_call", data_sources=["finnhub", "yfinance_profile"])],
     )
     assert breaker["earnings_call"]["available"] is True
-    assert breaker["earnings_call"]["optional_enrichment_failures"] == ["ken_french", "yfinance_profile"]
+    assert breaker["earnings_call"]["optional_enrichment_failures"] == ["yfinance_profile"]
     with pytest.raises(ValueError, match="Tier-1"):
         svc.fetch_all_data(
             "2026-07-10",
@@ -133,7 +132,7 @@ def test_tier1_accounting_source_rejected_by_tier2_acquisition_service():
     assert da.source_tier("alpaca_sip") == "tier1_accounting"
     assert da.source_tier("yfinance_actions_benchmarks") == "tier1_accounting"
     assert da.source_tier("finnhub") == "tier2_strategy"
-    assert da.source_tier("ken_french") == "tier2_optional_enrichment"
+    assert da.source_tier("yfinance_profile") == "tier2_optional_enrichment"
 
 
 # ---------------------------------------------------------------------------

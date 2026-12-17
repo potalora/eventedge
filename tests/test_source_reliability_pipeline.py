@@ -29,7 +29,7 @@ import pytest
 import requests
 import yfinance
 
-from tradingagents.strategies import http_client
+from tradingagents.strategies.data_sources import http_client
 
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.config import build_default_cohorts
@@ -76,20 +76,6 @@ class TransportFixture:
         response.headers.update(headers or {})
         return response
 
-    @classmethod
-    def finra_response(cls, payload, rows):
-        """Construct only the external public-query response, with pagination proof."""
-        assert payload['compareFilters'][0]['fieldName'] == 'settlementDate'
-        assert payload['compareFilters'][0]['compareType'] == 'EQUAL'
-        assert payload['domainFilters'][0]['fieldName'] == 'symbolCode'
-        symbols = payload['domainFilters'][0]['values']
-        day = payload['compareFilters'][0]['fieldValue']
-        selected = [row for row in rows if row['symbolCode'] in symbols and row['settlementDate'] == day]
-        page = selected[:payload['limit']]
-        return cls.response(page, headers={'Content-Type': 'application/json',
-            'Record-Total': str(len(selected)), 'Record-Offset': '0',
-            'Record-Limit': str(payload['limit']), 'Total-Records-On-Page': str(len(page))})
-
     def http(self, method, url, **kwargs):
         if self.block_all:
             self.blocked_calls["http"] += 1
@@ -97,9 +83,6 @@ class TransportFixture:
         self.calls[url.split("?")[0]] += 1
         params = kwargs.get("params") or {}
         self.request_trace.append((url, dict(params)))
-        if url == 'https://api.finra.org/data/group/otcMarket/name/consolidatedShortInterest':
-            assert method.lower() == 'post' and kwargs['stream'] is True and kwargs['allow_redirects'] is False
-            return self.finra_response(kwargs['json'], self.finra_rows)
         if url.endswith('/CommitmentsofTraders/ReleaseSchedule/index.htm'):
             from test_cftc_freshness import calendar
             return self.response(calendar(self.session.year))
@@ -124,7 +107,7 @@ class TransportFixture:
         if "data.alpaca.markets" in url:
             from datetime import time as day_time
             from zoneinfo import ZoneInfo
-            from tradingagents.strategies.orchestration.trading_calendar import is_session
+            from tradingagents.strategies.trading_calendar import is_session
 
             et = ZoneInfo("America/New_York")
             start_day = date.fromisoformat(params["start"][:10])
@@ -431,7 +414,7 @@ def pipeline(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, 'cot_reports', ModuleType('cot_reports'))
     from tradingagents.strategies.data_sources.fred_source import FREDSource
     monkeypatch.setattr(FREDSource, "_get_series", lambda _self, series_id, **kwargs: fixture.fred(series_id, **kwargs))
-    from tradingagents.strategies import llm_utils
+    from tradingagents.strategies.data_sources import llm_utils
     monkeypatch.setattr(llm_utils, "call_analysis_model", fixture.model)
     # Accelerate provider pacing while exercising the real request/retry policy.
     from tradingagents.strategies.data_sources import request_policy
@@ -470,7 +453,6 @@ def pipeline(monkeypatch, tmp_path):
         if hasattr(module, "acquisition_time"):
             monkeypatch.setattr(module, "acquisition_time", lambda:fixture.now.isoformat())
     monkeypatch.setattr('tradingagents.strategies.data_sources.evidence.acquisition_time', lambda:fixture.now.isoformat())
-    monkeypatch.setattr('tradingagents.strategies.data_sources.enrichment_source.acquisition_time', lambda:fixture.now.isoformat())
     from tradingagents.strategies.execution import price_source
     monkeypatch.setattr(price_source, "datetime", FixedDatetime)
     monkeypatch.setenv("EVENTEDGE_SOURCE_CACHE_DIR", str(tmp_path / "source_cache"))

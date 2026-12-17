@@ -18,7 +18,7 @@ from tradingagents.strategies.execution import (
     stable_id,
 )
 from tradingagents.strategies.execution.cost_model import quantize_cash
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     is_session,
     next_session,
     session_close,

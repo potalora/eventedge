@@ -29,7 +29,7 @@ from tradingagents.strategies.execution.price_source import (
     BarValidationError,
     validate_required_bars,
 )
-from tradingagents.strategies.orchestration.trading_calendar import previous_session
+from tradingagents.strategies.trading_calendar import previous_session
 
 from .corporate_actions import (
     _later_ratio_for_action,

@@ -48,8 +48,8 @@ from tradingagents.strategies.modules.govt_contracts import (
 from tradingagents.strategies.modules.supply_chain import SupplyChainStrategy
 from tradingagents.strategies.modules.weather_ag import WeatherAgStrategy
 from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
-from tradingagents.strategies.orchestration.event_identity import canonical_event_key
-from tradingagents.strategies.orchestration.trading_calendar import previous_session
+from tradingagents.strategies.event_identity import canonical_event_key
+from tradingagents.strategies.trading_calendar import previous_session
 
 _ET = ZoneInfo("America/New_York")
 SESSION = date(2026, 12, 8)

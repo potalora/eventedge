@@ -35,9 +35,9 @@ from tradingagents.strategies.execution.alpaca_daily_bar import (
     LiquidityCheckResult,
     LiquidityMetrics,
 )
-from tradingagents.strategies.execution.ids import stable_id
+from tradingagents.strategies.ids import stable_id
 from tradingagents.strategies.execution.models import CorporateAction, MarketBar
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     exchange_date,
     is_session,
     next_session,
@@ -429,7 +429,7 @@ class YahooActionsBenchmarksSource:
 
     @staticmethod
     def _payment_terms_get(url: str, **options) -> dict:
-        from tradingagents.strategies.http_client import stream_bounded_bytes
+        from tradingagents.strategies.data_sources.http_client import stream_bounded_bytes
 
         try:
             status_code, _, body = stream_bounded_bytes(

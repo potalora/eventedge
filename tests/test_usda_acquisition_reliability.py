@@ -63,7 +63,7 @@ def test_usda_timeout_propagates_coverage_without_spurious_provider_error(monkey
             raise httpx.ReadTimeout("quickstats stalled")
         raise AssertionError(f"unexpected URL: {url}")
 
-    with patch("tradingagents.strategies.http_client.httpx_request", side_effect=fake_get):
+    with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=fake_get):
         data = service.fetch_all_data("2026-10-01", "2026-11-27", needed_sources={"usda"})
 
     usda = data["usda"]
@@ -86,7 +86,7 @@ def test_usda_semantic_invalid_response_after_http_200_stays_invalid_response(mo
     source = USDASource(api_key="test-key")
     service = _service_with_usda(source)
 
-    with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: httpx.Response(200, json={"unexpected": "schema"})):
+    with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: httpx.Response(200, json={"unexpected": "schema"})):
         data = service.fetch_all_data("2026-10-01", "2026-11-27", needed_sources={"usda"})
 
     usda = data["usda"]
@@ -139,7 +139,7 @@ def test_usda_nov27_skips_inactive_corn_and_soybeans_while_enforcing_active_wint
 
     source = USDASource(api_key="test-key")
     service = _service_with_usda(source)
-    with patch("tradingagents.strategies.http_client.httpx_request", side_effect=fake_get):
+    with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=fake_get):
         data = service.fetch_all_data("2026-10-01", "2026-11-27", needed_sources={"usda"})
 
     # Only WHEAT (reporting year 2027) is queried (3 bounded attempts); CORN & SOYBEANS are never requested.
@@ -184,7 +184,7 @@ def test_usda_active_winter_wheat_success_stays_clean(monkeypatch):
 
     source = USDASource(api_key="test-key")
     service = _service_with_usda(source)
-    with patch("tradingagents.strategies.http_client.httpx_request", side_effect=fake_get):
+    with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=fake_get):
         data = service.fetch_all_data("2025-10-01", "2025-11-28", needed_sources={"usda"})
 
     assert queried == ["WHEAT"]
@@ -207,7 +207,7 @@ def test_usda_all_off_season_skips_network_cleanly(monkeypatch):
     source = USDASource(api_key="test-key")
     service = _service_with_usda(source)
 
-    with patch("tradingagents.strategies.http_client.httpx_request", side_effect=AssertionError("off-season USDA must not call QuickStats")):
+    with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=AssertionError("off-season USDA must not call QuickStats")):
         data = service.fetch_all_data("2025-10-01", "2025-12-01", needed_sources={"usda"})
 
     usda = data["usda"]

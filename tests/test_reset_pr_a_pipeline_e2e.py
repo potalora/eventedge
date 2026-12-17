@@ -29,7 +29,7 @@ from tradingagents.strategies.modules.earnings_call import EarningsCallStrategy
 from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
 from tradingagents.strategies.orchestration import daily_pipeline
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
-from tradingagents.strategies.orchestration.trading_calendar import previous_session
+from tradingagents.strategies.trading_calendar import previous_session
 
 _ET = ZoneInfo("America/New_York")
 DAY1 = date(2026, 12, 7)

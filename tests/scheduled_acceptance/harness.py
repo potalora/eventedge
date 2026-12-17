@@ -265,7 +265,7 @@ print(json.dumps({
 
     def book_rows(self, table):
         assert table in _BOOK_TABLES
-        from tradingagents.strategies.orchestration._io import CANONICAL_COHORTS
+        from tradingagents.strategies._io import CANONICAL_COHORTS
 
         unified = self.state / 'generation.sqlite3'
         if not unified.is_file():

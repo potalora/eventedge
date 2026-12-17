@@ -9,7 +9,7 @@ import httpx
 import pandas as pd
 import pytest
 
-from tradingagents.strategies import http_client
+from tradingagents.strategies.data_sources import http_client
 from tradingagents.strategies.data_sources import (
     enrichment_source,
     fred_source,
@@ -227,89 +227,6 @@ def test_fred_trailing_dot_cap_allows_three_and_rejects_four(monkeypatch: pytest
     assert exc.value.reason_code == "invalid_response"
     assert exc.value.partial_data["BAMLH0A0HYM2"].tolist() == [3.45]
     assert not src._cache
-
-
-# ---------------------------------------------------------------------------
-# Bug #8: Ken French missing-data sentinels (-99.99 / -999 / -999.0)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("sentinel", ["-99.99", "-99.990", "-999", "-999.0", "-999.99"])
-def test_ken_french_latest_month_sentinel_rejected_never_emits_return(
-    monkeypatch: pytest.MonkeyPatch, sentinel: str
-) -> None:
-    csv_body = (
-        "This file was created by CMPT\n"
-        ",Mkt-RF,SMB,HML,RF\n"
-        "202608,  2.00, -0.10,  0.30,  0.42\n"
-        f"202609, {sentinel},  0.15,  0.10,  0.41\n"
-        "\n"
-        " Annual Factors: January-December \n"
-        "2025, 12.40,  0.85, -0.95,  4.50\n"
-    )
-    zip_bytes = _ff_zip(csv_body)
-
-    with pytest.raises(SourceFetchError) as exc:
-        enrichment_source._parse_ken_french_zip(
-            zip_bytes, model="3", acquired_at="2026-12-01T00:00:00+00:00"
-        )
-    assert exc.value.reason_code == "invalid_response"
-
-    monkeypatch.setattr(enrichment_source, "acquisition_time", lambda: "2026-12-01T00:00:00+00:00")
-    monkeypatch.setattr(
-        http_client,
-        "httpx_request",
-        lambda *_a, **_kw: httpx.Response(200, content=zip_bytes, headers={"Content-Length": str(len(zip_bytes))}),
-    )
-    src = enrichment_source.EnrichmentSource()
-    res = src.fetch_fama_french("3")
-    assert res["status"] == "unavailable"
-    assert res["reason_code"] == "invalid_response"
-    assert "factors" not in res
-    assert not src._cache
-
-
-def test_ken_french_historical_sentinel_row_masked_without_polluting_history() -> None:
-    csv_body = (
-        ",Mkt-RF,SMB,HML,RF\n"
-        "202607,  1.20,  0.10, -0.20,  0.40\n"
-        "202608, -99.99, 0.15, -999,   0.41\n"
-        "202609,  1.80, -0.05,  0.25,  0.42\n"
-    )
-    parsed = enrichment_source._parse_ken_french_zip(
-        _ff_zip(csv_body), model="3", acquired_at="2026-12-01T00:00:00+00:00"
-    )
-    assert parsed["factors"]["observation_date"] == "2026-09-30"
-    assert parsed["factors"]["Mkt-RF"] == pytest.approx(0.018)
-    assert list(parsed["history"]) == ["2026-07-31", "2026-09-30"]
-    assert "2026-08-31" not in parsed["history"]
-
-
-def test_ken_french_only_sentinel_monthly_rows_stops_before_annual_and_fails() -> None:
-    csv_body = (
-        ",Mkt-RF,SMB,HML,RF\n"
-        "202609, -99.99, -999.0, 0.10, 0.41\n"
-        "\n"
-        "202501, 1.00, 0.10, 0.20, 0.30\n"
-    )
-    with pytest.raises(SourceFetchError) as exc:
-        enrichment_source._parse_ken_french_zip(
-            _ff_zip(csv_body), model="3", acquired_at="2026-12-01T00:00:00+00:00"
-        )
-    assert exc.value.reason_code == "invalid_response"
-
-
-def test_ken_french_malformed_value_in_sentinel_row_still_fails_as_invalid() -> None:
-    csv_body = (
-        ",Mkt-RF,SMB,HML,RF\n"
-        "202608, -99.99, badnum, 0.10, 0.41\n"
-        "202609,  1.80, -0.05,  0.25, 0.42\n"
-    )
-    with pytest.raises(SourceFetchError) as exc:
-        enrichment_source._parse_ken_french_zip(
-            _ff_zip(csv_body), model="3", acquired_at="2026-12-01T00:00:00+00:00"
-        )
-    assert exc.value.reason_code == "invalid_response"
 
 
 # ---------------------------------------------------------------------------

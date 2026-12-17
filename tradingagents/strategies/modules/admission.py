@@ -28,7 +28,7 @@ class CandidatePopulation(list[Candidate]):
 def _source_identity(strategy: str, candidate: Candidate) -> str:
     if candidate.event_key:
         return candidate.event_key
-    from tradingagents.strategies.orchestration.event_identity import canonical_event_key
+    from tradingagents.strategies.event_identity import canonical_event_key
     try:
         return canonical_event_key(
             strategy,

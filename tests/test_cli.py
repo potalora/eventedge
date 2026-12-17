@@ -14,8 +14,8 @@ import sys
 import pytest
 
 from tradingagents import cli
-from tradingagents.strategies.orchestration._io import CANONICAL_COHORTS
-from tradingagents.strategies.orchestration.event_identity import ACTIVE_STRATEGY_NAMES
+from tradingagents.strategies._io import CANONICAL_COHORTS
+from tradingagents.strategies.event_identity import ACTIVE_STRATEGY_NAMES
 from tradingagents.strategies.orchestration.generation_manager import GenerationManager
 from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME, GenerationDB
 
@@ -465,8 +465,9 @@ def test_status_json_is_byte_identical_and_supports_legacy_configs(tmp_path: Pat
     state_dir = repo / "data" / "generations" / "gen_007"
     state_dir.mkdir(parents=True)
     legacy_cfg = json.loads(GEMINI4_PROFILE.read_text(encoding="utf-8"))
-    legacy_cfg["chatgpt_plan_auth_path"] = "/retired/auth.json"
-    legacy_cfg["llm_billing_mode"] = "api"
+    legacy_cfg["cohort_layout"] = "matrix"
+    legacy_cfg["search_mode"] = "push"
+    legacy_cfg["prediction_market_enrichment"] = False
     cfg_path = state_dir / "generation-config.json"
     cfg_bytes = (json.dumps(legacy_cfg, sort_keys=True, indent=2) + "\n").encode("utf-8")
     cfg_path.write_bytes(cfg_bytes)

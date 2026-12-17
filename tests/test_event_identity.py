@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 
 from tradingagents.strategies.modules import get_paper_trade_strategies
-from tradingagents.strategies.orchestration.event_identity import (
+from tradingagents.strategies.event_identity import (
     canonical_event_key,
     canonical_observation_time,
 )
@@ -209,11 +209,11 @@ def test_all_active_strategy_outputs_carry_usable_source_native_identity():
 
 
 def test_earnings_calendar_observed_at_uses_causal_xnys_boundaries():
-    from tradingagents.strategies.orchestration.event_identity import (
+    from tradingagents.strategies.event_identity import (
         canonical_observation_time,
         earnings_calendar_observed_at,
     )
-    from tradingagents.strategies.orchestration.trading_calendar import (
+    from tradingagents.strategies.trading_calendar import (
         session_close,
         session_open,
     )

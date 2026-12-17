@@ -96,8 +96,8 @@ def test_missing_symlink_parent_symlink_and_changed_profile_fail(tmp_path, profi
 
 def test_retired_keys_rejected_on_new_configs_and_ignored_for_legacy(tmp_path):
     payload = json.loads(GEMINI4_PROFILE.read_text(encoding="utf-8"))
-    payload["llm_billing_mode"] = "api"
-    payload["chatgpt_plan_auth_path"] = "/private/auth.json"
+    payload["search_mode"] = "push"
+    payload["prediction_market_enrichment"] = False
     path = tmp_path / "legacy-profile.json"
     path.write_text(json.dumps(payload), encoding="utf-8")
     digest = hashlib.sha256(path.read_bytes()).hexdigest()

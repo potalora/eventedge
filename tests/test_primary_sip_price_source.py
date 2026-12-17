@@ -143,7 +143,7 @@ def _executor_fixture(tmp_path):
     config = _config()
     config["autoresearch"]["paper_ledger"]["pricing_version"] = "raw-alpaca-sip-v1"
     ledger = _ledger(tmp_path)
-    from tradingagents.strategies.orchestration.trading_calendar import previous_session
+    from tradingagents.strategies.trading_calendar import previous_session
     benchmark = prices.AdjustedClose("SPY", SESSION, Decimal("650"), "yfinance-adjusted", NOW, previous_session(SESSION), Decimal("650"))
     bundle = SessionInputBundle(SESSION, ("AYI",), {
         ("AYI", SESSION): prices.MarketBar("AYI", SESSION, *map(Decimal, OBSERVED["AYI", SESSION]), SOURCE, NOW, False)

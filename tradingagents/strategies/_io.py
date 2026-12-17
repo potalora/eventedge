@@ -1,19 +1,23 @@
-"""Shared atomic I/O, strict JSON, SQLite, git worktree, and taxonomy primitives.
+"""Shared atomic I/O, strict JSON, SQLite, timestamp, and taxonomy primitives.
 
 This module intentionally depends only on the Python standard library so every
-layer of EventEdge (config, state, metrics, orchestration, scripts) can share
-one durable, leak-free implementation without circular imports.
+layer of EventEdge (config, state, metrics, data_sources, modules, orchestration,
+scripts) can share one durable, leak-free implementation without circular imports.
 """
 
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal
 import json
 import math
+import numbers
 import os
 from pathlib import Path
 import random
+import re
 import sqlite3
 import stat
 import tempfile
@@ -30,7 +34,28 @@ CANONICAL_COHORTS: tuple[str, ...] = tuple(
     for size in COHORT_SIZES
 )
 
+# Secrets-only .env allowlist: ambient .env can NEVER inject strategy behavior keys
+# such as BLOCKED_TICKERS.
+SECRET_ENV_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GEMINI_BASE_URL",
+        "ALPACA_API_KEY",
+        "ALPACA_SECRET_KEY",
+        "FINNHUB_API_KEY",
+        "FRED_API_KEY",
+        "USDA_NASS_API_KEY",
+    }
+)
+
+CAP_TIERS: tuple[str, ...] = ("micro", "small", "mid", "large", "mega", "etf_or_unknown")
 _DEFAULT_MAX_JSON_BYTES = 16 * 1024 * 1024
+_ISO_TS_RE = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2}|\d{8})[Tt ]"
+    r"(?P<time>\d{2}:\d{2}(?::\d{2}(?:\.(?P<f1>\d+))?)?|\d{4}(?:\d{2}(?:\.(?P<f2>\d+))?)?)"
+    r"(?P<tz>[Zz]|[+-]\d{2}(?::?\d{2})?)?$"
+)
 
 
 @dataclass(frozen=True)
@@ -58,9 +83,6 @@ class SourceTaxonomy:
     optional_enrichment: frozenset[str] = frozenset(
         {
             "yfinance_profile",
-            "finra_short_interest",
-            "ken_french",
-            "prediction_markets",
         }
     )
 
@@ -99,6 +121,96 @@ class SourceTaxonomy:
 
 
 SOURCE_TAXONOMY = SourceTaxonomy()
+
+
+def parse_utc_timestamp(value: str | datetime, *, field_name: str = "timestamp") -> datetime:
+    """Parse a timezone-aware ISO-8601 string or datetime into UTC (py3.10 safe)."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError(f"{field_name} must be timezone-aware (naive datetime rejected)")
+        try:
+            return value.astimezone(timezone.utc)
+        except OverflowError as exc:
+            raise ValueError(f"{field_name} out of UTC range: {value!r}") from exc
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty timezone-aware ISO-8601 string")
+    match = _ISO_TS_RE.match(value.strip())
+    if match is None:
+        raise ValueError(f"{field_name} is not a valid ISO-8601 timestamp: {value!r}")
+    tz_raw = match.group("tz")
+    if not tz_raw:
+        raise ValueError(f"{field_name} must be timezone-aware (naive timestamp rejected): {value!r}")
+    d_part, t_part = match.group("date"), match.group("time").split(".", 1)[0]
+    if ("-" in d_part) != (":" in t_part):
+        raise ValueError(f"{field_name} mixes basic and extended ISO-8601 formats: {value!r}")
+    if len(d_part) == 8:
+        d_part = f"{d_part[:4]}-{d_part[4:6]}-{d_part[6:8]}"
+    if ":" not in t_part:
+        t_part = f"{t_part[:2]}:{t_part[2:4]}" + (f":{t_part[4:6]}" if len(t_part) == 6 else "")
+    frac = match.group("f1") or match.group("f2")
+    frac_norm = f".{frac[:6].ljust(6, '0')}" if frac else ""
+    tz_norm = (
+        "+00:00"
+        if tz_raw in ("Z", "z")
+        else (
+            f"{tz_raw}:00"
+            if len(tz_raw) == 3
+            else (f"{tz_raw[:3]}:{tz_raw[3:]}" if len(tz_raw) == 5 else tz_raw)
+        )
+    )
+    try:
+        parsed = datetime.fromisoformat(f"{d_part}T{t_part}{frac_norm}{tz_norm}")
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            raise ValueError(f"{field_name} must be timezone-aware: {value!r}")
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"{field_name} is not a valid UTC timestamp: {value!r}") from exc
+
+
+def format_utc_iso(dt: datetime) -> str:
+    """Format an aware ``datetime`` as fixed-width ``YYYY-MM-DDTHH:MM:SS.ffffffZ``."""
+    if not isinstance(dt, datetime):
+        raise ValueError(f"dt must be a timezone-aware datetime, got {type(dt).__name__}")
+    u = parse_utc_timestamp(dt, field_name="dt")
+    return f"{u.year:04d}-{u.month:02d}-{u.day:02d}T{u.hour:02d}:{u.minute:02d}:{u.second:02d}.{u.microsecond:06d}Z"
+
+
+def require_finite_float(value: Any, name: str, *, allow_none: bool = False) -> float | None:
+    """Validate *value* is a real finite number (rejecting ``bool``, ``NaN``, ``Inf``)."""
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError(f"{name} must be a finite real number, got None")
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{name} must be a finite real number, got {value!r}")
+    try:
+        num = float(value)
+    except OverflowError:
+        raise ValueError(f"{name} must be a finite real number, got {value!r}") from None
+    if not math.isfinite(num):
+        raise ValueError(f"{name} must be a finite real number, got {value!r}")
+    return num
+
+
+def _parse_text_float(value: Any, *, positive: bool = False) -> float | None:
+    if value is None or isinstance(value, bool) or not isinstance(value, (str, bytes, bytearray, Decimal, numbers.Real)):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if (math.isfinite(num) and (not positive or num > 0.0)) else None
+
+
+def classify_cap_tier(market_cap: float | None) -> str:
+    """Classify pre-session USD market cap into canonical tiers without imputing 0."""
+    val = _parse_text_float(market_cap, positive=True)
+    if val is None:
+        return "etf_or_unknown"
+    for cutoff, label in ((3e8, "micro"), (2e9, "small"), (1e10, "mid"), (2e11, "large")):
+        if val < cutoff:
+            return label
+    return "mega"
 
 
 def _fsync_directory(directory: Path) -> None:
@@ -234,15 +346,48 @@ def _read_regular_file_text(
     return raw.decode("utf-8")
 
 
-def _assert_finite_numbers(value: Any) -> None:
-    if type(value) is float and not math.isfinite(value):
-        raise ValueError("non-finite JSON number")
-    if isinstance(value, dict):
-        for item in value.values():
-            _assert_finite_numbers(item)
-    elif isinstance(value, list):
-        for item in value:
-            _assert_finite_numbers(item)
+def _assert_finite_numbers(root: Any) -> None:
+    """Iteratively validate that parsed JSON containers hold only finite floats."""
+    stack: list[Any] = [root]
+    while stack:
+        cur = stack.pop()
+        if type(cur) is float:
+            if not math.isfinite(cur):
+                raise ValueError("non-finite JSON number")
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
+def loads_json_strict(raw: bytes | str, *, max_bytes: int = _DEFAULT_MAX_JSON_BYTES) -> Any:
+    """Parse raw UTF-8 JSON bytes/str, rejecting NaN/Infinity, overflow, deep recursion, and duplicate keys."""
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError("max_bytes must be a positive int")
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        buf = bytes(raw)
+        if len(buf) > max_bytes:
+            raise ValueError(f"JSON payload exceeds max_bytes ({max_bytes})")
+        try:
+            text = buf.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("JSON payload is not valid UTF-8") from exc
+    elif isinstance(raw, str):
+        if len(raw.encode("utf-8")) > max_bytes:
+            raise ValueError(f"JSON payload exceeds max_bytes ({max_bytes})")
+        text = raw
+    else:
+        raise TypeError(f"expected bytes or str, got {type(raw).__name__}")
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_nonstandard_constant,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON payload exceeds maximum nesting depth") from exc
+    _assert_finite_numbers(parsed)
+    return parsed
 
 
 def load_json_strict(
@@ -490,15 +635,22 @@ def snapshot_sqlite(
 
 
 __all__ = [
+    "CAP_TIERS",
     "COHORT_HORIZONS",
     "COHORT_SIZES",
     "CANONICAL_COHORTS",
+    "SECRET_ENV_ALLOWLIST",
     "SOURCE_TAXONOMY",
     "SourceTaxonomy",
     "atomic_write_text",
     "atomic_write_json",
+    "classify_cap_tier",
     "connect_sqlite",
+    "format_utc_iso",
     "load_json_strict",
+    "loads_json_strict",
     "open_sqlite",
+    "parse_utc_timestamp",
+    "require_finite_float",
     "snapshot_sqlite",
 ]

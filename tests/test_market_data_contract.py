@@ -19,7 +19,7 @@ from tradingagents.strategies.execution.price_source import (
     build_price_source,
     validate_required_bars,
 )
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     is_session,
     next_session,
     previous_session,

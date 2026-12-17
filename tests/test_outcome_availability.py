@@ -12,7 +12,7 @@ from test_30day_simulation import (
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.execution import SignalRecord
 from tradingagents.strategies.execution.price_source import CorporateActionValidationError
-from tradingagents.strategies.orchestration.trading_calendar import next_session, session_close
+from tradingagents.strategies.trading_calendar import next_session, session_close
 
 
 def test_unexpected_shared_input_failure_logs_safe_origin_and_keeps_gap_closed(tmp_path, caplog):
@@ -123,7 +123,7 @@ def test_candidate_boundary_failure_logs_safe_origin_and_preserves_accounting(
 
     def offline_price_history(tickers, start, end):
         import pandas as pd
-        from tradingagents.strategies.orchestration.trading_calendar import previous_session
+        from tradingagents.strategies.trading_calendar import previous_session
 
         assert boundary == "staging_volatility", "unexpected price-history acquisition"
         sessions = [previous_session(date.fromisoformat(end))]

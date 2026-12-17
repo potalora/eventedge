@@ -31,7 +31,7 @@ from tradingagents.strategies.data_sources.request_policy import (
     provider_timeout, read_bounded_response,
 )
 from tradingagents.strategies.execution.models import MarketBar
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     previous_session,
     session_close,
 )
@@ -160,7 +160,7 @@ def _validate_activity(row: dict) -> None:
         raise ValueError("invalid stock bar activity")
 
 
-from tradingagents.strategies.http_client import httpx_request
+from tradingagents.strategies.data_sources.http_client import httpx_request
 
 
 def _unique_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:

@@ -148,7 +148,7 @@ def test_absolute_legacy_default_is_identical_and_adds_no_cap_norm_keys():
     ],
 )
 def test_classify_cap_tier_boundaries(market_cap, expected):
-    from tradingagents.strategies.experiments._common import classify_cap_tier as common_tier
+    from tradingagents.strategies._io import classify_cap_tier as common_tier
 
     assert classify_cap_tier(market_cap) == expected
     mapped = "unknown" if common_tier(market_cap) == "etf_or_unknown" else common_tier(market_cap)
@@ -204,7 +204,7 @@ def test_cap_normalized_filters_and_scores_by_award_to_mcap():
         },
     }
 
-    with patch("tradingagents.strategies.http_client.httpx_request", side_effect=AssertionError("no live HTTP")):
+    with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=AssertionError("no live HTTP")):
         result = strategy.screen(
             data,
             SESSION_DATE,
@@ -524,7 +524,7 @@ def test_sec_crosswalk_builder_omits_ambiguous_preserves_base_and_guards_repo_ro
 
 
 def test_sec_fetch_http_and_invalid_json_fail_closed(monkeypatch):
-    from tradingagents.strategies.experiments import _common as exp_common
+    from tradingagents.strategies.data_sources import request_policy
 
     monkeypatch.setattr("tradingagents.strategies.data_sources.request_policy.PROVIDER_LIMITS", {})
     monkeypatch.setattr("time.sleep", lambda _s: None)
@@ -532,7 +532,7 @@ def test_sec_fetch_http_and_invalid_json_fail_closed(monkeypatch):
 
     # Routes through provider_request with "sec_edgar" provider policy and retries transient 503.
     seen_providers: list[str] = []
-    orig_req = exp_common.provider_request
+    orig_req = request_policy.provider_request
 
     def spy_req(provider, *args, **kwargs):
         seen_providers.append(provider)
@@ -546,7 +546,7 @@ def test_sec_fetch_http_and_invalid_json_fail_closed(monkeypatch):
             return httpx.Response(503, text="busy")
         return httpx.Response(200, content=b'{"0": {"cik_str": 1, "ticker": "AAA", "title": "AAA INC"}}')
 
-    with patch.object(exp_common, "provider_request", side_effect=spy_req):
+    with patch.object(request_policy, "provider_request", side_effect=spy_req):
         ok = sec_cw.fetch_sec_company_tickers(transport=retry_transport)
     assert ok["0"]["ticker"] == "AAA"
     assert attempts["n"] == 2 and seen_providers == ["sec_edgar"]

@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tradingagents.strategies.llm_utils import call_analysis_model
+from tradingagents.strategies.data_sources.llm_utils import call_analysis_model
 
 
 @pytest.fixture
@@ -95,7 +95,7 @@ print("gathered",time.monotonic()-start,flush=True)
 
 
 def test_real_responses_transport_is_killed_at_total_deadline(stalled_server):
-    from tradingagents.strategies.llm_utils import GeminiClient
+    from tradingagents.strategies.data_sources.llm_utils import GeminiClient
     from tradingagents.strategies.runtime_deadline import ModelDeadlineExceeded, model_budget
 
     client = GeminiClient(api_key="offline", base_url=f"http://127.0.0.1:{stalled_server.server_port}/v1beta")
@@ -108,7 +108,7 @@ def test_real_responses_transport_is_killed_at_total_deadline(stalled_server):
 
 def test_model_provenance_marks_returned_alias_without_revision_unpinned():
     import httpx
-    from tradingagents.strategies.llm_utils import GeminiClient
+    from tradingagents.strategies.data_sources.llm_utils import GeminiClient
     client = GeminiClient(api_key="offline")
     transport = httpx.MockTransport(
         lambda req: httpx.Response(
@@ -191,7 +191,7 @@ def test_analyzer_selects_role_without_mutating_configured_models(monkeypatch):
     def call(client, **kwargs):
         seen.append((kwargs["model"], kwargs["effort"]))
         return '{"direction":"neutral","score":0.2}'
-    monkeypatch.setattr("tradingagents.strategies.llm_utils.call_analysis_model", call)
+    monkeypatch.setattr("tradingagents.strategies.data_sources.llm_utils.call_analysis_model", call)
     analyzer.analyze_supply_chain("Fuel shock", "Summary", "DAL", ["UAL"])
     analyzer.analyze_commodity_macro("GLD", "gold", {}, {})
     assert seen == [("gemini-4-neon", "high"), ("gemini-4-hydrogen", "high")]
@@ -235,14 +235,14 @@ def test_deadline_invalidates_completed_prefix_of_candidate_sample(tmp_path, mon
 
 
 def test_rate_limit_backoff_cannot_exceed_shared_deadline(monkeypatch):
-    from tradingagents.strategies.llm_utils import GeminiClient, GeminiTransportError
+    from tradingagents.strategies.data_sources.llm_utils import GeminiClient, GeminiTransportError
     from tradingagents.strategies.runtime_deadline import ModelDeadlineExceeded, model_budget
     from tradingagents.strategies.trading.portfolio_committee import PortfolioCommittee
     committee = PortfolioCommittee({})
     monkeypatch.setattr(committee, "_get_client", lambda: GeminiClient(api_key="offline"))
     def reject(*args, **kwargs):
         raise GeminiTransportError("rate_limit_exceeded", status_code=429)
-    monkeypatch.setattr("tradingagents.strategies.llm_utils._call_gemini_direct", reject)
+    monkeypatch.setattr("tradingagents.strategies.data_sources.llm_utils._call_gemini_direct", reject)
     started = time.monotonic()
     with model_budget(started + .2), pytest.raises(ModelDeadlineExceeded):
         committee._call_llm(system="s", prompt="p")
@@ -250,7 +250,7 @@ def test_rate_limit_backoff_cannot_exceed_shared_deadline(monkeypatch):
 
 
 def test_native_responses_success_preserves_public_identity_and_client_headers():
-    from tradingagents.strategies.llm_utils import GeminiClient
+    from tradingagents.strategies.data_sources.llm_utils import GeminiClient
     from tradingagents.strategies.runtime_deadline import model_budget
     observed = {}
     class Handler(BaseHTTPRequestHandler):
@@ -292,7 +292,7 @@ def test_native_responses_success_preserves_public_identity_and_client_headers()
 
 def test_fred_rest_contract_preserves_vintage_and_missing_marker(monkeypatch):
     import httpx
-    from tradingagents.strategies import http_client
+    from tradingagents.strategies.data_sources import http_client
     from tradingagents.strategies.data_sources.fred_source import FREDSource
     observed = {}
     def transport(method, url, **options):
@@ -385,7 +385,7 @@ def test_native_fred_trickle_body_is_killed_by_wall_clock_deadline():
 
 
 def test_native_sdk_retries_are_disabled_even_when_parent_client_enables_them():
-    from tradingagents.strategies.llm_utils import GeminiClient
+    from tradingagents.strategies.data_sources.llm_utils import GeminiClient
     from tradingagents.strategies.runtime_deadline import ModelTransportError, model_budget
     calls = []
     class Handler(BaseHTTPRequestHandler):

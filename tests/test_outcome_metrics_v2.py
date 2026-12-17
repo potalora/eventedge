@@ -12,7 +12,7 @@ from tradingagents.strategies.metrics.outcomes import (
     directional_accuracy,
 )
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor
-from tradingagents.strategies.orchestration.trading_calendar import session_close
+from tradingagents.strategies.trading_calendar import session_close
 from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
 
 

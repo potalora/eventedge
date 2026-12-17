@@ -98,7 +98,7 @@ class TestNormalizeAwardDate:
 
 class TestSearchContractsNormalization:
     def test_naive_api_timestamps_normalized(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _api_response([API_ROW])):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _api_response([API_ROW])):
             results = source.search_contracts(min_amount=10_000_000, date_from="2026-07-01", date_to="2026-08-06")
 
         assert len(results) == 1
@@ -111,13 +111,13 @@ class TestSearchContractsNormalization:
     def test_missing_required_award_fields_fail_visibly(self, source):
         from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
         row = {"Award ID": "AWARD-2", "Recipient Name": "BOEING CO"}
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _api_response([row])):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _api_response([row])):
             with pytest.raises(SourceFetchError, match="invalid_response"):
                 source.search_contracts()
         assert not source._cache
 
     def test_recent_large_contracts_normalized(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _api_response([API_ROW])):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _api_response([API_ROW])):
             results = source.get_recent_large_contracts(
                 min_amount=50_000_000, days_back=30, as_of="2026-08-06"
             )
@@ -137,12 +137,12 @@ class TestGovtContractsStagingRegression:
         from tradingagents.strategies.modules.govt_contracts import (
             GovtContractsStrategy,
         )
-        from tradingagents.strategies.orchestration.event_identity import (
+        from tradingagents.strategies.event_identity import (
             canonical_event_key,
             canonical_observation_time,
         )
 
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _api_response([API_ROW])):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _api_response([API_ROW])):
             contracts = source.get_recent_large_contracts(
                 min_amount=50_000_000, days_back=30, as_of="2026-08-06"
             )
@@ -168,7 +168,7 @@ class TestGovtContractsStagingRegression:
         """Guard: confirms the strict validator still rejects naive values,
         i.e. the fix works because the source normalizes, not because the
         validator was loosened."""
-        from tradingagents.strategies.orchestration.event_identity import (
+        from tradingagents.strategies.event_identity import (
             canonical_observation_time,
         )
 
@@ -221,7 +221,7 @@ def test_standalone_budget_and_detail_timeout_skip_resolved_ueis(source):
             ).encode(),
         )
 
-    with patch("tradingagents.strategies.http_client.httpx_request", side_effect=fake_request):
+    with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=fake_request):
         results = source.search_contracts(date_from="2026-07-01", date_to="2026-08-06")
 
     assert len(results) == 2
