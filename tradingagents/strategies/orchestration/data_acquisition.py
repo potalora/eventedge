@@ -14,7 +14,6 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
-import inspect
 import logging
 import math
 import os
@@ -214,16 +213,6 @@ def _finalize_tier2_failures(
         result["error"] = "; ".join(failures)
         result["_coverage"] = _tier2_aggregated_coverage(failure_details, has_partial=has_partial)
     return result
-
-
-def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return kwarg in params or any(
-        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
-    )
 
 
 def _has_usable_close_history(frame: pd.DataFrame | None) -> bool:
@@ -929,7 +918,6 @@ class DataAcquisitionService:
             finnhub_kwargs = (
                 {"prior_earnings_event_keys": prior_earnings_event_keys}
                 if prior_earnings_event_keys is not None
-                and _accepts_kwarg(finnhub_fetcher, "prior_earnings_event_keys")
                 else {}
             )
             api_tasks["finnhub"] = (_acquire, ("finnhub", finnhub_fetcher, (end_date,), finnhub_kwargs))
@@ -1003,67 +991,6 @@ class DataAcquisitionService:
             with provider_budget("alpaca", outer_dl):
                 return fetch_hist(tickers, start_d, end_d, adjustment="split")
         return fetch_hist(tickers, start_d, end_d, adjustment="split")
-
-    def fetch_missing_prices(
-        self,
-        tickers: list[str],
-        start_date: str,
-        end_date: str,
-        *,
-        strict: bool = False,
-        canary_ticker: str | None = None,
-    ) -> dict[str, pd.DataFrame]:
-        """Fetch missing split-adjusted close history via Alpaca SIP (zero Yahoo calls).
-
-        PR 2A transition contract: delegates to ``self._price_source.fetch_close_history``
-        whenever ``self._price_source`` supports it, and falls back safely without
-        live HTTP calls when ``self._price_source`` is ``None`` or a non-SIP stub.
-        """
-        _ = canary_ticker
-        missing = [t for t in dict.fromkeys(tickers) if t and t not in self.price_cache]
-        if not missing:
-            return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
-        try:
-            history = self._fetch_sip_close_history(missing, start_date, end_date)
-        except Exception as exc:
-            err = source_fetch_error("Alpaca SIP history fetch failed", exc)
-            if strict:
-                raise err from None
-            logger.warning("Tier-2 missing-price SIP fetch failed for %s: %s", missing, err)
-            return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
-
-        if history is None:
-            if strict:
-                raise SourceFetchError(
-                    "Alpaca SIP price source unavailable", reason_code="provider_error"
-                )
-            return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
-
-        if getattr(history, "provider_outage", False):
-            if strict:
-                raise SourceFetchError(
-                    "Alpaca SIP history unavailable", reason_code="provider_error"
-                )
-            logger.warning("Tier-2 missing-price SIP outage for %s", missing)
-            return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
-
-        raw_closes = getattr(history, "closes", {}) or {}
-        for ticker in missing:
-            frame = raw_closes.get(ticker)
-            if _has_usable_close_history(frame):
-                self.price_cache[ticker] = frame
-
-        failed_tickers = [t for t in missing if t not in self.price_cache]
-        if failed_tickers and strict:
-            raise SourceFetchError(
-                "Alpaca SIP symbol history incomplete",
-                reason_code="invalid_response",
-                failed_operations={tk: "invalid_response" for tk in failed_tickers},
-                partial_data={
-                    "prices": {t: self.price_cache[t] for t in tickers if t in self.price_cache}
-                },
-            )
-        return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
 
     def fetch_yfinance_data(self, start_date: str, end_date: str) -> dict[str, Any]:
         """Fetch split-adjusted core equity history via Alpaca SIP (zero Yahoo calls)."""

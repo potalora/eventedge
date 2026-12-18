@@ -5,10 +5,19 @@ from datetime import date
 import hashlib
 import json
 import sqlite3
+from typing import Protocol
 
 from tradingagents.strategies.trading_calendar import XNYSCalendar
 from .models import METRIC_SCHEMA_VERSION, MetricEpoch
-from .store import MetricStore
+
+
+class EpochStoreProtocol(Protocol):
+    """Minimal storage interface required by ``EpochManager`` (0-SCC; no ``state/`` import)."""
+
+    def current_epoch(self, *, conn: sqlite3.Connection | None = None) -> MetricEpoch | None: ...
+    def save_epoch(self, epoch: MetricEpoch) -> None: ...
+    def close_epoch(self, epoch_id: str, end_session: date, reason: str, invalid: bool = False, *, conn: sqlite3.Connection | None = None) -> MetricEpoch: ...
+    def invalidate_epoch(self, epoch_id: str, end_session: date, reason: str, *, conn: sqlite3.Connection | None = None) -> MetricEpoch: ...
 
 
 @dataclass(frozen=True)
@@ -47,7 +56,7 @@ def _matches_context(epoch: MetricEpoch, context: EpochContext) -> bool:
 class EpochManager:
     def __init__(
         self,
-        store: MetricStore,
+        store: EpochStoreProtocol,
         calendar: XNYSCalendar | None = None,
     ) -> None:
         self.store = store

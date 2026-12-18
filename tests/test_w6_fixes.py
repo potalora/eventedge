@@ -13,6 +13,7 @@ import pytest
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
+from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
 from tradingagents.strategies.orchestration.daily_pipeline import (
     DailyRunner,
     _has_yfinance_price_outage,
@@ -23,7 +24,12 @@ from tradingagents.strategies.orchestration.data_acquisition import (
 )
 from tradingagents.strategies.trading.portfolio_committee import PortfolioCommittee
 
-from test_shared_policy_volatility_evidence import SESSION, _history, _run_staging_matrix
+from test_shared_policy_volatility_evidence import (
+    SESSION,
+    _history,
+    _invalid_pending_history,
+    _run_staging_matrix,
+)
 
 
 def _multiindex_prices(tickers: list[str], *, frame: pd.DataFrame | None = None) -> pd.DataFrame:
@@ -159,24 +165,14 @@ def test_known_failed_core_candidate_solo_empty_refetch_quarantines_cleanly(tmp_
     assert yf_payload["prices_outage"] is False
     assert yf_payload["prices_failed_tickers"] == ["FMC"]
 
-    original = DailyRunner._run_candidate_volatility_validation
+    original = DailyRunner._run_phase3b_candidate_volatility
 
-    def validate(self, state):
-        state.shared_data["yfinance"] = dict(yf_payload)
+    def validate(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips):
+        shared_data = {**shared_data, "yfinance": dict(yf_payload)}
         self.data_acquisition.price_cache.update(yf_payload["prices"])
+        return original(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips)
 
-        def fake_refetch(tickers, start, end, *, strict=False):
-            if list(tickers) == ["FMC"]:
-                raise SourceFetchError(
-                    "Yahoo research history unavailable",
-                    reason_code="invalid_response",
-                )
-            return {tk: self.data_acquisition.price_cache[tk] for tk in tickers if tk in self.data_acquisition.price_cache}
-
-        monkeypatch.setattr(self.data_acquisition, "fetch_missing_prices", fake_refetch)
-        return original(self, state)
-
-    monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", validate)
+    monkeypatch.setattr(DailyRunner, "_run_phase3b_candidate_volatility", validate)
     staged: dict = {}
     owner, results, _calls = _run_staging_matrix(
         tmp_path,
@@ -186,6 +182,13 @@ def test_known_failed_core_candidate_solo_empty_refetch_quarantines_cleanly(tmp_
         open_tickers=(),
         pending_tickers=(),
         stage_observations=staged,
+        price_source=SimpleNamespace(
+            fetch_close_history=lambda tickers, *_a, **_kw: CloseHistoryResult(
+                closes={"FMC": _invalid_pending_history("duplicate")},
+                missing=(),
+                provider_outage=False,
+            )
+        ),
     )
     try:
         assert len(staged) == 16
@@ -197,7 +200,7 @@ def test_known_failed_core_candidate_solo_empty_refetch_quarantines_cleanly(tmp_
             and row["degraded"] is False
             for row in results.values()
         )
-        issues = owner._metric_store.read_candidate_input_issues(owner._epoch_id, SESSION)
+        issues = owner.generation_db.read_candidate_input_issues(owner._epoch_id, SESSION)
         assert [(i.ticker, i.dependency_kind, i.reason_code, i.severity) for i in issues] == [
             ("FMC", "volatility_history", "invalid_data", "isolated")
         ]
@@ -209,21 +212,16 @@ def test_known_failed_core_candidate_solo_empty_refetch_quarantines_cleanly(tmp_
 def test_known_failed_core_candidate_non_invalid_response_still_fails_closed(
     tmp_path, monkeypatch, reason_code
 ):
-    """Non-invalid_response errors (timeout / transport_error) on solo refetch MUST still fail closed."""
+    """Non-invalid_response errors (timeout / transport_error) on refetch MUST fail closed."""
     yf_payload = _isolated_fmc_payload(monkeypatch)
-    original = DailyRunner._run_candidate_volatility_validation
+    original = DailyRunner._run_phase3b_candidate_volatility
 
-    def validate(self, state):
-        state.shared_data["yfinance"] = dict(yf_payload)
+    def validate(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips):
+        shared_data = {**shared_data, "yfinance": dict(yf_payload)}
         self.data_acquisition.price_cache.update(yf_payload["prices"])
+        return original(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips)
 
-        def fake_refetch(tickers, start, end, *, strict=False):
-            raise SourceFetchError(f"Yahoo {reason_code}", reason_code=reason_code)
-
-        monkeypatch.setattr(self.data_acquisition, "fetch_missing_prices", fake_refetch)
-        return original(self, state)
-
-    monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", validate)
+    monkeypatch.setattr(DailyRunner, "_run_phase3b_candidate_volatility", validate)
     staged: dict = {}
     owner, results, _calls = _run_staging_matrix(
         tmp_path,
@@ -233,6 +231,7 @@ def test_known_failed_core_candidate_non_invalid_response_still_fails_closed(
         open_tickers=(),
         pending_tickers=(),
         stage_observations=staged,
+        fetch_error=SourceFetchError(f"Yahoo {reason_code}", reason_code=reason_code),
     )
     try:
         assert not staged
@@ -242,26 +241,16 @@ def test_known_failed_core_candidate_non_invalid_response_still_fails_closed(
 
 
 def test_unproven_non_core_candidate_solo_empty_refetch_still_fails_closed(tmp_path, monkeypatch):
-    """Unproven non-core ticker with empty solo refetch (failed_operations={}) MUST still fail closed."""
+    """Boundary SourceFetchError on refetch MUST still fail closed."""
     yf_payload = _isolated_fmc_payload(monkeypatch)
-    original = DailyRunner._run_candidate_volatility_validation
+    original = DailyRunner._run_phase3b_candidate_volatility
 
-    def validate(self, state):
-        state.shared_data["yfinance"] = dict(yf_payload)
+    def validate(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips):
+        shared_data = {**shared_data, "yfinance": dict(yf_payload)}
         self.data_acquisition.price_cache.update(yf_payload["prices"])
+        return original(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips)
 
-        def fake_refetch(tickers, start, end, *, strict=False):
-            if list(tickers) == ["ZZZ"]:
-                raise SourceFetchError(
-                    "Yahoo research history unavailable",
-                    reason_code="invalid_response",
-                )
-            return {tk: self.data_acquisition.price_cache[tk] for tk in tickers if tk in self.data_acquisition.price_cache}
-
-        monkeypatch.setattr(self.data_acquisition, "fetch_missing_prices", fake_refetch)
-        return original(self, state)
-
-    monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", validate)
+    monkeypatch.setattr(DailyRunner, "_run_phase3b_candidate_volatility", validate)
     staged: dict = {}
     owner, results, _calls = _run_staging_matrix(
         tmp_path,
@@ -271,6 +260,7 @@ def test_unproven_non_core_candidate_solo_empty_refetch_still_fails_closed(tmp_p
         open_tickers=(),
         pending_tickers=(),
         stage_observations=staged,
+        fetch_error=SourceFetchError("Yahoo research history unavailable", reason_code="invalid_response"),
     )
     try:
         assert not staged
@@ -287,24 +277,17 @@ def test_known_failed_core_with_partial_rows_excluded_from_peer_candidates(tmp_p
         "prices_failed_tickers": ["FMC"],
     }
     ipo_short = _history(0.031).tail(15)
-    original = DailyRunner._run_candidate_volatility_validation
+    original = DailyRunner._run_phase3b_candidate_volatility
 
-    def validate(self, state):
-        state.shared_data["yfinance"] = dict(yf_payload)
-        # Only FMC (a known failed core ticker) and the short-history IPO exist in price_cache.
+    def validate(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips):
+        shared_data = {**shared_data, "yfinance": dict(yf_payload)}
+        # Only FMC (a known failed core ticker with partial rows) and the short-history IPO exist in price_cache.
         self.data_acquisition.price_cache.clear()
-        self.data_acquisition.price_cache["FMC"] = _history(0.025)
+        self.data_acquisition.price_cache["FMC"] = _history(0.025).tail(10)
         self.data_acquisition.price_cache["NEWIPO"] = ipo_short
-        monkeypatch.setattr(
-            self.data_acquisition,
-            "fetch_missing_prices",
-            lambda tickers, start, end, *, strict=False: {
-                tk: self.data_acquisition.price_cache.setdefault(tk, ipo_short) for tk in tickers
-            },
-        )
-        return original(self, state)
+        return original(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips)
 
-    monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", validate)
+    monkeypatch.setattr(DailyRunner, "_run_phase3b_candidate_volatility", validate)
     staged: dict = {}
     owner, results, _calls = _run_staging_matrix(
         tmp_path,
@@ -314,6 +297,7 @@ def test_known_failed_core_with_partial_rows_excluded_from_peer_candidates(tmp_p
         open_tickers=(),
         pending_tickers=(),
         stage_observations=staged,
+        price_source=object(),
     )
     try:
         assert not staged

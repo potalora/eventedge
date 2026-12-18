@@ -649,7 +649,7 @@ def test_e2e_neutral_journal_only_and_long_only_short_skip_phase3_and_dedup_day2
             assert not ({"MSFT", "NEUT", "SHRT", "JRNL"} & set(d2_news))
             assert d2_prompts == []
 
-            health_d2 = runner._metric_store.read_strategy_health(runner._epoch_id, session=DAY2)
+            health_d2 = runner.generation_db.read_strategy_health(runner._epoch_id, session=DAY2)
             assert len(health_d2) == 2
             for rec in health_d2:
                 assert rec.status == "legitimate_no_event"
@@ -952,7 +952,7 @@ def test_e2e_single_pass_govt_contracts_cap_norm_prefetch_reuse_and_unreviewed_a
             assert profile_fetches_d1 == ["LMT"]
             assert replay_d1.yfinance_calls == []
 
-            health_d1 = runner._metric_store.read_strategy_health(runner._epoch_id, session=DAY1)
+            health_d1 = runner.generation_db.read_strategy_health(runner._epoch_id, session=DAY1)
             assert len(health_d1) == 2
             for rec in health_d1:
                 assert rec.strategy == "govt_contracts"
@@ -1021,15 +1021,16 @@ def test_e2e_single_pass_govt_contracts_cap_norm_prefetch_reuse_and_unreviewed_a
             assert profile_fetches_d2 == []
             assert replay_d2.yfinance_calls == []
 
-            health_d2 = runner._metric_store.read_strategy_health(runner._epoch_id, session=DAY2)
+            health_d2 = runner.generation_db.read_strategy_health(runner._epoch_id, session=DAY2)
             assert len(health_d2) == 2
             for rec in health_d2:
                 assert rec.strategy == "govt_contracts"
-                assert rec.status == "signals"
+                assert rec.status == "legitimate_no_event"
                 assert "cap_normalization_deferred" not in rec.evidence
                 assert rec.evidence["actionable_candidate_count"] == 0
                 assert rec.evidence["unreviewed_award_count"] == 1
                 assert rec.evidence["unreviewed_award_ids"] == ["PRB-UNV-0003"]
+                assert rec.evidence["admission_manifest"]["scope_exclusions"]["unverified_recipient_issuer"] == 1
                 excl = {r["ticker"]: r["reason"] for r in rec.evidence["admission_manifest"]["excluded"]}
                 assert excl == {"LMT": "prior_evaluated", "GD": "blocked_ticker"}
 

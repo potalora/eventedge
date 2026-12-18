@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import time
 from typing import Any
 
 import pytest
@@ -15,10 +16,8 @@ import pytest
 from tradingagents.strategies.config import CohortConfig, GenerationConfig, RiskDisciplineConfig
 from tradingagents.strategies.execution import Fill, MarketBar, OrderIntent, SignalRecord
 from tradingagents.strategies.metrics.health import classify_strategy_run
-from tradingagents.strategies.metrics.store import MetricStore
 from tradingagents.strategies.orchestration.daily_pipeline import (
     DailyRunner,
-    DailyRunState,
     _deterministic_source_coverage,
 )
 from tradingagents.strategies.event_identity import ACTIVE_STRATEGY_NAMES
@@ -562,12 +561,12 @@ def test_deterministic_source_coverage_strips_nested_noaa_volatile_fields_for_re
     assert cov_miss["files"][0]["cache_hit"] == "miss"
 
     db = GenerationDB(tmp_path / GENERATION_DB_FILENAME)
+    db.initialize()
     try:
-        store = MetricStore(db)
         for cov in (cov_miss, cov_daily):
             rec = classify_strategy_run(epoch_id=EPOCH, session=date(2027, 4, 2), policy_id="foundation-30d", strategy="weather_ag", data_sources=("noaa",), candidates=[], provider_errors={}, exception=None)
             rec.evidence["source_coverage"] = {"noaa": _deterministic_source_coverage(cov)}
-            store.save_strategy_health(rec)
+            db.save_strategy_health(rec)
     finally:
         db.close()
 
@@ -609,8 +608,12 @@ def test_stage_cohort_persists_lowercase_exit_reason_in_order_intents_meta_json(
         bars = {t: MarketBar(t, session, Decimal("94"), Decimal("100"), Decimal("93"), Decimal("94"), "fixture", cutoff, False) for t in ("AAA", "BBB", "CCC")}
         book.marked_account = book.ledger.mark(session, bars, epoch.epoch_id, cutoff)
         book.ledger.connection.execute("INSERT INTO session_runs VALUES ('sr1', ?, ?, 1, '', ?, ?)", (book.ledger.cohort_id, session.isoformat(), cutoff.isoformat(), cutoff.isoformat()))
-        state = DailyRunState(owner=runner, trading_date=session.isoformat(), session=session, processed_at=cutoff, epoch_id=epoch.epoch_id, shared_volatility_evidence={"AAA": 0.2, "BBB": 0.2, "CCC": 0.2})
-        runner._stage_cohort(book, state, [], {"overall_regime": "normal"}, {}, bars, [], {"status": "no_candidates"})
+        with runner.generation_db.transaction(immediate=True):
+            runner._stage_cohort_in_tx(
+                book, session, epoch.epoch_id, cutoff, next_session(session),
+                [], [], {"overall_regime": "normal"}, {}, bars, {"AAA": 0.2, "BBB": 0.2, "CCC": 0.2},
+                {}, {}, [], {"status": "no_candidates"}, {"complete": True}, [], [], [],
+            )
         rows = {str(r[0]): (str(r[1]), r[2]) for r in book.ledger.connection.execute("SELECT s.ticker, i.price_rule, json_extract(i.meta_json, '$.exit_reason') FROM order_intents i JOIN intent_signals isg ON isg.intent_id=i.intent_id JOIN signals s ON s.signal_id=isg.signal_id WHERE i.side='sell'")}
         assert rows == {"AAA": ("next_session_open", "stop_loss"), "BBB": ("next_session_open", "hold_period"), "CCC": ("resting_stop", None)}
     finally:
@@ -954,29 +957,26 @@ def test_end_to_end_daily_runner_govt_contracts_clean_unverified_to_operational_
         epoch = book.executor.ensure_metric_epoch(runner._metric_epoch_context, sess)
         runner._epoch_id = epoch.epoch_id
         cutoff = session_close(sess)
-        state = DailyRunState(
-            owner=runner,
-            trading_date=sess_str,
-            session=sess,
-            processed_at=cutoff,
-            epoch_id=epoch.epoch_id,
-            shared_data={
-                "usaspending": {
-                    "data": {"contracts": [verified_contract, unverified_contract]},
-                    "coverage": usa_cov,
-                }
-            },
+        shared_data = {
+            "usaspending": {
+                "data": {"contracts": [verified_contract, unverified_contract]},
+                "coverage": usa_cov,
+            }
+        }
+        profiles, govt_profile_errors = runner._prefetch_govt_market_caps(
+            sess_str, sess, cutoff, shared_data, (), time.monotonic() + 60.0
         )
-        govt_profile_errors = runner._prefetch_govt_market_caps(state, ())
         assert govt_profile_errors == {}
+        assert "BA" in profiles
         final_sigs, _, final_health = runner._screen_for_horizon(
-            state.shared_data,
+            shared_data,
             sess_str,
             "3m",
             govt_profile_errors=govt_profile_errors,
         )
         assert [s["ticker"] for s in final_sigs] == ["BA"]
-        assert runner._persist_horizon_health(final_health, sess, runner._policy_id_for_horizon("3m"))
+        for rec in final_health:
+            runner.generation_db.save_strategy_health(rec)
 
         conn = runner.generation_db.shared_connection
         _insert(conn, "session_runs", session_run_id="sr:1", cohort_id=cohort.name, session=sess_str, valid=1, invalid_reason="", started_at=cutoff.isoformat(), completed_at=cutoff.isoformat())

@@ -274,10 +274,12 @@ def test_usaspending_mixed_crosswalk_private_and_unverified_parent_name(
         params,
     )
     assert {c.ticker for c in candidates if not c.journal_only} == {"LMT", "GD"}
-    journal_only = [c for c in candidates if c.journal_only]
-    assert {c.metadata.get("non_actionable_reason") for c in journal_only} == {
-        "verified_no_listed_target",
-        "unverified_recipient_issuer",
+    assert [c for c in candidates if c.journal_only] == []
+    assert candidates.admission_manifest["scope_exclusions"] == {
+        "verified_no_listed_target": 1,
+        "unverified_recipient_issuer": 1,
+        "lookup_failed": 0,
+        "award_ids": ["70B01C27F00000215"],
     }
 
 
@@ -291,10 +293,13 @@ def test_usaspending_partial_crosswalk_budget3_daily_runner_healthy(
     assert {s["ticker"] for s in signals} == {"LMT", "GD"}
     assert record.status == "signals"
     assert "provider_errors" not in record.evidence
-    assert record.evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
+    assert record.evidence["non_actionable_reasons"] == [
+        "unverified_recipient_issuer",
+        "verified_no_listed_target",
+    ]
     assert record.evidence["actionable_candidate_count"] == 2
-    assert record.evidence["admitted_count"] == 3
-    assert record.evidence["excluded_count"] == 1
+    assert record.evidence["admitted_count"] == 2
+    assert record.evidence["excluded_count"] == 2
 
     usa_cov = record.evidence["source_coverage"]["usaspending"]
     assert usa_cov["complete"] is True
@@ -307,7 +312,7 @@ def test_usaspending_partial_crosswalk_budget4_clean_unresolved_is_scope_skip(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Cleanly-fetched admitted unverified_recipient_issuer (analysis_budget=4) is a non-degrading scope skip."""
+    """Cleanly-fetched excluded unverified_recipient_issuer (analysis_budget=4) is a non-degrading scope skip."""
     signals, record = _run_usaspending_mixed_daily_screen(
         monkeypatch, tmp_path, analysis_budget=4
     )
@@ -322,8 +327,8 @@ def test_usaspending_partial_crosswalk_budget4_clean_unresolved_is_scope_skip(
     assert record.evidence["unreviewed_award_count"] == 1
     assert record.evidence["unreviewed_award_ids"] == ["70B01C27F00000215"]
     assert record.evidence["actionable_candidate_count"] == 2
-    assert record.evidence["admitted_count"] == 4
-    assert record.evidence["excluded_count"] == 0
+    assert record.evidence["admitted_count"] == 2
+    assert record.evidence["excluded_count"] == 2
 
     usa_cov = record.evidence["source_coverage"]["usaspending"]
     assert usa_cov["complete"] is True
@@ -381,12 +386,21 @@ def test_usaspending_partial_crosswalk_budget4_lookup_failure_fails_closed(
         assert health[0].status == "data_failure"
         assert "usaspending" in health[0].evidence["provider_errors"]
 
-        # Even without top-level "error", lookup_failures=1 / lookup_failed fails closed at analysis gate.
-        usa_data_only = {
-            "data": usa_payload["data"],
-            "coverage": usa_payload["data"]["coverage"],
+        # Systemic USASpending coverage defects (identity_mismatches / detail_lookups_skipped)
+        # fail closed at containment even without top-level "error", while individual
+        # lookup_failed is recorded in scope_exclusions.
+        cov_with_mismatch = {
+            **usa_payload["data"]["coverage"],
+            "issuer_attribution": {
+                **usa_payload["data"]["coverage"]["issuer_attribution"],
+                "identity_mismatches": 1,
+            },
         }
-        _signals2, _regime2, health2 = runner._screen_for_horizon({"usaspending": usa_data_only}, "2026-11-30", "3m")
+        usa_mismatch_only = {
+            "data": {**usa_payload["data"], "coverage": cov_with_mismatch},
+            "coverage": cov_with_mismatch,
+        }
+        _signals2, _regime2, health2 = runner._screen_for_horizon({"usaspending": usa_mismatch_only}, "2026-11-30", "3m")
 
     assert len(health2) == 1
     record = health2[0]

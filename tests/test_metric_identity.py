@@ -13,7 +13,6 @@ from tradingagents.strategies.metrics.models import (
     METRIC_SCHEMA_VERSION,
     OUTCOME_WINDOWS,
     MetricEpoch,
-    OutcomeRecord,
     SignalMetricRecord,
     StrategyHealthRecord,
 )
@@ -56,7 +55,6 @@ def test_event_key_is_generation_independent_and_stable() -> None:
     [
         MetricEpoch,
         SignalMetricRecord,
-        OutcomeRecord,
         StrategyHealthRecord,
     ],
 )
@@ -92,28 +90,6 @@ def test_metric_record_fields_and_schema_constants_are_exact() -> None:
         "direction",
         "decision_at",
         "reference_session",
-        "journal_only", "analysis_status", "analysis_valid", "analysis_admitted",
-        "non_actionable_reason", "discovery_id",
-    )
-    assert tuple(field.name for field in fields(OutcomeRecord)) == (
-        "outcome_id",
-        "signal_id",
-        "event_key",
-        "epoch_id",
-        "strategy",
-        "policy_id",
-        "ticker",
-        "direction",
-        "holding_sessions",
-        "entry_session",
-        "exit_session",
-        "entry_price",
-        "exit_price",
-        "raw_return",
-        "signed_return",
-        "status",
-        "invalid_reason",
-        "return_basis",
         "journal_only", "analysis_status", "analysis_valid", "analysis_admitted",
         "non_actionable_reason", "discovery_id",
     )

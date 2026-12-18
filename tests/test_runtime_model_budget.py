@@ -461,7 +461,7 @@ def test_filtered_timeout_horizon_holds_earlier_and_retained_late_samples(tmp_pa
     from tradingagents.strategies.modules.admission import admit_candidates
     from tradingagents.strategies.modules.base import Candidate
     from tradingagents.strategies.orchestration import daily_pipeline
-    from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner, DailyRunState
+    from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
     from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
     from tradingagents.strategies.runtime_deadline import model_budget
     session = date(2026, 10, 9)
@@ -504,25 +504,39 @@ def test_filtered_timeout_horizon_holds_earlier_and_retained_late_samples(tmp_pa
             assert "model_coverage" not in ev
             return
         assert failed[2][0].evidence["model_coverage"]["complete"] is False
-        earlier = {"ticker":"DAL","strategy":"fixture_strategy","journal_only":False,"metadata":{"event_key":"earlier","analysis_status":"validated"}}
-        retained = {"ticker":"UAL","strategy":"fixture_strategy","journal_only":False,"metadata":{"event_key":"retained","analysis_status":"validated","retained_from_signal_id":"previous"}}
+        earlier = {
+            "ticker": "DAL", "strategy": "fixture_strategy", "direction": "long",
+            "journal_only": False,
+            "metadata": {"event_key": "earlier", "analysis_status": "validated", "observed_at": f"{session}T20:00:00+00:00"},
+        }
+        retained = {
+            "ticker": "UAL", "strategy": "fixture_strategy", "direction": "long",
+            "journal_only": False,
+            "metadata": {"event_key": "retained", "analysis_status": "validated", "retained_from_signal_id": "previous", "observed_at": f"{session}T20:00:00+00:00"},
+        }
         early_health = [StrategyHealthRecord("h3m","epoch",session,"p3m","fixture_strategy","signals",1,{})]
+        engine._active_strategy_names = frozenset({"fixture_strategy"})
         monkeypatch.setattr(engine.data_acquisition, "fetch_all_data", lambda *a, **kw: {})
-        monkeypatch.setattr(engine, "_screen_for_horizon", lambda data, dt, horizon: ([earlier], {}, early_health) if horizon == "3m" else failed)
-        monkeypatch.setattr(engine, "_pending_late_signals", lambda book, sess, eid: [retained] if book.config.horizon == "3m" else [])
-        persisted = []
-        monkeypatch.setattr(engine, "_persist_horizon_health", lambda health, sess, pol: persisted.append(health) or True)
-        for book in engine.cohorts:
-            book.executor.validated_execution_reference_bars = lambda *a: {}
-        state = DailyRunState(engine, str(session), session, datetime.now(timezone.utc), epoch_id="epoch", valid=list(engine.cohorts))
-        assert engine._run_horizon_screening(state) is None
-        assert state.model_coverage == {"complete":False,"reason":"model_deadline_exhausted"}
-        assert persisted
-        assert all(not signals for signals, _, _ in state.horizon_signals.values())
-        all_signals = [s for signals in state.horizon_non_actionable.values() for s in signals]
-        assert {s["ticker"] for s in all_signals} == {"DAL","UAL"}
+        monkeypatch.setattr(
+            engine,
+            "_screen_for_horizon",
+            lambda data, dt, horizon, **_kw: ([earlier], {}, [replace(early_health[0], policy_id=engine._policy_id_for_horizon("3m"))])
+            if horizon == "3m"
+            else ([], {}, [StrategyHealthRecord(f"h{horizon}", "epoch", session, engine._policy_id_for_horizon(horizon), "fixture_strategy", "data_failure", 0, failed[2][0].evidence)]),
+        )
+        monkeypatch.setattr(
+            engine,
+            "_include_retained_late_signals",
+            lambda _s, _e, h, sigs, hlth: (list(sigs) + ([retained] if h == "3m" else []), hlth),
+        )
+        phase2 = engine._run_phase2_screening(str(session), session, "epoch", datetime.now(timezone.utc), {})
+        assert phase2["unclassified_silence"] is False
+        assert phase2["model_coverage"] == {"complete": False, "reason": "model_deadline_exhausted"}
+        assert all(not signals for signals, _, _ in phase2["horizon_signals"].values())
+        all_signals = [s for signals in phase2["horizon_non_actionable"].values() for s in signals]
+        assert {s["ticker"] for s in all_signals} == {"DAL", "UAL"}
         assert all(s["journal_only"] for s in all_signals)
         assert all(s["metadata"]["analysis_failure_reason"] == "model_deadline_exhausted" for s in all_signals)
-        assert all(row.status=="data_failure" for _, _, health in state.horizon_signals.values() for row in health)
+        assert all(row.status == "data_failure" for _, _, health in phase2["horizon_signals"].values() for row in health)
     finally:
         engine.close()

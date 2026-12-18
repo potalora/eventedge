@@ -36,10 +36,8 @@ from tradingagents.strategies.execution.price_source import (
 from tradingagents.strategies.metrics.models import (
     CandidateInputIssue,
     MetricEpoch,
-    OutcomeRecord,
     StrategyHealthRecord,
 )
-from tradingagents.strategies.metrics.store import MetricStore
 from tradingagents.strategies.trading_calendar import (
     next_session,
     session_close,
@@ -491,8 +489,7 @@ def test_readonly_open_with_immutable_true_sees_uncheckpointed_wal_frames(tmp_pa
         # Disable autocheckpoint so new writes remain in -wal while writer stays open.
         db.shared_connection.execute("PRAGMA wal_autocheckpoint = 0")
         ledger_a = PortfolioLedger(db, COHORT, Decimal("5000"))
-        store = MetricStore(db)
-        store.save_epoch(_epoch())
+        db.save_epoch(_epoch())
         # Commit cohort B directly into WAL without checkpointing main file.
         ledger_b = PortfolioLedger(db, COHORT_2, Decimal("10000"))
         wal_path = tmp_path / "generation.sqlite3-wal"
@@ -514,7 +511,7 @@ def test_readonly_open_with_immutable_true_sees_uncheckpointed_wal_frames(tmp_pa
                 assert ro_b2.opening_cash() == Decimal("10000")
             finally:
                 ro_b2.close()
-            ro_store = MetricStore.open_existing(db_path, immutable=True)
+            ro_store = GenerationDB.open_readonly(db_path, immutable=True)
             assert ro_store.load_epoch("epoch-1") == _epoch()
         finally:
             ro_db.close()
@@ -850,12 +847,12 @@ def test_metric_store_open_existing_on_writable_db_blocks_all_writes_and_connect
     tmp_path,
 ) -> None:
     db = GenerationDB(tmp_path / "generation.sqlite3", shared_connection=True)
+    db.initialize()
     try:
-        writable = MetricStore(db)
-        writable.save_epoch(_epoch("epoch-1"))
+        db.save_epoch(_epoch("epoch-1"))
 
-        ro_store = MetricStore.open_existing(db, immutable=True)
-        assert ro_store.read_only is True
+        ro_store = GenerationDB.open_readonly(db.path, immutable=True)
+        assert ro_store.readonly is True
         assert ro_store.load_epoch("epoch-1") == _epoch("epoch-1")
 
         with pytest.raises(PermissionError, match="readonly"):
@@ -864,28 +861,6 @@ def test_metric_store_open_existing_on_writable_db_blocks_all_writes_and_connect
             ro_store.close_epoch("epoch-1", MON, "done")
         with pytest.raises(PermissionError, match="readonly"):
             ro_store.invalidate_epoch("epoch-1", MON, "bad")
-        with pytest.raises(PermissionError, match="readonly"):
-            ro_store.upsert_outcome(
-                OutcomeRecord(
-                    outcome_id="out-1",
-                    signal_id="sig-1",
-                    event_key="ev-1",
-                    epoch_id="epoch-1",
-                    strategy="earnings_call",
-                    policy_id="pol-1",
-                    ticker="AAPL",
-                    direction="long",
-                    holding_sessions=1,
-                    entry_session=FRI,
-                    exit_session=MON,
-                    entry_price=Decimal("100"),
-                    exit_price=Decimal("105"),
-                    raw_return=Decimal("0.05"),
-                    signed_return=Decimal("0.05"),
-                    status="valid",
-                    invalid_reason="",
-                )
-            )
         with pytest.raises(PermissionError, match="readonly"):
             ro_store.save_strategy_health(
                 StrategyHealthRecord(
@@ -920,7 +895,7 @@ def test_metric_store_open_existing_on_writable_db_blocks_all_writes_and_connect
                 ticker="AAPL",
                 reason_code="missing_data",
             )
-        assert writable.read_candidate_input_issues("epoch-1") == ()
+        assert db.read_candidate_input_issues("epoch-1") == ()
 
         # GenerationDB.connect(readonly=True) must NOT yield writable shared_connection.
         with db.connect(readonly=True) as ro_conn:

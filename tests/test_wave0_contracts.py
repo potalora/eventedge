@@ -392,9 +392,9 @@ class TestGenerationDB:
         assert db.check_integrity() is True
 
         tables = db.table_names()
-        assert len(SHARED_TABLES) == 11
+        assert len(SHARED_TABLES) == 12
         assert len(COHORT_TABLES) == 17
-        assert len(ALL_TABLES) == 28
+        assert len(ALL_TABLES) == 29
         assert tables == ALL_TABLES
         for retired in (
             "session_shared_seals",

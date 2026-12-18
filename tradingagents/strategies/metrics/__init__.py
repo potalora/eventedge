@@ -1,5 +1,5 @@
 from tradingagents.strategies.trading_calendar import XNYSCalendar
-from .epochs import EpochContext, EpochManager
+from .epochs import EpochContext, EpochManager, EpochStoreProtocol
 from .health import classify_strategy_run
 from .identity import event_key, signal_id
 from .models import (
@@ -14,7 +14,6 @@ from .models import (
     SignalMetricRecord,
     StrategyHealthRecord,
 )
-from .store import MetricStore
 
 __all__ = [
     "METRIC_SCHEMA_VERSION",
@@ -23,9 +22,9 @@ __all__ = [
     "EpochStatus",
     "EpochContext",
     "EpochManager",
+    "EpochStoreProtocol",
     "HealthStatus",
     "MetricEpoch",
-    "MetricStore",
     "OutcomeRecord",
     "OutcomeStatus",
     "SignalMetricRecord",

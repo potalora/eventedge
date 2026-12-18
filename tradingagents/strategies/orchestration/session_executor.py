@@ -44,8 +44,10 @@ from tradingagents.strategies.trading_calendar import (
 )
 from tradingagents.strategies.metrics.epochs import EpochContext, EpochManager
 from tradingagents.strategies.metrics.models import MetricEpoch
-from tradingagents.strategies.metrics.store import MetricStore
-from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME
+from tradingagents.strategies.state.generation_db import (
+    GENERATION_DB_FILENAME,
+    GenerationDB,
+)
 from tradingagents.strategies.state.portfolio_ledger import (
     LedgerConflictError,
     PortfolioLedger,
@@ -178,7 +180,7 @@ class SessionExecutor:
         config: Any,
         *,
         size_profile: object | None = None,
-        metric_store: MetricStore | None = None,
+        generation_db: GenerationDB | None = None,
         after_phase_mutation: Callable[[str], None] | None = None,
         after_phase_commit: Callable[[str], None] | None = None,
     ) -> None:
@@ -240,10 +242,10 @@ class SessionExecutor:
             "0.05",
         )
         state_dir = Path(state_dir_raw) if state_dir_raw else self.ledger.path.parent
-        self.metric_store = metric_store or MetricStore(
+        self.generation_db = generation_db or (
             self.ledger.db
             if getattr(self.ledger, "db", None) is not None
-            else (state_dir / GENERATION_DB_FILENAME)
+            else GenerationDB(state_dir / GENERATION_DB_FILENAME)
         )
         self._after_phase_mutation = after_phase_mutation or (lambda phase: None)
         self._after_phase_commit = after_phase_commit or (lambda phase: None)
@@ -291,7 +293,7 @@ class SessionExecutor:
         return combined
 
     def ensure_metric_epoch(self, context: EpochContext, session: date) -> MetricEpoch:
-        epoch = EpochManager(self.metric_store).ensure_epoch(context, session)
+        epoch = EpochManager(self.generation_db).ensure_epoch(context, session)
         if epoch.status == "invalid" and epoch.end_session == session:
             return epoch
         if epoch.status != "open" or epoch.end_session is not None:
@@ -309,17 +311,22 @@ class SessionExecutor:
         if reason != "critical_market_data_gap":
             raise ValueError("metric epoch invalidation reason must be stable")
         if epoch_id is not None:
-            return self.metric_store.invalidate_epoch(
+            return self.generation_db.invalidate_epoch(
                 epoch_id, session, reason, conn=conn
             )
-        return EpochManager(self.metric_store).invalidate_current(
+        return EpochManager(self.generation_db).invalidate_current(
             session, reason, conn=conn
         )
 
     def required_tickers(self, session: date, epoch_id: str) -> tuple[str, ...]:
         """Portfolio-critical dependencies; diagnostic evidence has its own scope."""
-        from .market_dependencies import portfolio_tickers
-        return portfolio_tickers(self.ledger, session)
+        tickers = {str(p["ticker"]) for p in self.ledger.open_positions()}
+        for intent in self.ledger.pending_intents(session):
+            prov = {s.ticker for s in self.ledger.signals_for_intent(intent.intent_id)}
+            if len(prov) != 1:
+                raise ValueError(f"intent {intent.intent_id} has ambiguous ticker provenance")
+            tickers.update(prov)
+        return tuple(sorted(tickers))
 
     @classmethod
     def fetch_input_bundle(

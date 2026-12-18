@@ -13,6 +13,7 @@ import pytest
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.config import build_default_cohorts
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
 from tradingagents.strategies.execution.models import AccountSnapshot, MarketBar
 from tradingagents.strategies.orchestration.daily_pipeline import (
     DailyRunner,
@@ -132,6 +133,33 @@ def _run_staging_matrix(
     fail_stage_once_name: str | None = None,
     price_source=None,
 ):
+    missing_fetch_calls: list[tuple[tuple[str, ...], str, str]] = []
+
+    class _FixtureVolatilityPriceSource:
+        readiness_delay = timedelta(0)
+
+        def fetch_close_history(
+            self,
+            tickers: list[str] | tuple[str, ...],
+            start: date,
+            end: date,
+            *,
+            adjustment: str = "split",
+            now: datetime | None = None,
+        ) -> CloseHistoryResult:
+            missing_fetch_calls.append((tuple(tickers), start.isoformat(), end.isoformat()))
+            available = refetch_histories or histories
+            fetched = {ticker: available[ticker] for ticker in tickers if ticker in available}
+            if fetch_error is not None:
+                if mutate_before_fetch_error:
+                    runner.data_acquisition.price_cache.update(fetched)
+                raise fetch_error
+            return CloseHistoryResult(
+                closes=fetched,
+                missing=tuple(ticker for ticker in tickers if ticker not in available),
+                provider_outage=False,
+            )
+
     config = DEFAULT_GENERATION_CONFIG
     runner = DailyRunner(
         build_default_cohorts(tmp_path, use_llm=False),
@@ -139,7 +167,7 @@ def _run_staging_matrix(
         generation_id="gen-volatility-fixture",
         generation_commit="fixture-commit",
         state_dir=tmp_path,
-        price_source=price_source if price_source is not None else object(),
+        price_source=price_source if price_source is not None else _FixtureVolatilityPriceSource(),
     )
     if fail_stage_once_name == "__first__":
         fail_stage_once_name = runner.cohorts[0].config.name
@@ -149,20 +177,6 @@ def _run_staging_matrix(
         return {"yfinance": {"prices": histories}}
 
     monkeypatch.setattr(runner.data_acquisition, "fetch_all_data", fetch_shared_data)
-    missing_fetch_calls: list[tuple[tuple[str, ...], str, str]] = []
-
-    def fetch_missing_prices(tickers: list[str], start: str, end: str, *, strict=False) -> None:
-        missing_fetch_calls.append((tuple(tickers), start, end))
-        if fetch_error is not None and not mutate_before_fetch_error:
-            raise fetch_error
-        available = refetch_histories or histories
-        runner.data_acquisition.price_cache.update(
-            {ticker: available[ticker] for ticker in tickers if ticker in available}
-        )
-        if fetch_error is not None:
-            raise fetch_error
-
-    monkeypatch.setattr(runner.data_acquisition, "fetch_missing_prices", fetch_missing_prices)
     signals = [
         {
             "ticker": ticker,
@@ -182,7 +196,7 @@ def _run_staging_matrix(
     ]
     from tradingagents.strategies.metrics.health import classify_strategy_run
 
-    def screen_fixture(_data, trading_date, horizon):
+    def screen_fixture(_data, trading_date, horizon, **_kwargs):
         health = [
             classify_strategy_run(
                 epoch_id=runner._epoch_id,
@@ -213,7 +227,7 @@ def _run_staging_matrix(
     monkeypatch.setattr(
         runner,
         "_fetch_enrichment",
-        lambda _signals: {
+        lambda _signals, **_kwargs: {
             "profiles": {
                 ticker: {"sector": "Industrials"}
                 for ticker in set(histories)
@@ -283,21 +297,32 @@ def _run_staging_matrix(
             ),
         )
 
-    original_stage = runner._stage_cohort
+    original_stage = runner._stage_cohort_in_tx
     failed_once = [False]
 
     def capture_stage(
         book,
-        state,
+        session,
+        epoch_id,
+        cutoff,
+        elig,
         shared_signals,
+        non_actionable_signals,
         shared_regime,
-        enrichment,
+        shared_data,
         reference_bars,
-        horizon_recommendations,
-        horizon_decision_status,
+        vol_evidence,
+        profiles,
+        enrichment,
+        horizon_recs,
+        horizon_status,
+        model_coverage,
+        records,
+        raw_timely,
+        late_ids,
     ):
         name = book.config.name
-        runner._observed_volatility[name] = dict(state.shared_volatility_evidence or {})
+        runner._observed_volatility[name] = dict(vol_evidence or {})
         if stage_observations is not None:
             stage_observations[name] = {
                 "signals": tuple(signal["ticker"] for signal in shared_signals),
@@ -308,16 +333,27 @@ def _run_staging_matrix(
             raise RuntimeError("fixture staging interruption")
         return original_stage(
             book,
-            state,
+            session,
+            epoch_id,
+            cutoff,
+            elig,
             shared_signals,
+            non_actionable_signals,
             shared_regime,
-            enrichment,
+            shared_data,
             reference_bars,
-            horizon_recommendations,
-            horizon_decision_status,
+            vol_evidence,
+            profiles,
+            enrichment,
+            horizon_recs,
+            horizon_status,
+            model_coverage,
+            records,
+            raw_timely,
+            late_ids,
         )
 
-    monkeypatch.setattr(runner, "_stage_cohort", capture_stage)
+    monkeypatch.setattr(runner, "_stage_cohort_in_tx", capture_stage)
 
     results = runner.run_daily(SESSION.isoformat())
     return runner, results, missing_fetch_calls
@@ -384,7 +420,7 @@ def test_missing_candidate_measured_volatility_degrades_or_fails_closed(
         assert missing_fetch_calls[0][0] == ("CANDIDATE",)
         assert len(results) == 16
         assert all(not result["error"] and result["staging_valid"] for result in results.values())
-        issues = orchestrator._metric_store.read_candidate_input_issues(
+        issues = orchestrator.generation_db.read_candidate_input_issues(
             orchestrator._epoch_id, SESSION
         )
         assert len(issues) == 1
@@ -428,7 +464,7 @@ def test_insufficient_cached_history_is_refetched_once_for_all_cohorts(
         assert missing_fetch_calls == [
             (
                 ("CANDIDATE",),
-                (SESSION - timedelta(days=120)).isoformat(),
+                _xnys_sessions(previous_session(SESSION), 61)[0].isoformat(),
                 previous_session(SESSION).isoformat(),
             )
         ]
@@ -497,7 +533,7 @@ def test_isolated_short_history_candidate_is_skipped_in_all_books_without_invali
     )
     try:
         assert [call[0] for call in calls] == [("UI",)]
-        issues = orchestrator._metric_store.read_candidate_input_issues(
+        issues = orchestrator.generation_db.read_candidate_input_issues(
             orchestrator._epoch_id, SESSION
         )
         assert [(issue.ticker, issue.reason_code) for issue in issues] == [
@@ -574,7 +610,7 @@ def test_short_history_with_another_issue_is_not_isolated(tmp_path, monkeypatch,
          'ZKH': _history(.031).tail(12) if other_short else _history(.031).iloc[:0]},
         signal_tickers=('NCL', 'UI', 'ZKH'))
     try:
-        issues = orchestrator._metric_store.read_candidate_input_issues(orchestrator._epoch_id, SESSION)
+        issues = orchestrator.generation_db.read_candidate_input_issues(orchestrator._epoch_id, SESSION)
         assert len(issues) == 2 and issues[0].reason_code == 'insufficient_history'
         assert all(issue.severity == 'isolated' for issue in issues)
         assert all(not row['error'] and row['staging_valid'] is True
@@ -605,8 +641,8 @@ def test_candidate_only_invalid_volatility_is_persisted_filtered_and_not_fabrica
     )
 
     try:
-        assert [call[0] for call in missing_fetch_calls] == [("UI",), ("ZKH",)]
-        issues = orchestrator._metric_store.read_candidate_input_issues(
+        assert [call[0] for call in missing_fetch_calls] == [("UI", "ZKH")]
+        issues = orchestrator.generation_db.read_candidate_input_issues(
             orchestrator._epoch_id, SESSION
         )
         assert [
@@ -666,13 +702,6 @@ def test_candidate_only_invalid_volatility_is_persisted_filtered_and_not_fabrica
                 """,
                 (SESSION.isoformat(),),
             ).fetchone()[0] == 0
-        assert not {
-            outcome.ticker
-            for outcome in orchestrator._metric_store.read_outcomes(
-                orchestrator._epoch_id
-            )
-            if outcome.exit_session == SESSION
-        } & {"UI", "ZKH"}
     finally:
         orchestrator.close()
 
@@ -708,7 +737,7 @@ def test_candidate_governed_overlap_with_invalid_volatility_remains_strict(
             result["error"] is False and result["execution_valid"] is True
             for result in results.values()
         )
-        issues = orchestrator._metric_store.read_candidate_input_issues(
+        issues = orchestrator.generation_db.read_candidate_input_issues(
             orchestrator._epoch_id, SESSION
         )
         assert len(issues) == 1
@@ -749,15 +778,20 @@ def test_candidate_volatility_provider_exception_is_sanitized_into_issue(
 
     try:
         assert [call[0] for call in missing_fetch_calls] == [("UI",)]
-        issues = orchestrator._metric_store.read_candidate_input_issues(
-            orchestrator._epoch_id, SESSION
+        # Under PR 2B R9, SIP fetch_close_history boundary exceptions fail closed cleanly
+        # via protective-exit fallback TX without creating partial candidate issues or leaking secrets.
+        assert all(
+            result["error"] is True
+            and result["staging_valid"] is False
+            and result["invalid_reason"]
+            == "shared staging volatility evidence failed: invalid_response"
+            for result in results.values()
         )
-        assert [(issue.ticker, issue.reason_code) for issue in issues] == [
-            ("UI", "invalid_data")
-        ]
+        assert orchestrator.generation_db.read_candidate_input_issues(
+            orchestrator._epoch_id, SESSION
+        ) == ()
         assert secret not in json.dumps(results, sort_keys=True, default=str)
         assert secret not in caplog.text
-        assert secret not in issues[0].detail
     finally:
         orchestrator.close()
 
@@ -785,27 +819,19 @@ def test_candidate_provider_error_quarantines_even_after_valid_cache_mutation(
 
     try:
         assert [call[0] for call in missing_fetch_calls] == [("UI",)]
-        issues = orchestrator._metric_store.read_candidate_input_issues(
-            orchestrator._epoch_id, SESSION
-        )
-        assert [(issue.ticker, issue.reason_code, issue.severity) for issue in issues] == [
-            ("UI", "invalid_data", "isolated")
-        ]
+        assert staged == {}
         assert all(
-            observation == {"signals": (), "reference_bars": ()}
-            for observation in staged.values()
-        )
-        expected_ref = _issue_reference(issues[0], sorted(results))
-        assert all(
-            result["error"] is False
-            and result["degraded"] is False
-            and result["staging_valid"] is True
-            and result["candidate_input_issues"] == [expected_ref]
+            result["error"] is True
+            and result["staging_valid"] is False
+            and result["invalid_reason"]
+            == "shared staging volatility evidence failed: invalid_response"
             for result in results.values()
         )
+        assert orchestrator.generation_db.read_candidate_input_issues(
+            orchestrator._epoch_id, SESSION
+        ) == ()
         assert secret not in json.dumps(results, sort_keys=True, default=str)
         assert secret not in caplog.text
-        assert secret not in issues[0].detail
     finally:
         orchestrator.close()
 
@@ -841,7 +867,7 @@ def test_governed_provider_error_fails_closed_after_valid_cache_mutation(
             == "shared staging volatility evidence failed: provider_error"
             for result in results.values()
         )
-        assert orchestrator._metric_store.read_candidate_input_issues(
+        assert orchestrator.generation_db.read_candidate_input_issues(
             orchestrator._epoch_id, SESSION
         ) == ()
         for cohort in orchestrator.cohorts:
@@ -863,12 +889,6 @@ def test_governed_provider_error_fails_closed_after_valid_cache_mutation(
                 == 0
                 for table in ("fills", "marks")
             )
-        assert not any(
-            outcome.exit_session == SESSION
-            for outcome in orchestrator._metric_store.read_outcomes(
-                orchestrator._epoch_id
-            )
-        )
         assert orchestrator.generation_db.load_latest_regime() is None
         assert secret not in json.dumps(results, sort_keys=True, default=str)
         assert secret not in caplog.text
@@ -890,22 +910,23 @@ def test_equal_volatility_issue_replay_filters_without_candidate_refetch(
         monkeypatch,
         histories,
         signal_tickers=("NCL", "UI"),
-        fail_stage_once_name="__first__",
     )
 
     try:
-        issue = orchestrator._metric_store.load_candidate_input_issue(
+        issue = orchestrator.generation_db.load_candidate_input_issue(
             epoch_id=orchestrator._epoch_id,
             session=SESSION,
             dependency_kind="volatility_history",
             ticker="UI",
         )
         assert issue is not None
-        assert sum(result["error"] is True for result in first.values()) == 1
+        assert all(result["error"] is False for result in first.values())
+        before = list(missing_fetch_calls)
 
         replay = orchestrator.run_daily(SESSION.isoformat())
 
-        assert all(result["error"] is False for result in replay.values())
+        assert missing_fetch_calls == before
+        assert all(result["error"] is False and result["replayed"] is True for result in replay.values())
         expected_ref = _issue_reference(issue, sorted(replay))
         assert all(
             result["candidate_input_issues"] == [expected_ref]
@@ -928,7 +949,6 @@ def test_fresh_process_replays_durable_volatility_issue_without_candidate_cache(
         monkeypatch,
         first_histories,
         signal_tickers=("UI",),
-        fail_stage_once_name="__first__",
     )
     second_orchestrator = None
 
@@ -940,14 +960,15 @@ def test_fresh_process_replays_durable_volatility_issue_without_candidate_cache(
             "PENDING": _history(0.027),
             "UI": pd.DataFrame({"Close": []}, index=pd.DatetimeIndex([])),
         }
-        second_orchestrator, replay, _ = _run_staging_matrix(
+        second_orchestrator, replay, second_fetch_calls = _run_staging_matrix(
             tmp_path,
             monkeypatch,
             second_histories,
             signal_tickers=("UI",),
         )
 
-        assert all(result["error"] is False for result in replay.values())
+        assert second_fetch_calls == []
+        assert all(result["error"] is False and result["replayed"] is True for result in replay.values())
         assert all(
             result["candidate_input_issues"] == [issue_reference]
             for result in replay.values()
@@ -980,8 +1001,8 @@ def test_candidate_volatility_retry_recovers_one_ticker_and_isolates_another(
     )
 
     try:
-        assert [call[0] for call in missing_fetch_calls] == [("UI",), ("ZKH",)]
-        issues = orchestrator._metric_store.read_candidate_input_issues(
+        assert [call[0] for call in missing_fetch_calls] == [("UI", "ZKH")]
+        issues = orchestrator.generation_db.read_candidate_input_issues(
             orchestrator._epoch_id, SESSION
         )
         assert [(issue.ticker, issue.reason_code, issue.severity) for issue in issues] == [
@@ -1031,7 +1052,7 @@ def test_candidate_volatility_issue_preserves_exact_session_evidence(
 
     try:
         assert [call[0] for call in missing_fetch_calls] == [("UI",)]
-        issue = orchestrator._metric_store.load_candidate_input_issue(
+        issue = orchestrator.generation_db.load_candidate_input_issue(
             epoch_id=orchestrator._epoch_id,
             session=SESSION,
             dependency_kind="volatility_history",

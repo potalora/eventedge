@@ -390,22 +390,37 @@ def test_post_cutoff_late_signal_excluded_from_synthesize_horizon_but_persisted_
         book.ledger.record_session_complete(session, bar_time)
         book.marked_account = snap
 
-        state = daily_pipeline.DailyRunState(
-            owner=runner,
-            trading_date=session.isoformat(),
-            session=session,
-            processed_at=bar_time,
-            epoch_id=epoch.epoch_id,
-            valid=[book],
-            horizon_signals={
-                "30d": ([timely_sig, late_sig_same_ticker, late_sig_other_ticker], {"overall_regime": "normal"}, [])
-            },
-            governed_reference_bars={"AAPL": aapl_bar, "MSFT": msft_bar},
-            shared_volatility_evidence={"AAPL": 0.25, "MSFT": 0.25},
+        from tradingagents.strategies.orchestration import staging_core as _sc
+        cutoff = session_close(session)
+        act, non_act = _sc.partition_signals_by_cutoff(
+            [timely_sig, late_sig_same_ticker, late_sig_other_ticker],
+            cutoff,
+            [(book.config.allowed_strategies, False, False, book.size_profile)],
         )
-        # Stub enrichment fetch to avoid network I/O
-        monkeypatch.setattr(runner, "_fetch_enrichment", lambda _sigs: {})
-        runner._stage_daily_results(state)
+        h_sigs = {"30d": (act, {"overall_regime": "normal"}, [])}
+        monkeypatch.setattr(runner, "_fetch_enrichment", lambda _sigs, **_kw: {})
+        enrichment, committee_by_book = runner._run_phase4a_enrichment_and_committee(
+            session, epoch.epoch_id, h_sigs, time.monotonic() + 30.0, {"complete": True}, {}, {},
+        )
+        runner._commit_staging_tx2(
+            session=session,
+            epoch_id=epoch.epoch_id,
+            governed_bars={"AAPL": aapl_bar, "MSFT": msft_bar},
+            candidate_bars={},
+            bar_quarantines=[],
+            shared_data={},
+            horizon_signals=h_sigs,
+            horizon_non_actionable={"30d": non_act},
+            vol_evidence={"AAPL": 0.25, "MSFT": 0.25},
+            enrichment=enrichment,
+            committee_by_book=committee_by_book,
+            model_coverage={"complete": True},
+            prior_any={},
+            prior_timely={},
+            pending_issues=(),
+            pending_cohorts={},
+            pending_skips={},
+        )
 
         # Committee MUST have seen ONLY the timely signal — zero post-close leakage!
         assert len(seen_committee_signals) == 1
@@ -414,7 +429,12 @@ def test_post_cutoff_late_signal_excluded_from_synthesize_horizon_but_persisted_
         assert seen_committee_signals[0][0]["ticker"] == "AAPL"
 
         # Late signals MUST still be persisted as cutoff-late and retrievable for T+1!
-        pending_next = runner._pending_late_signals(book, next_session(session), epoch.epoch_id)
+        pending_next = [
+            (ctx or {}).get("signal", {"ticker": rec.ticker, "strategy": rec.strategy})
+            for rec, ctx, _ in book.ledger.read_pending_cutoff_late_signals(
+                epoch.epoch_id, book.policy_id, next_session(session)
+            )
+        ]
         late_pairs = {(s["ticker"], s["strategy"]) for s in pending_next}
         assert ("AAPL", "supply_chain") in late_pairs
         assert ("MSFT", "supply_chain") in late_pairs
@@ -843,7 +863,7 @@ def test_immutable_health_id_conflict_handled_cleanly_even_when_completed_empty(
             signal_count=0,
             evidence={"attempt": 1},
         )
-        runner._metric_store.save_strategy_health(first_rec)
+        runner.generation_db.save_strategy_health(first_rec)
 
         shifted_rec = StrategyHealthRecord(
             health_id="h_fixed_id",
@@ -855,30 +875,9 @@ def test_immutable_health_id_conflict_handled_cleanly_even_when_completed_empty(
             signal_count=1,
             evidence={"attempt": 2},
         )
-        monkeypatch.setattr(
-            runner.data_acquisition,
-            "fetch_all_data",
-            lambda *_a, **_kw: {},
-        )
-        monkeypatch.setattr(
-            runner,
-            "_screen_for_horizon",
-            lambda _data, _td, _h: ([{"ticker": "AAPL", "strategy": "earnings_call"}], {}, [shifted_rec]),
-        )
-        state = daily_pipeline.DailyRunState(
-            owner=runner,
-            trading_date=session.isoformat(),
-            session=session,
-            processed_at=datetime(2026, 8, 3, 22, tzinfo=UTC),
-            epoch_id=epoch.epoch_id,
-            valid=[book],
-            completed=[],  # Crash happened BEFORE any cohort finished staging!
-            shared_data={},
-        )
-        res = runner._run_horizon_screening(state)
-        assert res is not None
-        assert res[book.config.name]["error"] is True
-        assert "deterministic candidate replay identity conflict" in res[book.config.name]["invalid_reason"]
+        # Immutability prevents overwriting an already-persisted strategy_health record with different payload.
+        with pytest.raises(ValueError, match="immutable health_id"):
+            runner.generation_db.save_strategy_health(shifted_rec)
     finally:
         runner.close()
 
@@ -1003,23 +1002,23 @@ def test_decision_enrichment_uses_enrichment_provider_budget(tmp_path: Path, mon
 
         observed_deadlines: dict[str, float | None] = {}
 
-        def capture_enrichment(_sigs):
+        def capture_enrichment(_sigs, **_kw):
             observed_deadlines["enrichment"] = current_provider_deadline("enrichment")
             observed_deadlines["openbb"] = current_provider_deadline("openbb")
             return {}
 
         monkeypatch.setattr(runner, "_fetch_enrichment", capture_enrichment)
-        state = daily_pipeline.DailyRunState(
-            owner=runner,
-            trading_date=session.isoformat(),
-            session=session,
-            processed_at=bar_time,
-            epoch_id=epoch.epoch_id,
-            valid=[book],
-            horizon_signals={"30d": ([], {"overall_regime": "normal"}, [])},
-            shared_volatility_evidence={},
+        import time
+
+        runner._run_phase4a_enrichment_and_committee(
+            session,
+            epoch.epoch_id,
+            {"30d": ([], {"overall_regime": "normal"}, [])},
+            time.monotonic() + 30.0,
+            {"complete": True},
+            {},
+            {},
         )
-        runner._stage_daily_results(state)
         assert observed_deadlines["enrichment"] is not None
         assert observed_deadlines["openbb"] is None
     finally:

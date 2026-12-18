@@ -231,19 +231,6 @@ def test_governed_refetch_evicts_stale_cached_frame_before_fetching(tmp_path, mo
         return CloseHistoryResult(closes={tk: full_ncl for tk in tickers}, missing=(), provider_outage=False)
 
     ps = SimpleNamespace(fetch_close_history=fetch_close_history)
-    original = DailyRunner._run_candidate_volatility_validation
-
-    def validate(self, state):
-        service = self.data_acquisition
-        monkeypatch.setattr(service, "_price_source", ps)
-        monkeypatch.setattr(
-            service,
-            "fetch_missing_prices",
-            DataAcquisitionService.fetch_missing_prices.__get__(service),
-        )
-        return original(self, state)
-
-    monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", validate)
     staged: dict = {}
     orchestrator, results, _ = _run_staging_matrix(
         tmp_path,
@@ -253,6 +240,7 @@ def test_governed_refetch_evicts_stale_cached_frame_before_fetching(tmp_path, mo
         open_tickers=("OPEN",),
         pending_tickers=("PENDING",),
         stage_observations=staged,
+        price_source=ps,
     )
     try:
         assert fetched_batches == [["NCL"]]
@@ -261,30 +249,39 @@ def test_governed_refetch_evicts_stale_cached_frame_before_fetching(tmp_path, mo
             not row["error"] and row["execution_valid"] and row["staging_valid"] and not row["degraded"]
             for row in results.values()
         )
-        assert not orchestrator._metric_store.read_candidate_input_issues(orchestrator._epoch_id, SESSION)
+        assert not orchestrator.generation_db.read_candidate_input_issues(orchestrator._epoch_id, SESSION)
     finally:
         orchestrator.close()
 
 
 def test_isolated_invalid_response_records_invalid_data_reason_code(tmp_path, monkeypatch):
-    """PR #77 fix: isolated candidate invalid_response with healthy peer records reason_code='invalid_data'."""
-    from test_shared_policy_volatility_evidence import SESSION, _history, _run_staging_matrix
+    """PR #77 / PR 2B: isolated invalid SIP history with healthy peer records reason_code='invalid_data'."""
+    from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
+    from test_shared_policy_volatility_evidence import (
+        SESSION,
+        _history,
+        _invalid_pending_history,
+        _run_staging_matrix,
+    )
 
     staged: dict = {}
+    ps = SimpleNamespace(
+        fetch_close_history=lambda tickers, *_a, **_kw: CloseHistoryResult(
+            closes={"UI": _invalid_pending_history("duplicate")},
+            missing=(),
+            provider_outage=False,
+        )
+    )
     orchestrator, results, _ = _run_staging_matrix(
         tmp_path,
         monkeypatch,
         {"OPEN": _history(0.021), "PENDING": _history(0.027), "NCL": _history(0.033), "UI": _history(0.031).iloc[:0]},
         signal_tickers=("NCL", "UI"),
         stage_observations=staged,
-        fetch_error=SourceFetchError(
-            "fixture symbol failure",
-            reason_code="invalid_response",
-            failed_operations={"UI": "invalid_response"},
-        ),
+        price_source=ps,
     )
     try:
-        issues = orchestrator._metric_store.read_candidate_input_issues(orchestrator._epoch_id, SESSION)
+        issues = orchestrator.generation_db.read_candidate_input_issues(orchestrator._epoch_id, SESSION)
         assert len(issues) == 1
         assert issues[0].ticker == "UI"
         assert issues[0].dependency_kind == "volatility_history"

@@ -18,6 +18,11 @@ VALID_FAULT_KINDS: frozenset[str] = frozenset(
         "llm_malformed_retry",
         "noaa_volatile_retry",
         "post_midnight_catchup",
+        "held_delisting",
+        "http200_malformed",
+        "multiday_event_dedup",
+        "candidate_provider_outage",
+        "ex_date_reverse_split_catchup",
     }
 )
 
@@ -76,7 +81,30 @@ class FaultSchedule:
         return frozenset(
             ev.target.strip().upper()
             for ev in self.events
-            if ev.active_at(session_index) and ev.kind == "missing_candidate_bar" and ev.target.strip()
+            if ev.active_at(session_index)
+            and ev.kind in {"missing_candidate_bar", "multiday_event_dedup"}
+            and ev.target.strip()
+        )
+
+    def delisted_held_tickers(self, session_index: int) -> frozenset[str]:
+        return frozenset(
+            ev.target.strip().upper()
+            for ev in self.events
+            if ev.active_at(session_index) and ev.kind == "held_delisting" and ev.target.strip()
+        )
+
+    def candidate_outage_tickers(self, session_index: int) -> frozenset[str]:
+        return frozenset(
+            ev.target.strip().upper()
+            for ev in self.events
+            if ev.active_at(session_index) and ev.kind == "candidate_provider_outage" and ev.target.strip()
+        )
+
+    def has_http200_malformed(self, session_index: int, source: str) -> bool:
+        src = source.strip().lower()
+        return any(
+            ev.active_at(session_index) and ev.kind == "http200_malformed" and ev.target.lower() == src
+            for ev in self.events
         )
 
 
@@ -139,11 +167,41 @@ def default_fault_schedule(
     if include_missing_bar and total_sessions >= 10:
         events.append(
             FaultEvent(
-                session_index=_pick(0.38, 0.48, 3),
+                session_index=_pick(0.42, 0.52, 5 if total_sessions >= 16 else 3),
                 kind="missing_candidate_bar",
                 target="QRTN",
                 duration_sessions=1,
                 detail="Candidate-only ticker missing SIP raw bar -> quarantine",
+            )
+        )
+    if total_sessions >= 10:
+        events.append(
+            FaultEvent(
+                session_index=_pick(0.20, 0.28, 2),
+                kind="http200_malformed",
+                target="cftc",
+                duration_sessions=1,
+                detail="HTTP 200 HTML payload disguised as CFTC JSON -> Tier-2 isolation",
+            )
+        )
+    if include_missing_bar and total_sessions >= 16:
+        events.append(
+            FaultEvent(
+                session_index=2,
+                kind="multiday_event_dedup",
+                target="QRTN",
+                duration_sessions=2,
+                detail="Multi-day skipped_events suppression for fresh + retained cutoff-late signals",
+            )
+        )
+    if total_sessions >= 20:
+        events.append(
+            FaultEvent(
+                session_index=3,
+                kind="ex_date_reverse_split_catchup",
+                target="AAPL",
+                duration_sessions=1,
+                detail="Overlapping dividend ex-date + 1:2 reverse split + post-midnight catchup",
             )
         )
     if include_llm_retry:

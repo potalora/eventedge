@@ -32,7 +32,6 @@ from tradingagents.strategies.execution.price_source import AdjustedClose
 from tradingagents.strategies.execution.cost_model import PaperCostModel
 from tradingagents.strategies.orchestration.daily_pipeline import (
     CohortBook,
-    DailyRunState,
     DailyRunner,
     model_sample_incomplete,
 )
@@ -51,11 +50,11 @@ from tradingagents.strategies.trading_calendar import (
     previous_session,
     session_close,
 )
+from tradingagents.strategies.state.generation_db import GenerationDB
 from tradingagents.strategies.state.portfolio_ledger import (
     LedgerConflictError,
     PortfolioLedger,
 )
-from tradingagents.strategies.metrics.store import MetricStore
 
 
 UTC = timezone.utc
@@ -427,13 +426,14 @@ def test_direct_execution_does_not_infer_governed_cohort_membership(tmp_path):
             raise AssertionError("direct execution must not invoke candidate resolution")
 
     ledger = _ledger(tmp_path)
-    store = MetricStore(tmp_path / "metrics.sqlite3")
+    store = GenerationDB(tmp_path / "metrics.sqlite3")
+    store.initialize()
     source = GovernedCapableSource()
     try:
         _intent(ledger, "AAPL", "buy", MONDAY, 1)
 
         result = SessionExecutor(
-            ledger, _config(), metric_store=store
+            ledger, _config(), generation_db=store
         ).execute_open_and_mark(MONDAY, "epoch", source, {}, PROCESSED)
 
         assert result.valid
@@ -446,7 +446,8 @@ def test_direct_execution_does_not_infer_governed_cohort_membership(tmp_path):
 def test_governed_failure_map_rejects_before_overdue_intent_cancellation(tmp_path):
     ledger = _ledger(tmp_path)
     store_path = tmp_path / "metrics.sqlite3"
-    store = MetricStore(store_path)
+    store = GenerationDB(store_path)
+    store.initialize()
     try:
         overdue = _intent(ledger, "ESS", "buy", FRIDAY, 1)
         bundle = SessionInputBundle(
@@ -459,7 +460,7 @@ def test_governed_failure_map_rejects_before_overdue_intent_cancellation(tmp_pat
         )
 
         result = SessionExecutor(
-            ledger, _config(), metric_store=store
+            ledger, _config(), generation_db=store
         ).execute_open_and_mark(MONDAY, "epoch", bundle, {}, PROCESSED)
 
         assert not result.valid
@@ -1798,7 +1799,7 @@ class _StageAdapter:
         runner.data_acquisition = self.data_acquisition
         runner.cohorts = [book]
         runner._epoch_id = marked_account.epoch_id if marked_account is not None else "epoch"
-        runner._metric_store = None
+        runner.generation_db = self.ledger.db
         runner._active_strategy_names = frozenset(s.name for s in runner.strategies)
         runner._disabled_strategies = {}
         return runner, book
@@ -1846,16 +1847,6 @@ class _StageAdapter:
             )
         else:
             coverage = dict(model_coverage)
-        state = DailyRunState(
-            owner=runner,
-            trading_date=trading_date,
-            session=session,
-            processed_at=datetime.now(UTC),
-            epoch_id=marked_account.epoch_id,
-            shared_data=dict(data),
-            shared_volatility_evidence=vol_evidence,
-            model_coverage=coverage,
-        )
         ref_bars = dict(data.get("_execution_reference_bars") or {})
         existing_decision = book.ledger.committee_decision(
             session, marked_account.epoch_id, book.policy_id
@@ -1883,28 +1874,58 @@ class _StageAdapter:
                 signals=list(shared_signals),
                 regime=dict(shared_regime),
                 enrichment=dict(enrichment),
-                model_coverage=state.model_coverage,
+                model_coverage=coverage,
             )
             h_status = dict(
                 committee.last_decision_status
                 or {
                     "status": "selected" if h_recs else "no_candidates",
-                    "model_coverage": dict(state.model_coverage),
+                    "model_coverage": dict(coverage),
                     "shared_horizon_synthesis": True,
                 }
             )
         else:
             h_recs, h_status = [], {"status": "replayed"}
-        return runner._stage_cohort(
-            book,
-            state,
-            list(shared_signals),
-            dict(shared_regime),
-            dict(enrichment),
-            ref_bars,
-            list(h_recs),
-            h_status,
+        prior_any_by_policy, prior_timely_by_policy = book.ledger.read_prior_evaluated_events(
+            marked_account.epoch_id, session
         )
+        prior_any = prior_any_by_policy.get(book.policy_id, set())
+        prior_timely = prior_timely_by_policy.get(book.policy_id, set())
+        with book.ledger.transaction():
+            records, raw_timely, late_ids = runner._persist_policy_signals_in_tx(
+                book.ledger,
+                session,
+                marked_account.epoch_id,
+                book.policy_id,
+                session_close(session),
+                list(shared_signals),
+                (),
+                dict(shared_regime),
+                ref_bars,
+                prior_any,
+                prior_timely,
+            )
+            return runner._stage_cohort_in_tx(
+                book,
+                session,
+                marked_account.epoch_id,
+                session_close(session),
+                next_session(session),
+                list(shared_signals),
+                [],
+                dict(shared_regime),
+                dict(data),
+                ref_bars,
+                vol_evidence or {},
+                {},
+                dict(enrichment),
+                list(h_recs),
+                h_status,
+                coverage,
+                records,
+                raw_timely,
+                late_ids,
+            )
 
 
 def _production_finnhub_payload(tmp_path):
@@ -2863,14 +2884,15 @@ def test_screen_and_stage_reuses_first_observation_context_across_retry_and_repe
         ):
             retry = engine.screen_and_stage(shared_signals=[changed], **common)
 
+        # Atomic TX 2 rolled back `first` cleanly on committee crash; retry records `changed`.
         committee_signal = committee.call_args.args[1][0]
-        assert committee_signal["score"] == 2.0
-        assert committee_signal["metadata"]["llm_analysis"]["conviction"] == 0.7
+        assert committee_signal["score"] == 9.0
+        assert committee_signal["metadata"]["llm_analysis"]["conviction"] == 0.1
         assert len(retry["signals"]) == 1
         observation = ledger.signal_observation(retry["signals"][0]["signal_id"])
         assert observation is not None
-        assert observation[2]["score"] == 2.0
-        assert observation[2]["llm_conviction"] == 0.7
+        assert observation[2]["score"] == 9.0
+        assert observation[2]["llm_conviction"] == 0.1
         assert len(retry["intents_staged"]) == 1
         first_intent_id = retry["intents_staged"][0]
 
@@ -2946,7 +2968,7 @@ def test_screen_and_stage_reuses_first_observation_context_across_retry_and_repe
         original = ledger.signal_observation(retry["signals"][0]["signal_id"])
         assert original is not None
         assert original[0].reference_session == FRIDAY
-        assert original[2]["score"] == 2.0
+        assert original[2]["score"] == 9.0
     finally:
         ledger.close()
 

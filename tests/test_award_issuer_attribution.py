@@ -37,14 +37,10 @@ def parse_and_screen(row, detail=None):
 
 def test_boeing_substring_is_retained_without_actionable_issuer():
     candidates = parse_and_screen(award())
-    assert len(candidates) == 1
-    assert candidates[0].ticker == ""
-    assert candidates[0].journal_only
-    assert candidates[0].metadata["non_actionable_reason"] == "unverified_recipient_issuer"
-    discovery = candidates.admission_manifest["discovered"]
-    assert len(discovery) == 1 and discovery[0]["journal_only"]
-    assert candidates[0].metadata["award_key"] == "CONT_AWD_NEW-PIID_9700_-NONE-_-NONE-"
-    assert discovery[0]["event_key"].startswith("event_key_")
+    assert len(candidates) == 0
+    scope = candidates.admission_manifest["scope_exclusions"]
+    assert scope["unverified_recipient_issuer"] == 1
+    assert scope["award_ids"] == ["NEW-PIID"]
 
 
 def test_reviewed_native_recipient_uei_resolves_without_name_matching():
@@ -137,8 +133,8 @@ def test_native_unrelated_recipient_is_explicitly_unresolved_despite_name():
     detail["recipient"]["recipient_name"] = row["Recipient Name"]
     detail["recipient"]["parent_recipient_uei"] = "UNKNOWN12345"
     candidates = parse_and_screen(row, detail)
-    assert candidates[0].ticker == "" and candidates[0].journal_only
-    assert candidates[0].metadata["non_actionable_reason"] == "unverified_recipient_issuer"
+    assert len(candidates) == 0
+    assert candidates.admission_manifest["scope_exclusions"]["unverified_recipient_issuer"] == 1
 
 
 def test_name_only_and_caller_supplied_ticker_never_verify_issuer():
@@ -153,7 +149,8 @@ def test_name_only_and_caller_supplied_ticker_never_verify_issuer():
     }
     candidates = GovtContractsStrategy().screen(
         {"usaspending": {"data": {"contracts": [contract]}}}, "2026-10-09", {})
-    assert candidates[0].ticker == "" and candidates[0].journal_only
+    assert len(candidates) == 0
+    assert candidates.admission_manifest["scope_exclusions"]["unverified_recipient_issuer"] == 1
 
 
 def test_conflicting_verified_recipient_and_parent_are_not_actionable():
@@ -179,7 +176,8 @@ def test_failed_native_identity_lookup_preserves_award_and_coverage_without_erro
     assert "private-provider-body" not in repr(records)
     candidates = GovtContractsStrategy().screen(
         {"usaspending": {"data": {"contracts": records}}}, "2026-10-09", {})
-    assert candidates[0].ticker == "" and candidates[0].journal_only
+    assert len(candidates) == 0
+    assert candidates.admission_manifest["scope_exclusions"]["lookup_failed"] == 1
 
 
 def test_award_search_requests_native_identity_without_changing_new_award_basis():
@@ -202,10 +200,9 @@ def test_unknown_recipient_is_retained_even_when_analysis_budget_excludes_it():
         "base_obligation_date": "2026-10-01", "award_scope": "new_awards_only",
         "amount_basis": "cumulative_award_obligations", "observed_at": "2026-10-09T00:00:00+00:00",
     }]}}}, "2026-10-09", {"analysis_budget": 0})
-    assert len(candidates) == 1 and len(again) == 0
-    assert len(again.admission_manifest["discovered"]) == 1
-    assert again.admission_manifest["excluded"][0]["journal_only"]
-    assert again.admission_manifest["excluded"][0]["reason"] == "analysis_budget"
+    assert len(candidates) == 0 and len(again) == 0
+    assert candidates.admission_manifest["scope_exclusions"]["unverified_recipient_issuer"] == 1
+    assert again.admission_manifest["scope_exclusions"]["unverified_recipient_issuer"] == 1
 
 
 def test_verified_awards_are_admitted_before_larger_unknowns_deterministically():
@@ -233,15 +230,12 @@ def test_verified_awards_are_admitted_before_larger_unknowns_deterministically()
             {"usaspending": {"data": {"contracts": records}}},
             "2026-10-09", {"analysis_budget": 3}))
     for candidates in populations:
-        assert [candidate.ticker for candidate in candidates] == ["BA", "LMT", ""]
+        assert [candidate.ticker for candidate in candidates] == ["BA", "LMT"]
         assert [candidate.metadata["award_id"] for candidate in candidates] == [
-            "NEW-4", "NEW-5", "NEW-1"]
-        assert candidates[2].journal_only
-        assert candidates[2].metadata["non_actionable_reason"] == "unverified_recipient_issuer"
+            "NEW-4", "NEW-5"]
         manifest = candidates.admission_manifest
         assert manifest["policy"] == "verified_issuer_first_score_desc_ticker_source_identity_v1"
-        assert len(manifest["discovered"]) == 5
-        assert len(manifest["excluded"]) == 2
-        assert all(row["journal_only"] and row["reason"] == "analysis_budget"
-                   for row in manifest["excluded"])
+        assert len(manifest["discovered"]) == 2
+        assert manifest["excluded"] == []
+        assert manifest["scope_exclusions"]["unverified_recipient_issuer"] == 3
     assert populations[0].admission_manifest == populations[1].admission_manifest

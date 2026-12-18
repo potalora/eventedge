@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 from pathlib import Path
@@ -30,11 +30,12 @@ from tradingagents.strategies.modules.govt_contracts import (
     GovtContractsStrategy,
     load_govt_contracts_crosswalk,
 )
+from tradingagents.strategies.orchestration import staging_core as _sc
 from tradingagents.strategies.orchestration.daily_pipeline import (
-    DailyRunState,
     DailyRunner,
     hold_incomplete_model_sample,
 )
+from tradingagents.strategies.orchestration.metric_epoch_context import build_epoch_context
 from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
 from tradingagents.strategies.orchestration.generation_manager import GenerationManager
 from tradingagents.strategies.orchestration.operational_report import build_operational_report
@@ -67,7 +68,7 @@ def _seed_runner(
     registry: Any | None = None,
     strategies: list[Any] | None = None,
     processed_at: datetime | None = None,
-) -> tuple[DailyRunner, DailyRunState]:
+) -> tuple[DailyRunner, SimpleNamespace]:
     data_acq = DataAcquisitionService(config, registry=registry) if registry is not None else None
     runner = DailyRunner(
         cohorts,
@@ -94,7 +95,7 @@ def _seed_runner(
     for book in runner.cohorts:
         book.marked_account = book.ledger.mark(SESSION, {}, epoch_id, cutoff)
         book.ledger.record_session_complete(SESSION, cutoff)
-    state = DailyRunState(
+    state = SimpleNamespace(
         owner=runner,
         trading_date=SESSION.isoformat(),
         session=SESSION,
@@ -104,14 +105,90 @@ def _seed_runner(
         valid=list(runner.cohorts),
         shared_data={},
         horizon_signals=horizon_signals,
+        horizon_non_actionable={},
         governed_reference_bars={t: _raw_bar(t) for t in tickers},
         candidate_reference_bars={},
         shared_volatility_evidence={t: 0.20 for t in tickers},
+        prefetched_profiles={},
         model_deadline=time.monotonic() + 60.0,
         model_coverage={"complete": True},
         cohort_scopes={b.config.name: () for b in runner.cohorts},
     )
     return runner, state
+
+
+def _prefetch_govt(
+    runner: DailyRunner,
+    state: SimpleNamespace,
+    prior_eks: Any = (),
+) -> dict[str, Any]:
+    profiles, errs = runner._prefetch_govt_market_caps(
+        state.trading_date,
+        state.session,
+        state.processed_at,
+        state.shared_data,
+        prior_eks,
+        state.model_deadline,
+    )
+    state.prefetched_profiles = profiles
+    return errs
+
+
+def _stage_state(runner: DailyRunner, state: SimpleNamespace) -> dict[str, Any]:
+    cutoff = session_close(state.session)
+    from tradingagents.strategies.orchestration.daily_pipeline import _book_policy_config
+
+    act_signals: dict[str, tuple[list[dict[str, Any]], dict[str, Any], list[Any]]] = {}
+    non_act: dict[str, list[dict[str, Any]]] = {}
+    for h, (sigs, reg, hlth) in state.horizon_signals.items():
+        filters = [
+            (
+                b.config.allowed_strategies,
+                bool(_book_policy_config(b).short_eligible),
+                _sc.should_strip_llm_signal(
+                    use_llm=b.config.use_llm, committee_mode=b.config.committee_mode
+                ),
+                b.size_profile,
+            )
+            for b in runner.cohorts
+            if b.config.horizon == h
+        ]
+        act, na = _sc.partition_signals_by_cutoff(sigs, cutoff, filters)
+        act_signals[h] = (act, reg, hlth)
+        non_act[h] = na
+    state.horizon_signals = act_signals
+    state.horizon_non_actionable = non_act
+    enrichment, committee_by_book = runner._run_phase4a_enrichment_and_committee(
+        state.session,
+        state.epoch_id,
+        act_signals,
+        state.model_deadline,
+        state.model_coverage,
+        state.prefetched_profiles,
+        {},
+    )
+    prior_any, prior_timely = runner.cohorts[0].ledger.read_prior_evaluated_events(
+        state.epoch_id, state.session
+    )
+    return runner._commit_staging_tx2(
+        session=state.session,
+        epoch_id=state.epoch_id,
+        governed_bars=state.governed_reference_bars,
+        candidate_bars=state.candidate_reference_bars,
+        bar_quarantines=[],
+        shared_data=state.shared_data,
+        horizon_signals=act_signals,
+        horizon_non_actionable=non_act,
+        vol_evidence=state.shared_volatility_evidence,
+        enrichment=enrichment,
+        committee_by_book=committee_by_book,
+        model_coverage=state.model_coverage,
+        prior_any=prior_any,
+        prior_timely=prior_timely,
+        pending_issues=(),
+        pending_cohorts={},
+        pending_skips={},
+    )
 
 
 def _init_git_repo(repo: Path) -> str:
@@ -375,7 +452,7 @@ def test_daily_pipeline_cap_normalized_prefetches_causal_caps_single_pass(
     )
     try:
         state.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
-        govt_errs = runner._prefetch_govt_market_caps(state, ())
+        govt_errs = _prefetch_govt(runner, state)
         assert govt_errs == {}
         assert len(fetch_calls) == 1
         final_sigs, final_regime, final_health = runner._screen_for_horizon(
@@ -387,11 +464,10 @@ def test_daily_pipeline_cap_normalized_prefetches_causal_caps_single_pass(
         assert "cap_normalization_deferred" not in final_health[0].evidence
         assert final_health[0].evidence["admission_manifest"]["budget"] == 3
         state.horizon_signals["3m"] = (final_sigs, final_regime, final_health)
-        assert runner._persist_horizon_health(final_health, SESSION, runner._policy_id_for_horizon("3m"))
         # Stage reuses cached prefetched profiles -> zero second fetch_profiles call!
-        runner._stage_daily_results(state)
+        _stage_state(runner, state)
         assert len(fetch_calls) == 1
-        persisted = runner._metric_store.read_strategy_health(state.epoch_id, session=SESSION)
+        persisted = runner.generation_db.read_strategy_health(state.epoch_id, session=SESSION)
         assert len(persisted) == 1 and persisted[0].status == "signals"
         assert "cap_normalization_deferred" not in persisted[0].evidence
         assert persisted[0].evidence["admission_manifest"]["budget"] == 3
@@ -416,25 +492,20 @@ def test_daily_pipeline_cap_normalized_prefetches_causal_caps_single_pass(
     )
     try:
         state_h.shared_data = {"usaspending": {"data": {"contracts": contracts[1:]}}}
-        govt_errs_h = runner_h._prefetch_govt_market_caps(state_h, ())
+        govt_errs_h = _prefetch_govt(runner_h, state_h)
+        h_iso: list[Any] = []
         sigs_h, regime_h, health_h = runner_h._screen_for_horizon(
-            state_h.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=govt_errs_h
+            state_h.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=govt_errs_h,
+            isolated_faults_out=h_iso,
         )
         state_h.horizon_signals["3m"] = (sigs_h, regime_h, health_h)
-        assert runner_h._persist_horizon_health(
-            health_h, SESSION, runner_h._policy_id_for_horizon("3m")
-        )
-        runner_h._stage_daily_results(state_h)
-        # Actionable causal signal stays in horizon_signals; journal_only lookahead failures partition to horizon_non_actionable.
+        _stage_state(runner_h, state_h)
+        # Under R8, undated & future-dated market_cap candidates isolate cleanly without failing sibling signals.
         assert [s["ticker"] for s in state_h.horizon_signals["3m"][0]] == [tickers[3]]
         assert state_h.horizon_signals["3m"][0][0]["journal_only"] is False
-        rejected_by_tkr = {s["ticker"]: s for s in state_h.horizon_non_actionable["3m"]}
-        assert set(rejected_by_tkr) == {tickers[1], tickers[2]}
-        for rejected in (tickers[1], tickers[2]):
-            assert rejected_by_tkr[rejected]["journal_only"] is True and rejected_by_tkr[rejected]["score"] == 0.0
-        persisted_h = runner_h._metric_store.read_strategy_health(state_h.epoch_id, session=SESSION)
-        assert persisted_h[0].status == "data_failure"
-        assert persisted_h[0].evidence["non_actionable_reasons"] == ["missing_market_cap"]
+        assert {f.ticker for f in h_iso} == {tickers[1], tickers[2]}
+        persisted_h = runner_h.generation_db.read_strategy_health(state_h.epoch_id, session=SESSION)
+        assert persisted_h[0].status == "signals"
         assert persisted_h[0].evidence["actionable_candidate_count"] == 1
     finally:
         runner_h.close()
@@ -462,19 +533,21 @@ def test_cap_normalized_missing_market_cap_and_profile_error_health_immutability
         assert not hasattr(runner, "_apply_deferred_govt_cap_normalization")
 
         state.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
-        govt_errs = runner._prefetch_govt_market_caps(state, ())
+        govt_errs = _prefetch_govt(runner, state)
         assert govt_errs == {}
+        h_iso_no_enr: list[Any] = []
         sigs, regime, health = runner._screen_for_horizon(
-            state.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=govt_errs
+            state.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=govt_errs,
+            isolated_faults_out=h_iso_no_enr,
         )
         state.horizon_signals["3m"] = (sigs, regime, health)
-        assert runner._persist_horizon_health(health, SESSION, runner._policy_id_for_horizon("3m"))
-        runner._stage_daily_results(state)
+        _stage_state(runner, state)
 
-        after = runner._metric_store.read_strategy_health(state.epoch_id, session=SESSION)[0]
-        assert after.status == "data_failure"
+        after = runner.generation_db.read_strategy_health(state.epoch_id, session=SESSION)[0]
+        assert after.status == "legitimate_no_event"
         assert "cap_normalization_deferred" not in after.evidence
-        assert after.evidence["non_actionable_reasons"] == ["missing_market_cap"]
+        assert {f.ticker for f in h_iso_no_enr} == set(tickers)
+        assert all(f.reason_code == "missing_data" and f.dependency_kind == "market_cap" for f in h_iso_no_enr)
         assert after.evidence["actionable_candidate_count"] == 0
         assert after.evidence["admission_manifest"]["budget"] == 3
 
@@ -485,10 +558,10 @@ def test_cap_normalized_missing_market_cap_and_profile_error_health_immutability
         assert rep["outcome"] == "degraded"
         assert rep["input_coverage_valid"] is False
 
-        # Once persisted, immutability is strictly enforced by MetricStore.
+        # Once persisted, immutability is strictly enforced by GenerationDB.
         from dataclasses import replace as _dc_replace
         with pytest.raises(ValueError, match="immutable health_id"):
-            runner._metric_store.save_strategy_health(_dc_replace(health[0], status="signals"))
+            runner.generation_db.save_strategy_health(_dc_replace(health[0], status="signals"))
     finally:
         runner.close()
 
@@ -508,14 +581,13 @@ def test_cap_normalized_missing_market_cap_and_profile_error_health_immutability
     )
     try:
         state_err.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
-        profile_errs = runner_err._prefetch_govt_market_caps(state_err, ())
+        profile_errs = _prefetch_govt(runner_err, state_err)
         assert set(profile_errs) == set(tickers)
         _, _, h_err = runner_err._screen_for_horizon(
             state_err.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=profile_errs
         )
         assert h_err[0].status == "data_failure"
         assert h_err[0].evidence["provider_errors"] == {
-            "analysis": "required_evidence_unavailable",
             "yfinance_profile": "unavailable",
         }
         assert h_err[0].evidence["non_actionable_reasons"] == ["missing_market_cap"]
@@ -562,7 +634,7 @@ def test_cap_normalized_single_pass_preserves_model_deadline_exhausted_and_cover
         )
         try:
             state.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
-            errs = runner._prefetch_govt_market_caps(state, ())
+            errs = _prefetch_govt(runner, state)
             sigs, _regime, health = runner._screen_for_horizon(
                 state.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs
             )
@@ -607,9 +679,14 @@ def test_cap_normalized_single_pass_empty_unverified_blocked_and_prior_zero_prof
         {"source": "usaspending", "award_key": verified_contracts[0]["award_key"], "award_id": verified_contracts[0]["award_id"]},
         SESSION,
     )
+    valid_partial_cov = {
+        "mode": "exhaustive_window",
+        "complete": True,
+        "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1},
+    }
     cases = [
         ("empty", [], (blocked_ticker,), (), "legitimate_no_event", None),
-        ("unverified_only", [unverified_contract], (blocked_ticker,), (), "data_failure", ["unverified_recipient_issuer"]),
+        ("unverified_only", [unverified_contract], (blocked_ticker,), (), "legitimate_no_event", ["unverified_recipient_issuer"]),
         ("blocked_only", verified_contracts, (blocked_ticker,), (), "legitimate_no_event", None),
         ("prior_evaluated_only", verified_contracts, (), (prior_ek,), "legitimate_no_event", None),
     ]
@@ -639,8 +716,8 @@ def test_cap_normalized_single_pass_empty_unverified_blocked_and_prior_zero_prof
         try:
             policy_id = runner._policy_id_for_horizon("3m")
             prior_map = {policy_id: {(ek, "govt_contracts") for ek in prior_eks}} if prior_eks else None
-            state.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
-            errs = runner._prefetch_govt_market_caps(state, prior_eks)
+            state.shared_data = {"usaspending": {"data": {"contracts": contracts}, "coverage": valid_partial_cov}}
+            errs = _prefetch_govt(runner, state, prior_eks)
             assert profile_calls == [], label
             assert state.shared_data["market_caps"] == {}, label
             sigs, regime, health = runner._screen_for_horizon(
@@ -651,16 +728,16 @@ def test_cap_normalized_single_pass_empty_unverified_blocked_and_prior_zero_prof
                 govt_profile_errors=errs,
             )
             assert sigs == [], label
-            assert runner._persist_horizon_health(health, SESSION, policy_id)
-            persisted = runner._metric_store.read_strategy_health(state.epoch_id, session=SESSION)[0]
+            state.horizon_signals["3m"] = (sigs, regime, health)
+            _stage_state(runner, state)
+            persisted = runner.generation_db.read_strategy_health(state.epoch_id, session=SESSION)[0]
             assert persisted.status == expected_status, label
             assert "cap_normalization_deferred" not in persisted.evidence
             assert persisted.evidence["admission_manifest"]["budget"] == 3
             assert persisted.evidence.get("non_actionable_reasons") == expected_reasons
             if label == "unverified_only":
-                assert persisted.signal_count == 1
-                assert persisted.evidence["discovered_count"] == 1
-                assert persisted.evidence["admitted_count"] == 1
+                assert persisted.signal_count == 0
+                assert persisted.evidence["admission_manifest"]["scope_exclusions"]["unverified_recipient_issuer"] == 1
                 assert persisted.evidence["actionable_candidate_count"] == 0
         finally:
             runner.close()
@@ -722,8 +799,8 @@ def test_cap_normalized_preserves_strategy_defect_on_malformed_input_and_uses_re
         state.shared_data = {"usaspending": {"data": {"contracts": ["not-a-mapping"]}}}
         # Malformed contract payload returns {} without crashing or mutating market_caps,
         # letting _screen_for_horizon isolate the defect cleanly.
-        assert runner._prefetch_govt_market_caps(state, ()) == {}
-        assert "market_caps" not in state.shared_data
+        assert _prefetch_govt(runner, state) == {}
+        assert state.shared_data["market_caps"] == {}
         sigs, _regime, health = runner._screen_for_horizon(
             state.shared_data, SESSION.isoformat(), "3m"
         )
@@ -760,7 +837,7 @@ def test_cap_normalized_preserves_strategy_defect_on_malformed_input_and_uses_re
             "usaspending": {"data": {"contracts": contracts}},
             "market_caps": supplied_caps,
         }
-        assert runner_s._prefetch_govt_market_caps(state_s, ()) == {}
+        assert _prefetch_govt(runner_s, state_s) == {}
         assert profile_calls == []
         sigs_s, _regime_s, health_s = runner_s._screen_for_horizon(
             state_s.shared_data, SESSION.isoformat(), "3m"
@@ -813,9 +890,14 @@ def test_single_pass_cap_norm_matches_legacy_unverified_counts_and_retained_late
         def fetch_profiles(self, _req: list[str]) -> dict[str, Any]:
             return {"profiles": {tickers[0]: {"market_cap": 500e6, "as_of_date": SESSION.isoformat()}}}
 
+    partial_cov = {
+        "mode": "exhaustive_window",
+        "complete": True,
+        "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1},
+    }
     for label, contracts, expected_tuple in (
-        ("unverified_only", [unverified], (1, 1, 1, 0, "data_failure", ["unverified_recipient_issuer"], 0)),
-        ("mixed", [verified[0], unverified], (2, 2, 2, 1, "data_failure", ["unverified_recipient_issuer"], 1)),
+        ("unverified_only", [unverified], (0, 0, 0, 0, "legitimate_no_event", ["unverified_recipient_issuer"], 0)),
+        ("mixed", [verified[0], unverified], (1, 1, 1, 1, "signals", ["unverified_recipient_issuer"], 1)),
     ):
         cohort = CohortConfig("c_3m_100k", str(tmp_path / label / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
         leg_cfg = GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(scoring_mode="absolute_legacy"))
@@ -828,9 +910,9 @@ def test_single_pass_cap_norm_matches_legacy_unverified_counts_and_retained_late
             strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION),
         )
         try:
-            leg_sigs, _, leg_h = r_leg._screen_for_horizon({"usaspending": {"data": {"contracts": contracts}}}, SESSION.isoformat(), "3m")
-            s_cap.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
-            errs = r_cap._prefetch_govt_market_caps(s_cap, ())
+            leg_sigs, _, leg_h = r_leg._screen_for_horizon({"usaspending": {"data": {"contracts": contracts}, "coverage": partial_cov}}, SESSION.isoformat(), "3m")
+            s_cap.shared_data = {"usaspending": {"data": {"contracts": contracts}, "coverage": partial_cov}}
+            errs = _prefetch_govt(r_cap, s_cap)
             cap_sigs, cap_reg, cap_h = r_cap._screen_for_horizon(
                 s_cap.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs
             )
@@ -848,11 +930,22 @@ def test_single_pass_cap_norm_matches_legacy_unverified_counts_and_retained_late
 
             assert _summary(leg_h[0], leg_sigs) == expected_tuple, label
             assert _summary(cap_h[0], cap_sigs) == expected_tuple, label
-            monkeypatch.setattr(r_cap, "_pending_late_signals", lambda *_a: [json.loads(json.dumps(retained_sig))])
-            comb_sigs, comb_h = r_cap._include_retained_late_signals(s_cap, "3m", cap_sigs, cap_h)
+            ret_sig_obj = SimpleNamespace(
+                signal_id="sig-ret-1",
+                strategy="govt_contracts",
+                ticker="LMT",
+                direction="long",
+                observed_at=datetime.fromisoformat(f"{prev_day}T21:30:00+00:00"),
+            )
+            ret_copy = json.loads(json.dumps(retained_sig))
+            monkeypatch.setattr(
+                r_cap.cohorts[0].ledger,
+                "read_pending_cutoff_late_signals",
+                lambda *_a: [(ret_sig_obj, {"signal": ret_copy}, {})],
+            )
+            comb_sigs, comb_h = r_cap._include_retained_late_signals(SESSION, s_cap.epoch_id, "3m", cap_sigs, cap_h)
             assert comb_h[0].evidence["retained_late_candidates"] == 1
-            s_cap.horizon_signals["3m"] = (comb_sigs, cap_reg, comb_h)
-            assert r_cap._validate_candidate_identities(s_cap) is None
+            _sc.validate_phase2_signals(comb_sigs, SESSION)
         finally:
             r_leg.close()
             r_cap.close()
@@ -902,7 +995,12 @@ def test_single_pass_cap_norm_excludes_unverified_above_budget_without_data_fail
             len(sigs),
         )
 
-    expected = ("signals", 3, 4, 3, 1, None, None, 3)
+    expected = ("signals", 3, 3, 3, 1, None, ["unverified_recipient_issuer"], 3)
+    partial_cov = {
+        "mode": "exhaustive_window",
+        "complete": True,
+        "issuer_attribution": {"complete": False, "lookup_failures": 0, "unresolved": 1},
+    }
     cohort = CohortConfig("c_3m_100k", str(tmp_path / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
     leg_cfg = GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(scoring_mode="absolute_legacy"))
     cap_cfg = GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(scoring_mode="cap_normalized"))
@@ -915,10 +1013,10 @@ def test_single_pass_cap_norm_excludes_unverified_above_budget_without_data_fail
         strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION),
     )
     try:
-        leg_sigs, _, leg_h = r_leg._screen_for_horizon({"usaspending": {"data": {"contracts": contracts}}}, SESSION.isoformat(), "3m")
-        inl_sigs, _, inl_h = r_inl._screen_for_horizon({"usaspending": {"data": {"contracts": contracts}}, "market_caps": caps}, SESSION.isoformat(), "3m")
-        s_pre.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
-        errs = r_pre._prefetch_govt_market_caps(s_pre, ())
+        leg_sigs, _, leg_h = r_leg._screen_for_horizon({"usaspending": {"data": {"contracts": contracts}, "coverage": partial_cov}}, SESSION.isoformat(), "3m")
+        inl_sigs, _, inl_h = r_inl._screen_for_horizon({"usaspending": {"data": {"contracts": contracts}, "coverage": partial_cov}, "market_caps": caps}, SESSION.isoformat(), "3m")
+        s_pre.shared_data = {"usaspending": {"data": {"contracts": contracts}, "coverage": partial_cov}}
+        errs = _prefetch_govt(r_pre, s_pre)
         fin_sigs, _, fin_h = r_pre._screen_for_horizon(
             s_pre.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs
         )
@@ -932,7 +1030,7 @@ def test_single_pass_cap_norm_excludes_unverified_above_budget_without_data_fail
         r_inl.close()
         r_pre.close()
 
-    # unverified_only (admitted into pop) and model_deadline_exhausted still report data_failure.
+    # unverified_only moves to scope_exclusions ('legitimate_no_event'); model_deadline_exhausted still reports data_failure.
     r_unv, s_unv = _seed_runner(
         tmp_path / "unv", [cohort], cap_cfg, {}, [],
         registry=SimpleNamespace(get=lambda n: StaticProfiles() if n == "enrichment" else None),
@@ -944,17 +1042,17 @@ def test_single_pass_cap_norm_excludes_unverified_above_budget_without_data_fail
         strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION),
     )
     try:
-        s_unv.shared_data = {"usaspending": {"data": {"contracts": [unverified]}}}
-        u_errs = r_unv._prefetch_govt_market_caps(s_unv, ())
+        s_unv.shared_data = {"usaspending": {"data": {"contracts": [unverified]}, "coverage": partial_cov}}
+        u_errs = _prefetch_govt(r_unv, s_unv)
         _, _, u_h = r_unv._screen_for_horizon(
             s_unv.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=u_errs
         )
-        assert u_h[0].status == "data_failure"
-        assert u_h[0].evidence["provider_errors"] == {"analysis": "required_evidence_unavailable"}
+        assert u_h[0].status == "legitimate_no_event"
         assert u_h[0].evidence["non_actionable_reasons"] == ["unverified_recipient_issuer"]
+        assert u_h[0].evidence["admission_manifest"]["scope_exclusions"]["unverified_recipient_issuer"] == 1
 
         s_dl.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
-        d_errs = r_dl._prefetch_govt_market_caps(s_dl, ())
+        d_errs = _prefetch_govt(r_dl, s_dl)
         d_sigs, _, d_h = r_dl._screen_for_horizon(
             s_dl.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=d_errs
         )
@@ -1034,20 +1132,34 @@ def test_single_pass_cap_norm_preserves_retained_late_signals_without_remcap_or_
         try:
             ret_copy = json.loads(json.dumps(retained_sig))
             state.shared_data = {"usaspending": {"data": {"contracts": fresh_contracts}}}
-            errs = runner._prefetch_govt_market_caps(state, ())
+            errs = _prefetch_govt(runner, state)
             sigs, reg, health = runner._screen_for_horizon(
                 state.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs
             )
-            monkeypatch.setattr(runner, "_pending_late_signals", lambda *_a: [ret_copy])
+            ret_sig_obj = SimpleNamespace(
+                signal_id="sig-ret-1",
+                strategy="govt_contracts",
+                ticker=ret_ticker,
+                direction="long",
+                observed_at=datetime.fromisoformat(f"{prev_day}T21:30:00+00:00"),
+            )
+            monkeypatch.setattr(
+                runner.cohorts[0].ledger,
+                "read_pending_cutoff_late_signals",
+                lambda *_a: [(ret_sig_obj, {"signal": ret_copy}, {})],
+            )
             final_sigs, final_health = runner._include_retained_late_signals(
-                state, "3m", sigs, health
+                SESSION, state.epoch_id, "3m", sigs, health
             )
             state.horizon_signals["3m"] = (final_sigs, reg, final_health)
 
             assert fetched == [sorted(fresh_tickers)], (label, fetched)
             by_ticker = {s["ticker"]: s for s in final_sigs}
             assert set(by_ticker) == {ret_ticker, *fresh_tickers}, label
-            assert by_ticker[ret_ticker] == retained_sig, label
+            assert by_ticker[ret_ticker] == {
+                **retained_sig,
+                "metadata": {**retained_sig["metadata"], "retained_from_signal_id": "sig-ret-1"},
+            }, label
             for ft in fresh_tickers:
                 assert by_ticker[ft]["score"] == pytest.approx(0.40), (label, ft)
                 assert by_ticker[ft]["journal_only"] is False
@@ -1058,7 +1170,7 @@ def test_single_pass_cap_norm_preserves_retained_late_signals_without_remcap_or_
             assert rec.evidence["excluded_count"] == 0
             assert rec.evidence["retained_late_candidates"] == 1
             assert "cap_normalization_deferred" not in rec.evidence
-            assert runner._validate_candidate_identities(state) is None
+            _sc.validate_phase2_signals(final_sigs, SESSION)
         finally:
             runner.close()
 
@@ -1127,26 +1239,27 @@ def test_govt_contracts_verified_no_listed_target_is_not_data_failure(
         )
         assert h_mix[0].status == "signals"
         assert "provider_errors" not in h_mix[0].evidence
-        assert h_mix[0].evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
+        assert h_mix[0].evidence["admission_manifest"]["scope_exclusions"]["verified_no_listed_target"] == 1
         assert h_mix[0].evidence["actionable_candidate_count"] == 1
 
         _, _, h_priv = r_priv._screen_for_horizon(
             {"usaspending": {"data": {"contracts": [private_award]}, "coverage": complete_cov}},
             SESSION.isoformat(), "3m",
         )
-        assert h_priv[0].status == "signals"
+        assert h_priv[0].status == "legitimate_no_event"
         assert "provider_errors" not in h_priv[0].evidence
+        assert h_priv[0].evidence["admission_manifest"]["scope_exclusions"]["verified_no_listed_target"] == 1
         assert h_priv[0].evidence["actionable_candidate_count"] == 0
 
         s_cap.shared_data = {"usaspending": {"data": {"contracts": [*verified, private_award]}, "coverage": complete_cov}}
-        errs_cap = r_cap._prefetch_govt_market_caps(s_cap, ())
+        errs_cap = _prefetch_govt(r_cap, s_cap)
         _, _, fin_h_list = r_cap._screen_for_horizon(
             s_cap.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs_cap
         )
         fin_h = fin_h_list[0]
         assert fin_h.status == "signals"
         assert "provider_errors" not in fin_h.evidence
-        assert fin_h.evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
+        assert fin_h.evidence["admission_manifest"]["scope_exclusions"]["verified_no_listed_target"] == 1
         assert fin_h.evidence["actionable_candidate_count"] == 1
 
         _, _, h_unv = r_unv._screen_for_horizon(
@@ -1325,69 +1438,63 @@ def test_govt_contracts_partial_crosswalk_unresolved_does_not_degrade_verified_n
     r_cand_fail, _ = _seed_runner(tmp_path / "cand_fail", [cohort], leg_cfg, {}, tickers, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
     r_cand_skip, _ = _seed_runner(tmp_path / "cand_skip", [cohort], leg_cfg, {}, tickers, strategies=[GovtContractsStrategy()], processed_at=session_close(SESSION))
     try:
-        # 1. absolute_legacy: 1 verified + 2 reviewed private admitted (1 smaller unresolved excluded by budget)
+        # 1. absolute_legacy: 1 verified (2 reviewed private scope-excluded + 1 unresolved scope-excluded)
         _, _, h_leg = r_leg._screen_for_horizon(
             {"usaspending": {"data": {"contracts": [*verified, priv_1, priv_2, small_unv]}, "coverage": partial_cov}},
             SESSION.isoformat(), "3m",
         )
         assert h_leg[0].status == "signals"
         assert "provider_errors" not in h_leg[0].evidence
-        assert h_leg[0].evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
+        assert h_leg[0].evidence["admission_manifest"]["scope_exclusions"]["verified_no_listed_target"] == 2
         assert h_leg[0].evidence["actionable_candidate_count"] == 1
 
         # 2. cap_normalized single-pass: 1 verified + 2 reviewed private -> healthy
         s_cap.shared_data = {"usaspending": {"data": {"contracts": [*verified, priv_1, priv_2]}, "coverage": partial_cov}}
-        errs_cap = r_cap._prefetch_govt_market_caps(s_cap, ())
+        errs_cap = _prefetch_govt(r_cap, s_cap)
         _, _, fin_h_list = r_cap._screen_for_horizon(
             s_cap.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs_cap
         )
         fin_h = fin_h_list[0]
         assert fin_h.status == "signals"
         assert "provider_errors" not in fin_h.evidence
-        assert fin_h.evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
+        assert fin_h.evidence["admission_manifest"]["scope_exclusions"]["verified_no_listed_target"] == 2
         assert fin_h.evidence["actionable_candidate_count"] == 1
 
-        # 3. cap_normalized single-pass: smaller unresolved excluded by budget=3 immediately
+        # 3. cap_normalized single-pass: all scope-excluded awards tracked cleanly
         s_cap_excl.shared_data = {"usaspending": {"data": {"contracts": [*verified, priv_1, priv_2, small_unv]}, "coverage": partial_cov}}
-        errs_ex = r_cap_excl._prefetch_govt_market_caps(s_cap_excl, ())
+        errs_ex = _prefetch_govt(r_cap_excl, s_cap_excl)
         _, _, fin_ex_h_list = r_cap_excl._screen_for_horizon(
             s_cap_excl.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs_ex
         )
         fin_ex_h = fin_ex_h_list[0]
         assert fin_ex_h.status == "signals"
         assert "provider_errors" not in fin_ex_h.evidence
-        assert fin_ex_h.evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
-        assert "unreviewed_award_count" not in fin_ex_h.evidence
-        assert "unreviewed_award_ids" not in fin_ex_h.evidence
+        assert fin_ex_h.evidence["admission_manifest"]["scope_exclusions"]["verified_no_listed_target"] == 2
         assert fin_ex_h.evidence["actionable_candidate_count"] == 1
 
-        # 4. Cleanly-fetched admitted unresolved candidate is a non-degrading scope skip in both modes
+        # 4. Cleanly-fetched unresolved award is tracked in scope_exclusions & unreviewed_award_ids in both modes
         _, _, h_leg_admit = r_leg_admit._screen_for_horizon(
             {"usaspending": {"data": {"contracts": [*verified, priv_1, large_unv]}, "coverage": partial_cov}},
             SESSION.isoformat(), "3m",
         )
         assert h_leg_admit[0].status == "signals"
         assert "provider_errors" not in h_leg_admit[0].evidence
-        assert h_leg_admit[0].evidence["non_actionable_reasons"] == [
-            "unverified_recipient_issuer",
-            "verified_no_listed_target",
-        ]
+        assert h_leg_admit[0].evidence["admission_manifest"]["scope_exclusions"]["unverified_recipient_issuer"] == 1
+        assert h_leg_admit[0].evidence["admission_manifest"]["scope_exclusions"]["verified_no_listed_target"] == 1
         assert h_leg_admit[0].evidence["actionable_candidate_count"] == 1
         assert h_leg_admit[0].evidence["unreviewed_award_count"] == 1
         assert h_leg_admit[0].evidence["unreviewed_award_ids"] == ["UNV-LARGE-1"]
 
         s_cap_admit.shared_data = {"usaspending": {"data": {"contracts": [*verified, priv_1, large_unv]}, "coverage": partial_cov}}
-        errs_ad = r_cap_admit._prefetch_govt_market_caps(s_cap_admit, ())
+        errs_ad = _prefetch_govt(r_cap_admit, s_cap_admit)
         _, _, fin_ad_h_list = r_cap_admit._screen_for_horizon(
             s_cap_admit.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs_ad
         )
         fin_ad_h = fin_ad_h_list[0]
         assert fin_ad_h.status == "signals"
         assert "provider_errors" not in fin_ad_h.evidence
-        assert fin_ad_h.evidence["non_actionable_reasons"] == [
-            "unverified_recipient_issuer",
-            "verified_no_listed_target",
-        ]
+        assert fin_ad_h.evidence["admission_manifest"]["scope_exclusions"]["unverified_recipient_issuer"] == 1
+        assert fin_ad_h.evidence["admission_manifest"]["scope_exclusions"]["verified_no_listed_target"] == 1
         assert fin_ad_h.evidence["actionable_candidate_count"] == 1
         assert fin_ad_h.evidence["unreviewed_award_count"] == 1
         assert fin_ad_h.evidence["unreviewed_award_ids"] == ["UNV-LARGE-1"]
@@ -1399,18 +1506,18 @@ def test_govt_contracts_partial_crosswalk_unresolved_does_not_degrade_verified_n
         )
         assert h_skip_leg[0].status == "signals"
         assert "provider_errors" not in h_skip_leg[0].evidence
-        assert h_skip_leg[0].evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
+        assert h_skip_leg[0].evidence["admission_manifest"]["scope_exclusions"]["verified_no_listed_target"] == 2
         assert h_skip_leg[0].evidence["actionable_candidate_count"] == 1
 
         s_skip_cap.shared_data = {"usaspending": {"data": {"contracts": [*verified, priv_1, priv_2]}, "coverage": capped_partial_cov}}
-        errs_sk = r_skip_cap._prefetch_govt_market_caps(s_skip_cap, ())
+        errs_sk = _prefetch_govt(r_skip_cap, s_skip_cap)
         _, _, fin_sk_h_list = r_skip_cap._screen_for_horizon(
             s_skip_cap.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs_sk
         )
         fin_sk_h = fin_sk_h_list[0]
         assert fin_sk_h.status == "signals"
         assert "provider_errors" not in fin_sk_h.evidence
-        assert fin_sk_h.evidence["non_actionable_reasons"] == ["verified_no_listed_target"]
+        assert fin_sk_h.evidence["admission_manifest"]["scope_exclusions"]["verified_no_listed_target"] == 2
         assert fin_sk_h.evidence["actionable_candidate_count"] == 1
 
         # 6. Fail-closed: candidate with recipient_identity_status lookup_failed / lookup_skipped
@@ -1611,7 +1718,7 @@ def test_govt_contracts_verified_no_listed_target_coverage_fail_closed(
         )
         try:
             s_cap.shared_data = {"usaspending": usa_payload}
-            errs = r_cap._prefetch_govt_market_caps(s_cap, ())
+            errs = _prefetch_govt(r_cap, s_cap)
             _, _, fin_h_list = r_cap._screen_for_horizon(
                 s_cap.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs
             )
@@ -1701,22 +1808,25 @@ def test_govt_contracts_clean_unverified_scope_skip_both_modes_and_quiet_anomaly
                 {"usaspending": {"data": {"contracts": contracts}, "coverage": cov}},
                 SESSION.isoformat(), "3m",
             )
-            assert leg_h[0].status == "signals", (identity_status, case_name)
+            expected_status = "legitimate_no_event" if case_name == "unverified_only" else "signals"
+            assert leg_h[0].status == expected_status, (identity_status, case_name)
             assert "provider_errors" not in leg_h[0].evidence
             assert leg_h[0].evidence["non_actionable_reasons"] == ["unverified_recipient_issuer"]
+            assert leg_h[0].evidence["admission_manifest"]["scope_exclusions"]["unverified_recipient_issuer"] == 1
             assert leg_h[0].evidence["actionable_candidate_count"] == expected_actionable
             assert leg_h[0].evidence["unreviewed_award_count"] == 1
             assert leg_h[0].evidence["unreviewed_award_ids"] == ["UNV-CLEAN-1"]
             assert len(leg_sigs) == expected_actionable
 
             s_cap.shared_data = {"usaspending": {"data": {"contracts": contracts}, "coverage": cov}}
-            errs = r_cap._prefetch_govt_market_caps(s_cap, ())
+            errs = _prefetch_govt(r_cap, s_cap)
             fin_sigs, _, fin_h = r_cap._screen_for_horizon(
                 s_cap.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs
             )
-            assert fin_h[0].status == "signals"
+            assert fin_h[0].status == expected_status
             assert "provider_errors" not in fin_h[0].evidence
             assert fin_h[0].evidence["non_actionable_reasons"] == ["unverified_recipient_issuer"]
+            assert fin_h[0].evidence["admission_manifest"]["scope_exclusions"]["unverified_recipient_issuer"] == 1
             assert fin_h[0].evidence["actionable_candidate_count"] == expected_actionable
             assert fin_h[0].evidence["unreviewed_award_count"] == 1
             assert fin_h[0].evidence["unreviewed_award_ids"] == ["UNV-CLEAN-1"]
@@ -1864,7 +1974,7 @@ def test_govt_contracts_unverified_issuer_fail_closed_matrix(
         assert "unreviewed_award_count" not in h_leg[0].evidence
 
         s_cap.shared_data = {"usaspending": usa_payload}
-        errs = r_cap._prefetch_govt_market_caps(s_cap, ())
+        errs = _prefetch_govt(r_cap, s_cap)
         _, _, fin_h_list = r_cap._screen_for_horizon(
             s_cap.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs
         )

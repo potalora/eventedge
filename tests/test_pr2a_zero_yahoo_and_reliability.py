@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -33,7 +34,7 @@ from tradingagents.strategies.execution.price_source import (
     AlpacaCorporateActionsSource,
     CorporateActionValidationError,
 )
-from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner, DailyRunState
+from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
 from tradingagents.strategies.orchestration.generation_manager import GenerationManager
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor
@@ -308,17 +309,13 @@ def test_r4_prefetch_govt_market_caps_observed_date_anti_lookahead(tmp_path: Pat
                 data_acquisition=acq,
             )
             try:
-                state = DailyRunState(
-                    owner=runner,
-                    trading_date=session.isoformat(),
-                    session=session,
-                    processed_at=processed_at,
-                    epoch_id="ep_r4",
+                shared_data = {"usaspending": {"data": {"contracts": contracts}}}
+                profiles, errs = runner._prefetch_govt_market_caps(
+                    session.isoformat(), session, processed_at, shared_data, (), time.monotonic() + 60.0
                 )
-                state.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
-                errs = runner._prefetch_govt_market_caps(state, ())
                 assert errs == {}
-                mcap_entry = state.shared_data["market_caps"]["KTOS"]
+                assert profiles
+                mcap_entry = shared_data["market_caps"]["KTOS"]
                 assert mcap_entry["as_of_date"] == expected_obs
             finally:
                 runner.close()

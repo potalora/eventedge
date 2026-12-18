@@ -556,7 +556,7 @@ def test_current_full_pipeline_has_20_healthy_records_and_16_valid_books(pipelin
     result, wire, _ = run_campaign(pipeline)
     assert result["outcome"] == "clean" and result["success"] is True
     assert all(not row["error"] and row["execution_valid"] and row["staging_valid"] and row["input_coverage_valid"] for row in wire.values())
-    records = orchestrator._metric_store.read_strategy_health(session=SESSION)
+    records = orchestrator.generation_db.read_strategy_health(session=SESSION)
     assert len(records) == 20
     assert all(row.status in {"signals", "legitimate_no_event"} for row in records), [(row.strategy, row.status, row.evidence) for row in records]
     assert {row.strategy for row in records} == {strategy.name for strategy in orchestrator.strategies}
@@ -573,7 +573,8 @@ def test_current_full_pipeline_has_20_healthy_records_and_16_valid_books(pipelin
     assert requested_symbols >= {"SPY", "BIL", "NVDA"}
     for cohort in orchestrator.cohorts:
         marks = cohort.ledger.read_marks(SESSION)
-        assert marks == {}
+        assert set(marks) == {"NVDA"}
+        assert marks["NVDA"].close == 184
         bms = cohort.ledger.read_benchmark_observations(SESSION, SESSION)
         assert bms and {bm.return_basis for bm in bms} == {"paired_total_return_index_v2"}
 
@@ -621,7 +622,7 @@ def test_transport_faults_agree_across_health_accounting_wire_and_report(pipelin
     fixture, orchestrator, config, repo = pipeline
     fixture.fault = fault
     result, wire, _ = run_campaign(pipeline)
-    records = orchestrator._metric_store.read_strategy_health(session=SESSION)
+    records = orchestrator.generation_db.read_strategy_health(session=SESSION)
     assert len(records) == 20
     assert result["execution_valid"] is True
     assert all(row["execution_valid"] for row in wire.values())
@@ -728,7 +729,8 @@ def prepare_interrupted_staging(pipeline, *, committee_ordinal=5):
         with patch.object(PortfolioLedger, "complete_staging", interrupt_staging):
             with pytest.raises(InterruptedWorker):
                 orchestrator.run_daily(str(fixture.session))
-    assert orchestrator.cohorts[0].ledger._connection.execute("SELECT COUNT(*) FROM staging_runs WHERE session=?", (str(fixture.session),)).fetchone()[0] == committee_ordinal - 1
+    # PR 2B atomic TX 2: interrupting before commit rolls back all cohorts atomically.
+    assert orchestrator.cohorts[0].ledger._connection.execute("SELECT COUNT(*) FROM staging_runs WHERE session=?", (str(fixture.session),)).fetchone()[0] == 0
     before = {cohort.config.name: tuple(cohort.ledger.read_fills()) for cohort in orchestrator.cohorts}
     assert all(len(rows) == 1 for rows in before.values())
     fixture.interrupt_committee_at = None

@@ -3,7 +3,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from test_30day_simulation import _authoritative_orchestrator
+from test_cohort_lifecycle import _authoritative_orchestrator
 from test_execution_audit_repairs import MON, at, seed, intent
 from test_dividend_payment_enrichment import action
 from tradingagents.strategies.trading_calendar import next_session

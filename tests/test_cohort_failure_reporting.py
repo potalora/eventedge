@@ -160,9 +160,11 @@ def test_invalid_metric_epoch_exit_lazily_hydrates_persisted_candidate_issue(
         if policy_id is not None
         else DEFAULT_GENERATION_CONFIG
     )
-    orchestrator._metric_store = Store()
+    orchestrator.generation_db = Store()
     orchestrator._metric_epoch_context = object()
     orchestrator._epoch_id = None
+    orchestrator._active_strategy_names = frozenset()
+    orchestrator._disabled_strategies = {}
     orchestrator.cohorts = [
         SimpleNamespace(
             config=SimpleNamespace(name="cohort-a", horizon="30d"),

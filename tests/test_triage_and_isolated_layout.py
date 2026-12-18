@@ -40,9 +40,10 @@ from tradingagents.strategies.modules.weather_ag import (
     AG_TICKERS_WINTER,
     WeatherAgStrategy,
 )
+from tradingagents.strategies.orchestration import staging_core as _sc
 from tradingagents.strategies.orchestration.daily_pipeline import (
-    DailyRunState,
     DailyRunner,
+    _book_policy_config,
 )
 from tradingagents.strategies.orchestration.data_acquisition import (
     DataAcquisitionService,
@@ -175,7 +176,7 @@ def _seed_runner_for_staging(
     config: GenerationConfig,
     horizon_signals: dict[str, tuple[list[dict], dict, list]],
     tickers: list[str],
-) -> tuple[DailyRunner, DailyRunState]:
+) -> tuple[DailyRunner, SimpleNamespace]:
     state_dir = tmp_path / "state"
     runner = DailyRunner(
         cohorts,
@@ -195,7 +196,7 @@ def _seed_runner_for_staging(
                 """INSERT INTO metric_epochs(
                        epoch_id, generation_id, schema_version, status,
                        start_session, end_session, payload_json
-                   ) VALUES (?, ?, 1, 'open', ?, NULL, '{}')""",
+                   ) VALUES (?, ?, 3, 'open', ?, NULL, '{}')""",
                 (epoch_id, "gen_test", SESSION.isoformat()),
             )
         bars = {t: _raw_bar(t) for t in tickers}
@@ -206,7 +207,7 @@ def _seed_runner_for_staging(
     except Exception:
         runner.close()
         raise
-    state = DailyRunState(
+    state = SimpleNamespace(
         owner=runner,
         trading_date=SESSION.isoformat(),
         session=SESSION,
@@ -216,6 +217,7 @@ def _seed_runner_for_staging(
         valid=list(runner.cohorts),
         shared_data={},
         horizon_signals=horizon_signals,
+        horizon_non_actionable={},
         governed_reference_bars=bars,
         candidate_reference_bars={},
         shared_volatility_evidence={t: 0.20 for t in tickers},
@@ -224,6 +226,59 @@ def _seed_runner_for_staging(
         cohort_scopes={b.config.name: () for b in runner.cohorts},
     )
     return runner, state
+
+
+def _stage_seeded_state(runner: DailyRunner, state: SimpleNamespace) -> dict:
+    cutoff = session_close(state.session)
+    act_signals: dict[str, tuple[list[dict], dict, list]] = {}
+    non_act: dict[str, list[dict]] = {}
+    for h, (sigs, reg, hlth) in state.horizon_signals.items():
+        filters = [
+            (
+                b.config.allowed_strategies,
+                bool(_book_policy_config(b).short_eligible),
+                _sc.should_strip_llm_signal(
+                    use_llm=b.config.use_llm, committee_mode=b.config.committee_mode
+                ),
+                b.size_profile,
+            )
+            for b in runner.cohorts
+            if b.config.horizon == h
+        ]
+        act, na = _sc.partition_signals_by_cutoff(sigs, cutoff, filters)
+        act_signals[h] = (act, reg, hlth)
+        non_act[h] = na
+    enrichment, committee_by_book = runner._run_phase4a_enrichment_and_committee(
+        state.session,
+        state.epoch_id,
+        act_signals,
+        state.model_deadline,
+        state.model_coverage,
+        {},
+        {},
+    )
+    prior_any, prior_timely = runner.cohorts[0].ledger.read_prior_evaluated_events(
+        state.epoch_id, state.session
+    )
+    return runner._commit_staging_tx2(
+        session=state.session,
+        epoch_id=state.epoch_id,
+        governed_bars=state.governed_reference_bars,
+        candidate_bars=state.candidate_reference_bars,
+        bar_quarantines=[],
+        shared_data=state.shared_data,
+        horizon_signals=act_signals,
+        horizon_non_actionable=non_act,
+        vol_evidence=state.shared_volatility_evidence,
+        enrichment=enrichment,
+        committee_by_book=committee_by_book,
+        model_coverage=state.model_coverage,
+        prior_any=prior_any,
+        prior_timely=prior_timely,
+        pending_issues=(),
+        pending_cohorts={},
+        pending_skips={},
+    )
 
 
 def _risk_context(
@@ -379,7 +434,7 @@ class TestT2LongOnlyEnforcement:
         )
         try:
             with patch.object(runner, "_fetch_enrichment", return_value={}):
-                results = runner._stage_daily_results(state)
+                results = _stage_seeded_state(runner, state)
             res = results["horizon_3m_size_100k"]
             assert res["error"] is False
             assert len(res["intents_staged"]) == expected_intents
@@ -645,7 +700,7 @@ class TestT5CommodityRulesAndReadmeSchemaCount:
         )
         try:
             with patch.object(runner, "_fetch_enrichment", return_value={}):
-                results = runner._stage_daily_results(state)
+                results = _stage_seeded_state(runner, state)
 
             for sz in ("5k", "10k"):
                 recs = {r["ticker"]: r for r in results[f"horizon_3m_size_{sz}"]["recommendations"]}
@@ -718,7 +773,7 @@ class TestT5CommodityRulesAndReadmeSchemaCount:
         )
         try:
             with patch.object(runner, "_fetch_enrichment", return_value={}):
-                results = runner._stage_daily_results(state)
+                results = _stage_seeded_state(runner, state)
             for sz in ("5k", "10k"):
                 res = results[f"horizon_3m_size_{sz}"]
                 assert res["recommendations"] == []
@@ -751,9 +806,9 @@ class TestT5CommodityRulesAndReadmeSchemaCount:
 
         assert tables == V3_TABLES
         assert views == V3_VIEWS
-        assert len(SHARED_TABLES) == 11
+        assert len(SHARED_TABLES) == 12
         assert len(COHORT_TABLES) == 17
-        assert len(tables) == len(SHARED_TABLES) + len(COHORT_TABLES) == 28
+        assert len(tables) == len(SHARED_TABLES) + len(COHORT_TABLES) == 29
         assert views == {"accounting_state"}
 
         readme = README_PATH.read_text(encoding="utf-8")
@@ -918,7 +973,7 @@ class TestMatrixConfigAndLayout:
                 patch.object(runner, "_fetch_enrichment", return_value={}),
                 patch.object(PortfolioCommittee, "synthesize_horizon", spy),
             ):
-                results = runner._stage_daily_results(state)
+                results = _stage_seeded_state(runner, state)
             assert len(results) == 16
             assert sorted(call_horizons) == ["1y", "30d", "3m", "6m"]
         finally:
@@ -987,7 +1042,7 @@ class TestMatrixConfigAndLayout:
                 patch.object(runner, "_fetch_enrichment", return_value={}),
                 patch.object(PortfolioCommittee, "_llm_synthesize", fake_llm_synth),
             ):
-                results = runner._stage_daily_results(state)
+                results = _stage_seeded_state(runner, state)
 
             assert len(results) == 6
             assert llm_pm_calls == 1  # Only full_ai_pm uses LLM PM synthesis
@@ -1324,21 +1379,42 @@ def test_pending_late_signals_retains_llm_neutralized_signal_only_for_rule_basel
     )
     try:
         with patch.object(runner, "_fetch_enrichment", return_value={}):
-            res_day1 = runner._stage_daily_results(state_day1)
+            res_day1 = _stage_seeded_state(runner, state_day1)
         assert all(r["intents_staged"] == [] for r in res_day1.values())
 
         books = {b.config.name: b for b in runner.cohorts}
         epoch_id = state_day1.epoch_id
         assert epoch_id is not None
 
-        rule_pending = runner._pending_late_signals(books["iso_rule_baseline"], day2, epoch_id)
+        def _eligible_late(book):
+            strip = _sc.should_strip_llm_signal(
+                use_llm=book.config.use_llm, committee_mode=book.config.committee_mode
+            )
+            short_ok = bool(_book_policy_config(book).short_eligible)
+            out = []
+            for rec, ctx, _ in book.ledger.read_pending_cutoff_late_signals(
+                epoch_id, book.policy_id, day2
+            ):
+                sig = dict((ctx or {}).get("signal") or {})
+                views = _sc.eligible_for_book(
+                    [sig],
+                    allowed_strategies=book.config.allowed_strategies,
+                    short_allowed=short_ok,
+                    profile=book.size_profile,
+                    strip_llm_signal=strip,
+                )
+                if views:
+                    out.append(sig)
+            return out
+
+        rule_pending = _eligible_late(books["iso_rule_baseline"])
         assert [s["ticker"] for s in rule_pending] == ["AAPL"]
-        # Returned payload stays canonical/unprojected so LLM-enabled books are not contaminated.
+        # Stored payload stays canonical/unprojected so LLM-enabled books are not contaminated.
         assert rule_pending[0]["direction"] == "neutral"
         assert rule_pending[0]["metadata"]["raw_direction"] == "long"
 
         for llm_name in ("iso_push_formula", "iso_src_earnings_call", "iso_full_ai_pm"):
-            llm_pending = runner._pending_late_signals(books[llm_name], day2, epoch_id)
+            llm_pending = _eligible_late(books[llm_name])
             assert [s["ticker"] for s in llm_pending] == ["MSFT"], llm_name
 
         # End-to-end T+1 retention + staging: iso_rule_baseline trades AAPL long, LLM books trade MSFT long.
@@ -1346,7 +1422,7 @@ def test_pending_late_signals_retains_llm_neutralized_signal_only_for_rule_basel
         for book in runner.cohorts:
             book.marked_account = book.ledger.mark(day2, {}, epoch_id, cutoff_day2)
             book.ledger.record_session_complete(day2, cutoff_day2)
-        state_day2 = DailyRunState(
+        state_day2 = SimpleNamespace(
             owner=runner,
             trading_date=day2.isoformat(),
             session=day2,
@@ -1364,7 +1440,7 @@ def test_pending_late_signals_retains_llm_neutralized_signal_only_for_rule_basel
             cohort_scopes={b.config.name: () for b in runner.cohorts},
         )
         retained_sigs, retained_health = runner._include_retained_late_signals(
-            state_day2, "3m", [], []
+            day2, epoch_id, "3m", [], []
         )
         state_day2.horizon_signals["3m"] = (
             retained_sigs,
@@ -1390,7 +1466,7 @@ def test_pending_late_signals_retains_llm_neutralized_signal_only_for_rule_basel
                 ],
             ),
         ):
-            res_day2 = runner._stage_daily_results(state_day2)
+            res_day2 = _stage_seeded_state(runner, state_day2)
 
         assert [(r["ticker"], r["direction"]) for r in res_day2["iso_rule_baseline"]["recommendations"]] == [
             ("AAPL", "long")

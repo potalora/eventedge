@@ -379,16 +379,21 @@ class TestUpstreamAdmissionAndFiveStrategies:
                 SESSION.isoformat(), prior_earnings_event_keys=prior_keys
             )
 
-            # Verify 1-arg fetcher_overrides in fetch_all_data never raises TypeError!
-            override_calls: list[str] = []
+            # Verify fetcher_overrides in fetch_all_data receives prior_earnings_event_keys cleanly.
+            override_calls: list[tuple[str, object]] = []
             all_override = svc.fetch_all_data(
                 "2026-11-01",
                 SESSION.isoformat(),
                 needed_sources={"finnhub"},
-                fetcher_overrides={"finnhub": lambda d: (override_calls.append(d), {"transcripts": []})[1]},
+                fetcher_overrides={
+                    "finnhub": lambda d, **kw: (
+                        override_calls.append((d, kw.get("prior_earnings_event_keys"))),
+                        {"transcripts": []},
+                    )[1]
+                },
                 prior_earnings_event_keys=prior_keys,
             )
-            assert override_calls == [SESSION.isoformat()]
+            assert override_calls == [(SESSION.isoformat(), prior_keys)]
             assert "error" not in all_override["finnhub"]
 
         # News calls MUST go ONLY to FRESH1 and FRESH2 — ZERO calls for PRIOR1, PRIOR2, or TINY!
@@ -676,7 +681,7 @@ class TestUpstreamAdmissionAndFiveStrategies:
 
 
 # ---------------------------------------------------------------------------
-# 3. DataAcquisitionService.fetch_missing_prices Day-1 IPO Canary Probe
+# 3. Alpaca SIP Close History Day-1 IPO Canary & Outage Boundary Probes
 # ---------------------------------------------------------------------------
 
 
@@ -692,37 +697,43 @@ class TestAlpacaSIPCloseHistoryProbes:
                 actions_source=AlpacaCorporateActionsSource(now=lambda: NOW),
                 now=lambda: NOW,
             )
-            svc = DataAcquisitionService({}, price_source=ps)
-            with pytest.raises(SourceFetchError) as exc_info:
-                svc.fetch_missing_prices(
-                    ["DAY1IPO"],
-                    "2026-09-01",
-                    SESSION.isoformat(),
-                    strict=True,
-                )
+            res = ps.fetch_close_history(
+                ["DAY1IPO"],
+                date(2026, 9, 1),
+                SESSION,
+                now=NOW,
+            )
             assert replay.yfinance_calls == []
-        assert exc_info.value.reason_code == "invalid_response"
-        assert exc_info.value.failed_operations == {"DAY1IPO": "invalid_response"}
+        assert res.provider_outage is False
+        assert res.closes == {}
+        assert res.missing == ("DAY1IPO",)
 
     def test_sip_outage_raises_provider_error(self) -> None:
         from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
-
-        svc = DataAcquisitionService(
-            {},
-            price_source=SimpleNamespace(
-                fetch_close_history=lambda *_a, **_kw: CloseHistoryResult(
-                    closes={}, missing=("DAY1IPO",), provider_outage=True
-                )
-            ),
+        from tradingagents.strategies.orchestration.daily_pipeline import (
+            DailyRunner,
+            _StagingOutageAbort,
         )
-        with pytest.raises(SourceFetchError) as exc_info:
-            svc.fetch_missing_prices(
-                ["DAY1IPO"],
-                "2026-09-01",
-                SESSION.isoformat(),
-                strict=True,
+
+        runner = object.__new__(DailyRunner)
+        runner.config = SimpleNamespace(
+            portfolio_policy=SimpleNamespace(volatility_lookback_sessions=60, annualized_volatility_floor=0.15)
+        )
+        runner.data_acquisition = DataAcquisitionService({})
+        runner._price_source = SimpleNamespace(
+            fetch_close_history=lambda *_a, **_kw: CloseHistoryResult(
+                closes={}, missing=("DAY1IPO",), provider_outage=True
             )
-        assert exc_info.value.reason_code == "provider_error"
+        )
+        with pytest.raises(_StagingOutageAbort, match="provider_error"):
+            runner._run_phase3b_candidate_volatility(
+                SESSION,
+                NOW,
+                {"yfinance": {"prices": {}}},
+                {"3m": ([{"ticker": "DAY1IPO"}], {}, ())},
+                lambda *_a, **_kw: None,
+                lambda *_a, **_kw: None,
+            )
 
     def test_sip_partial_closes_and_transient_recovery(self) -> None:
         from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
@@ -741,23 +752,15 @@ class TestAlpacaSIPCloseHistoryProbes:
                     return CloseHistoryResult(closes={}, missing=tuple(tickers), provider_outage=False)
                 return CloseHistoryResult(closes={"RECOVER": recover_df}, missing=(), provider_outage=False)
 
-        # Case A: missing symbol fails closed cleanly
-        svc_partial = DataAcquisitionService({}, price_source=_SeqPriceSource())
-        with pytest.raises(SourceFetchError) as exc_info:
-            svc_partial.fetch_missing_prices(
-                ["DAY1IPO"], "2026-10-01", SESSION.isoformat(), strict=True
-            )
-        assert exc_info.value.reason_code == "invalid_response"
-        assert exc_info.value.failed_operations == {"DAY1IPO": "invalid_response"}
-
-        # Case B: healthy SIP fetch populates price_cache & succeeds
-        calls.clear()
         ps = _SeqPriceSource()
-        ps.fetch_close_history(["warmup"], SESSION, SESSION)
-        svc_recover = DataAcquisitionService({}, price_source=ps)
-        recovered = svc_recover.fetch_missing_prices(
-            ["RECOVER"], "2026-10-01", SESSION.isoformat(), strict=True
-        )
-        assert "RECOVER" in recovered and "RECOVER" in svc_recover.price_cache
-        assert len(recovered["RECOVER"]) == 30
-        assert calls == [["warmup"], ["RECOVER"]]
+        first = ps.fetch_close_history(["DAY1IPO"], date(2026, 10, 1), SESSION, now=NOW)
+        assert first.provider_outage is False
+        assert first.closes == {}
+        assert first.missing == ("DAY1IPO",)
+
+        recovered = ps.fetch_close_history(["RECOVER"], date(2026, 10, 1), SESSION, now=NOW)
+        assert recovered.provider_outage is False
+        assert recovered.missing == ()
+        assert "RECOVER" in recovered.closes
+        assert len(recovered.closes["RECOVER"]) == 30
+        assert calls == [["DAY1IPO"], ["RECOVER"]]

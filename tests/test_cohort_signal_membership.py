@@ -132,7 +132,6 @@ def test_completed_policy_replay_ignores_later_horizon_inputs(
             pytest.fail("completed staging replay attempted fresh quote/model work")
 
         monkeypatch.setattr(PortfolioCommittee, "__init__", forbidden)
-        monkeypatch.setattr(engine.data_acquisition, "fetch_missing_prices", forbidden)
         replay = engine.screen_and_stage(
             **{
                 **call,

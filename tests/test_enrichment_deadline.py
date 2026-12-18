@@ -13,7 +13,7 @@ def test_daily_enrichment_receives_original_absolute_model_deadline(pipeline, mo
         screening_deadlines.append(current_model_deadline())
         return screen(*args, **kwargs)
 
-    def observed_enrichment(signals):
+    def observed_enrichment(signals, **kwargs):
         enrichment_deadlines.append(current_provider_deadline("enrichment"))
         return {}
 

@@ -183,7 +183,8 @@ def test_native_orchestrator_recovers_gap_inventory_and_protection(kind,gap):
 
 
 def _native_gap(skip, action_kind='split'):
-    from test_30day_simulation import _authoritative_orchestrator, AuthoritativePriceSource, CohortConfig
+    from tradingagents.strategies.config import CohortConfig
+    from test_cohort_lifecycle import AuthoritativePriceSource, _authoritative_orchestrator
     from tradingagents.strategies.execution import SignalRecord, OrderIntent, Fill
     from tradingagents.strategies.trading_calendar import session_close,session_open
     from datetime import datetime, timezone

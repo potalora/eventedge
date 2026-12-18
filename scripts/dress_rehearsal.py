@@ -36,6 +36,7 @@ if str(_SCRIPT_REPO_ROOT) not in sys.path:
 from tradingagents.cli import SECRET_ENV_ALLOWLIST
 from tradingagents.strategies.data_sources.http_client import strip_url_query
 from tradingagents.strategies.execution.alpaca_daily_bar import HISTORICAL_DELAY
+from tradingagents.strategies.metrics.models import has_blocking_candidate_issues
 from tradingagents.strategies.trading_calendar import (
     is_session,
     latest_completed_session,
@@ -377,9 +378,9 @@ def run_rehearsal(args: argparse.Namespace, *, run_proc: Any = subprocess.run) -
                     failures.append(f"{sess} staging_valid={staging_valid!r} (expected True)")
                 if not issues_present:
                     failures.append(f"{sess} missing candidate_input_issues in operational report")
-                elif candidate_issues != []:
+                elif not isinstance(candidate_issues, list) or has_blocking_candidate_issues(candidate_issues):
                     count = len(candidate_issues) if isinstance(candidate_issues, list) else 1
-                    failures.append(f"{sess} candidate_input_issues={count} (expected [])")
+                    failures.append(f"{sess} blocking candidate_input_issues={count} (expected 0 blocking)")
                 if not diags_present:
                     failures.append(f"{sess} missing diagnostics in operational report")
                 elif diagnostics != []:

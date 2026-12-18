@@ -138,7 +138,7 @@ def test_short_history_candidates_stay_clean_across_16_books_and_replay(
     try:
         assert len(results) == len(staged) == 16
         assert orchestrator._epoch_id is not None
-        issues = orchestrator._metric_store.read_candidate_input_issues(
+        issues = orchestrator.generation_db.read_candidate_input_issues(
             orchestrator._epoch_id, STAGE_SESSION
         )
         assert [(issue.ticker, issue.dependency_kind, issue.reason_code, issue.severity) for issue in issues] == [
@@ -225,27 +225,25 @@ def test_mixed_short_history_and_genuine_fault_fails_closed(tmp_path, monkeypatc
         fault_frame = base_zkh.iloc[:0]
 
     if fault == "provider_error":
-        original_validate = DailyRunner._run_candidate_volatility_validation
+        from types import SimpleNamespace
+        from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
+        from test_shared_policy_volatility_evidence import _invalid_pending_history
 
-        def validate_with_zkh_error(self, state):
-            service = self.data_acquisition
-            original_fetch = service.fetch_missing_prices
+        def _fetch_close_history(tickers, *_a, **_kw):
+            closes = {}
+            missing = []
+            for tk in tickers:
+                if tk == "ZKH":
+                    closes[tk] = _invalid_pending_history("duplicate")
+                elif tk == "UI":
+                    closes[tk] = _history(0.031).tail(12)
+                else:
+                    missing.append(tk)
+            return CloseHistoryResult(closes=closes, missing=tuple(missing), provider_outage=False)
 
-            def fetch_with_error(tickers, start, end, *, strict=False):
-                if tuple(tickers) == ("ZKH",):
-                    raise SourceFetchError(
-                        "fixture isolated provider error",
-                        reason_code="invalid_response",
-                        failed_operations={"ZKH": "invalid_response"},
-                    )
-                return original_fetch(tickers, start, end, strict=strict)
-
-            monkeypatch.setattr(service, "fetch_missing_prices", fetch_with_error)
-            return original_validate(self, state)
-
-        monkeypatch.setattr(
-            DailyRunner, "_run_candidate_volatility_validation", validate_with_zkh_error
-        )
+        ps = SimpleNamespace(fetch_close_history=_fetch_close_history)
+    else:
+        ps = None
 
     staged = {}
     orchestrator, results, _ = _run_staging_matrix(
@@ -260,10 +258,11 @@ def test_mixed_short_history_and_genuine_fault_fails_closed(tmp_path, monkeypatc
         },
         signal_tickers=("NCL", "UI", "ZKH"),
         stage_observations=staged,
+        price_source=ps,
     )
     try:
         assert orchestrator._epoch_id is not None
-        issues = orchestrator._metric_store.read_candidate_input_issues(
+        issues = orchestrator.generation_db.read_candidate_input_issues(
             orchestrator._epoch_id, STAGE_SESSION
         )
         by_ticker = {issue.ticker: (issue.reason_code, issue.severity) for issue in issues}
@@ -336,7 +335,7 @@ def test_mixed_short_history_and_blocking_provider_outage_fails_closed(tmp_path,
         price_source=SimpleNamespace(resolve_candidate_daily_bars=resolve),
     )
     try:
-        issues = orchestrator._metric_store.read_candidate_input_issues(
+        issues = orchestrator.generation_db.read_candidate_input_issues(
             orchestrator._epoch_id, STAGE_SESSION
         )
         assert {(i.ticker, i.dependency_kind, i.severity) for i in issues} == {

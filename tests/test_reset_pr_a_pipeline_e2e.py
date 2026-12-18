@@ -270,7 +270,7 @@ def test_e2e_sip_liquidity_prefilter_excludes_absent_and_penny_pre_llm(
             assert any("AAPL" in p for p in gemini_prompts)
             assert any("MSFT" in p for p in gemini_prompts)
 
-            health = runner._metric_store.read_strategy_health(
+            health = runner.generation_db.read_strategy_health(
                 runner._epoch_id, session=DAY2
             )
             assert len(health) == 2
@@ -501,47 +501,30 @@ def test_e2e_multi_session_upstream_dedup_carryover_and_partial_replay_determini
             price_source=_real_price_source(now_d2),
             strategies=[EarningsCallStrategy()],
         ) as runner:
-            orig_stage = runner._stage_cohort
+            orig_stage = runner._stage_cohort_in_tx
             failed_3m_once = False
 
-            def _fail_3m_once(book, state, *args, **kwargs):
+            def _fail_3m_once(book, *args, **kwargs):
                 nonlocal failed_3m_once
                 if book.config.horizon == "3m" and not failed_3m_once:
                     failed_3m_once = True
                     raise RuntimeError("simulated transient 3m staging crash")
-                return orig_stage(book, state, *args, **kwargs)
+                return orig_stage(book, *args, **kwargs)
 
-            monkeypatch.setattr(runner, "_stage_cohort", _fail_3m_once)
-            res_d2_partial = runner.run_daily(DAY2.isoformat())
+            monkeypatch.setattr(runner, "_stage_cohort_in_tx", _fail_3m_once)
+            with pytest.raises(RuntimeError, match="simulated transient 3m staging crash"):
+                runner.run_daily(DAY2.isoformat())
 
             # Day-1 timely MSFT skipped upstream in Finnhub news AND pre-LLM!
             assert "MSFT" not in day2_news_run1
             assert "GD" in day2_news_run1
             assert all("MSFT" not in p for p in day2_prompts_run1)
 
-            assert res_d2_partial["horizon_30d_size_50k"]["error"] is False
-            assert res_d2_partial["horizon_30d_size_50k"]["staging_valid"] is True
-            assert res_d2_partial["horizon_30d_size_50k"]["degraded"] is False
-            assert res_d2_partial["horizon_3m_size_50k"]["error"] is True
+            # Atomic TX 2 rolled back all 12 staging tables cleanly across both cohorts.
+            assert runner.generation_db.read_strategy_health(runner._epoch_id, session=DAY2) == ()
+            assert all(not b.ledger.staging_completed(DAY2, runner._epoch_id, b.policy_id) for b in runner.cohorts)
 
-            # GD cutoff-late carryover reached Day 2 timely staging in 30d!
-            d2_30d_sigs = res_d2_partial["horizon_30d_size_50k"]["signals"]
-            assert [s["ticker"] for s in d2_30d_sigs] == ["GD"]
-            assert not res_d2_partial["horizon_30d_size_50k"]["cutoff_late"]
-
-            health_d2_before = {
-                rec.policy_id: rec
-                for rec in runner._metric_store.read_strategy_health(
-                    runner._epoch_id, session=DAY2
-                )
-            }
-            for rec in health_d2_before.values():
-                assert rec.evidence["discovered_count"] == 2
-                excl = {row["ticker"]: row["reason"] for row in rec.evidence["admission_manifest"]["excluded"]}
-                assert excl == {"MSFT": "prior_evaluated"}
-                assert rec.evidence["source_coverage"]["finnhub"]["earnings_news_skipped_prior"] == 1
-
-    # --- Day 2 (2026-12-08) Partial Replay: 30d already completed, 3m resumes ---
+    # --- Day 2 (2026-12-08) Atomic Recovery after TX 2 Rollback ---
     day2_news_replay: list[str] = []
     day2_prompts_replay: list[str] = []
     with RealWireReplay(
@@ -562,27 +545,28 @@ def test_e2e_multi_session_upstream_dedup_carryover_and_partial_replay_determini
         ) as runner:
             res_d2_replay = runner.run_daily(DAY2.isoformat())
 
-            # Partial replay must NOT trigger immutable health_id conflict or re-fetch MSFT!
+            # Atomic TX 2 recovery completes both cohorts and still skips Day-1 MSFT!
             assert "MSFT" not in day2_news_replay
             assert all("MSFT" not in p for p in day2_prompts_replay)
             for name, row in res_d2_replay.items():
-                assert row["error"] is False, f"{name} failed on partial replay: {row}"
+                assert row["error"] is False, f"{name} failed on atomic recovery: {row}"
                 assert row["staging_valid"] is True
                 assert row["degraded"] is False
                 assert [s["ticker"] for s in row["signals"]] == ["GD"]
-            assert res_d2_replay["horizon_30d_size_50k"]["replayed"] is True
-            assert res_d2_replay["horizon_3m_size_50k"]["replayed"] is False
+                assert row["replayed"] is False
 
             health_d2_after = {
                 rec.policy_id: rec
-                for rec in runner._metric_store.read_strategy_health(
+                for rec in runner.generation_db.read_strategy_health(
                     runner._epoch_id, session=DAY2
                 )
             }
-            assert set(health_d2_after) == set(health_d2_before)
-            for pid, rec in health_d2_after.items():
-                assert rec.evidence["admission_manifest"] == health_d2_before[pid].evidence["admission_manifest"]
-                assert rec.evidence["source_coverage"] == health_d2_before[pid].evidence["source_coverage"]
+            assert set(health_d2_after) == {"foundation-30d", "foundation-3m"}
+            for rec in health_d2_after.values():
+                assert rec.evidence["discovered_count"] == 2
+                excl = {row["ticker"]: row["reason"] for row in rec.evidence["admission_manifest"]["excluded"]}
+                assert excl == {"MSFT": "prior_evaluated"}
+                assert rec.evidence["source_coverage"]["finnhub"]["earnings_news_skipped_prior"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -701,7 +685,7 @@ def test_e2e_deferred_govt_contracts_preserves_prior_and_blocked_manifest(
                 assert row["degraded"] is False
                 assert [s["ticker"] for s in row["signals"]] == ["LMT"]
 
-            health_d1 = runner._metric_store.read_strategy_health(
+            health_d1 = runner.generation_db.read_strategy_health(
                 runner._epoch_id, session=DAY1
             )
             assert len(health_d1) == 2
@@ -750,7 +734,7 @@ def test_e2e_deferred_govt_contracts_preserves_prior_and_blocked_manifest(
                 assert row["degraded"] is False
                 assert row["signals"] == []
 
-            health_d2 = runner._metric_store.read_strategy_health(
+            health_d2 = runner.generation_db.read_strategy_health(
                 runner._epoch_id, session=DAY2
             )
             assert len(health_d2) == 2
@@ -818,7 +802,7 @@ def test_tampered_isolated_candidate_issue_fails_closed_on_completed_replay(
             assert runner._epoch_id is not None
 
             # Insert a tampered volatility_history/insufficient_history row directly in SQLite.
-            with runner._metric_store.db.transaction(immediate=True) as conn:
+            with runner.generation_db.transaction(immediate=True) as conn:
                 conn.execute(
                     """INSERT INTO candidate_input_issues (
                            issue_id, epoch_id, session, dependency_kind, ticker, payload_json, created_at

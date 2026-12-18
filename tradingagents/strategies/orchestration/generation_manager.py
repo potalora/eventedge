@@ -86,32 +86,18 @@ def _resolve_state_dir(repo_root: Path, raw_state_dir: str) -> Path:
 
 
 def _count_completed_sessions(repo_root: Path, row: Mapping[str, Any]) -> int:
-    """Count distinct completed sessions, excluding failed latest ``run_history`` dates.
-
-    Reuses ``read_generation_session_status`` so partially written legacy/crashed
-    sessions (e.g. ``session_runs.valid=1`` without full ``staging_runs`` and
-    ``account_snapshots``) do not inflate the count, and ensures an explicit
-    non-completed latest ``run_history`` outcome (e.g. ``outcome='failed'`` on
-    legacy ``gen_007`` ``2026-12-01``) overrides stale DB rows for that date.
-    """
+    """Count distinct completed sessions, excluding failed latest ``run_history`` dates."""
     latest_history: dict[str, bool] = {}
     for entry in row.get("run_history") or []:
-        if not isinstance(entry, Mapping):
-            continue
-        raw_date = entry.get("date")
-        if not isinstance(raw_date, str):
-            continue
-        session_date = raw_date.strip()
-        if not session_date:
-            continue
-        latest_history[session_date] = _is_completed_history_entry(entry)
-
+        if isinstance(entry, Mapping) and isinstance(entry.get("date"), str):
+            session_date = entry["date"].strip()
+            if session_date:
+                latest_history[session_date] = _is_completed_history_entry(entry)
     completed_history = {d for d, ok in latest_history.items() if ok}
     failed_history = {d for d, ok in latest_history.items() if not ok}
 
     db_complete: set[str] = set()
-    state_dir = _resolve_state_dir(repo_root, str(row.get("state_dir", "")))
-    db_path = state_dir / GENERATION_DB_FILENAME
+    db_path = _resolve_state_dir(repo_root, str(row.get("state_dir", ""))) / GENERATION_DB_FILENAME
     if db_path.is_file():
         raw_cfg = row.get("config_file")
         cfg_path = (
@@ -136,7 +122,6 @@ def _count_completed_sessions(repo_root: Path, row: Mapping[str, Any]) -> int:
             }
         except Exception:
             db_complete = set()
-
     return len((db_complete - failed_history) | completed_history)
 
 
@@ -165,17 +150,11 @@ class GenerationManager:
     def manifest_path(self) -> Path:
         return self._manifest_path
 
-    # ------------------------------------------------------------------
-    # Read API
-    # ------------------------------------------------------------------
-
     def list_generations(self) -> list[GenerationInfo]:
-        manifest = self._load_manifest()
-        return [GenerationInfo.from_manifest_row(row) for row in manifest["generations"]]
+        return [GenerationInfo.from_manifest_row(r) for r in self._load_manifest()["generations"]]
 
     def get_generation(self, gen_id: str) -> GenerationInfo | None:
-        manifest = self._load_manifest()
-        row = self._find_gen(manifest, gen_id)
+        row = self._find_gen(self._load_manifest(), gen_id)
         return None if row is None else GenerationInfo.from_manifest_row(row)
 
     def active_generations(self) -> list[GenerationInfo]:
@@ -183,12 +162,10 @@ class GenerationManager:
 
     def check_two_gen_circuit_breaker(self) -> tuple[bool, str | None]:
         """Return ``(tripped, reason)`` if the last 2 generations each completed <= 1 session."""
-        manifest = self._load_manifest()
-        rows = manifest["generations"]
+        rows = self._load_manifest()["generations"]
         if len(rows) < 2:
             return False, None
-        recent = rows[-2:]
-        counts = [(str(r["gen_id"]), _count_completed_sessions(self._repo_root, r)) for r in recent]
+        counts = [(str(r["gen_id"]), _count_completed_sessions(self._repo_root, r)) for r in rows[-2:]]
         if all(count <= 1 for _, count in counts):
             summary = ", ".join(f"{gid}={cnt}" for gid, cnt in counts)
             return (
@@ -197,10 +174,6 @@ class GenerationManager:
                 "diagnose shared fault boundary or pass --force-circuit-breaker",
             )
         return False, None
-
-    # ------------------------------------------------------------------
-    # Lifecycle mutations
-    # ------------------------------------------------------------------
 
     def start_generation(
         self,
@@ -221,13 +194,8 @@ class GenerationManager:
 
         profile = read_generation_config_bytes(config_file) if config_file is not None else None
         manifest = self._load_manifest()
-
         commit = git_commit if git_commit is not None else self._git_output("rev-parse", "HEAD")
-        branch = (
-            git_branch
-            if git_branch is not None
-            else self._git_output("rev-parse", "--abbrev-ref", "HEAD")
-        )
+        branch = git_branch if git_branch is not None else self._git_output("rev-parse", "--abbrev-ref", "HEAD")
         gen_id = self._next_gen_id(manifest)
         state_dir = self._generations_dir / gen_id
         self._reject_symlinks(state_dir)
@@ -236,16 +204,13 @@ class GenerationManager:
 
         state_dir.mkdir(parents=True, exist_ok=False)
         frozen_config: Path | None = None
+        file_sha: str | None = None
         if profile is not None:
             raw_bytes, _, file_sha = profile
             frozen_config = state_dir / FROZEN_CONFIG_NAME
             atomic_write_text(frozen_config, raw_bytes.decode("utf-8"))
-        else:
-            file_sha = None
 
-        # Bootstrap unified generation.sqlite3 so read-only status/dashboard work immediately.
         GenerationDB(state_dir / GENERATION_DB_FILENAME)
-
         info = GenerationInfo(
             gen_id=gen_id,
             git_commit=commit,
@@ -258,18 +223,12 @@ class GenerationManager:
             config_file=str(frozen_config) if frozen_config is not None else None,
             config_sha256=file_sha,
         )
-        record = self._serialize_info(info)
-        manifest["generations"].append(record)
+        manifest["generations"].append(self._serialize_info(info))
         self._save_manifest(manifest)
         logger.info("Started generation %s at %s", gen_id, commit[:12])
         return info
 
-    def retire_generation(
-        self,
-        gen_id: str,
-        *,
-        reason: str | None = None,
-    ) -> GenerationInfo:
+    def retire_generation(self, gen_id: str, *, reason: str | None = None) -> GenerationInfo:
         """Mark a generation retired, preserving ``generation.sqlite3``."""
         manifest = self._load_manifest()
         row = self._require_gen(manifest, gen_id)
@@ -277,37 +236,22 @@ class GenerationManager:
         if reason is not None and reason.strip():
             row["retired_reason"] = reason.strip()
         self._save_manifest(manifest)
-
         logger.info("Retired generation %s", gen_id)
         return GenerationInfo.from_manifest_row(row)
 
     def record_run_history(
-        self,
-        gen_id: str,
-        entry: Mapping[str, Any],
-        *,
-        max_entries: int = _MAX_RUN_HISTORY,
+        self, gen_id: str, entry: Mapping[str, Any], *, max_entries: int = _MAX_RUN_HISTORY
     ) -> None:
         """Atomically append one bounded run-history entry for ``gen_id``."""
         manifest = self._load_manifest()
         row = self._require_gen(manifest, gen_id)
-        history = list(row.get("run_history") or [])
-        history.append(dict(entry))
-        row["run_history"] = history[-max_entries:]
+        row["run_history"] = [*list(row.get("run_history") or []), dict(entry)][-max_entries:]
         self._save_manifest(manifest)
-
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
 
     def _git_output(self, *args: str) -> str:
         try:
             proc = subprocess.run(
-                ["git", *args],
-                cwd=self._repo_root,
-                capture_output=True,
-                text=True,
-                check=True,
+                ["git", *args], cwd=self._repo_root, capture_output=True, text=True, check=True
             )
             return proc.stdout.strip()
         except (OSError, subprocess.CalledProcessError) as exc:
@@ -320,28 +264,24 @@ class GenerationManager:
 
     @staticmethod
     def _serialize_info(info: GenerationInfo) -> dict[str, Any]:
-        record = asdict(info)
-        for optional in ("config_file", "config_sha256", "retired_reason"):
-            if record.get(optional) is None:
-                record.pop(optional, None)
-        return record
+        return {
+            k: v
+            for k, v in asdict(info).items()
+            if not (k in {"config_file", "config_sha256", "retired_reason"} and v is None)
+        }
 
     @staticmethod
     def _next_gen_id(manifest: Mapping[str, Any]) -> str:
-        max_num = 0
-        for row in manifest["generations"]:
-            try:
-                max_num = max(max_num, int(str(row["gen_id"]).split("_")[1]))
-            except (IndexError, ValueError):
-                continue
-        return f"gen_{max_num + 1:03d}"
+        nums = [
+            int(parts[1])
+            for row in manifest["generations"]
+            if len(parts := str(row["gen_id"]).split("_")) > 1 and parts[1].isdigit()
+        ]
+        return f"gen_{max(nums, default=0) + 1:03d}"
 
     @staticmethod
     def _find_gen(manifest: Mapping[str, Any], gen_id: str) -> dict[str, Any] | None:
-        for row in manifest["generations"]:
-            if row["gen_id"] == gen_id:
-                return row
-        return None
+        return next((r for r in manifest["generations"] if r["gen_id"] == gen_id), None)
 
     def _require_gen(self, manifest: Mapping[str, Any], gen_id: str) -> dict[str, Any]:
         row = self._find_gen(manifest, gen_id)
@@ -351,8 +291,7 @@ class GenerationManager:
 
     def _load_manifest(self) -> dict[str, Any]:
         try:
-            raw = self._manifest_path.read_text(encoding="utf-8")
-            data = json.loads(raw)
+            data = json.loads(self._manifest_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {"generations": []}
         except (ValueError, OSError) as exc:
@@ -379,13 +318,12 @@ class GenerationManager:
                 raise GenerationManifestError("generation manifest has invalid or duplicate gen_id")
             if row["status"] not in _VALID_STATUSES:
                 raise GenerationManifestError(f"generation manifest has invalid status {row['status']!r}")
-            if "config_file" in row or "config_sha256" in row:
-                if (
-                    not isinstance(row.get("config_file"), str)
-                    or not isinstance(row.get("config_sha256"), str)
-                    or not _SHA256_RE.fullmatch(row["config_sha256"])
-                ):
-                    raise GenerationManifestError("generation manifest has invalid configuration identity")
+            if ("config_file" in row or "config_sha256" in row) and (
+                not isinstance(row.get("config_file"), str)
+                or not isinstance(row.get("config_sha256"), str)
+                or not _SHA256_RE.fullmatch(row["config_sha256"])
+            ):
+                raise GenerationManifestError("generation manifest has invalid configuration identity")
             seen.add(gen_id)
 
     def _save_manifest(self, data: Mapping[str, Any]) -> None:

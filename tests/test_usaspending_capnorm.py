@@ -105,7 +105,8 @@ def test_absolute_legacy_default_is_identical_and_adds_no_cap_norm_keys():
         data, SESSION_DATE, {"scoring_mode": "absolute_legacy", "analysis_budget": 5}
     )
 
-    assert len(implicit) == 2
+    assert len(implicit) == 1
+    assert implicit.admission_manifest["scope_exclusions"]["unverified_recipient_issuer"] == 1
     assert [(c.ticker, c.score, c.raw_signal_score, c.journal_only, c.metadata) for c in implicit] == [
         (c.ticker, c.score, c.raw_signal_score, c.journal_only, c.metadata) for c in explicit
     ]
@@ -286,9 +287,8 @@ def test_verified_missing_mcap_ranks_ahead_of_unverified_contractor():
         SESSION_DATE,
         {"scoring_mode": "cap_normalized", "analysis_budget": 5},
     )
-    assert [c.ticker for c in both] == ["BA", ""]
-    assert both[1].metadata["non_actionable_reason"] == "unverified_recipient_issuer"
-    assert both[1].metadata["cap_norm_status"] == "unverified_issuer"
+    assert [c.ticker for c in both] == ["BA"]
+    assert both.admission_manifest["scope_exclusions"]["unverified_recipient_issuer"] == 1
 
 
 def test_apply_cap_normalization_is_pure_and_promotes_post_screen_candidates():
@@ -340,11 +340,9 @@ def test_apply_cap_normalization_is_pure_and_promotes_post_screen_candidates():
     assert by_ticker["KTOS"].score == pytest.approx(0.5)
     assert by_ticker["KTOS"].metadata["cap_tier"] == "small"
 
+    assert pre_screen.admission_manifest["scope_exclusions"]["unverified_recipient_issuer"] == 1
     assert by_ticker["LMT"].journal_only is True
     assert by_ticker["LMT"].metadata["non_actionable_reason"] == "missing_market_cap"
-
-    assert by_ticker[""].journal_only is True
-    assert by_ticker[""].metadata["non_actionable_reason"] == "unverified_recipient_issuer"
 
     # Non-market-cap journal_only reason must NOT be cleared on enrichment
     assert by_ticker["GD"].journal_only is True
@@ -428,7 +426,10 @@ def test_external_crosswalk_requires_both_path_and_matching_sha256(tmp_path):
     )
     actionable = [c for c in res if not c.journal_only]
     assert [(c.metadata["award_id"], c.ticker, c.score) for c in actionable] == [("OK", "OWID", pytest.approx(0.5))]
-    assert len([c for c in res if c.journal_only]) == 4
+    assert len([c for c in res if c.journal_only]) == 0
+    scope = res.admission_manifest["scope_exclusions"]
+    assert scope["unverified_recipient_issuer"] == 3
+    assert scope["lookup_failed"] == 1
 
 
 def test_sec_crosswalk_builder_omits_ambiguous_preserves_base_and_guards_repo_root(tmp_path, monkeypatch):

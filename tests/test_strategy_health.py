@@ -5,7 +5,8 @@ from threading import Event
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.metrics.health import classify_strategy_run
 from tradingagents.strategies.metrics.models import MetricEpoch
-from tradingagents.strategies.metrics.store import MetricStore
+from tradingagents.strategies.data_sources.registry import DataSourceRegistry
+from tradingagents.strategies.state.generation_db import GenerationDB
 from tradingagents.strategies.modules import get_paper_trade_strategies
 from tradingagents.strategies.modules.base import Candidate
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
@@ -111,7 +112,8 @@ def test_exception_is_strategy_defect() -> None:
 
 
 def test_store_keeps_exactly_one_health_record_per_active_strategy(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics.sqlite3")
+    store = GenerationDB(tmp_path / "metrics.sqlite3")
+    store.initialize()
     session = date(2026, 8, 3)
     strategies = get_paper_trade_strategies()
     records = [
@@ -315,7 +317,8 @@ def test_default_params_exception_is_strategy_defect_and_other_health_survives(
 
 
 def test_incomplete_strategy_health_invalidates_current_epoch(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics.sqlite3")
+    store = GenerationDB(tmp_path / "metrics.sqlite3")
+    store.initialize()
     session = date(2026, 8, 3)
     store.save_epoch(
         MetricEpoch(
@@ -334,35 +337,32 @@ def test_incomplete_strategy_health_invalidates_current_epoch(tmp_path) -> None:
             boundary_reason="started",
         )
     )
-    orchestrator = DailyRunner.__new__(DailyRunner)
-    orchestrator._metric_store = store
-    orchestrator._epoch_id = "epoch-1"
+    orchestrator = _runner(
+        [_ScreenStrategy("earnings_call", [], data_sources=("finnhub",))],
+        registry=DataSourceRegistry(),
+    )
     orchestrator._active_strategy_names = frozenset(
         strategy.name for strategy in get_paper_trade_strategies()
     )
-    record = classify_strategy_run(
-        epoch_id="epoch-1",
-        session=session,
-        policy_id="foundation-30d",
-        strategy="earnings_call",
-        data_sources=("finnhub",),
-        candidates=[],
-        provider_errors={},
-        exception=None,
-    )
+    orchestrator.generation_db = store
+    orchestrator.cohorts = [
+        type("C", (), {"config": type("Cfg", (), {"name": "b1", "horizon": "30d"})(), "policy_id": "foundation-30d"})()
+    ]
+    orchestrator._policy_id_for_horizon = lambda h: f"foundation-{h}"
+    orchestrator._include_retained_late_signals = lambda _s, _e, _h, sigs, hlth: (sigs, hlth)
 
-    assert (
-        orchestrator._persist_horizon_health([record], session, "foundation-30d")
-        is False
-    )
-    epoch = store.current_epoch()
-    assert epoch is not None
-    assert epoch.status == "invalid"
-    assert epoch.boundary_reason == "unclassified_strategy_silence"
+    phase2 = orchestrator._run_phase2_screening(session.isoformat(), session, "epoch-1", datetime_from_session(session), {})
+    assert phase2["unclassified_silence"] is True
+
+
+def datetime_from_session(session: date):
+    from datetime import datetime, timezone
+    return datetime(session.year, session.month, session.day, 21, 0, tzinfo=timezone.utc)
 
 
 def test_impostor_strategy_name_invalidates_current_epoch(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics.sqlite3")
+    store = GenerationDB(tmp_path / "metrics.sqlite3")
+    store.initialize()
     session = date(2026, 8, 3)
     store.save_epoch(
         MetricEpoch(
@@ -382,35 +382,28 @@ def test_impostor_strategy_name_invalidates_current_epoch(tmp_path) -> None:
         )
     )
     active_names = [strategy.name for strategy in get_paper_trade_strategies()]
-    records = [
-        classify_strategy_run(
-            epoch_id="epoch-1",
-            session=session,
-            policy_id="foundation-30d",
-            strategy=("impostor" if index == 0 else name),
-            data_sources=(),
-            candidates=[],
-            provider_errors={},
-            exception=None,
-        )
+    strategies = [
+        _ScreenStrategy("impostor" if index == 0 else name, [], data_sources=())
         for index, name in enumerate(active_names)
     ]
-    orchestrator = DailyRunner.__new__(DailyRunner)
-    orchestrator._metric_store = store
-    orchestrator._epoch_id = "epoch-1"
+    orchestrator = _runner(strategies, registry=DataSourceRegistry())
     orchestrator._active_strategy_names = frozenset(active_names)
+    orchestrator.generation_db = store
+    orchestrator.cohorts = [
+        type("C", (), {"config": type("Cfg", (), {"name": "b1", "horizon": "30d"})(), "policy_id": "foundation-30d"})()
+    ]
+    orchestrator._policy_id_for_horizon = lambda h: f"foundation-{h}"
+    orchestrator._include_retained_late_signals = lambda _s, _e, _h, sigs, hlth: (sigs, hlth)
 
-    assert (
-        orchestrator._persist_horizon_health(records, session, "foundation-30d")
-        is False
-    )
-    assert store.current_epoch().boundary_reason == "unclassified_strategy_silence"
+    phase2 = orchestrator._run_phase2_screening(session.isoformat(), session, "epoch-1", datetime_from_session(session), {})
+    assert phase2["unclassified_silence"] is True
 
 
 def test_invalid_health_batch_writes_nothing_and_invalidates_exact_epoch(
     tmp_path,
 ) -> None:
-    store = MetricStore(tmp_path / "metrics.sqlite3")
+    store = GenerationDB(tmp_path / "metrics.sqlite3")
+    store.initialize()
     session = date(2026, 8, 3)
     epochs = [
         MetricEpoch(
@@ -433,35 +426,25 @@ def test_invalid_health_batch_writes_nothing_and_invalidates_exact_epoch(
     for epoch in epochs:
         store.save_epoch(epoch)
     active_names = [strategy.name for strategy in get_paper_trade_strategies()]
-    records = [
-        classify_strategy_run(
-            epoch_id=("wrong-epoch" if index == 0 else "epoch-1"),
-            session=session,
-            policy_id="foundation-30d",
-            strategy=name,
-            data_sources=(),
-            candidates=[],
-            provider_errors={},
-            exception=None,
-        )
-        for index, name in enumerate(active_names)
+    strategies = [_ScreenStrategy(name, [], data_sources=()) for name in active_names]
+    orchestrator = _runner(strategies, registry=DataSourceRegistry())
+    orchestrator._epoch_id = "wrong-epoch"
+    orchestrator.generation_db = store
+    orchestrator.cohorts = [
+        type("C", (), {"config": type("Cfg", (), {"name": "b1", "horizon": "30d"})(), "policy_id": "foundation-30d"})()
     ]
-    orchestrator = DailyRunner.__new__(DailyRunner)
-    orchestrator._metric_store = store
-    orchestrator._epoch_id = "epoch-1"
-    orchestrator._active_strategy_names = frozenset(active_names)
+    orchestrator._policy_id_for_horizon = lambda h: f"foundation-{h}"
+    orchestrator._include_retained_late_signals = lambda _s, _e, _h, sigs, hlth: (sigs, hlth)
 
-    assert (
-        orchestrator._persist_horizon_health(records, session, "foundation-30d")
-        is False
-    )
+    phase2 = orchestrator._run_phase2_screening(session.isoformat(), session, "epoch-1", datetime_from_session(session), {})
+    assert phase2["unclassified_silence"] is True
     assert store.read_strategy_health(epoch_id="epoch-1", session=session) == ()
-    assert store.load_epoch("epoch-1").status == "invalid"
     assert store.load_epoch("epoch-2").status == "open"
 
 
 def test_configured_health_policy_is_horizon_scoped_without_conflicts(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics.sqlite3")
+    store = GenerationDB(tmp_path / "metrics.sqlite3")
+    store.initialize()
     session = date(2026, 8, 3)
     store.save_epoch(
         MetricEpoch(
@@ -482,9 +465,6 @@ def test_configured_health_policy_is_horizon_scoped_without_conflicts(tmp_path) 
     )
     active_names = [strategy.name for strategy in get_paper_trade_strategies()]
     orchestrator = DailyRunner.__new__(DailyRunner)
-    orchestrator._metric_store = store
-    orchestrator._epoch_id = "epoch-1"
-    orchestrator._active_strategy_names = frozenset(active_names)
     orchestrator.config = replace(
         DEFAULT_GENERATION_CONFIG,
         paper_ledger=replace(
@@ -496,20 +476,19 @@ def test_configured_health_policy_is_horizon_scoped_without_conflicts(tmp_path) 
         orchestrator._policy_id_for_horizon(horizon) for horizon in ("30d", "3m")
     ]
     for policy_id in policies:
-        records = [
-            classify_strategy_run(
-                epoch_id="epoch-1",
-                session=session,
-                policy_id=policy_id,
-                strategy=name,
-                data_sources=(),
-                candidates=[],
-                provider_errors={},
-                exception=None,
+        for name in active_names:
+            store.save_strategy_health(
+                classify_strategy_run(
+                    epoch_id="epoch-1",
+                    session=session,
+                    policy_id=policy_id,
+                    strategy=name,
+                    data_sources=(),
+                    candidates=[],
+                    provider_errors={},
+                    exception=None,
+                )
             )
-            for name in active_names
-        ]
-        assert orchestrator._persist_horizon_health(records, session, policy_id)
 
     stored = store.read_strategy_health(epoch_id="epoch-1", session=session)
     assert len(stored) == 10

@@ -19,7 +19,6 @@ from tradingagents.strategies.execution.price_source import (
     CorporateActionValidationError,
 )
 from tradingagents.strategies.metrics.epochs import EpochContext, EpochManager
-from tradingagents.strategies.metrics.store import MetricStore
 from tradingagents.strategies.modules.base import Candidate
 from tradingagents.strategies.modules.earnings_call import (
     EarningsCallStrategy,
@@ -186,13 +185,16 @@ def test_portfolio_committee_conviction_precedence_and_strict_validation():
 
 
 def _run_vix_error_case(tmp_path, monkeypatch, *, healthy_candidate: bool):
-    original = DailyRunner._run_candidate_volatility_validation
+    original = DailyRunner._run_phase3b_candidate_volatility
 
-    def validate(self, state):
-        state.shared_data["yfinance"]["error"] = "Yahoo VIX history failed: provider_error"
-        return original(self, state)
+    def validate(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips):
+        shared_data = {
+            **shared_data,
+            "yfinance": {**shared_data.get("yfinance", {}), "error": "Yahoo VIX history failed: provider_error"},
+        }
+        return original(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips)
 
-    monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", validate)
+    monkeypatch.setattr(DailyRunner, "_run_phase3b_candidate_volatility", validate)
     staged: dict = {}
     histories = {
         "NCL": _history(0.033),
@@ -217,7 +219,7 @@ def test_yfinance_vix_error_with_empty_quarantine_does_not_abort_cohorts(tmp_pat
     try:
         assert len(staged) == 16
         assert all(not row["error"] and row["staging_valid"] for row in results.values())
-        assert not owner._metric_store.read_candidate_input_issues(owner._epoch_id, SESSION)
+        assert not owner.generation_db.read_candidate_input_issues(owner._epoch_id, SESSION)
     finally:
         owner.close()
 
@@ -229,7 +231,7 @@ def test_yfinance_error_with_nonempty_quarantine_still_fails_closed(tmp_path, mo
     try:
         assert not staged
         assert all(row["error"] and not row["staging_valid"] for row in results.values())
-        assert not owner._metric_store.read_candidate_input_issues(owner._epoch_id, SESSION)
+        assert not owner.generation_db.read_candidate_input_issues(owner._epoch_id, SESSION)
     finally:
         owner.close()
 
@@ -365,8 +367,7 @@ def test_epoch_invalidate_current_sees_uncommitted_epoch_on_shared_conn_and_pres
     db = GenerationDB(tmp_path / GENERATION_DB_FILENAME, shared_connection=True)
     db.initialize()
     try:
-        store = MetricStore(db)
-        manager = EpochManager(store)
+        manager = EpochManager(db)
         ctx = EpochContext(
             generation_id="gen_w4",
             generation_commit="a" * 40,
@@ -385,12 +386,12 @@ def test_epoch_invalidate_current_sees_uncommitted_epoch_on_shared_conn_and_pres
             assert invalidated.status == "invalid"
             assert invalidated.boundary_reason == "missing_mark"
 
-        ro_store = MetricStore.open_existing(db.path)
-        assert ro_store.read_only is True
+        ro_store = GenerationDB.open_readonly(db.path)
+        assert ro_store.readonly is True
         loaded = ro_store.current_epoch()
         assert loaded is not None
         assert loaded.status == "invalid"
-        # Standalone readonly MetricStore still enforces PermissionError on writes.
+        # Standalone readonly GenerationDB still enforces PermissionError on writes.
         open_epoch = manager.ensure_epoch(ctx, date(2026, 8, 4))
         assert ro_store.current_epoch() == open_epoch
         with pytest.raises(PermissionError):

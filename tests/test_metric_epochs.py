@@ -17,10 +17,9 @@ from tradingagents.strategies.metrics.epochs import (
 from tradingagents.strategies.metrics.models import (
     METRIC_SCHEMA_VERSION,
     MetricEpoch,
-    OutcomeRecord,
     StrategyHealthRecord,
 )
-from tradingagents.strategies.metrics.store import MetricStore
+from tradingagents.strategies.state.generation_db import GenerationDB
 from tradingagents.strategies.metrics.models import CandidateInputIssue
 
 
@@ -60,26 +59,10 @@ def _epoch(
     )
 
 
-def _outcome(outcome_id: str = "outcome-1") -> OutcomeRecord:
-    return OutcomeRecord(
-        outcome_id=outcome_id,
-        signal_id="signal-1",
-        event_key="event-1",
-        epoch_id="epoch-1",
-        strategy="litigation",
-        policy_id="30d",
-        ticker="AAPL",
-        direction="long",
-        holding_sessions=5,
-        entry_session=date(2026, 8, 3),
-        exit_session=date(2026, 8, 10),
-        entry_price=Decimal("100.25"),
-        exit_price=Decimal("105.50"),
-        raw_return=Decimal("0.05236907730673316708"),
-        signed_return=Decimal("0.05236907730673316708"),
-        status="valid",
-        invalid_reason="",
-    )
+def _db(path) -> GenerationDB:
+    db = GenerationDB(path)
+    db.initialize()
+    return db
 
 
 def _health(health_id: str = "health-1") -> StrategyHealthRecord:
@@ -96,7 +79,7 @@ def _health(health_id: str = "health-1") -> StrategyHealthRecord:
 
 
 def test_candidate_input_issue_does_not_change_epoch_selection(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics_v2.sqlite3")
+    store = _db(tmp_path / "metrics_v2.sqlite3")
     manager = EpochManager(store)
     epoch = manager.ensure_epoch(_context(), date(2026, 8, 3))
     issue = CandidateInputIssue(
@@ -115,7 +98,7 @@ def test_candidate_input_issue_does_not_change_epoch_selection(tmp_path) -> None
 
 
 def test_identical_context_reuses_open_epoch_across_later_sessions(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics_v2.sqlite3")
+    store = _db(tmp_path / "metrics_v2.sqlite3")
     manager = EpochManager(store)
 
     first = manager.ensure_epoch(_context(), date(2026, 8, 3))
@@ -126,7 +109,7 @@ def test_identical_context_reuses_open_epoch_across_later_sessions(tmp_path) -> 
 
 
 def test_open_epoch_cannot_be_reused_for_an_earlier_session(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics_v2.sqlite3")
+    store = _db(tmp_path / "metrics_v2.sqlite3")
     manager = EpochManager(store)
     epoch = manager.ensure_epoch(_context(), date(2026, 8, 4))
 
@@ -168,7 +151,7 @@ def test_metric_schema_version_participates_in_hash(monkeypatch) -> None:
 def test_hash_change_closes_old_epoch_on_previous_session_and_opens_new(
     tmp_path,
 ) -> None:
-    store = MetricStore(tmp_path / "metrics_v2.sqlite3")
+    store = _db(tmp_path / "metrics_v2.sqlite3")
     manager = EpochManager(store)
     first = manager.ensure_epoch(_context(), date(2026, 8, 3))
 
@@ -194,7 +177,7 @@ def test_reuse_requires_full_stored_context_not_only_matching_id_suffix(
 ) -> None:
     context = _context()
     digest = _semantic_hash(context)
-    store = MetricStore(tmp_path / "metrics_v2.sqlite3")
+    store = _db(tmp_path / "metrics_v2.sqlite3")
     mismatched = replace(
         _epoch(f"gen_004-2026-08-03-{digest[:16]}"),
         config_hash="tampered-config",
@@ -208,7 +191,7 @@ def test_reuse_requires_full_stored_context_not_only_matching_id_suffix(
 
 
 def test_critical_gap_invalidation_is_durable_and_idempotent(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics_v2.sqlite3")
+    store = _db(tmp_path / "metrics_v2.sqlite3")
     manager = EpochManager(store)
     epoch = manager.ensure_epoch(_context(), date(2026, 8, 3))
 
@@ -216,7 +199,7 @@ def test_critical_gap_invalidation_is_durable_and_idempotent(tmp_path) -> None:
     repeated = store.invalidate_epoch(epoch.epoch_id, date(2026, 8, 4), "missing_mark")
 
     assert repeated == invalid
-    assert MetricStore(store.path).load_epoch(epoch.epoch_id) == invalid
+    assert _db(store.path).load_epoch(epoch.epoch_id) == invalid
     with pytest.raises(ValueError, match="conflicting epoch closure"):
         store.close_epoch(epoch.epoch_id, date(2026, 8, 4), "other", False)
     with pytest.raises(ValueError, match="immutable epoch_id"):
@@ -225,13 +208,13 @@ def test_critical_gap_invalidation_is_durable_and_idempotent(tmp_path) -> None:
 
 @pytest.mark.parametrize("session", [date(2026, 8, 2), date(2026, 9, 7)])
 def test_non_xnys_epoch_start_rejects(tmp_path, session: date) -> None:
-    manager = EpochManager(MetricStore(tmp_path / "metrics_v2.sqlite3"))
+    manager = EpochManager(_db(tmp_path / "metrics_v2.sqlite3"))
     with pytest.raises(ValueError, match="not an XNYS session"):
         manager.ensure_epoch(_context(), session)
 
 
 def test_non_xnys_invalidation_boundary_rejects_without_mutation(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics_v2.sqlite3")
+    store = _db(tmp_path / "metrics_v2.sqlite3")
     manager = EpochManager(store)
     epoch = manager.ensure_epoch(_context(), date(2026, 8, 3))
 
@@ -243,11 +226,11 @@ def test_non_xnys_invalidation_boundary_rejects_without_mutation(tmp_path) -> No
 
 def test_store_reopen_and_current_selection_are_deterministic(tmp_path) -> None:
     path = tmp_path / "metrics_v2.sqlite3"
-    store = MetricStore(path)
+    store = _db(path)
     store.save_epoch(_epoch("epoch-z", start_session=date(2026, 8, 3)))
     store.save_epoch(_epoch("epoch-a", start_session=date(2026, 8, 4)))
 
-    assert MetricStore(path).current_epoch().epoch_id == "epoch-a"
+    assert _db(path).current_epoch().epoch_id == "epoch-a"
     with sqlite3.connect(path) as connection:
         tables = {
             row[0]
@@ -263,62 +246,39 @@ def test_store_reopen_and_current_selection_are_deterministic(tmp_path) -> None:
     assert journal_mode == "wal"
 
 
-def test_immutable_epoch_outcome_and_health_writes_are_idempotent(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics_v2.sqlite3")
+def test_immutable_epoch_and_health_writes_are_idempotent(tmp_path) -> None:
+    store = _db(tmp_path / "metrics_v2.sqlite3")
     epoch = _epoch()
-    outcome = _outcome()
     health = _health()
 
     store.save_epoch(epoch)
     store.save_epoch(epoch)
-    store.upsert_outcome(outcome)
-    store.upsert_outcome(outcome)
     store.save_strategy_health(health)
     store.save_strategy_health(health)
 
     assert store.load_epoch(epoch.epoch_id) == epoch
-    assert store.load_outcome(outcome.outcome_id) == outcome
-    assert store.read_outcomes("epoch-1") == (outcome,)
     assert store.read_strategy_health("epoch-1") == (health,)
 
     with pytest.raises(ValueError, match="immutable epoch_id"):
         store.save_epoch(replace(epoch, config_hash="changed"))
-    with pytest.raises(ValueError, match="immutable outcome_id"):
-        store.upsert_outcome(replace(outcome, ticker="MSFT"))
     with pytest.raises(ValueError, match="immutable health_id"):
         store.save_strategy_health(replace(health, evidence={"provider": "other"}))
 
 
 def test_round_trip_optional_decimals_evidence_status_and_ordering(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics_v2.sqlite3")
-    later = replace(
-        _outcome("outcome-z"),
-        entry_price=None,
-        exit_price=None,
-        raw_return=None,
-        signed_return=None,
-        status="invalid",
-        invalid_reason="missing_exit_price",
-    )
-    earlier = replace(
-        _outcome("outcome-a"),
-        exit_session=date(2026, 8, 7),
-    )
+    store = _db(tmp_path / "metrics_v2.sqlite3")
     health_z = replace(
         _health("health-z"), session=date(2026, 8, 4), status="data_failure"
     )
     health_a = replace(_health("health-a"), session=date(2026, 8, 3))
-    for outcome in (later, earlier):
-        store.upsert_outcome(outcome)
     for health in (health_z, health_a):
         store.save_strategy_health(health)
 
-    assert store.read_outcomes("epoch-1") == (earlier, later)
     assert store.read_strategy_health("epoch-1") == (health_a, health_z)
 
 
 def test_closure_allows_only_exact_open_transition(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics_v2.sqlite3")
+    store = _db(tmp_path / "metrics_v2.sqlite3")
     store.save_epoch(_epoch())
 
     closed = store.close_epoch("epoch-1", date(2026, 8, 4), "manual_boundary", False)
@@ -333,7 +293,7 @@ def test_closure_allows_only_exact_open_transition(tmp_path) -> None:
 def test_direct_store_close_rejects_weekend_boundary_without_mutation(
     tmp_path,
 ) -> None:
-    store = MetricStore(tmp_path / "metrics_v2.sqlite3")
+    store = _db(tmp_path / "metrics_v2.sqlite3")
     epoch = _epoch()
     store.save_epoch(epoch)
 
@@ -350,7 +310,7 @@ def test_direct_store_close_rejects_weekend_boundary_without_mutation(
 def test_direct_store_invalidate_rejects_exchange_holiday_without_mutation(
     tmp_path,
 ) -> None:
-    store = MetricStore(tmp_path / "metrics_v2.sqlite3")
+    store = _db(tmp_path / "metrics_v2.sqlite3")
     epoch = _epoch()
     store.save_epoch(epoch)
 

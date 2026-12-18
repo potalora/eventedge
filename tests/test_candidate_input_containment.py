@@ -6,6 +6,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
 from tradingagents.strategies.execution.models import MarketBar
 from tradingagents.strategies.execution.price_source import CandidateBarAttempt, CandidateBarResolution
 from tradingagents.strategies.orchestration.daily_pipeline import (
@@ -35,10 +36,12 @@ def forbid_network(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect_ex", blocked)
 
 
-@pytest.mark.parametrize("miss", ["missing", "stale", "gap", "bad_close", "provider_error"])
+@pytest.mark.parametrize("miss", ["missing", "stale", "gap", "bad_close", "sip_absent"])
 def test_isolated_disposable_history_miss_does_not_hold_16_books(tmp_path, monkeypatch, miss):
     bad = _history(.031)
-    if miss in {"missing", "provider_error"}:
+    ps = None
+    calls = []
+    if miss in {"missing", "sip_absent"}:
         bad = bad.iloc[:0]
     elif miss == "stale":
         bad = _invalid_pending_history("stale")
@@ -46,17 +49,22 @@ def test_isolated_disposable_history_miss_does_not_hold_16_books(tmp_path, monke
         bad = _invalid_pending_history("missing_middle")
     else:
         bad.iloc[-5, 0] = 0
+    if miss == "sip_absent":
+        def _fetch_close_history(tickers, start, end, *, adjustment="split", now=None):
+            calls.append((tuple(tickers), start.isoformat(), end.isoformat()))
+            return CloseHistoryResult(closes={}, missing=tuple(tickers), provider_outage=False)
+        ps = SimpleNamespace(fetch_close_history=_fetch_close_history)
     staged = {}
-    orchestrator, results, calls = _run_staging_matrix(
+    orchestrator, results, default_calls = _run_staging_matrix(
         tmp_path, monkeypatch,
         {"OPEN": _history(.021), "PENDING": _history(.027), "NCL": _history(.033), "UI": bad},
         signal_tickers=("NCL", "UI"), stage_observations=staged,
-        fetch_error=SourceFetchError("fixture symbol failure", reason_code="invalid_response",
-                                     failed_operations={"UI": "invalid_response"})
-        if miss == "provider_error" else None,
+        price_source=ps,
     )
+    if miss != "sip_absent":
+        calls = default_calls
     try:
-        issues = orchestrator._metric_store.read_candidate_input_issues(orchestrator._epoch_id, SESSION)
+        issues = orchestrator.generation_db.read_candidate_input_issues(orchestrator._epoch_id, SESSION)
         assert len(issues) == 1 and issues[0].ticker == "UI"
         assert issues[0].dependency_kind == "volatility_history"
         assert issues[0].reason_code != "insufficient_history"
@@ -86,48 +94,62 @@ def test_isolated_disposable_history_miss_does_not_hold_16_books(tmp_path, monke
 
 @pytest.mark.parametrize("leak", ["signal", "provider_wide"])
 def test_unproven_exclusion_fails_before_any_book_is_staged(tmp_path, monkeypatch, leak):
-    original = DailyRunner._run_candidate_volatility_validation
-    def damage_exclusion(self, state):
-        early = original(self, state)
-        if early is not None:
-            return early
-        if leak == "signal":
-            # Simulate a regression in filtering, not a provider miss.
-            state.horizon_signals["3m"][0].append(
-                {
-                    "ticker": "UI",
-                    "direction": "long",
-                    "score": 2.0,
-                    "strategy": "fixture_strategy",
-                    "metadata": {"event_key": "event-ui", "observed_at": "2026-07-31T19:30:00+00:00"},
-                }
-            )
-        else:
-            state.shared_data["yfinance"]["error"] = "provider-wide outage"
-        return None
-    monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", damage_exclusion)
+    original = DailyRunner._run_phase3b_candidate_volatility
+    def damage_exclusion(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips):
+        if leak == "provider_wide":
+            shared_data = {**shared_data, "yfinance": {**shared_data.get("yfinance", {}), "error": "provider-wide outage"}}
+            return original(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips)
+        vol, q = original(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips)
+        # Simulate a regression where an unproven ticker reaches TX 2 unquarantined.
+        horizon_signals["3m"][0].append(
+            {
+                "ticker": "UNPROVEN_UI",
+                "direction": "long",
+                "score": 2.0,
+                "strategy": "fixture_strategy",
+                "metadata": {"event_key": "event-unproven-ui", "observed_at": "2026-07-31T19:30:00+00:00"},
+            }
+        )
+        return vol, q
+    monkeypatch.setattr(DailyRunner, "_run_phase3b_candidate_volatility", damage_exclusion)
     staged = {}
-    orchestrator, results, _ = _run_staging_matrix(
-        tmp_path, monkeypatch,
-        {"OPEN": _history(.021), "PENDING": _history(.027), "NCL": _history(.033), "UI": _history(.031).iloc[:0]},
-        signal_tickers=("NCL", "UI"), stage_observations=staged,
-    )
-    try:
-        assert not staged
-        assert all(row["error"] and not row["staging_valid"] for row in results.values())
-    finally:
-        orchestrator.close()
+    if leak == "signal":
+        # Atomic TX 2 rolls back and fails closed on missing volatility evidence.
+        with pytest.raises(ValueError, match="missing exact raw reference bar|missing annualized volatility"):
+            _run_staging_matrix(
+                tmp_path, monkeypatch,
+                {"OPEN": _history(.021), "PENDING": _history(.027), "NCL": _history(.033), "UI": _history(.031).iloc[:0]},
+                signal_tickers=("NCL", "UI"), stage_observations=staged,
+            )
+    else:
+        orchestrator, results, _ = _run_staging_matrix(
+            tmp_path, monkeypatch,
+            {"OPEN": _history(.021), "PENDING": _history(.027), "NCL": _history(.033), "UI": _history(.031).iloc[:0]},
+            signal_tickers=("NCL", "UI"), stage_observations=staged,
+        )
+        try:
+            assert not staged
+            assert all(row["error"] and not row["staging_valid"] for row in results.values())
+        finally:
+            orchestrator.close()
 
 
 @pytest.mark.parametrize("error", ["missing daily bar", "stale daily bar"])
 @pytest.mark.parametrize("peer_scope", ["batch", "governed"])
 def test_isolated_reference_miss_is_recorded_excluded_and_staging_valid(tmp_path, monkeypatch, error, peer_scope):
     if peer_scope == "governed":
-        original = DailyRunner._run_candidate_reference_validation
-        def fixed_clock(self, state):
-            state.processed_at = datetime(2026, 7, 31, 21, tzinfo=timezone.utc)
-            return original(self, state)
-        monkeypatch.setattr(DailyRunner, "_run_candidate_reference_validation", fixed_clock)
+        original = DailyRunner._run_phase3a_candidate_bars
+        def fixed_clock(self, session, processed_at, governed_bars, horizon_signals, stage_issue, record_skips):
+            return original(
+                self,
+                session,
+                datetime(2026, 7, 31, 21, tzinfo=timezone.utc),
+                governed_bars,
+                horizon_signals,
+                stage_issue,
+                record_skips,
+            )
+        monkeypatch.setattr(DailyRunner, "_run_phase3a_candidate_bars", fixed_clock)
     calls = []
     def resolve(tickers, session, processed_at, max_age):
         calls.append(tuple(tickers))
@@ -150,7 +172,7 @@ def test_isolated_reference_miss_is_recorded_excluded_and_staging_valid(tmp_path
         governed_reference_tickers=("NCL",) if peer_scope == "governed" else (),
     )
     try:
-        issues = orchestrator._metric_store.read_candidate_input_issues(orchestrator._epoch_id, SESSION)
+        issues = orchestrator.generation_db.read_candidate_input_issues(orchestrator._epoch_id, SESSION)
         assert len(issues) == 1 and issues[0].dependency_kind == "reference_bar"
         assert issues[0].severity == "isolated"
         assert len(results) == len(staged) == 16

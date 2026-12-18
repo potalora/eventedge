@@ -48,7 +48,7 @@ from tradingagents.strategies.execution.price_source import (
     CandidateBarResolution,
     GovernedMarketDataError,
 )
-from tradingagents.strategies.metrics.store import MetricStore
+from tradingagents.strategies.state.generation_db import GenerationDB
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor
 from tradingagents.strategies.trading_calendar import (
@@ -480,7 +480,6 @@ def _build_orchestrator(
 
     owner._fetch_enrichment = lambda *_args, **_kwargs: {}
     owner.data_acquisition.fetch_all_data = _fake_fetch_all_data
-    owner.data_acquisition.fetch_missing_prices = lambda tickers, s, e: {}
 
     return owner
 
@@ -536,7 +535,7 @@ def _introspect_shared_tables(conn: sqlite3.Connection) -> frozenset[str]:
 
 def _cohort_state_fingerprint(
     ledger: PortfolioLedger,
-    metric_store: MetricStore,
+    metric_store: GenerationDB,
     epoch_id: str,
     final_session: date,
     owner: DailyRunner,
@@ -628,7 +627,12 @@ def _cohort_state_fingerprint(
         "borrows": borrows,
         "receivables": receivables,
         "snapshots": snapshots,
-        "pending_late_signals": owner._pending_late_signals(book, final_session, epoch_id),
+        "pending_late_signals": [
+            (rec.signal_id, rec.ticker, rec.strategy, ctx)
+            for rec, ctx, _ in book.ledger.read_pending_cutoff_late_signals(
+                epoch_id, book.policy_id, final_session
+            )
+        ],
         "cohort_signal_ids": ledger.cohort_signal_ids(),
     }
 
@@ -672,7 +676,7 @@ def test_16_cohort_three_session_heterogeneous_unified_vs_isolated_parity(
                 assert r["staging_valid"] is True
             epoch_id = owner._epoch_id
             assert epoch_id is not None
-            assert owner._metric_store.load_epoch(epoch_id).status == "open"
+            assert owner.generation_db.load_epoch(epoch_id).status == "open"
             # Verify Session 1 (0 open lots!) persisted decoupled benchmark observations
             # (benchmarks no longer live in governed `marks` under G3).
             s1_benchmarks = {
@@ -692,7 +696,7 @@ def test_16_cohort_three_session_heterogeneous_unified_vs_isolated_parity(
                 assert not r["error"], f"{name} failed on S2: {r}"
                 assert r["execution_valid"] is True
                 assert r["staging_valid"] is True
-            assert owner._metric_store.load_epoch(epoch_id).status == "open"
+            assert owner.generation_db.load_epoch(epoch_id).status == "open"
 
             # Verify 6m_5k sized BRKHI ($2,500) to 0 shares while 6m_100k filled BRKHI.
             by_name = {c.config.name: c for c in owner.cohorts}
@@ -800,7 +804,7 @@ def test_16_cohort_three_session_heterogeneous_unified_vs_isolated_parity(
                 iso_cohort = iso_owner.cohorts[0]
                 unified_fp = _cohort_state_fingerprint(
                     unified_cohort.ledger,
-                    owner._metric_store,
+                    owner.generation_db,
                     epoch_id,
                     S4,
                     owner,
@@ -808,7 +812,7 @@ def test_16_cohort_three_session_heterogeneous_unified_vs_isolated_parity(
                 )
                 iso_fp = _cohort_state_fingerprint(
                     iso_cohort.ledger,
-                    iso_owner._metric_store,
+                    iso_owner.generation_db,
                     iso_owner._epoch_id,
                     S4,
                     iso_owner,
@@ -864,7 +868,7 @@ def test_negative_epoch_safety_matrix(
         assert all(not r["error"] for r in res1.values())
         epoch_id = owner._epoch_id
         assert epoch_id is not None
-        assert owner._metric_store.load_epoch(epoch_id).status == "open"
+        assert owner.generation_db.load_epoch(epoch_id).status == "open"
 
         injected = exc_factory()
         expected_type = type(injected)
@@ -922,7 +926,7 @@ def test_negative_epoch_safety_matrix(
             raise AssertionError(f"unknown site {site}")
 
         # Mechanical invariant: metric_epochs MUST remain open!
-        epoch = owner._metric_store.load_epoch(epoch_id)
+        epoch = owner.generation_db.load_epoch(epoch_id)
         assert epoch.status == "open", (
             f"Site {site} with {expected_type.__name__} wrongly invalidated epoch: {epoch}"
         )
@@ -952,7 +956,7 @@ def test_genuine_governed_market_data_error_invalidates_epoch_atomically(
 
         assert len(res2) == 16
         assert all(r["error"] is True for r in res2.values())
-        epoch = owner._metric_store.load_epoch(epoch_id)
+        epoch = owner.generation_db.load_epoch(epoch_id)
         assert epoch.status == "invalid"
         assert epoch.end_session == S2
         assert epoch.boundary_reason == "critical_market_data_gap"
@@ -1020,7 +1024,7 @@ def test_atomic_cross_cohort_p0_rollback_on_unexpected_error(tmp_path: Path) -> 
             == 0
         )
         # Epoch stays open because this was an internal runtime error, not a market-data gap.
-        assert owner._metric_store.load_epoch(epoch_id).status == "open"
+        assert owner.generation_db.load_epoch(epoch_id).status == "open"
     finally:
         owner.close()
 
@@ -1087,7 +1091,7 @@ def test_atomic_cross_cohort_p0_rollback_on_mid_p0_market_gap(tmp_path: Path) ->
             ).fetchone()[0]
             == 0
         )
-        epoch = owner._metric_store.load_epoch(epoch_id)
+        epoch = owner.generation_db.load_epoch(epoch_id)
         assert epoch.status == "invalid"
         assert epoch.boundary_reason == "critical_market_data_gap"
     finally:

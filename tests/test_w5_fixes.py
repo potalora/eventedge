@@ -91,25 +91,19 @@ def test_fetch_yfinance_vix_only_failure_sets_prices_outage_false_and_allows_ipo
 
     # End-to-end 16-cohort staging with a recent IPO candidate in to_quarantine must succeed.
     ipo_short = _history(0.031).tail(15)
-    original = DailyRunner._run_candidate_volatility_validation
+    original = DailyRunner._run_phase3b_candidate_volatility
 
-    def validate(self, state):
-        state.shared_data["yfinance"] = dict(yf_payload)
-        monkeypatch.setattr(
-            self.data_acquisition,
-            "fetch_missing_prices",
-            lambda tickers, start, end, *, strict=False: {
-                tk: self.data_acquisition.price_cache.setdefault(tk, ipo_short) for tk in tickers
-            },
-        )
-        return original(self, state)
+    def validate(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips):
+        shared_data = {**shared_data, "yfinance": dict(yf_payload)}
+        return original(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips)
 
-    monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", validate)
+    monkeypatch.setattr(DailyRunner, "_run_phase3b_candidate_volatility", validate)
     staged: dict = {}
     owner, results, _calls = _run_staging_matrix(
         tmp_path,
         monkeypatch,
         {"NEWIPO": ipo_short, "NCL": _history(0.033)},
+        refetch_histories={"NEWIPO": ipo_short},
         signal_tickers=("NEWIPO", "NCL"),
         open_tickers=(),
         pending_tickers=(),
@@ -118,7 +112,7 @@ def test_fetch_yfinance_vix_only_failure_sets_prices_outage_false_and_allows_ipo
     try:
         assert len(staged) == 16
         assert all(not row["error"] and row["staging_valid"] and not row["degraded"] for row in results.values())
-        issues = owner._metric_store.read_candidate_input_issues(owner._epoch_id, SESSION)
+        issues = owner.generation_db.read_candidate_input_issues(owner._epoch_id, SESSION)
         assert [(i.ticker, i.reason_code) for i in issues] == [("NEWIPO", "insufficient_history")]
     finally:
         owner.close()
@@ -146,25 +140,19 @@ def test_fetch_yfinance_isolated_core_ticker_failure_allows_ipo_quarantine(tmp_p
     assert set(healthy_core) <= set(yf_payload["prices"]) | {"VXX"}
 
     ipo_short = _history(0.031).tail(15)
-    original = DailyRunner._run_candidate_volatility_validation
+    original = DailyRunner._run_phase3b_candidate_volatility
 
-    def validate(self, state):
-        state.shared_data["yfinance"] = dict(yf_payload)
-        monkeypatch.setattr(
-            self.data_acquisition,
-            "fetch_missing_prices",
-            lambda tickers, start, end, *, strict=False: {
-                tk: self.data_acquisition.price_cache.setdefault(tk, ipo_short) for tk in tickers
-            },
-        )
-        return original(self, state)
+    def validate(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips):
+        shared_data = {**shared_data, "yfinance": dict(yf_payload)}
+        return original(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips)
 
-    monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", validate)
+    monkeypatch.setattr(DailyRunner, "_run_phase3b_candidate_volatility", validate)
     staged: dict = {}
     owner, results, _calls = _run_staging_matrix(
         tmp_path,
         monkeypatch,
         {"NEWIPO": ipo_short, "NCL": _history(0.033)},
+        refetch_histories={"NEWIPO": ipo_short},
         signal_tickers=("NEWIPO", "NCL"),
         open_tickers=(),
         pending_tickers=(),
@@ -214,25 +202,19 @@ def test_fetch_yfinance_provider_outage_sets_prices_outage_true_and_fails_closed
     assert _has_yfinance_price_outage(yf_payload) is True
 
     ipo_short = _history(0.031).tail(15)
-    original = DailyRunner._run_candidate_volatility_validation
+    original = DailyRunner._run_phase3b_candidate_volatility
 
-    def validate(self, state):
-        state.shared_data["yfinance"] = dict(yf_payload)
-        monkeypatch.setattr(
-            self.data_acquisition,
-            "fetch_missing_prices",
-            lambda tickers, start, end, *, strict=False: {
-                tk: self.data_acquisition.price_cache.setdefault(tk, ipo_short) for tk in tickers
-            },
-        )
-        return original(self, state)
+    def validate(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips):
+        shared_data = {**shared_data, "yfinance": dict(yf_payload)}
+        return original(self, session, processed_at, shared_data, horizon_signals, stage_issue, record_skips)
 
-    monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", validate)
+    monkeypatch.setattr(DailyRunner, "_run_phase3b_candidate_volatility", validate)
     staged: dict = {}
     owner, results, _calls = _run_staging_matrix(
         tmp_path,
         monkeypatch,
         {"NEWIPO": ipo_short, "NCL": _history(0.033)},
+        refetch_histories={"NEWIPO": ipo_short},
         signal_tickers=("NEWIPO", "NCL"),
         open_tickers=(),
         pending_tickers=(),

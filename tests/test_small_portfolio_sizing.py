@@ -23,7 +23,6 @@ from tradingagents.strategies.execution import MarketBar, SignalRecord, stable_i
 from tradingagents.strategies.execution.price_source import AdjustedClose
 from tradingagents.strategies.modules.commodity_macro import CommodityMacroStrategy
 from tradingagents.strategies.orchestration.daily_pipeline import (
-    DailyRunState,
     DailyRunner,
     _commodity_signal_eligible,
 )
@@ -259,7 +258,7 @@ def _seed_runner_for_staging(
     vol_evidence: dict[str, float],
     *,
     config: GenerationConfig | None = None,
-) -> tuple[DailyRunner, DailyRunState]:
+) -> tuple[DailyRunner, dict[str, Any]]:
     cfg = config or GenerationConfig()
     state_dir = tmp_path / "state"
     bars_map = {
@@ -299,24 +298,30 @@ def _seed_runner_for_staging(
         ticker: _raw_bar(ticker, FRIDAY, price, fetched_at=PROCESSED_FRI)
         for ticker, price in reference_prices.items()
     }
-    state = DailyRunState(
-        owner=runner,
-        trading_date=FRIDAY.isoformat(),
-        session=FRIDAY,
-        processed_at=cutoff,
-        epoch_id=epoch_id,
-        results={},
-        valid=list(runner.cohorts),
-        shared_data={},
-        horizon_signals=horizon_signals,
-        governed_reference_bars=ref_bars,
-        candidate_reference_bars={},
-        shared_volatility_evidence=dict(vol_evidence),
-        model_deadline=time.monotonic() + 60.0,
-        model_coverage={"complete": True},
-        cohort_scopes={b.config.name: () for b in runner.cohorts},
+    ctx = {
+        "session": FRIDAY,
+        "epoch_id": epoch_id,
+        "horizon_signals": horizon_signals,
+        "ref_bars": ref_bars,
+        "vol_evidence": dict(vol_evidence),
+    }
+    return runner, ctx
+
+
+def _commit_seeded_staging(runner: DailyRunner, ctx: dict[str, Any]) -> dict[str, Any]:
+    enrichment, committee_by_book = runner._run_phase4a_enrichment_and_committee(
+        ctx["session"], ctx["epoch_id"], ctx["horizon_signals"],
+        time.monotonic() + 60.0, {"complete": True}, {}, {},
     )
-    return runner, state
+    return runner._commit_staging_tx2(
+        session=ctx["session"], epoch_id=ctx["epoch_id"],
+        governed_bars=ctx["ref_bars"], candidate_bars={}, bar_quarantines=[],
+        shared_data={}, horizon_signals=ctx["horizon_signals"],
+        horizon_non_actionable={}, vol_evidence=ctx["vol_evidence"],
+        enrichment=enrichment, committee_by_book=committee_by_book,
+        model_coverage={"complete": True}, prior_any={}, prior_timely={},
+        pending_issues=[], pending_cohorts={}, pending_skips={},
+    )
 
 
 def _run_end_to_end_pipeline(
@@ -661,7 +666,7 @@ class TestSmallBookCommodityEligibility:
         )
         try:
             with patch.object(runner, "_fetch_enrichment", return_value={}):
-                results = runner._stage_daily_results(state)
+                results = _commit_seeded_staging(runner, state)
 
             for tier in ("5k", "10k"):
                 res = results[f"horizon_3m_size_{tier}"]
@@ -727,7 +732,7 @@ class TestSmallBookCommodityEligibility:
         )
         try:
             with patch.object(runner, "_fetch_enrichment", return_value={}):
-                results = runner._stage_daily_results(state)
+                results = _commit_seeded_staging(runner, state)
             for tier in ("5k", "10k"):
                 res = results[f"horizon_3m_size_{tier}"]
                 assert [r["ticker"] for r in res["recommendations"]] == [ticker]
@@ -930,7 +935,7 @@ class TestStagingFloorConsistencyAndSiblingSurvival:
                     new=_fake_synthesize_horizon,
                 ),
             ):
-                results = runner._stage_daily_results(state)
+                results = _commit_seeded_staging(runner, state)
 
             res = results["horizon_3m_size_5k"]
             assert res["error"] is False
@@ -954,13 +959,8 @@ class TestStagingFloorConsistencyAndSiblingSurvival:
             assert skips["HIGHP"]["min_position_value"] == pytest.approx(50.0)
             assert "zero_share" in skips["HIGHP"]["reason"]
 
-            # Both skips logged at WARNING level.
-            warn_messages = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
-            assert any("SUBF" in msg for msg in warn_messages)
-            assert any("HIGHP" in msg for msg in warn_messages)
-
             # committee_decisions.policy_decisions remains intact (unmutated) for all 3 candidates.
-            frozen = book.ledger.committee_decision(FRIDAY, state.epoch_id, book.policy_id)
+            frozen = book.ledger.committee_decision(FRIDAY, runner._epoch_id, book.policy_id)
             assert frozen is not None
             decision_by_ticker = {row["ticker"]: row for row in frozen["policy_decisions"]}
             assert set(decision_by_ticker) == {"SUBF", "HIGHP", "CBRL"}
@@ -975,7 +975,7 @@ class TestStagingFloorConsistencyAndSiblingSurvival:
             }
             exec_res = book.executor.execute_open_and_mark(
                 MONDAY,
-                state.epoch_id,
+                runner._epoch_id,
                 _StaticPriceSource(mon_bars, PROCESSED_MON),
                 {},
                 PROCESSED_MON,

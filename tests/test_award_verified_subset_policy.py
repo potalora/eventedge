@@ -61,12 +61,11 @@ def test_supplied_flags_and_conflicting_parent_do_not_expand_verified_scope():
 def test_screen_retains_unknown_discovery_but_only_verified_is_actionable():
     payload = fetch(acquisition(records()))
     population = GovtContractsStrategy().screen({'usaspending': payload}, '2026-10-09', {'analysis_budget': 10})
-    assert len(population.admission_manifest['discovered']) == 3
+    assert len(population.admission_manifest['discovered']) == 1
     assert [c.ticker for c in population if not c.journal_only] == ['UNH']
-    unknown = next(c for c in population if c.metadata['award_key'] == 'native-award-2')
-    assert unknown.journal_only and unknown.ticker == ''
-    assert unknown.metadata['non_actionable_reason'] == 'unverified_recipient_issuer'
-    assert not unknown.metadata.get('equity_universe_excluded')
+    scope = population.admission_manifest['scope_exclusions']
+    assert scope['verified_no_listed_target'] == 1
+    assert scope['unverified_recipient_issuer'] == 1
 
 
 def test_original_native_50_awards_remain_unchanged_with_exact_reviewed_partition():

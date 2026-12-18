@@ -7,6 +7,7 @@ from datetime import date, datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -23,7 +24,6 @@ from tradingagents.strategies.modules.base import Candidate
 from tradingagents.strategies.orchestration import daily_pipeline
 from tradingagents.strategies.orchestration import data_acquisition as da
 from tradingagents.strategies.orchestration.daily_pipeline import (
-    DailyRunState,
     DailyRunner,
 )
 from tradingagents.strategies.orchestration.data_acquisition import (
@@ -317,31 +317,33 @@ def test_one_committee_call_per_horizon_across_size_tiers(tmp_path, monkeypatch)
     )
     try:
         staged_calls: list[tuple[str, list]] = []
+        session_d = date(2026, 8, 10)
+        horizon_signals = {
+            "30d": ([{"ticker": "MSFT", "strategy": "earnings_call", "direction": "long", "score": 0.8}], {}, []),
+            "3m": ([{"ticker": "MSFT", "strategy": "earnings_call", "direction": "long", "score": 0.8}], {}, []),
+        }
         monkeypatch.setattr(runner, "_fetch_enrichment", lambda _sigs: {})
         monkeypatch.setattr(
             runner,
-            "_stage_cohort",
-            lambda book, state, shared_signals, shared_regime, enrichment, reference_bars, horizon_recommendations, horizon_decision_status: (
-                staged_calls.append((book.config.name, list(horizon_recommendations)))
+            "_stage_cohort_in_tx",
+            lambda book, session, epoch_id, cutoff, elig, shared_signals, non_actionable_signals, shared_regime, shared_data, reference_bars, vol_evidence, profiles, enrichment, horizon_recs, horizon_status, model_coverage, records, raw_timely, late_ids: (
+                staged_calls.append((book.config.name, list(horizon_recs)))
                 or {"signals": [], "recommendations": [], "intents_staged": []}
             ),
         )
-        state = DailyRunState(
-            owner=runner,
-            trading_date="2026-08-10",
-            session=date(2026, 8, 10),
-            processed_at=datetime(2026, 8, 10, 21, tzinfo=timezone.utc),
-            epoch_id="ep1",
-            valid=list(runner.cohorts),
-            horizon_signals={
-                "30d": ([{"ticker": "MSFT", "strategy": "earnings_call", "direction": "long", "score": 0.8}], {}, []),
-                "3m": ([{"ticker": "MSFT", "strategy": "earnings_call", "direction": "long", "score": 0.8}], {}, []),
-            },
+        enrichment, committee_by_book = runner._run_phase4a_enrichment_and_committee(
+            session_d, "ep1", horizon_signals, time.monotonic() + 60.0, {"complete": True}, {}, {}
         )
-        result = runner._stage_daily_results(state)
         # 2 horizons x 4 size tiers = 8 cohorts staged, ONLY 2 committee calls (1 per horizon)!
-        assert len(result) == 8
         assert calls == ["30d", "3m"]
+        assert len(committee_by_book) == 8
+        for book in runner.cohorts:
+            recs, _ = committee_by_book[book.config.name]
+            runner._stage_cohort_in_tx(
+                book, session_d, "ep1", datetime(2026, 8, 10, 21, tzinfo=timezone.utc), session_d,
+                horizon_signals[book.config.horizon][0], [], {}, {}, {}, {}, {}, enrichment,
+                recs, {"status": "ok"}, {"complete": True}, [], [], [],
+            )
         assert len(staged_calls) == 8
         assert all(recs is not None and len(recs) == 1 and recs[0].ticker == "MSFT" for _, recs in staged_calls)
     finally:

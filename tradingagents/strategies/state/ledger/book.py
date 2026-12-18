@@ -285,6 +285,85 @@ class LedgerBookMixin:
             )
         return results
 
+    def _has_skipped_events_table(self) -> bool:
+        return self._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skipped_events'"
+        ).fetchone() is not None
+
+    @staticmethod
+    def _terminal_evaluated_cte(*, include_skipped: bool) -> str:
+        """Shared CTE defining terminally evaluated ``(policy_id, event_key, strategy)`` tuples."""
+        skipped = (
+            "\nUNION SELECT policy_id, event_key, strategy FROM skipped_events "
+            "WHERE epoch_id = :epoch_id AND session < :before_session"
+            if include_skipped else ""
+        )
+        return (
+            "WITH prior_signals AS ("
+            " SELECT s.signal_id, s.policy_id, s.event_key, s.strategy, s.reference_session, c.payload_json AS context_json,"
+            " CASE WHEN c.payload_json IS NULL THEN 1 WHEN json_valid(c.payload_json) = 0 THEN 0"
+            " WHEN c.payload_json LIKE '%\"cutoff-late\"%' THEN 0 ELSE 1 END AS is_sql_terminal"
+            " FROM signals s LEFT JOIN signal_candidate_contexts c ON c.signal_id = s.signal_id"
+            " WHERE s.epoch_id = :epoch_id AND s.reference_session < :before_session"
+            "), terminal_events AS ("
+            f" SELECT policy_id, event_key, strategy FROM prior_signals WHERE is_sql_terminal = 1{skipped}"
+            ")"
+        )
+
+    def read_prior_evaluated_events(
+        self, epoch_id: str, before_session: date
+    ) -> tuple[dict[str, set[tuple[str, str]]], dict[str, set[tuple[str, str]]]]:
+        """Return ``(prior_any_by_policy, prior_timely_by_policy)`` incl. ``skipped_events``."""
+        inc = self._has_skipped_events_table()
+        skipped_sel = (
+            " UNION ALL SELECT policy_id, event_key, strategy, NULL AS context_json, 1 AS is_sql_terminal"
+            " FROM skipped_events WHERE epoch_id = :epoch_id AND session < :before_session"
+            if inc else ""
+        )
+        rows = self._connection.execute(
+            f"{self._terminal_evaluated_cte(include_skipped=inc)} "
+            "SELECT policy_id, event_key, strategy, CASE WHEN is_sql_terminal = 1 THEN NULL ELSE context_json END AS context_json,"
+            f" is_sql_terminal FROM prior_signals{skipped_sel}",
+            {"epoch_id": epoch_id, "before_session": _encode(before_session)},
+        ).fetchall()
+        prior_any: dict[str, set[tuple[str, str]]] = {}
+        prior_timely: dict[str, set[tuple[str, str]]] = {}
+        for row in rows:
+            pid, key = str(row["policy_id"]), (str(row["event_key"]), str(row["strategy"]))
+            prior_any.setdefault(pid, set()).add(key)
+            if int(row["is_sql_terminal"]) == 1:
+                prior_timely.setdefault(pid, set()).add(key)
+            else:
+                _, jrn = _unpack_signal_context(row["context_json"])
+                if jrn is None or jrn.get("status", "timely") != "cutoff-late":
+                    prior_timely.setdefault(pid, set()).add(key)
+        return prior_any, prior_timely
+
+    def read_pending_cutoff_late_signals(
+        self, epoch_id: str, policy_id: str, before_session: date
+    ) -> list[tuple[SignalRecord, dict[str, object], dict[str, object]]]:
+        """Return prior-session cutoff-late observations not yet terminally evaluated or skipped."""
+        cte = self._terminal_evaluated_cte(include_skipped=self._has_skipped_events_table())
+        rows = self._connection.execute(
+            f"{cte} SELECT s.*, c.payload_json AS context_json FROM signals s"
+            " JOIN signal_candidate_contexts c ON c.signal_id = s.signal_id"
+            " WHERE s.epoch_id = :epoch_id AND s.policy_id = :policy_id AND s.reference_session < :before_session"
+            " AND NOT EXISTS (SELECT 1 FROM terminal_events t WHERE t.policy_id = s.policy_id"
+            " AND t.event_key = s.event_key AND t.strategy = s.strategy)"
+            " ORDER BY s.reference_session, s.signal_id",
+            {"epoch_id": epoch_id, "policy_id": policy_id, "before_session": _encode(before_session)},
+        ).fetchall()
+        consumed: set[tuple[str, str]] = set()
+        candidates: list[tuple[SignalRecord, dict[str, object], dict[str, object]]] = []
+        for row in rows:
+            rec = self._signal_from_row(row)
+            ctx, jrn = _unpack_signal_context(row["context_json"])
+            if ctx is None or jrn is None or jrn.get("status", "timely") != "cutoff-late":
+                consumed.add((rec.event_key, rec.strategy))
+            else:
+                candidates.append((rec, ctx, jrn))
+        return [item for item in candidates if (item[0].event_key, item[0].strategy) not in consumed]
+
     def committee_decision(
         self, session: date, epoch_id: str, policy_id: str
     ) -> dict | None:
@@ -1729,6 +1808,16 @@ class LedgerBookMixin:
                 persist_all=persist_all,
                 max_fetch_age=max_fetch_age,
             )
+
+    def record_candidate_marks(self, bars: Mapping[str, MarketBar]) -> None:
+        """Persist already-validated raw unadjusted candidate bars idempotently."""
+        if not bars:
+            return
+        with self.transaction():
+            for ticker, bar in sorted(bars.items()):
+                if bar.adjusted:
+                    raise MissingMarkError(f"candidate mark must be raw/unadjusted for {ticker}")
+                self._insert_mark(ticker, bar)
 
     def read_marks(self, session: date) -> dict[str, MarketBar]:
         """Read all persisted raw unadjusted marks for ``session``."""

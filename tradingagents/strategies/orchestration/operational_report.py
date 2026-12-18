@@ -30,10 +30,6 @@ from tradingagents.strategies._io import (
     atomic_write_text,
 )
 from tradingagents.strategies.event_identity import ACTIVE_STRATEGY_NAMES
-from tradingagents.strategies.orchestration.source_coverage import (
-    canonical_source_scope_limits,
-    source_scope_limits_from_health,
-)
 from tradingagents.strategies.trading_calendar import (
     exchange_date,
     previous_session,
@@ -191,11 +187,27 @@ def _created_on_or_before(raw_created_at: Any, session: str) -> bool:
     return created is not None and created <= session
 
 
+def _has_committee_degraded(conn: sqlite3.Connection, session: str, epoch_id: str | None) -> bool:
+    return any(
+        _is_committee_degraded(_safe_json_map(r[0]))
+        for r in conn.execute(
+            "SELECT payload_json FROM committee_decisions WHERE session = ? AND (? IS NULL OR epoch_id = ?) AND payload_json LIKE '%\"degraded\"%'",
+            (session, epoch_id, epoch_id),
+        )
+    )
+
+
+def _add_award_ids(raw: Any, out: set[str]) -> None:
+    if isinstance(raw, str):
+        if raw.strip():
+            out.add(raw.strip())
+    elif isinstance(raw, Sequence) and not isinstance(raw, bytes):
+        out.update(aid.strip() for aid in raw if isinstance(aid, str) and aid.strip())
+
+
 def _is_committee_degraded(payload: Mapping[str, Any]) -> bool:
     status = payload.get("status")
-    if isinstance(status, Mapping):
-        return bool(status.get("degraded")) or status.get("status") == "degraded"
-    return status == "degraded"
+    return (bool(status.get("degraded")) or status.get("status") == "degraded") if isinstance(status, Mapping) else status == "degraded"
 
 
 def _horizon_from_policy_id(policy_id: str) -> str:
@@ -348,35 +360,10 @@ def _select_snapshots(
     if not cohorts:
         return {}
     ph = ",".join("?" for _ in cohorts)
-    div_expr = "dividend_receivable"
-    cols = (
-        "cohort_id",
-        "valid",
-        "invalid_reason",
-        "cash",
-        "long_market_value",
-        "short_liability",
-        "dividend_receivable",
-        "dividend_cash",
-        "realized_pnl",
-        "unrealized_pnl",
-        "slippage_cost",
-        "commission_cost",
-        "other_fees",
-        "borrow_cost",
-        "financing_cost",
-        "gross_equity",
-        "net_equity",
-        "high_water_mark",
-    )
+    cols = ("cohort_id", "valid", "invalid_reason", "unrealized_pnl", *_SNAPSHOT_DEC_FIELDS)
+    col_sql = ", ".join(cols)
     rows = conn.execute(
-        f"""SELECT cohort_id, valid, invalid_reason, cash, long_market_value,
-                   short_liability, {div_expr}, dividend_cash, realized_pnl,
-                   unrealized_pnl, slippage_cost, commission_cost, other_fees,
-                   borrow_cost, financing_cost, gross_equity, net_equity, high_water_mark
-            FROM account_snapshots
-            WHERE session = ? AND cohort_id IN ({ph})
-            ORDER BY cohort_id""",
+        f"SELECT {col_sql} FROM account_snapshots WHERE session = ? AND cohort_id IN ({ph}) ORDER BY cohort_id",
         (session, *cohorts),
     ).fetchall()
     return {str(r[0]): dict(zip(cols, r)) for r in rows}
@@ -1060,25 +1047,11 @@ def check_session_invariants(
             ).fetchone()
         else:
             run_cnt, fail_cnt = 0, 0
-        unhealthy_health = (
-            conn.execute(
-                """SELECT 1 FROM strategy_health
-                   WHERE session = ? AND (? IS NULL OR epoch_id = ?)
-                     AND status NOT IN ('signals', 'legitimate_no_event', 'disabled_by_policy')
-                   LIMIT 1""",
-                (session, epoch_id, epoch_id),
-            ).fetchone()
-            is not None
-        )
-        comm_deg = any(
-            _is_committee_degraded(_safe_json_map(r[0]))
-            for r in conn.execute(
-                """SELECT payload_json FROM committee_decisions
-                   WHERE session = ? AND (? IS NULL OR epoch_id = ?)
-                     AND payload_json LIKE '%"degraded"%'""",
-                (session, epoch_id, epoch_id),
-            )
-        )
+        unhealthy_health = conn.execute(
+            "SELECT 1 FROM strategy_health WHERE session = ? AND (? IS NULL OR epoch_id = ?) "
+            "AND status NOT IN ('signals', 'legitimate_no_event', 'disabled_by_policy') LIMIT 1",
+            (session, epoch_id, epoch_id),
+        ).fetchone() is not None
         expected_outcome = _derive_session_outcome(
             epoch_id=epoch_id,
             has_any_run=bool(run_cnt),
@@ -1087,17 +1060,12 @@ def check_session_invariants(
             staging_complete=bool(report.get("staging_complete")),
             staging_valid=bool(report.get("staging_valid", report.get("staging_complete"))),
             input_coverage_valid=bool(report.get("input_coverage_valid")) and not unhealthy_health,
-            committee_degraded=comm_deg,
+            committee_degraded=_has_committee_degraded(conn, session, epoch_id),
             has_invariant_violations=bool(violations),
         )
         if report.get("outcome") != expected_outcome:
             violations.append(
-                {
-                    "code": "outcome_consistency",
-                    "reason": "outcome_mismatch",
-                    "expected_outcome": expected_outcome,
-                    "actual_outcome": str(report.get("outcome")),
-                }
+                {"code": "outcome_consistency", "reason": "outcome_mismatch", "expected_outcome": expected_outcome, "actual_outcome": str(report.get("outcome"))}
             )
 
     violations.sort(
@@ -1267,33 +1235,30 @@ def detect_quiet_anomalies(
                     }
                 )
 
-    # (d) degraded_session_streak: >= 3 consecutive sessions with unhealthy strategy_health,
-    # blocking candidate_input_issues (non-isolated), or committee_decisions degraded status.
+    # (d) degraded_session_streak + (f) candidate_exclusion_spike share one candidate_input_issues scan.
     unhealthy_strats: dict[str, set[str]] = {}
     for r_sess, r_strat in conn.execute(
-        """SELECT DISTINCT session, strategy FROM strategy_health
-           WHERE session <= ? AND (? IS NULL OR epoch_id = ?)
-             AND status NOT IN ('signals', 'legitimate_no_event', 'disabled_by_policy')""",
+        "SELECT DISTINCT session, strategy FROM strategy_health WHERE session <= ? AND (? IS NULL OR epoch_id = ?) "
+        "AND status NOT IN ('signals', 'legitimate_no_event', 'disabled_by_policy')",
         (session, epoch_id, epoch_id),
     ):
         unhealthy_strats.setdefault(str(r_sess), set()).add(str(r_strat))
     issue_degraded_sessions: set[str] = set()
-    for r_sess, r_dep_kind, r_payload in conn.execute(
-        """SELECT session, dependency_kind, payload_json FROM candidate_input_issues
-           WHERE session <= ? AND (? IS NULL OR epoch_id = ?)""",
+    isolated_ticker_set: set[str] = set()
+    for r_sess, r_ticker, r_dep_kind, r_payload in conn.execute(
+        "SELECT session, ticker, dependency_kind, payload_json FROM candidate_input_issues WHERE session <= ? AND (? IS NULL OR epoch_id = ?)",
         (session, epoch_id, epoch_id),
     ):
-        _, _, _, severity, _ = parse_candidate_issue_payload(
-            r_payload, str(r_dep_kind), allow_affected_cohorts=True
-        )
+        _, _, _, severity, _ = parse_candidate_issue_payload(r_payload, str(r_dep_kind), allow_affected_cohorts=True)
+        sess_str = str(r_sess)
         if severity != "isolated":
-            issue_degraded_sessions.add(str(r_sess))
+            issue_degraded_sessions.add(sess_str)
+        elif sess_str == session and (tkr := str(r_ticker).strip().upper()):
+            isolated_ticker_set.add(tkr)
     committee_degraded_sessions = {
         str(r[0])
         for r in conn.execute(
-            """SELECT session, payload_json FROM committee_decisions
-               WHERE session <= ? AND (? IS NULL OR epoch_id = ?)
-                 AND payload_json LIKE '%"degraded"%'""",
+            "SELECT session, payload_json FROM committee_decisions WHERE session <= ? AND (? IS NULL OR epoch_id = ?) AND payload_json LIKE '%\"degraded\"%'",
             (session, epoch_id, epoch_id),
         )
         if _is_committee_degraded(_safe_json_map(r[1]))
@@ -1301,16 +1266,13 @@ def detect_quiet_anomalies(
     degraded_set = set(unhealthy_strats) | issue_degraded_sessions | committee_degraded_sessions
     if session in degraded_set:
         health_sessions = {
-            str(r[0])
-            for r in conn.execute(
+            str(r[0]) for r in conn.execute(
                 "SELECT DISTINCT session FROM strategy_health WHERE session <= ? AND (? IS NULL OR epoch_id = ?)",
                 (session, epoch_id, epoch_id),
             )
         }
         ordered = sorted({r[0] for r in run_rows} | health_sessions | degraded_set, reverse=True)
-        deg_dates: list[str] = []
-        deg_strats: set[str] = set()
-        deg_causes: set[str] = set()
+        deg_dates, deg_strats, deg_causes = [], set(), set()
         for sess in ordered:
             if sess not in degraded_set:
                 break
@@ -1323,29 +1285,18 @@ def detect_quiet_anomalies(
             if sess in committee_degraded_sessions:
                 deg_causes.add("committee_degraded")
         if len(deg_dates) >= _DEGRADED_STREAK:
-            anomalies.append(
-                {
-                    "code": "degraded_session_streak",
-                    "streak_sessions": len(deg_dates),
-                    "threshold": _DEGRADED_STREAK,
-                    "start_session": deg_dates[-1],
-                    "end_session": deg_dates[0],
-                    "causes": sorted(deg_causes),
-                    "strategies": sorted(deg_strats),
-                }
-            )
+            anomalies.append({
+                "code": "degraded_session_streak", "streak_sessions": len(deg_dates), "threshold": _DEGRADED_STREAK,
+                "start_session": deg_dates[-1], "end_session": deg_dates[0], "causes": sorted(deg_causes), "strategies": sorted(deg_strats),
+            })
 
-    # (e) govt_contracts_unreviewed_top_award: purely informational notice when govt_contracts
-    # cleanly skips an admitted unverified_recipient_issuer award on the target session.
+    # (e) govt_contracts_unreviewed_top_award (supports ScopeExclusionSummary and legacy formats).
     unreviewed_horizons: set[str] = set()
     unreviewed_award_ids: set[str] = set()
     unreviewed_max_count = 0
     unreviewed_matched = False
     for r_status, r_payload in conn.execute(
-        """SELECT status, payload_json FROM strategy_health
-           WHERE session = ? AND strategy = 'govt_contracts'
-             AND (? IS NULL OR epoch_id = ?)
-           ORDER BY health_id""",
+        "SELECT status, payload_json FROM strategy_health WHERE session = ? AND strategy = 'govt_contracts' AND (? IS NULL OR epoch_id = ?) ORDER BY health_id",
         (session, epoch_id, epoch_id),
     ):
         if str(r_status) not in _ACTIVE_HEALTHY_STATUSES:
@@ -1354,98 +1305,52 @@ def detect_quiet_anomalies(
         ev = payload.get("evidence")
         if not isinstance(ev, Mapping):
             continue
+        manifest = ev.get("admission_manifest")
+        scope_ex = manifest.get("scope_exclusions") if isinstance(manifest, Mapping) and isinstance(manifest.get("scope_exclusions"), Mapping) else None
+        scope_unv = int(scope_ex["unverified_recipient_issuer"]) if scope_ex and type(scope_ex.get("unverified_recipient_issuer")) is int else 0
         reasons = ev.get("non_actionable_reasons")
-        if (
-            not isinstance(reasons, Sequence)
-            or isinstance(reasons, (str, bytes))
-            or "unverified_recipient_issuer" not in reasons
-        ):
+        has_legacy = isinstance(reasons, Sequence) and not isinstance(reasons, (str, bytes)) and "unverified_recipient_issuer" in reasons
+        if scope_unv <= 0 and not has_legacy:
             continue
         unreviewed_matched = True
-        horizon = _horizon_from_policy_id(str(payload.get("policy_id", "")))
-        if horizon:
+        if horizon := _horizon_from_policy_id(str(payload.get("policy_id", ""))):
             unreviewed_horizons.add(horizon)
-        raw_cnt = ev.get("unreviewed_award_count")
-        if type(raw_cnt) is int and raw_cnt > unreviewed_max_count:
-            unreviewed_max_count = raw_cnt
-        for key in ("unreviewed_award_ids", "award_ids"):
-            raw_ids = ev.get(key)
-            if isinstance(raw_ids, Sequence) and not isinstance(raw_ids, (str, bytes)):
-                for aid in raw_ids:
-                    if isinstance(aid, str) and aid.strip():
-                        unreviewed_award_ids.add(aid.strip())
-        single_aid = ev.get("award_id")
-        if isinstance(single_aid, str) and single_aid.strip():
-            unreviewed_award_ids.add(single_aid.strip())
-        manifest = ev.get("admission_manifest")
-        if isinstance(manifest, Mapping):
-            admitted = manifest.get("admitted")
-            if isinstance(admitted, Sequence) and not isinstance(admitted, (str, bytes)):
-                only_unverified = set(reasons) == {"unverified_recipient_issuer"}
-                admitted_unv = 0
-                for row in admitted:
-                    if not isinstance(row, Mapping):
-                        continue
-                    is_unv_row = row.get("non_actionable_reason") == "unverified_recipient_issuer" or (
-                        only_unverified
-                        and row.get("journal_only") is True
-                        and row.get("ticker") == ""
-                    )
-                    if not is_unv_row:
-                        continue
+        unreviewed_max_count = max(unreviewed_max_count, scope_unv)
+        if scope_ex is not None:
+            _add_award_ids(scope_ex.get("award_ids"), unreviewed_award_ids)
+        if type(raw_cnt := ev.get("unreviewed_award_count")) is int:
+            unreviewed_max_count = max(unreviewed_max_count, raw_cnt)
+        for key in ("unreviewed_award_ids", "award_ids", "award_id"):
+            _add_award_ids(ev.get(key), unreviewed_award_ids)
+        if isinstance(manifest, Mapping) and has_legacy and isinstance(admitted := manifest.get("admitted"), Sequence) and not isinstance(admitted, (str, bytes)):
+            only_unv = set(reasons) == {"unverified_recipient_issuer"}
+            admitted_unv = 0
+            for row in admitted:
+                if isinstance(row, Mapping) and (row.get("non_actionable_reason") == "unverified_recipient_issuer" or (only_unv and row.get("journal_only") is True and row.get("ticker") == "")):
                     admitted_unv += 1
-                    row_aid = row.get("award_id")
-                    if isinstance(row_aid, str) and row_aid.strip():
-                        unreviewed_award_ids.add(row_aid.strip())
-                if admitted_unv > unreviewed_max_count:
-                    unreviewed_max_count = admitted_unv
+                    _add_award_ids(row.get("award_id"), unreviewed_award_ids)
+            unreviewed_max_count = max(unreviewed_max_count, admitted_unv)
     if unreviewed_matched:
         entry: dict[str, Any] = {
-            "code": "govt_contracts_unreviewed_top_award",
-            "strategy": "govt_contracts",
-            "session": session,
-            "horizons": sorted(unreviewed_horizons),
-            "count": max(1, len(unreviewed_award_ids), unreviewed_max_count),
+            "code": "govt_contracts_unreviewed_top_award", "strategy": "govt_contracts", "session": session,
+            "horizons": sorted(unreviewed_horizons), "count": max(1, len(unreviewed_award_ids), unreviewed_max_count),
+            **({"award_ids": sorted(unreviewed_award_ids)} if unreviewed_award_ids else {}),
         }
-        if unreviewed_award_ids:
-            entry["award_ids"] = sorted(unreviewed_award_ids)
         anomalies.append(entry)
 
-    # (f) candidate_exclusion_spike: purely informational notice when isolated candidate
-    # exclusions on the target session exceed 50% of (isolated + surviving directional).
-    isolated_ticker_set: set[str] = set()
-    for r_ticker, r_dep_kind, r_payload in conn.execute(
-        """SELECT ticker, dependency_kind, payload_json FROM candidate_input_issues
-           WHERE session = ? AND (? IS NULL OR epoch_id = ?)""",
-        (session, epoch_id, epoch_id),
-    ):
-        _, _, _, severity, _ = parse_candidate_issue_payload(
-            r_payload, str(r_dep_kind), allow_affected_cohorts=True
-        )
-        if severity == "isolated":
-            tkr = str(r_ticker).strip().upper()
-            if tkr:
-                isolated_ticker_set.add(tkr)
+    # (f) candidate_exclusion_spike: isolated exclusions exceed 50% of (isolated + surviving directional).
     isolated_tickers = len(isolated_ticker_set)
     if isolated_tickers >= _CANDIDATE_EXCLUSION_SPIKE_MIN:
-        surviving_directional_tickers = int(
-            conn.execute(
-                """SELECT COUNT(DISTINCT UPPER(TRIM(ticker))) FROM signals
-                   WHERE reference_session = ? AND (? IS NULL OR epoch_id = ?)
-                     AND direction IN ('long', 'short') AND TRIM(ticker) != ''""",
-                (session, epoch_id, epoch_id),
-            ).fetchone()[0]
-        )
-        if isolated_tickers > surviving_directional_tickers:
-            anomalies.append(
-                {
-                    "code": "candidate_exclusion_spike",
-                    "session": session,
-                    "isolated_tickers": isolated_tickers,
-                    "surviving_directional_tickers": surviving_directional_tickers,
-                    "threshold_ratio": "0.50",
-                }
-            )
+        surviving = int(conn.execute(
+            "SELECT COUNT(DISTINCT UPPER(TRIM(ticker))) FROM signals WHERE reference_session = ? AND (? IS NULL OR epoch_id = ?) "
+            "AND direction IN ('long', 'short') AND TRIM(ticker) != ''",
+            (session, epoch_id, epoch_id),
+        ).fetchone()[0])
+        if isolated_tickers > surviving:
+            anomalies.append({
+                "code": "candidate_exclusion_spike", "session": session, "isolated_tickers": isolated_tickers,
+                "surviving_directional_tickers": surviving, "threshold_ratio": "0.50",
+            })
 
     anomalies.sort(
         key=lambda item: (
@@ -1458,24 +1363,34 @@ def detect_quiet_anomalies(
     return anomalies
 
 
-def _select_epoch_id(conn: sqlite3.Connection, generation: str, session: str) -> str | None:
-    rows = conn.execute(
-        """SELECT epoch_id FROM metric_epochs
-           WHERE generation_id = ? AND start_session <= ?
-             AND (end_session IS NULL OR end_session >= ?)
-           ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, start_session DESC, epoch_id DESC""",
-        (generation, session, session),
-    ).fetchall()
-    if rows:
-        return str(rows[0]["epoch_id"])
-    fallback = conn.execute(
-        """SELECT epoch_id FROM metric_epochs
-           WHERE generation_id = ?
-           ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, start_session DESC, epoch_id DESC
-           LIMIT 1""",
+_EPOCH_ORDER_SQL = (
+    "ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, "
+    "start_session DESC, epoch_id DESC"
+)
+
+
+def _select_epoch_row(
+    conn: sqlite3.Connection, generation: str, session: str | None = None
+) -> sqlite3.Row | None:
+    if session is not None:
+        row = conn.execute(
+            f"""SELECT epoch_id, status FROM metric_epochs
+                WHERE generation_id = ? AND start_session <= ?
+                  AND (end_session IS NULL OR end_session >= ?)
+                {_EPOCH_ORDER_SQL} LIMIT 1""",
+            (generation, session, session),
+        ).fetchone()
+        if row is not None:
+            return row
+    return conn.execute(
+        f"SELECT epoch_id, status FROM metric_epochs WHERE generation_id = ? {_EPOCH_ORDER_SQL} LIMIT 1",
         (generation,),
     ).fetchone()
-    return None if fallback is None else str(fallback["epoch_id"])
+
+
+def _select_epoch_id(conn: sqlite3.Connection, generation: str, session: str) -> str | None:
+    row = _select_epoch_row(conn, generation, session)
+    return None if row is None else str(row["epoch_id"])
 
 
 def read_generation_session_status(
@@ -1516,13 +1431,7 @@ def read_generation_session_status(
 
     db = GenerationDB.open_readonly(target)
     with db.connect(readonly=True) as conn:
-        epoch = conn.execute(
-            """SELECT epoch_id, status FROM metric_epochs
-               WHERE generation_id = ?
-               ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, start_session DESC, epoch_id DESC
-               LIMIT 1""",
-            (generation_id,),
-        ).fetchone()
+        epoch = _select_epoch_row(conn, generation_id)
         if epoch is not None:
             result["epoch_id"] = str(epoch["epoch_id"])
             result["epoch_status"] = str(epoch["status"])
@@ -1796,17 +1705,8 @@ def build_operational_report(
                ORDER BY ticker, dependency_kind, issue_id""",
             (session, epoch_id, epoch_id),
         ).fetchall()
-        committee_degraded = any(
-            _is_committee_degraded(_safe_json_map(r["payload_json"]))
-            for r in conn.execute(
-                """SELECT payload_json FROM committee_decisions
-                   WHERE session = ? AND (? IS NULL OR epoch_id = ?)
-                     AND payload_json LIKE '%"degraded"%'""",
-                (session, epoch_id, epoch_id),
-            )
-        )
+        committee_degraded = _has_committee_degraded(conn, session, epoch_id)
 
-        health_records: list[dict[str, Any]] = []
         source_failures: list[dict[str, Any]] = []
         disabled: dict[str, str] = {}
         present_scopes: set[tuple[str, str]] = set()
@@ -1817,7 +1717,6 @@ def build_operational_report(
             policy_id = str(payload.get("policy_id", ""))
             status, strategy = str(r["status"]), str(r["strategy"])
             present_scopes.add((policy_id, strategy))
-            health_records.append({"policy_id": policy_id, "strategy": strategy, "status": status, "evidence": ev_map})
             if status == "disabled_by_policy":
                 disabled[strategy] = str(ev_map.get("reason", "disabled"))
             elif status not in _HEALTHY_STATUSES:
@@ -1851,12 +1750,6 @@ def build_operational_report(
         source_failures.sort(key=lambda item: (item["policy_id"], item["strategy"], item["health_id"]))
         report["source_health_failures"] = source_failures
         report["disabled_strategies"] = dict(sorted(disabled.items()))
-        try:
-            scope_limits = source_scope_limits_from_health(health_records)
-            if scope_limits:
-                report["source_scope_limits"] = scope_limits
-        except (ValueError, TypeError, KeyError):
-            diagnose("source_scope_limits_invalid")
 
         default_affected = sorted(set(session_runs) | staging_cohorts) or list(cohorts)
         candidate_issues: list[dict[str, Any]] = []
@@ -2036,15 +1929,6 @@ def render_operational_report(report: Mapping[str, Any]) -> str:
                 f"- {row['ticker']}: {row['dependency_kind']} / {row['reason_code']}; "
                 f"{len(row['affected_cohorts'])} affected books ({row['issue_id']})."
             )
-    if report.get("source_scope_limits"):
-        lines.extend(["", "## Source scope limitations", ""])
-        for provider, scope in canonical_source_scope_limits(report["source_scope_limits"]).items():
-            if provider == "usaspending":
-                c = scope["counts"]
-                lines.append(
-                    f"- USAspending: {c['verified_listed_target']} verified listed, "
-                    f"{c['verified_no_listed_target']} proven no-listed, {c['unresolved']} unresolved awards."
-                )
     if report.get("source_health_failures"):
         lines.extend(["", "## Source coverage failures", ""])
         for row in report["source_health_failures"]:

@@ -14,7 +14,6 @@ from tradingagents.strategies.metrics.models import (
     infer_legacy_candidate_issue_severity,
     is_blocking_candidate_issue,
 )
-from tradingagents.strategies.metrics.store import MetricStore
 from tradingagents.strategies.state.generation_db import GenerationDB
 
 
@@ -41,7 +40,8 @@ def _candidate_input_issue(
 
 
 def test_candidate_input_issue_table_has_primary_key_and_unique_scope(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics.sqlite3")
+    store = GenerationDB(tmp_path / "metrics.sqlite3")
+    store.initialize()
 
     with sqlite3.connect(store.path) as connection:
         columns = connection.execute(
@@ -69,7 +69,8 @@ def test_candidate_input_issue_table_has_primary_key_and_unique_scope(tmp_path) 
 
 
 def test_candidate_input_issues_are_idempotent_by_id_and_scope(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics.sqlite3")
+    store = GenerationDB(tmp_path / "metrics.sqlite3")
+    store.initialize()
     first = store.record_candidate_input_issue(
         epoch_id="epoch-1",
         session=date(2026, 8, 3),
@@ -100,7 +101,8 @@ def test_candidate_input_issues_are_idempotent_by_id_and_scope(tmp_path) -> None
 
 
 def test_candidate_input_issue_reads_are_bounded_and_deterministic(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics.sqlite3")
+    store = GenerationDB(tmp_path / "metrics.sqlite3")
+    store.initialize()
     later = _candidate_input_issue(
         "issue-z", session=date(2026, 8, 4), ticker="ZKH"
     )
@@ -123,9 +125,9 @@ def test_readonly_generation_db_has_empty_candidate_input_issues_without_writes(
     tmp_path,
 ) -> None:
     db = GenerationDB.for_state_dir(tmp_path)
-    store = MetricStore.open_existing(db.path)
+    store = GenerationDB.open_readonly(db.path)
 
-    assert store.read_only
+    assert store.readonly
     assert store.read_candidate_input_issues("epoch-1") == ()
     assert (
         store.load_candidate_input_issue(
@@ -139,7 +141,8 @@ def test_readonly_generation_db_has_empty_candidate_input_issues_without_writes(
 
 
 def test_candidate_input_issue_severity_persistence_and_validation(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics.sqlite3")
+    store = GenerationDB(tmp_path / "metrics.sqlite3")
+    store.initialize()
 
     isolated = store.record_candidate_input_issue(
         epoch_id="epoch-1",
@@ -213,7 +216,8 @@ def test_candidate_input_issue_severity_persistence_and_validation(tmp_path) -> 
 
 
 def test_candidate_input_issue_decodes_legacy_rows_without_severity(tmp_path) -> None:
-    store = MetricStore(tmp_path / "metrics.sqlite3")
+    store = GenerationDB(tmp_path / "metrics.sqlite3")
+    store.initialize()
     with sqlite3.connect(store.path) as conn:
         conn.execute(
             """INSERT INTO candidate_input_issues (
@@ -294,7 +298,8 @@ def test_candidate_input_issue_decodes_legacy_rows_without_severity(tmp_path) ->
 def test_candidate_input_issue_rejects_tampered_severity_payload(
     tmp_path, tampered_payload: str
 ) -> None:
-    store = MetricStore(tmp_path / "metrics.sqlite3")
+    store = GenerationDB(tmp_path / "metrics.sqlite3")
+    store.initialize()
     with sqlite3.connect(store.path) as conn:
         conn.execute(
             """INSERT INTO candidate_input_issues (
