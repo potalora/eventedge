@@ -13,6 +13,7 @@ from contextlib import ExitStack
 import copy
 import csv
 from datetime import date, datetime, time as day_time, timedelta, timezone
+import ftplib
 import gzip
 import io
 import json
@@ -156,6 +157,7 @@ class RealWireReplay:
         ticker_aliases: Mapping[str, str] | None = None,
         gemini_responder: Callable[[str, dict[str, Any]], str] | None = None,
         http_override: Callable[[httpx.Request], httpx.Response | None] | None = None,
+        ibkr_borrow_override: Callable[[], str] | None = None,
         extra_env: Mapping[str, str] | None = None,
     ) -> None:
         self.session_date = session_date
@@ -166,6 +168,7 @@ class RealWireReplay:
         self.ticker_aliases = dict(ticker_aliases or {})
         self.gemini_responder = gemini_responder
         self.http_override = http_override
+        self.ibkr_borrow_override = ibkr_borrow_override
         self.extra_env = dict(extra_env or {})
         self.clock = VirtualMonotonicClock()
         self.requests: list[tuple[str, str]] = []
@@ -258,6 +261,44 @@ class RealWireReplay:
         self._stack.enter_context(patch.object(yf.Ticker, "get_info", lambda ticker_obj, *a, **kw: self._yf_get_info(ticker_obj, *a, **kw)))
         self._stack.enter_context(patch.object(yf.Ticker, "info", property(lambda ticker_obj: self._yf_get_info(ticker_obj))))
         self._stack.enter_context(patch.object(yf.utils, "is_isin", lambda _x: False))
+
+        # IBKR anonymous FTP short-stock borrow boundary (zero live sockets)
+        replay = self
+
+        class _OfflineIBKRFTP:
+            def __init__(self, *_a: Any, **_kw: Any) -> None:
+                self._host = ""
+
+            def connect(self, host: str = "", port: int = 21, timeout: float | None = None) -> str:
+                del port, timeout
+                assert host == "ftp2.interactivebrokers.com", f"Unexpected FTP host: {host!r}"
+                self._host = host
+                return "220 offline IBKR FTP"
+
+            def login(self, user: str = "", passwd: str = "") -> str:
+                del passwd
+                assert user == "shortstock", f"Unexpected FTP user: {user!r}"
+                return "230 logged in"
+
+            def set_pasv(self, val: bool) -> None:
+                assert val is True
+
+            def retrbinary(self, cmd: str, callback: Callable[[bytes], None], blocksize: int = 8192) -> str:
+                assert cmd == "RETR usa.txt", f"Unexpected FTP command: {cmd!r}"
+                replay.requests.append(("FTP", f"ftp://{self._host}/usa.txt"))
+                raw_text = replay._ibkr_shortstock_payload()
+                data = raw_text.encode("utf-8")
+                for offset in range(0, len(data), max(1, blocksize)):
+                    callback(data[offset : offset + blocksize])
+                return "226 Transfer complete"
+
+            def quit(self) -> str:
+                return "221 Goodbye"
+
+            def close(self) -> None:
+                return None
+
+        self._stack.enter_context(patch.object(ftplib, "FTP", _OfflineIBKRFTP))
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -585,6 +626,23 @@ class RealWireReplay:
         df = pd.DataFrame(data, index=idx)
         df.columns = pd.MultiIndex.from_tuples(df.columns, names=["Price", "Ticker"])
         return df
+
+    def _ibkr_shortstock_payload(self) -> str:
+        if self.ibkr_borrow_override is not None:
+            return self.ibkr_borrow_override()
+        raw = _load_fixture(REAL_PAYLOADS_DIR / "ibkr_shortstock_usa_sample.txt")
+        eff_now = self.now
+        if eff_now is None and self.session_date is not None:
+            eff_now = datetime.combine(
+                date.fromisoformat(self.session_date), day_time(17, 0), _ET
+            ).astimezone(timezone.utc)
+        if eff_now is None:
+            eff_now = datetime.now(timezone.utc)
+        et_now = eff_now.astimezone(_ET)
+        lines = raw.splitlines()
+        if lines and lines[0].startswith("#BOF|"):
+            lines[0] = f"#BOF|{et_now:%Y.%m.%d}|{et_now:%H:%M:%S}"
+        return "\n".join(lines) + "\n"
 
     def _yf_get_info(self, ticker_obj: Any, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
         sym = getattr(ticker_obj, "ticker", "")

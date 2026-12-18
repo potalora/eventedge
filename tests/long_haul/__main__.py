@@ -133,7 +133,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         status = "PASS" if result["ok"] else "FAIL"
         parts = [
-            f"{ly}(fills={runs[ly]['total_fills']}, stops={runs[ly]['stop_fills']}, "
+            f"{ly}(fills={runs[ly]['total_fills']}, shorts={runs[ly]['short_fills']}, "
+            f"borrows={runs[ly]['borrow_accruals']}, stops={runs[ly]['stop_fills']}, "
             f"divs={runs[ly]['dividends_paid']}, splits={runs[ly]['splits_applied']}, "
             f"p50={runs[ly]['p50_session_ms']}ms, {runs[ly]['elapsed_s']}s)"
             for ly in layouts

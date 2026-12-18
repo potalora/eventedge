@@ -22,6 +22,7 @@ from .virtual_exchange import (
     SoakConfig,
     SoakReport,
     SyntheticMarket,
+    VirtualBorrowSource,
     VirtualClock,
     VirtualDataAcquisition,
     VirtualGeminiTransport,
@@ -64,6 +65,12 @@ def verify_matrix_size_tier_health(
                     f"{min_val_rejections}/{terminal_entries} ({rejection_rate:.1%}) "
                     f"exceeds {max_min_value_rejection_rate:.0%}"
                 )
+    for long_only_tier in ("5k", "10k"):
+        short_cnt = int(report.short_fills_by_size_tier.get(long_only_tier, 0))
+        if short_cnt > 0:
+            failures.append(
+                f"long-only matrix size tier {long_only_tier!r} executed {short_cnt} short fill(s)"
+            )
     return failures
 
 
@@ -168,6 +175,7 @@ __all__ = [
     "SoakReport",
     "SyntheticMarket",
     "VALID_FAULT_KINDS",
+    "VirtualBorrowSource",
     "VirtualClock",
     "VirtualDataAcquisition",
     "VirtualGeminiTransport",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 from pathlib import Path
 import sqlite3
@@ -28,7 +29,13 @@ GEMINI4_PROFILE = REPO_ROOT / "config" / "profiles" / "gemini4-clean.json"
 class TestGenerationConfig:
     def test_gemini4_clean_profile_and_defaults_contract(self, tmp_path: Path) -> None:
         _, cfg, _ = read_generation_config_bytes(GEMINI4_PROFILE, allow_legacy_keys=False)
-        assert cfg == DEFAULT_GENERATION_CONFIG and not hasattr(cfg, "award_attribution_policy")
+        assert DEFAULT_GENERATION_CONFIG.risk_gate.long_only is True
+        assert cfg.risk_gate.long_only is False
+        expected_live = replace(
+            DEFAULT_GENERATION_CONFIG,
+            risk_gate=replace(DEFAULT_GENERATION_CONFIG.risk_gate, long_only=False),
+        )
+        assert cfg == expected_live and not hasattr(cfg, "award_attribution_policy")
         assert cfg.execution_mode == "paper" and cfg.enabled_strategies == ACTIVE_STRATEGIES == (
             "earnings_call", "supply_chain", "govt_contracts", "weather_ag", "commodity_macro",
         )

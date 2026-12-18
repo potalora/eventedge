@@ -1,7 +1,8 @@
 """Offline tests for `eventedge check-sources --probe-live` and `probe_live_sources()`."""
 from __future__ import annotations
 
-from datetime import date, datetime, time as day_time, timedelta
+from datetime import date, datetime, time as day_time, timedelta, timezone
+import ftplib
 import json
 import os
 from pathlib import Path
@@ -12,10 +13,11 @@ import httpx
 import pytest
 
 from tests.conftest import deny_live_sockets
+from tests.helpers.pipeline_harness import format_ibkr_shortstock_payload
 from tradingagents import cli
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.config import GenerationConfig, USASpendingConfig
-from tradingagents.strategies.data_sources import http_client
+from tradingagents.strategies.data_sources import http_client, request_policy
 from tradingagents.strategies.data_sources.cftc_source import COMMODITY_CODES, _report_freshness_scope
 from tradingagents.strategies.data_sources.drought_monitor_source import DEFAULT_AG_STATES, _published_observation_start
 from tradingagents.strategies.data_sources.evidence import acquisition_time, current_session_date
@@ -31,10 +33,12 @@ GEMINI4_PROFILE = REPO_ROOT / "config" / "profiles" / "gemini4-clean.json"
 @pytest.fixture(autouse=True)
 def _isolate_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     deny_live_sockets(monkeypatch)
+    request_policy._HISTORY.clear()
     for key in (*cli.SECRET_ENV_ALLOWLIST, "BLOCKED_TICKERS"):
         monkeypatch.delenv(key, raising=False)
     yield
     http_client.close_http_client()
+    request_policy._HISTORY.clear()
 
 
 def _set_creds(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -57,6 +61,7 @@ def _install_mock_http(
     gemini_finish_reasons: dict[str, str] | None = None,
     fred_error_with_secret: str | None = None,
     captured_gemini: list[dict[str, Any]] | None = None,
+    ibkr_ftp_error: bool = False,
 ) -> None:
     bar_ts = datetime.combine(alpaca_session, day_time.min, ZoneInfo("America/New_York")).isoformat()
     exp_tue = date.fromisoformat(_report_freshness_scope(tier2_end, acquisition_time())["expected_observation_date"])
@@ -109,6 +114,34 @@ def _install_mock_http(
     monkeypatch.setattr(http_client, "get_http_client", lambda: client)
     monkeypatch.setattr(da, "get_http_client", lambda: client)
 
+    class _MockIBKRFTP:
+        def connect(self, host: str = "", port: int = 21, timeout: float | None = None) -> str:
+            del host, port, timeout
+            if ibkr_ftp_error:
+                raise ftplib.error_temp("421 IBKR FTP offline")
+            return "220 mock"
+
+        def login(self, user: str = "", passwd: str = "") -> str:
+            del user, passwd
+            return "230 ok"
+
+        def set_pasv(self, val: bool) -> None:
+            del val
+
+        def retrbinary(self, cmd: str, callback: Any, blocksize: int = 8192) -> str:
+            del cmd, blocksize
+            payload = format_ibkr_shortstock_payload(datetime.now(timezone.utc)).encode("utf-8")
+            callback(payload)
+            return "226 complete"
+
+        def quit(self) -> str:
+            return "221 bye"
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(ftplib, "FTP", _MockIBKRFTP)
+
 
 def test_probe_live_all_pass_off_season_and_missing_usda_key(tmp_path: Path, monkeypatch, capsys) -> None:
     repo = tmp_path / "repo"
@@ -122,11 +155,21 @@ def test_probe_live_all_pass_off_season_and_missing_usda_key(tmp_path: Path, mon
     assert rc == 0 and p["ok"] is True and p["failed"] == [] and "gemini" not in p and not (repo / "data").exists()
     assert p["tier1"]["alpaca_sip"]["ok"] is True and p["tier1"]["alpaca_corporate_actions"]["ok"] is True
     assert p["tier2"]["noaa"]["status"] == "off_season_skipped" and p["tier2"]["usda"]["status"] == "off_season_skipped"
+    assert p["optional"]["ibkr_borrow"]["ok"] is True and p["optional"]["ibkr_borrow"]["symbols"] >= 20
 
+    # IBKR borrow FTP outage is non-blocking optional and never fails check-sources --probe-live.
+    _install_mock_http(monkeypatch, alpaca_session=date.fromisoformat(winter), tier2_end=winter, ibkr_ftp_error=True)
+    rc_opt = cli.main(["check-sources", "--repo-root", str(repo), "--config-file", str(GEMINI4_PROFILE), "--date", winter, "--probe-live"])
+    p_opt = json.loads(capsys.readouterr().out)
+    assert rc_opt == 0 and p_opt["ok"] is True and p_opt["failed"] == []
+    assert p_opt["optional"]["ibkr_borrow"]["ok"] is False
+
+    _install_mock_http(monkeypatch, alpaca_session=date.fromisoformat(winter), tier2_end=winter)
     monkeypatch.delenv("USDA_NASS_API_KEY")
     rc2 = cli.main(["check-sources", "--repo-root", str(repo), "--date", winter, "--probe-live"])
     p2 = json.loads(capsys.readouterr().out)
     assert rc2 == 1 and p2["tier2"]["usda"]["reason_code"] == "missing_credentials" and "tier2:usda" in p2["failed"]
+    assert p2["optional"]["ibkr_borrow"]["status"] == "skipped_long_only"
 
 
 def test_probe_live_tier1_and_tier2_failure_isolation(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -211,3 +254,70 @@ def test_probe_live_dotenv_redaction_enabled_subset_and_zero_yahoo(tmp_path: Pat
     monkeypatch.setattr(USASpendingSource, "get_recent_large_contracts", lambda self, min_amount=50_000_000, **kw: (seen_usa.append(float(min_amount)), orig_usa(self, min_amount=min_amount, **kw))[1])
     res_usa = probe_live_sources(GenerationConfig(enabled_strategies=("govt_contracts",), usaspending=USASpendingConfig(min_fetch_amount=12_345_678.0)), winter, timeout_s=5.0)
     assert res_usa["ok"] is True and seen_usa == [12_345_678.0]
+
+
+def test_probe_live_optional_ibkr_runs_after_gemini_capped_and_unwraps_nested_autoresearch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 #3: optional IBKR borrow probe runs AFTER Gemini under <=5s max_attempts=1 and unwraps autoresearch."""
+    _set_creds(monkeypatch)
+    winter = "2026-01-15"
+    _install_mock_http(monkeypatch, alpaca_session=date.fromisoformat(winter), tier2_end=winter)
+
+    # Nested dict {"autoresearch": {"risk_gate": {"long_only": True}}} skips IBKR borrow cleanly.
+    ftp_calls: list[str] = []
+
+    class _ForbidFTP:
+        def connect(self, *_a: Any, **_kw: Any) -> str:
+            ftp_calls.append("connect")
+            raise AssertionError("IBKR FTP must not be called when nested autoresearch.risk_gate.long_only is True")
+
+    monkeypatch.setattr(ftplib, "FTP", _ForbidFTP)
+    nested_cfg = {
+        "autoresearch": {
+            "enabled_strategies": ["commodity_macro"],
+            "risk_gate": {"long_only": True},
+        }
+    }
+    res_nested = probe_live_sources(nested_cfg, winter, timeout_s=5.0)
+    assert res_nested["ok"] is True
+    assert res_nested["optional"]["ibkr_borrow"]["status"] == "skipped_long_only"
+    # Plain mapping omitting risk_gate.long_only also defaults fail-closed to skipped_long_only.
+    res_omitted = probe_live_sources({"enabled_strategies": ["commodity_macro"]}, winter, timeout_s=5.0)
+    assert res_omitted["ok"] is True
+    assert res_omitted["optional"]["ibkr_borrow"]["status"] == "skipped_long_only"
+    assert ftp_calls == []
+
+    # Verify strict execution order: Gemini completes BEFORE optional IBKR borrow runs,
+    # and IBKR optional probe uses capped sub-budget (<= 5s, max_attempts=1) without failing Gemini/overall ok.
+    events: list[str] = []
+    ibkr_attempts: list[float] = []
+    orig_gemini = da._probe_gemini_models
+
+    def _tracked_gemini(cfg: Any, deadline: float) -> dict[str, dict[str, Any]]:
+        events.append("gemini_start")
+        out = orig_gemini(cfg, deadline)
+        events.append("gemini_done")
+        return out
+
+    class _SlowFailingFTP:
+        def connect(self, host: str = "", port: int = 21, timeout: float | None = None) -> str:
+            del host, port
+            events.append("ibkr_connect")
+            ibkr_attempts.append(float(timeout or 0.0))
+            raise ftplib.error_temp("421 simulated transient FTP timeout")
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(da, "_probe_gemini_models", _tracked_gemini)
+    monkeypatch.setattr(ftplib, "FTP", _SlowFailingFTP)
+
+    short_cfg = GenerationConfig.from_dict(json.loads(GEMINI4_PROFILE.read_text(encoding="utf-8")))
+    res = probe_live_sources(short_cfg, winter, timeout_s=30.0, include_gemini=True)
+    assert res["ok"] is True and res["failed"] == []
+    assert res["gemini"]["gemini-4-neon"]["ok"] is True
+    assert res["optional"]["ibkr_borrow"]["ok"] is False
+    # Must execute strictly AFTER Gemini finishes, with exactly 1 attempt and timeout <= 5.0s.
+    assert events == ["gemini_start", "gemini_done", "ibkr_connect"]
+    assert len(ibkr_attempts) == 1 and 0.0 < ibkr_attempts[0] <= 5.0
