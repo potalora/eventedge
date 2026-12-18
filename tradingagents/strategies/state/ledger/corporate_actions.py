@@ -464,66 +464,44 @@ class CorporateActionsMixin:
                     continue
             mixed_stop_error = False
             scaled_exits: list[dict[str, object]] = []
-            allocated_by_lot: dict[str, int] = {}
-            unallocated_exits: list[dict[str, object]] = []
             for exit_entry in pending_exits[action.ticker]:
                 allocs = exit_entry["allocations"]
                 assert isinstance(allocs, list)
-                if allocs:
-                    has_pre = any(
-                        not prior_split or opened < action.session
-                        for _, _, opened in allocs
+                if not allocs:
+                    errors.append(
+                        f"unallocated pending exit intent {exit_entry['intent_id']}"
                     )
-                    has_post = any(
-                        prior_split and opened >= action.session
-                        for _, _, opened in allocs
+                    continue
+                has_pre = any(
+                    not prior_split or opened < action.session
+                    for _, _, opened in allocs
+                )
+                has_post = any(
+                    prior_split and opened >= action.session
+                    for _, _, opened in allocs
+                )
+                if not has_pre:
+                    scaled_exits.append(exit_entry)
+                    continue
+                if has_post and exit_entry["has_stop"]:
+                    mixed_stop_error = True
+                    break
+                new_allocs: list[tuple[str, int, date]] = []
+                for lot_id, qty, opened in allocs:
+                    if not prior_split or opened < action.session:
+                        nq, _ = scale_split_quantity(qty, ratio)
+                        if nq > 0:
+                            new_allocs.append((lot_id, nq, opened))
+                    else:
+                        new_allocs.append((lot_id, qty, opened))
+                new_req = sum(qty for _, qty, _ in new_allocs)
+                if new_req > 0:
+                    scaled_exits.append(
+                        {**exit_entry, "requested_qty": new_req, "allocations": new_allocs}
                     )
-                    if not has_pre:
-                        for lid, qty, _ in allocs:
-                            allocated_by_lot[lid] = allocated_by_lot.get(lid, 0) + qty
-                        scaled_exits.append(exit_entry)
-                        continue
-                    if has_post and exit_entry["has_stop"]:
-                        mixed_stop_error = True
-                        break
-                    new_allocs: list[tuple[str, int, date]] = []
-                    for lot_id, qty, opened in allocs:
-                        if not prior_split or opened < action.session:
-                            nq, _ = scale_split_quantity(qty, ratio)
-                            if nq > 0:
-                                new_allocs.append((lot_id, nq, opened))
-                                allocated_by_lot[lot_id] = allocated_by_lot.get(lot_id, 0) + nq
-                        else:
-                            new_allocs.append((lot_id, qty, opened))
-                            allocated_by_lot[lot_id] = allocated_by_lot.get(lot_id, 0) + qty
-                    new_req = sum(qty for _, qty, _ in new_allocs)
-                    if new_req > 0:
-                        scaled_exits.append(
-                            {**exit_entry, "requested_qty": new_req, "allocations": new_allocs}
-                        )
-                else:
-                    unallocated_exits.append(exit_entry)
             if mixed_stop_error:
                 errors.append(f"mixed pre/post-split stop intent {action.action_id}")
                 continue
-            free_pool: dict[str, int] = {"long": 0, "short": 0}
-            for lot_id, direction, qty, opened in scaled_lot_entries:
-                if prior_split and opened >= action.session:
-                    continue
-                free_pool[direction] += max(0, qty - allocated_by_lot.get(lot_id, 0))
-            for exit_entry in unallocated_exits:
-                elig = exit_entry["eligible_session"]
-                assert isinstance(elig, date)
-                if prior_split and elig > action.session:
-                    scaled_exits.append(exit_entry)
-                    continue
-                target_dir = "long" if exit_entry["side"] == "sell" else "short"
-                req_qty = int(exit_entry["requested_qty"])
-                floored_req, _ = scale_split_quantity(req_qty, ratio)
-                new_req = min(free_pool[target_dir], floored_req)
-                free_pool[target_dir] -= new_req
-                if new_req > 0:
-                    scaled_exits.append({**exit_entry, "requested_qty": new_req})
             lot_entries[action.ticker] = scaled_lot_entries
             pending_exits[action.ticker] = scaled_exits
         return tuple(sorted(set(errors)))

@@ -908,6 +908,26 @@ class GenerationDB:
             results.append(entry)
         return results
 
+    def load_regime_snapshot(self, session: date) -> dict[str, Any] | None:
+        """Read and SHA-256-verify the regime snapshot for one session (read-only)."""
+        with self.connect(readonly=True) as conn:
+            row = conn.execute(
+                """SELECT session, payload_json, payload_sha256, captured_at
+                   FROM regime_snapshots WHERE session = ?""",
+                (session.isoformat(),),
+            ).fetchone()
+        if row is None:
+            return None
+        actual_sha = hashlib.sha256(row["payload_json"].encode("utf-8")).hexdigest()
+        if actual_sha != row["payload_sha256"]:
+            raise ValueError(
+                f"regime_snapshots digest mismatch for session {row['session']!r}"
+            )
+        entry = dict(json.loads(row["payload_json"]))
+        entry.setdefault("session", row["session"])
+        entry.setdefault("timestamp", row["captured_at"])
+        return entry
+
     def load_latest_regime(self) -> dict[str, Any] | None:
         """Load the most recent regime snapshot without any disk writes."""
         history = self.load_regime_history()
@@ -1089,8 +1109,21 @@ class GenerationDB:
             raise ValueError(f"invalid candidate input issue severity: {record.severity!r}")
         payload = json.dumps({"reason_code": record.reason_code, "detail": record.detail, "severity": record.severity}, sort_keys=True, separators=(",", ":"))
         with self.transaction(immediate=True) as conn:
+            existing = conn.execute(
+                f"SELECT {self._ISSUE_SELECT_COLS} FROM candidate_input_issues "
+                "WHERE issue_id = ? OR (epoch_id = ? AND session = ? AND dependency_kind = ? AND ticker = ?)",
+                (record.issue_id, record.epoch_id, record.session.isoformat(), record.dependency_kind, record.ticker),
+            ).fetchone()
+            if existing is not None:
+                prior = self._decode_issue(existing)
+                if prior.severity != record.severity:
+                    raise ValueError(
+                        f"conflicting candidate_input_issue severity for {record.dependency_kind}/{record.ticker} "
+                        f"on {record.session}: existing={prior.severity} new={record.severity}"
+                    )
+                return
             conn.execute(
-                f"INSERT OR IGNORE INTO candidate_input_issues ({self._ISSUE_SELECT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                f"INSERT INTO candidate_input_issues ({self._ISSUE_SELECT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (record.issue_id, record.epoch_id, record.session.isoformat(), record.dependency_kind, record.ticker, payload, record.created_at),
             )
 

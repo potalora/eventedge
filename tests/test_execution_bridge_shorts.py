@@ -297,12 +297,27 @@ def test_short_margin_participates_in_margin_limit_for_filled_and_pending(tmp_pa
         second = bridge.stage_intent(second_rec, (s2,), ledger.account_state(), s2.decision_at, MONDAY)
         acct = ledger.account_state()
         pos = [{"ticker": "AAPL", "direction": "short", "marked_value": 500.0}]
-        ctx = _policy_ctx(acct, current_positions=pos if prior_filled else (), pending_positions=() if prior_filled else pos)
-        extra = {"borrow_rate": Decimal("0.02"), "processing_at": EXEC_AT, "portfolio_context": ctx, "recommendation": second_rec}
+        # IR-M2: stage_intent now defaults staged_cap_notional=str(allocation), so with
+        # margin_cash_buffer_pct=0.91 T+1 open trims 5 -> 3 shares; at 0.96 remaining
+        # free-cash capacity is 0 so the second short is rejected outright.
+        ctx_reject = _policy_ctx(acct, current_positions=pos if prior_filled else (), pending_positions=() if prior_filled else pos, margin_cash_buffer_pct=0.96)
+        extra_reject = {"borrow_rate": Decimal("0.02"), "processing_at": EXEC_AT, "portfolio_context": ctx_reject, "recommendation": second_rec}
         if not prior_filled:
-            extra["opening_prices"] = {"AAPL": Decimal("100")}
-        res = bridge.execute_due_intent(second, _bar(ticker="MSFT", open_="100"), acct, extra, PaperCostModel())
+            extra_reject["opening_prices"] = {"AAPL": Decimal("100")}
+        res = bridge.execute_due_intent(second, _bar(ticker="MSFT", open_="100"), acct, extra_reject, PaperCostModel())
         assert res.status == "rejected" and "margin_cash_buffer" in res.reason
+
+        # Also verify trimming 5 -> 4/3 shares under margin_cash_buffer_pct=0.91 (IR-M2 default staged_cap_notional)
+        s3 = _signal(signal_id="third-short", strategy="supply_chain", ticker="GOOG", direction="short")
+        ledger.record_signal(s3)
+        third_rec = _rec("short", ticker="GOOG", contributors=["supply_chain"])
+        third = bridge.stage_intent(third_rec, (s3,), ledger.account_state(), s3.decision_at, MONDAY)
+        ctx_trim_g = _policy_ctx(acct, current_positions=pos if prior_filled else (), pending_positions=() if prior_filled else pos, tickers=("AAPL", "MSFT", "GOOG"), margin_cash_buffer_pct=0.91)
+        extra_trim = {"borrow_rate": Decimal("0.02"), "processing_at": EXEC_AT, "portfolio_context": ctx_trim_g, "recommendation": third_rec}
+        if not prior_filled:
+            extra_trim["opening_prices"] = {"AAPL": Decimal("100")}
+        res_trim = bridge.execute_due_intent(third, _bar(ticker="GOOG", open_="100"), acct, extra_trim, PaperCostModel())
+        assert res_trim.status == "filled" and res_trim.fill is not None and 0 < res_trim.fill.quantity < third.requested_qty
 
 
 @pytest.mark.parametrize(("risk_overrides", "prior_ticker", "current_ticker", "expected"), [

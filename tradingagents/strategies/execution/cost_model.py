@@ -129,10 +129,10 @@ class PaperCostModel:
     def estimate_entry_cost(
         self, qty: int, reference_price: Decimal, side: str
     ) -> Decimal:
-        """Return exact quantized total entry cost (slippage + commission + fees)."""
-        _, slippage = self._fill_price_and_slippage(reference_price, qty, side)
+        """Return exact total entry cost matching ledger fill cash delta."""
+        fill_price, _ = self._fill_price_and_slippage(reference_price, qty, side)
         return (
-            slippage
+            abs(fill_price - reference_price) * qty
             + quantize_cash(self.commission_per_fill)
             + quantize_cash(self.other_fee_per_fill)
         )

@@ -15,6 +15,7 @@ import math
 import re
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from tradingagents.strategies.config import GenerationConfig, PortfolioSizeProfile
@@ -326,17 +327,21 @@ def _safe_event_key(strategy: str, ticker: str, meta: Mapping[str, Any], session
 
 
 _CLEAN_ID_STATUSES = frozenset({"native_award_verified", "search_recipient", "missing_native_recipient"})
+_TRANSIENT_PROFILE_ERROR_CODES = frozenset({
+    "timeout", "rate_limited", "provider_maintenance", "http_error",
+    "network_error", "unavailable", "provider_error", "transport_error", "batch_failure",
+})
 
 
-def _validated_usaspending_coverage(cov: Mapping[str, Any] | None) -> tuple[int, int] | None:
-    """Return ``(unresolved, detail_lookups_skipped)`` or ``None`` if incomplete/malformed."""
+def _validated_usaspending_coverage(cov: Mapping[str, Any] | None) -> tuple[int, int, int, int] | None:
+    """Return ``(unresolved, detail_lookups_skipped, lookup_failures, attempted)`` or ``None``."""
     if not isinstance(cov, Mapping) or cov.get("complete") is not True:
         return None
     attr = cov.get("issuer_attribution")
     if not isinstance(attr, Mapping):
         return None
     lf, ac, unres = attr.get("lookup_failures"), attr.get("complete"), attr.get("unresolved")
-    if type(lf) is not int or lf != 0 or type(ac) is not bool or type(unres) is not int:
+    if type(lf) is not int or lf < 0 or type(ac) is not bool or type(unres) is not int or unres < 0:
         return None
     if (ac and unres != 0) or (not ac and unres < 1):
         return None
@@ -350,10 +355,18 @@ def _validated_usaspending_coverage(cov: Mapping[str, Any] | None) -> tuple[int,
         rm = attr["identity_mismatches"]
         if type(rm) is not int or rm != 0:
             return None
-    return unres, skipped
+    attempted = 0
+    if "detail_lookups_performed" in attr:
+        ra = attr["detail_lookups_performed"]
+        if type(ra) is not int or ra < 0:
+            return None
+        attempted = ra
+    if lf > 0 and (attempted <= 0 or lf >= attempted):
+        return None
+    return unres, skipped, lf, attempted
 
 
-def _is_clean_govt_scope_candidate(c: Any, validated_cov: tuple[int, int] | None) -> tuple[bool, bool]:
+def _is_clean_govt_scope_candidate(c: Any, validated_cov: tuple[int, int, int, int] | None) -> tuple[bool, bool]:
     """Validate direct non-actionable ``govt_contracts`` candidates fail-closed."""
     meta, ticker = getattr(c, "metadata", None), getattr(c, "ticker", None)
     if (
@@ -366,7 +379,7 @@ def _is_clean_govt_scope_candidate(c: Any, validated_cov: tuple[int, int] | None
     reason, attr = meta.get("non_actionable_reason"), meta.get("issuer_attribution")
     if not isinstance(attr, Mapping) or attr.get("verified") is not False:
         return False, False
-    unres, skipped = validated_cov
+    unres, skipped = validated_cov[0], validated_cov[1]
     id_st = meta.get("recipient_identity_status")
     if reason == "verified_no_listed_target":
         cw = attr.get("crosswalk_version")
@@ -411,13 +424,27 @@ def classify_tier2_containment(
         no_listed = int(scope_ex.get("verified_no_listed_target", 0) or 0)
         unv = int(scope_ex.get("unverified_recipient_issuer", 0) or 0)
         failed_lk = int(scope_ex.get("lookup_failed", 0) or 0)
+        conflicting = int(scope_ex.get("conflicting_recipient_issuer", 0) or 0)
+        lk_skipped = int(scope_ex.get("lookup_skipped", 0) or 0)
+        unk_id = int(scope_ex.get("unknown_identity_status", 0) or 0)
         scope_excluded = no_listed + unv + failed_lk
-        for key, cnt in (("verified_no_listed_target", no_listed), ("unverified_recipient_issuer", unv), ("lookup_failed", failed_lk)):
+        for key, cnt in (
+            ("verified_no_listed_target", no_listed),
+            ("unverified_recipient_issuer", unv),
+            ("lookup_failed", failed_lk),
+            ("conflicting_recipient_issuer", conflicting),
+            ("lookup_skipped", lk_skipped),
+            ("unknown_identity_status", unk_id),
+        ):
             if cnt > 0:
                 reasons.add(key)
         unreviewed_count = unv
         unreviewed_ids = {a.strip()[:128] for a in (scope_ex.get("award_ids") or ()) if isinstance(a, str) and a.strip()}
-        if failed_lk > 0 or ((no_listed > 0 or unv > 0) and validated_cov is None):
+        if conflicting > 0 or lk_skipped > 0 or unk_id > 0:
+            blocking.setdefault("analysis", "required_evidence_unavailable")
+        if (no_listed > 0 or unv > 0 or failed_lk > 0) and validated_cov is None:
+            blocking.setdefault("analysis", "required_evidence_unavailable")
+        elif failed_lk > 0 and validated_cov is not None and failed_lk > validated_cov[2]:
             blocking.setdefault("analysis", "required_evidence_unavailable")
         if unv > 0 and (validated_cov is None or unv > validated_cov[0] - validated_cov[1]):
             blocking.setdefault("analysis", "required_evidence_unavailable")
@@ -487,14 +514,62 @@ def classify_tier2_containment(
             isolated.append(IsolatedCandidateFault(tkr, strategy_name, ek, dep, rc, detail[:160]))
 
     if missing_mcap:
-        prof_errs = {str(k).strip().upper() for k in (govt_profile_errors or {})}
-        mcap_tickers = {str(getattr(c, "ticker", "")).strip().upper() for c in missing_mcap}
-        if len(missing_mcap) == len(candidates) and bool(mcap_tickers & prof_errs):
-            blocking.setdefault("yfinance_profile", "unavailable")
-            na_out.extend(missing_mcap)
-        else:
-            for c in missing_mcap:
-                _add_fault(c, "market_cap", "missing_data", "missing_market_cap")
+        prof_err_map: dict[str, str] = {}
+        for k, v in (govt_profile_errors or {}).items():
+            tk_u = str(k).strip().upper()
+            if isinstance(v, Mapping):
+                rc = str(v.get("reason_code") or v.get("status") or "provider_error").strip()
+            else:
+                rc = str(v or "provider_error").strip()
+            prof_err_map[tk_u] = rc
+
+        non_causal_hits: list[Any] = []
+        transient_hits: list[tuple[Any, str]] = []
+        true_missing: list[Any] = []
+        for c in missing_mcap:
+            tk_u = str(getattr(c, "ticker", "")).strip().upper()
+            err_rc = prof_err_map.get(tk_u)
+            if err_rc == "non_causal_market_cap":
+                non_causal_hits.append(c)
+            elif err_rc is not None and (
+                err_rc in _TRANSIENT_PROFILE_ERROR_CODES
+                or err_rc not in {"not_found", "missing_data", "invalid_data"}
+            ):
+                transient_hits.append((c, err_rc))
+            else:
+                true_missing.append(c)
+
+        if non_causal_hits:
+            if len(missing_mcap) == len(candidates):
+                reasons.add("non_causal_market_cap")
+                blocking["market_cap"] = "non_causal_market_cap"
+                na_out.extend(non_causal_hits)
+            else:
+                for c in non_causal_hits:
+                    _add_fault(c, "market_cap", "missing_data", "missing_market_cap")
+        if transient_hits:
+            if len(missing_mcap) == len(candidates):
+                blocking.setdefault("yfinance_profile", "unavailable")
+                na_out.extend(c for c, _ in transient_hits)
+            else:
+                for c, err_rc in transient_hits:
+                    na_out.append(c)
+                    tkr = str(getattr(c, "ticker", "")).strip().upper()
+                    if tkr:
+                        meta = c.metadata if isinstance(c.metadata, Mapping) else {}
+                        ek = _safe_event_key(strategy_name, tkr, meta, session, getattr(c, "event_key", ""))
+                        isolated.append(
+                            IsolatedCandidateFault(
+                                tkr, strategy_name, ek, "market_cap", "provider_error",
+                                f"enrichment:{err_rc}"[:160], severity="provider_outage",
+                            )
+                        )
+        if true_missing:
+            if blocking:
+                na_out.extend(true_missing)
+            else:
+                for c in true_missing:
+                    _add_fault(c, "market_cap", "missing_data", "missing_market_cap")
 
     if llm_failed:
         if blocking or llm_total == 0 or len(llm_failed) >= llm_total or analyzer_missing or deadline_hit:
@@ -560,12 +635,20 @@ def hold_incomplete_model_sample(
     signals: list[dict[str, Any]], health: list[StrategyHealthRecord], *, incomplete: bool = False
 ) -> tuple[list[dict[str, Any]], list[StrategyHealthRecord]]:
     if not incomplete and not model_sample_incomplete(signals, health):
-        return signals, health
-    for s in signals:
-        s["journal_only"] = True
-        s.setdefault("metadata", {}).update(
-            analysis_status="failed", analysis_failure_reason="model_deadline_exhausted", non_actionable_reason="model_sample_incomplete"
-        )
+        return list(signals), list(health)
+    held_signals = [
+        {
+            **s,
+            "journal_only": True,
+            "metadata": {
+                **(s.get("metadata") if isinstance(s.get("metadata"), Mapping) else {}),
+                "analysis_status": "failed",
+                "analysis_failure_reason": "model_deadline_exhausted",
+                "non_actionable_reason": "model_sample_incomplete",
+            },
+        }
+        for s in signals
+    ]
     updated = [
         replace(
             r, status="data_failure",
@@ -578,7 +661,7 @@ def hold_incomplete_model_sample(
         ) if r.status != "disabled_by_policy" else r
         for r in health
     ]
-    return signals, updated
+    return held_signals, updated
 
 
 def filter_horizon_signals(
@@ -588,25 +671,28 @@ def filter_horizon_signals(
     return {h: ([s for s in sigs if str(s.get("ticker", "")).strip().upper() not in excluded], reg, hlth) for h, (sigs, reg, hlth) in horizon_signals.items()}
 
 
-def _latest_value(series: Any) -> float | None:
+def _latest_value(series: Any, *, max_date: date | None = None) -> float | None:
     if series is None:
         return None
     if hasattr(series, "items"):
-        obs: list[tuple[pd.Timestamp, float]] = []
+        obs: list[tuple[int, float]] = []
         for when, raw in series.items():
-            if isinstance(raw, bool):
+            if isinstance(raw, (bool, np.bool_)):
                 continue
             try:
                 ts, num = pd.Timestamp(when), float(raw)
-                if not pd.isna(ts) and math.isfinite(num):
-                    obs.append((ts, num))
+                if pd.isna(ts) or not math.isfinite(num):
+                    continue
+                norm = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+                if max_date is not None and norm.date() > max_date:
+                    continue
+                obs.append((int(norm.value), num))
             except (ValueError, TypeError):
                 continue
-        if obs:
-            return sorted(obs)[-1][1]
+        return max(obs, key=lambda item: item[0])[1] if obs else None
     if hasattr(series, "dropna"):
         clean = series.dropna()
-        if not clean.empty and not isinstance(clean.iloc[-1], bool):
+        if not clean.empty and not isinstance(clean.iloc[-1], (bool, np.bool_)):
             try:
                 val = float(clean.iloc[-1])
                 return val if math.isfinite(val) else None
@@ -625,16 +711,33 @@ def classify_regime(vix: float | None, credit_bps: float | None, yc_slope: float
     return "benign" if (vix < 15 and credit_bps < 300) else "normal"
 
 
-def build_regime_model(data: Mapping[str, Any], config: GenerationConfig, *, timestamp: str = "") -> dict[str, Any]:
+def build_regime_model(
+    data: Mapping[str, Any],
+    config: GenerationConfig,
+    *,
+    timestamp: str = "",
+    trading_date: str | date | None = None,
+) -> dict[str, Any]:
+    max_date: date | None = None
+    if isinstance(trading_date, datetime):
+        max_date = trading_date.date()
+    elif isinstance(trading_date, date):
+        max_date = trading_date
+    elif isinstance(trading_date, str) and trading_date.strip():
+        max_date = date.fromisoformat(trading_date.strip()[:10])
     yf = data.get("yfinance") if isinstance(data.get("yfinance"), Mapping) else {}
     vix_df = yf.get("vix")
     fred = data.get("fred", {}) if isinstance(data.get("fred"), Mapping) else {}
-    vix = _latest_value(vix_df["Close"]) if vix_df is not None and not vix_df.empty and "Close" in vix_df.columns else None
+    vix = (
+        _latest_value(vix_df["Close"], max_date=max_date)
+        if isinstance(vix_df, pd.DataFrame) and not vix_df.empty and "Close" in vix_df.columns
+        else None
+    )
     if vix is None:
-        vix = _latest_value(fred.get("VIXCLS"))
-    hy = _latest_value(fred.get("hy_spread", fred.get("BAMLH0A0HYM2")))
+        vix = _latest_value(fred.get("VIXCLS"), max_date=max_date)
+    hy = _latest_value(fred.get("hy_spread", fred.get("BAMLH0A0HYM2")), max_date=max_date)
     credit_bps = None if hy is None else hy * 100
-    yc = _latest_value(fred.get("yield_curve", fred.get("T10Y2Y")))
+    yc = _latest_value(fred.get("yield_curve", fred.get("T10Y2Y")), max_date=max_date)
     stressed = float(config.risk_discipline.regime_vix_stressed)
     return {
         "vix_level": vix,
@@ -756,29 +859,37 @@ def apply_durable_source_coverage(
         by_scope[key] = rec
 
     for policy, names in sorted(cohorts_by_policy.items()):
-        refs: list[dict[str, Any]] = []
+        persisted_refs: list[dict[str, Any]] = []
+        all_refs: list[dict[str, Any]] = []
         for strat in sorted(active_strategies):
             rec = by_scope.get((policy, strat))
             if (rec is not None and rec.status in _HEALTHY_STATUSES | {"disabled_by_policy"}) or epoch_id is None:
                 continue
             mid = hashlib.sha256(json.dumps([epoch_id, str(session), policy, strat]).encode()).hexdigest()[:32]
             errs = rec.evidence.get("provider_errors", {}) if rec else {}
-            refs.append({
+            entry = {
                 "health_id": rec.health_id if rec else "missing_health_" + mid,
                 "epoch_id": epoch_id, "session": session.isoformat(), "policy_id": policy, "strategy": strat,
                 "status": rec.status if rec else "missing_health",
                 "sources": sorted(s for s in errs if isinstance(s, str) and _SAFE_ID_RE.fullmatch(s)) if isinstance(errs, Mapping) else [],
                 "affected_cohorts": sorted(names),
-            })
+            }
+            all_refs.append(entry)
+            if rec is not None:
+                persisted_refs.append(entry)
         for name in names:
             res = results.get(name)
             if isinstance(res, dict):
-                res["input_coverage_valid"] = epoch_id is not None and not refs
-                res["source_health_failures"] = refs
                 if disabled_strategies:
                     res["disabled_strategies"] = dict(sorted(disabled_strategies.items()))
-                if refs and res.get("execution_valid") is True:
-                    res["degraded"] = True
+                if res.get("staging_valid") is False:
+                    res["input_coverage_valid"] = False
+                    res["source_health_failures"] = list(persisted_refs)
+                else:
+                    res["input_coverage_valid"] = epoch_id is not None and not all_refs
+                    res["source_health_failures"] = list(all_refs)
+                    if all_refs and res.get("execution_valid") is True:
+                        res["degraded"] = True
 
     for res in results.values():
         if isinstance(res, dict):

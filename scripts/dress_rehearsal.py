@@ -63,7 +63,7 @@ if acq_utc:
         mod.acquisition_time = lambda _t=acq_utc: _t
     noaa_yearly_source.current_vintage_date = lambda _s=sess: _s
 from tradingagents.cli import main
-argv = ["run", "--repo-root", repo_root, "--date", sess]
+argv = ["run", "--repo-root", repo_root, "--date", sess, "--incomplete-retry-delay-s", "0"]
 if not use_llm:
     argv.append("--no-llm")
 raise SystemExit(main(argv))

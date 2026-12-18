@@ -156,7 +156,8 @@ def test_post_cutoff_late_signals_and_enrichment_budget_and_horizon_sharing(tmp_
         assert isinstance(r2.data_acquisition, DataAcquisitionService) and len({id(c.ledger.db) for c in r2.cohorts}) == 1
         monkeypatch.setattr(r2, "_fetch_enrichment", lambda _s: {})
         _, bb = r2._run_phase4a_enrichment_and_committee(date(2026, 8, 10), "ep1", {h: ([{"ticker": "MSFT", "strategy": "earnings_call", "direction": "long", "score": 0.8}], {}, []) for h in ("30d", "3m")}, time.monotonic() + 60.0, {"complete": True}, {}, {})
-        assert calls == ["30d", "3m"] and len(bb) == 8 and all(len(recs) == 1 and recs[0].ticker == "MSFT" for recs, _ in bb.values())
+        # ST-M3: 5k (use_llm=False) is grouped separately from 10k/50k/100k (use_llm=True) per horizon.
+        assert calls == ["30d", "30d", "3m", "3m"] and len(bb) == 8 and all(len(recs) == 1 and recs[0].ticker == "MSFT" for recs, _ in bb.values())
     finally:
         r2.close()
 
@@ -261,9 +262,13 @@ def test_phase3b_candidate_volatility_containment_and_outage_fail_closed(tmp_pat
     assert len(s5) == 16 and [(i.ticker, i.dependency_kind, i.reason_code, i.severity) for i in i5] == [("UI", "volatility_history", "invalid_data", "isolated")]
 
     # Fail-closed outage / non-isolated cases
+    sip_empty_no_peer = SimpleNamespace(
+        fetch_close_history=lambda tks, *_a, **_k: CloseHistoryResult(closes={}, missing=tuple(tks), provider_outage=False)
+    )
     for name, kw in (
-        ("vix_bad", dict(yf_override={"error": "Yahoo VIX history failed: provider_error"}, histories={"NCL": _history(0.033), "UI": _history(0.031).iloc[:0]}, signal_tickers=("UI", "NCL"), open_tickers=(), pending_tickers=())),
-        ("outage", dict(yf_override={"prices": {}, "prices_outage": True, "error": "Yahoo 503"}, histories={"NEWIPO": ipo_short, "NCL": _history(0.033)}, refetch_histories={"NEWIPO": ipo_short}, signal_tickers=("NEWIPO", "NCL"), open_tickers=(), pending_tickers=())),
+        ("vix_bad", dict(yf_override={"error": "Yahoo VIX history failed: provider_error"}, histories={"NCL": _history(0.033), "UI": _history(0.031).iloc[:0]}, signal_tickers=("UI", "NCL"), open_tickers=(), pending_tickers=(), price_source=object())),
+        ("outage", dict(yf_override={"prices": {}, "prices_outage": True, "error": "Yahoo 503"}, histories={"NEWIPO": ipo_short, "NCL": _history(0.033)}, refetch_histories={"NEWIPO": ipo_short}, signal_tickers=("NEWIPO", "NCL"), open_tickers=(), pending_tickers=(), price_source=object())),
+        ("sip_empty_no_peer", dict(histories={"UI": _history(0.031).iloc[:0]}, signal_tickers=("UI",), open_tickers=(), pending_tickers=(), price_source=sip_empty_no_peer)),
         ("fmc_to", dict(yf_override=dict(fmc_payload), cache_update=fmc_payload["prices"], histories={"NCL": _history(0.033)}, signal_tickers=("FMC", "NCL"), open_tickers=(), pending_tickers=(), fetch_error=SourceFetchError("to", reason_code="timeout"))),
         ("fmc_tr", dict(yf_override=dict(fmc_payload), cache_update=fmc_payload["prices"], histories={"NCL": _history(0.033)}, signal_tickers=("FMC", "NCL"), open_tickers=(), pending_tickers=(), fetch_error=SourceFetchError("tr", reason_code="transport_error"))),
         ("noncore", dict(yf_override=dict(fmc_payload), cache_update=fmc_payload["prices"], histories={"NCL": _history(0.033)}, signal_tickers=("ZZZ", "NCL"), open_tickers=(), pending_tickers=(), fetch_error=SourceFetchError("inv", reason_code="invalid_response"))),

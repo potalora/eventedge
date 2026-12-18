@@ -313,14 +313,16 @@ def test_cap_normalized_missing_market_cap_and_profile_error_health_immutability
         for dead in ("_prefetch_and_apply_govt_cap_normalization", "_update_deferred_strategy_health", "_apply_deferred_govt_cap_normalization"):
             assert not hasattr(runner, dead)
         state.shared_data = {"usaspending": {"data": {"contracts": contracts}}}
-        assert _prefetch_govt(runner, state) == {}
+        errs_no_enr = _prefetch_govt(runner, state)
+        assert errs_no_enr == {t: {"status": "unavailable", "reason_code": "unavailable"} for t in tickers}
         iso: list[Any] = []
-        sigs, reg, health = runner._screen_for_horizon(state.shared_data, SESSION.isoformat(), "3m", govt_profile_errors={}, isolated_faults_out=iso)
+        sigs, reg, health = runner._screen_for_horizon(state.shared_data, SESSION.isoformat(), "3m", govt_profile_errors=errs_no_enr, isolated_faults_out=iso)
         state.horizon_signals["3m"] = (sigs, reg, health)
         _stage_state(runner, state)
         after = runner.generation_db.read_strategy_health(state.epoch_id, session=SESSION)[0]
-        assert after.status == "legitimate_no_event" and "cap_normalization_deferred" not in after.evidence
-        assert {f.ticker for f in iso} == set(tickers) and all(f.reason_code == "missing_data" and f.dependency_kind == "market_cap" for f in iso)
+        assert after.status == "data_failure" and "cap_normalization_deferred" not in after.evidence
+        assert after.evidence["provider_errors"] == {"yfinance_profile": "unavailable"}
+        assert iso == []
         assert after.evidence["actionable_candidate_count"] == 0 and after.evidence["admission_manifest"]["budget"] == 3
         rep = build_operational_report(tmp_path / "no_enr", "gen_hook", SESSION.isoformat(), state_dir=tmp_path / "no_enr" / "state", expected_cohorts=("c_3m_100k",))
         assert rep["outcome"] == "degraded" and rep["input_coverage_valid"] is False

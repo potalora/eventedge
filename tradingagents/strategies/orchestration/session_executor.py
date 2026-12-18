@@ -343,6 +343,7 @@ class SessionExecutor:
         continuity_requirements: Mapping[date, tuple[str, ...]] | None = None,
         dividend_actions: tuple[CorporateAction, ...] = (),
         max_fetch_age: timedelta | None = None,
+        benchmark_anchor_sessions: Mapping[str, date] | None = None,
     ) -> SessionInputBundle:
         """Fetch raw bars, corporate actions, and decoupled diagnostic benchmarks once."""
         if governed and tickers:
@@ -408,10 +409,22 @@ class SessionExecutor:
             raise SessionInputAcquisitionError(partial, action_failures, error) from error
         benchmarks: dict[tuple[str, date], AdjustedClose] = {}
         raw_benchmarks: dict[tuple[str, date], AdjustedClose] | None = None
+        default_anchor = previous_session(session)
+        resolved_anchors = {
+            symbol: (
+                benchmark_anchor_sessions[symbol]
+                if benchmark_anchor_sessions is not None
+                and symbol in benchmark_anchor_sessions
+                and benchmark_anchor_sessions[symbol] < session
+                else default_anchor
+            )
+            for symbol in benchmark_symbols
+        }
         if benchmark_symbols:
+            bench_start = min(resolved_anchors.values(), default=default_anchor)
             try:
                 raw_benchmarks = price_source.get_total_return_closes(
-                    list(benchmark_symbols), previous_session(session), session
+                    list(benchmark_symbols), bench_start, session
                 )
             except LedgerConflictError:
                 raise
@@ -433,7 +446,12 @@ class SessionExecutor:
         if raw_benchmarks is not None:
             for symbol in benchmark_symbols:
                 try:
-                    paired = paired_adjusted_closes(raw_benchmarks, (symbol,), session)
+                    paired = paired_adjusted_closes(
+                        raw_benchmarks,
+                        (symbol,),
+                        session,
+                        prior_sessions=resolved_anchors,
+                    )
                 except LedgerConflictError:
                     raise
                 except (BarValidationError, ValueError, KeyError) as error:
@@ -521,7 +539,9 @@ class SessionExecutor:
         """Preflight a fresh cohort bundle without mutating its P0 ledger."""
         self._validate_clock(session, epoch_id, processed_at)
         required = self.required_tickers(session, epoch_id)
-        bars, actions, _ = self._validate_bundle(bundle, required, session, processed_at)
+        bars, actions, _ = self._validate_bundle(
+            bundle, required, session, processed_at, epoch_id=epoch_id
+        )
         split_ref_prices = {ticker: bar.open for ticker, bar in bars.items()}
         state_errors = self.ledger.corporate_action_batch_errors(
             session,
@@ -599,6 +619,9 @@ class SessionExecutor:
             if isinstance(price_source, SessionInputBundle):
                 bundle = price_source
             else:
+                prior_bench = self.ledger.latest_benchmark_observations_before(
+                    session, epoch_id, self.benchmark_symbols
+                )
                 bundle = self.fetch_input_bundle(
                     session,
                     required,
@@ -609,9 +632,12 @@ class SessionExecutor:
                         session
                     ),
                     max_fetch_age=self._bar_max_age(),
+                    benchmark_anchor_sessions={
+                        sym: row.session for sym, row in prior_bench.items()
+                    },
                 )
             bars, actions, benchmarks = self._validate_bundle(
-                bundle, required, session, processed_at
+                bundle, required, session, processed_at, epoch_id=epoch_id
             )
             split_ref_prices = {ticker: bar.open for ticker, bar in bars.items()}
             state_errors = self.ledger.corporate_action_batch_errors(
@@ -1036,13 +1062,16 @@ class SessionExecutor:
         epoch_id: str,
         benchmarks: dict[str, AdjustedClose],
     ) -> None:
-        previous = previous_session(session)
-        prior = {row.symbol: row for row in self.ledger.read_benchmark_observations(previous, previous, epoch_id)}
+        default_prior = previous_session(session)
+        prior = self.ledger.latest_benchmark_observations_before(
+            session, epoch_id, tuple(benchmarks)
+        )
         for symbol in sorted(benchmarks):
             adjusted = benchmarks[symbol]
-            if adjusted.previous_session != previous or adjusted.previous_close is None:
-                raise ValueError(f"missing same-vintage benchmark pair {symbol}/{session}")
             prior_row = prior.get(symbol)
+            expected_prior = prior_row.session if prior_row is not None else default_prior
+            if adjusted.previous_session != expected_prior or adjusted.previous_close is None:
+                raise ValueError(f"missing same-vintage benchmark pair {symbol}/{session}")
             if prior_row is not None and prior_row.return_basis != "paired_total_return_index_v2":
                 raise ValueError("legacy_unpaired_benchmark_basis: start a new metric epoch")
             index = (prior_row.close * adjusted.close / adjusted.previous_close) if prior_row else Decimal(100)
@@ -1092,6 +1121,8 @@ class SessionExecutor:
         required: tuple[str, ...],
         session: date,
         processed_at: datetime,
+        *,
+        epoch_id: str | None = None,
     ) -> tuple[
         dict[str, MarketBar],
         tuple[CorporateAction, ...],
@@ -1107,6 +1138,16 @@ class SessionExecutor:
                 (self.ledger.cohort_id,),
             )
         )
+        prior_bench_anchors = (
+            {
+                sym: row.session
+                for sym, row in self.ledger.latest_benchmark_observations_before(
+                    session, epoch_id, self.benchmark_symbols
+                ).items()
+            }
+            if epoch_id is not None
+            else {}
+        )
         cache_key = (
             bundle,
             required,
@@ -1114,6 +1155,7 @@ class SessionExecutor:
             processed_at,
             tuple(sorted((day, tuple(ts)) for day, ts in requirements.items())),
             payment_ids,
+            tuple(sorted(prior_bench_anchors.items())),
         )
         cached = self._validated_bundle_cache
         if cached is not None and cached[0] == cache_key:
@@ -1207,7 +1249,12 @@ class SessionExecutor:
             try:
                 single = {(symbol, session): obs}
                 validate_adjusted_closes(single, {symbol}, session, validation_at, max_age)
-                validate_benchmark_pairs(single, {symbol}, session)
+                validate_benchmark_pairs(
+                    single,
+                    {symbol},
+                    session,
+                    prior_sessions=prior_bench_anchors or None,
+                )
                 if obs.fetched_at < cutoff:
                     raise BarValidationError(f"pre-close {symbol}/{session}")
                 benchmarks[symbol] = obs

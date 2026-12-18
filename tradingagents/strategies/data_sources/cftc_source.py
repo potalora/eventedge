@@ -301,10 +301,11 @@ class CFTCSource:
             if not isinstance(df, pd.DataFrame):
                 raise
             failures["cot_report"] = exc.reason_code
-        acquired_at = df.attrs.get("acquired_at") or acquisition_time()
+        now_iso = acquisition_time()
+        acquired_at = df.attrs.get("acquired_at") or now_iso
         provider_timeout('cftc')
         # Validate freshness directly from the report observation dates.
-        coverage = _report_freshness_scope(params.get('as_of') or current_session_date(), acquisition_time())
+        coverage = _report_freshness_scope(params.get('as_of') or current_session_date(), now_iso)
         coverage['archive_acquired_at'] = acquired_at
         expected_date = coverage['expected_observation_date']
         expected_tuesday = date.fromisoformat(expected_date)

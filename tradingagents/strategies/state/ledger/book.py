@@ -7,7 +7,7 @@ from decimal import Decimal
 import hashlib
 import json
 import sqlite3
-from typing import Mapping, TypedDict
+from typing import Mapping, Sequence, TypedDict
 
 from tradingagents.strategies.execution import (
     AccountSnapshot,
@@ -1030,6 +1030,26 @@ class LedgerBookMixin:
             values,
         ).fetchall()
         return [self._benchmark_from_row(row) for row in rows]
+
+    def latest_benchmark_observations_before(
+        self,
+        session: date,
+        epoch_id: str,
+        symbols: Sequence[str] | None = None,
+    ) -> dict[str, BenchmarkObservation]:
+        """Return latest persisted benchmark observation per symbol strictly before *session*."""
+        rows = self.read_benchmark_observations(
+            None, session - timedelta(days=1), epoch_id
+        )
+        wanted = set(symbols) if symbols is not None else None
+        latest: dict[str, BenchmarkObservation] = {}
+        for row in rows:
+            if wanted is not None and row.symbol not in wanted:
+                continue
+            prev = latest.get(row.symbol)
+            if prev is None or row.session > prev.session:
+                latest[row.symbol] = row
+        return latest
 
     def cohort_signal_ids(
         self,

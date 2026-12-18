@@ -62,8 +62,10 @@ GEMINI4_PROFILE = REPO_ROOT / "config" / "profiles" / "gemini4-clean.json"
 @pytest.mark.parametrize(
     ("overrides", "match"),
     [
-        ({"foreign": True}, "foreign cash dividend unsupported"),
+        ({"foreign": True}, None),
+        ({"foreign": True, "currency": ""}, None),
         ({"currency": "CAD"}, "non-USD cash dividend unsupported"),
+        ({"foreign": True, "currency": "CAD"}, "non-USD cash dividend unsupported"),
     ],
 )
 def test_r11_alpaca_corporate_actions_rejects_foreign_and_non_usd(
@@ -94,13 +96,20 @@ def test_r11_alpaca_corporate_actions_rejects_foreign_and_non_usd(
             },
         ),
     )
-    with pytest.raises(CorporateActionValidationError, match=match):
-        src.get_corporate_actions(["AAPL"], session)
+    if match is None:
+        actions = src.get_corporate_actions(["AAPL"], session)
+        assert len(actions) == 1
+        assert actions[0].cash_per_share == Decimal("0.25")
+        assert actions[0].payment_date == session + timedelta(days=10)
+    else:
+        with pytest.raises(CorporateActionValidationError, match=match):
+            src.get_corporate_actions(["AAPL"], session)
 
 
 @pytest.mark.parametrize(
     "overrides",
     [
+        {"due_bill_redemption_date": "2026-08-12"},
         {"due_bill_on_date": "2026-08-09"},
         {"due_bill_off_date": "2026-08-11"},
         {"sub_type": "return_of_capital"},
@@ -128,10 +137,16 @@ def test_r11_alpaca_corporate_actions_withholds_unverified_payment_dates(
         "corporate_actions": {"cash_dividends": [base_row]},
         "next_page_token": None,
     }
+    terms_calls: list[dict] = []
+
+    def _terms_fetcher(_url, *, params=None, headers=None, timeout=None):
+        terms_calls.append({"params": params, "timeout": timeout})
+        return payload_resp
+
     src = AlpacaCorporateActionsSource(
         now=lambda: now_utc,
         get=lambda *_a, **_kw: httpx.Response(200, json=payload_resp),
-        payment_terms_fetcher=lambda _tks, _ex: {"AAPL": base_row},
+        payment_terms_fetcher=_terms_fetcher,
     )
     actions = src.get_corporate_actions(["AAPL"], session)
     assert len(actions) == 1
@@ -139,6 +154,7 @@ def test_r11_alpaca_corporate_actions_withholds_unverified_payment_dates(
 
     unpaid = replace(actions[0], payment_date=None)
     enriched = src.enrich_dividend_payment_terms([unpaid], session=session)
+    assert len(terms_calls) == 1
     assert len(enriched) == 1
     assert enriched[0].payment_date is None
 
@@ -313,7 +329,10 @@ def test_r4_prefetch_govt_market_caps_observed_date_anti_lookahead(tmp_path: Pat
                 profiles, errs = runner._prefetch_govt_market_caps(
                     session.isoformat(), session, processed_at, shared_data, (), time.monotonic() + 60.0
                 )
-                assert errs == {}
+                if expected_obs == session.isoformat():
+                    assert errs == {}
+                else:
+                    assert errs == {"KTOS": {"status": "non_causal", "reason_code": "non_causal_market_cap"}}
                 assert profiles
                 mcap_entry = shared_data["market_caps"]["KTOS"]
                 assert mcap_entry["as_of_date"] == expected_obs

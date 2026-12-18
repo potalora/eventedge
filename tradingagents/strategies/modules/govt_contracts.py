@@ -42,6 +42,9 @@ class ScopeExclusionSummary:
     unverified_recipient_issuer: int = 0
     lookup_failed: int = 0
     award_ids: tuple[str, ...] = ()
+    conflicting_recipient_issuer: int = 0
+    lookup_skipped: int = 0
+    unknown_identity_status: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -49,6 +52,9 @@ class ScopeExclusionSummary:
             "unverified_recipient_issuer": self.unverified_recipient_issuer,
             "lookup_failed": self.lookup_failed,
             "award_ids": list(self.award_ids),
+            "conflicting_recipient_issuer": self.conflicting_recipient_issuer,
+            "lookup_skipped": self.lookup_skipped,
+            "unknown_identity_status": self.unknown_identity_status,
         }
 
 SCORING_MODE_LEGACY = "absolute_legacy"
@@ -585,6 +591,9 @@ class GovtContractsStrategy:
         no_listed_count = 0
         unverified_count = 0
         lookup_failed_count = 0
+        conflicting_issuer_count = 0
+        lookup_skipped_count = 0
+        unknown_identity_count = 0
         unreviewed_award_ids: set[str] = set()
 
         for contract in contracts or ():
@@ -607,7 +616,9 @@ class GovtContractsStrategy:
             if not attribution["verified"]:
                 reason = str(attribution.get("reason") or "")
                 clean_id = identity_status in {"native_award_verified", "search_recipient", "missing_native_recipient"}
-                # Systemic integrity/truncation/unknown-status faults stay emitted so Phase 2 fails closed.
+                # Systemic integrity/truncation/unknown-status faults are recorded in
+                # scope_exclusions before admit_candidates(budget=3) so budget eviction
+                # can never hide them, and also stay emitted as journal_only candidates.
                 is_systemic_fault = reason == "conflicting_recipient_issuer" or (
                     not clean_id and identity_status != "lookup_failed"
                 )
@@ -621,7 +632,13 @@ class GovtContractsStrategy:
                         if award_id.strip():
                             unreviewed_award_ids.add(award_id.strip())
                     continue
-                if reason != "conflicting_recipient_issuer":
+                if reason == "conflicting_recipient_issuer":
+                    conflicting_issuer_count += 1
+                elif identity_status == "lookup_skipped":
+                    lookup_skipped_count += 1
+                    attribution = {**attribution, "reason": identity_status}
+                else:
+                    unknown_identity_count += 1
                     attribution = {**attribution, "reason": identity_status or "invalid_recipient_identity_status"}
 
             ticker = attribution.get("ticker", "")
@@ -682,6 +699,9 @@ class GovtContractsStrategy:
             unverified_recipient_issuer=unverified_count,
             lookup_failed=lookup_failed_count,
             award_ids=tuple(sorted(unreviewed_award_ids)),
+            conflicting_recipient_issuer=conflicting_issuer_count,
+            lookup_skipped=lookup_skipped_count,
+            unknown_identity_status=unknown_identity_count,
         )
         rank_fn = (
             _cap_norm_rank_key

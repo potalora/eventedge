@@ -104,7 +104,7 @@ def test_portfolio_committee_rule_aggregation_analyzer_prompts_bridge_and_cohort
 
     stage = list(inspect.signature(ExecutionBridge.stage_intent).parameters)
     execute = list(inspect.signature(ExecutionBridge.execute_due_intent).parameters)
-    assert stage == ["self", "recommendation", "signal_records", "marked_account", "decision_at", "eligible_session", "meta"]
+    assert stage == ["self", "recommendation", "signal_records", "marked_account", "decision_at", "eligible_session", "meta", "approved_qty"]
     assert execute == ["self", "intent", "opening_bar", "marked_account", "risk_context", "cost_model"]
 
     cohorts = build_default_cohorts("data/state")

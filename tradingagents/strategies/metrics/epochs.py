@@ -40,7 +40,7 @@ def _semantic_hash(context: EpochContext) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def _matches_context(epoch: MetricEpoch, context: EpochContext) -> bool:
+def matches_epoch_context(epoch: MetricEpoch, context: EpochContext) -> bool:
     return (
         epoch.generation_id == context.generation_id
         and epoch.generation_commit == context.generation_commit
@@ -51,6 +51,9 @@ def _matches_context(epoch: MetricEpoch, context: EpochContext) -> bool:
         and epoch.pricing_version == context.pricing_version
         and epoch.cost_model_version == context.cost_model_version
     )
+
+
+_matches_context = matches_epoch_context
 
 
 class EpochManager:
@@ -119,7 +122,13 @@ class EpochManager:
             end_session=None,
             status="open",
             boundary_reason=(
-                "initial" if current is None else "semantic_hash_changed"
+                "initial"
+                if current is None
+                else (
+                    "prior_epoch_invalid"
+                    if current.status == "invalid" and _matches_context(current, context)
+                    else "semantic_hash_changed"
+                )
             ),
         )
         self.store.save_epoch(epoch)

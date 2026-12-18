@@ -302,7 +302,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 continue
 
             def _run_and_report() -> dict[str, Any]:
-                started = time.monotonic()
                 with DailyRunner(
                     cohort_configs,
                     config,
@@ -311,7 +310,6 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     state_dir=state_dir,
                 ) as runner:
                     runner.run_daily(trading_date)
-                elapsed_s = round(time.monotonic() - started, 2)
 
                 built = build_operational_report(
                     repo_root,
@@ -321,26 +319,31 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     expected_cohorts=expected_cohorts,
                 )
                 write_operational_report(built, reports_dir)
-                mgr.record_run_history(
-                    gen.gen_id,
-                    history_entry_from_report(built, elapsed_s=elapsed_s),
-                )
                 return built
 
+            run_started = time.monotonic()
+            retried = False
             rep = _run_and_report()
             if (
                 rep["outcome"] == "incomplete"
                 and not rep.get("invariant_violations")
                 and retry_delay_s > 0.0
             ):
+                bounded_delay = min(retry_delay_s, 300.0)
                 logger.warning(
                     "%s session %s incomplete; sleeping %.1fs before 1-shot retry",
                     gen.gen_id,
                     trading_date,
-                    retry_delay_s,
+                    bounded_delay,
                 )
-                time.sleep(retry_delay_s)
+                time.sleep(bounded_delay)
                 rep = _run_and_report()
+                retried = True
+            elapsed_s = round(time.monotonic() - run_started, 2)
+            entry = history_entry_from_report(rep, elapsed_s=elapsed_s)
+            if retried:
+                entry = {**entry, "retried": True}
+            mgr.record_run_history(gen.gen_id, entry)
 
             if rep["outcome"] not in ("clean", "degraded") or bool(rep.get("invariant_violations")):
                 any_failed = True

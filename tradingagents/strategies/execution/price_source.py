@@ -318,11 +318,20 @@ def paired_adjusted_closes(
     closes: dict[tuple[str, date], AdjustedClose],
     symbols: tuple[str, ...],
     session: date,
+    *,
+    prior_sessions: Mapping[str, date] | None = None,
 ) -> dict[tuple[str, date], AdjustedClose]:
-    """Bind adjacent observations acquired together in one adjustment vintage."""
-    prior = previous_session(session)
+    """Bind observations acquired together in one adjustment vintage."""
+    default_prior = previous_session(session)
     pairs: dict[tuple[str, date], AdjustedClose] = {}
     for symbol in symbols:
+        prior = (
+            prior_sessions.get(symbol, default_prior)
+            if prior_sessions is not None
+            else default_prior
+        )
+        if prior >= session:
+            raise BarValidationError(f"invalid paired benchmark anchor {symbol}/{prior}/{session}")
         current = closes.get((symbol, session))
         previous = closes.get((symbol, prior))
         if current is None or previous is None:
@@ -353,9 +362,16 @@ def validate_benchmark_pairs(
     closes: dict[tuple[str, date], AdjustedClose],
     symbols: set[str],
     session: date,
+    *,
+    prior_sessions: Mapping[str, date] | None = None,
 ) -> None:
-    prior = previous_session(session)
+    default_prior = previous_session(session)
     for symbol in symbols:
+        prior = (
+            prior_sessions.get(symbol, default_prior)
+            if prior_sessions is not None
+            else default_prior
+        )
         current = closes[(symbol, session)]
         if (
             current.previous_session != prior
@@ -580,12 +596,40 @@ class AlpacaCorporateActionsSource:
                 return _run_chunks()
         return _run_chunks()
 
+    @staticmethod
+    def _has_unsupported_dividend_flags(row: Mapping[str, object]) -> bool:
+        return bool(
+            row.get("due_bill_redemption_date")
+            or row.get("due_bill_on_date")
+            or row.get("due_bill_off_date")
+            or row.get("sub_type")
+        )
+
+    @staticmethod
+    def _is_usd_currency(currency: object) -> bool:
+        if currency in (None, ""):
+            return True
+        return isinstance(currency, str) and currency.strip().upper() == "USD"
+
+    @staticmethod
+    def _parse_action_ex_date(
+        row: Mapping[str, object], session: date, field_label: str
+    ) -> date | None:
+        """Parse ``ex_date``; skip unrelated rows where ``ex_date is None`` and ``process_date != session``."""
+        raw_ex = row.get("ex_date")
+        if raw_ex is None or raw_ex == "":
+            raw_proc = row.get("process_date")
+            if isinstance(raw_proc, str) and raw_proc.strip() == session.isoformat():
+                raise CorporateActionValidationError(f"invalid {field_label}: missing on process_date")
+            return None
+        return _parse_iso_date_strict(raw_ex, field_label)
+
     def get_corporate_actions(
         self, tickers: list[str], session: date
     ) -> list[CorporateAction]:
         """Return verified split and cash-dividend terms for exactly *session*."""
         _validate_range(tickers, session, session)
-        requested = list(dict.fromkeys(tickers))
+        requested = list(dict.fromkeys(str(t).strip().upper() for t in tickers))
         requested_set = set(requested)
         # Alpaca filters process_date (not ex_date); widen end by 366d so
         # dividends with ex_date == session and later payable/process dates resolve.
@@ -600,53 +644,65 @@ class AlpacaCorporateActionsSource:
         late_payment = _is_late_payment_observation(observed, session)
         actions: list[CorporateAction] = []
 
+        # Aggregate same-(symbol, session) USD cash dividends (e.g. regular + special)
+        # into one CorporateAction summing rate so dual dividends never collide in P0.
+        div_groups: dict[str, list[tuple[Decimal, date | None, str | None, bool]]] = {}
         for row in buckets["cash_dividends"]:
-            symbol = row.get("symbol")
-            if not isinstance(symbol, str) or not symbol.strip():
+            raw_symbol = row.get("symbol")
+            if not isinstance(raw_symbol, str) or not raw_symbol.strip():
                 raise CorporateActionValidationError("missing symbol in cash_dividend")
-            ex_date = _parse_iso_date_strict(row.get("ex_date"), "cash_dividend.ex_date")
-            if ex_date != session:
+            symbol = raw_symbol.strip().upper()
+            ex_date = self._parse_action_ex_date(row, session, "cash_dividend.ex_date")
+            if ex_date is None or ex_date != session:
                 continue
             if symbol not in requested_set:
                 raise CorporateActionValidationError(
                     f"unexpected cash_dividend symbol {symbol}/{session}"
                 )
-            if row.get("foreign") is True:
-                raise CorporateActionValidationError(
-                    f"foreign cash dividend unsupported for {symbol}/{session}"
-                )
-            currency = row.get("currency")
-            if currency not in (None, "", "USD"):
+            if not self._is_usd_currency(row.get("currency")):
                 raise CorporateActionValidationError(
                     f"non-USD cash dividend unsupported for {symbol}/{session}"
                 )
             cash_per_share = _positive_action_decimal(
                 row.get("rate"), symbol, session, "cash_dividend.rate"
             )
+            raw_payable = row.get("payable_date")
+            raw_id = row.get("id")
+            parsed_payable: date | None = None
+            if isinstance(raw_payable, str) and len(raw_payable) == 10:
+                try:
+                    cand = date.fromisoformat(raw_payable)
+                except ValueError:
+                    cand = None
+                if cand is not None and cand >= session:
+                    parsed_payable = cand
+            clean_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
+            unsupported = self._has_unsupported_dividend_flags(row)
+            div_groups.setdefault(symbol, []).append(
+                (cash_per_share, parsed_payable, clean_id, unsupported)
+            )
+
+        for symbol, group in div_groups.items():
+            total_rate = sum((rate for rate, _, _, _ in group), Decimal("0"))
             payment_date: date | None = None
             payment_source: str | None = None
             payment_reference: str | None = None
             payment_observed_at: datetime | None = None
-            raw_payable = row.get("payable_date")
-            raw_id = row.get("id")
             if (
                 not late_payment
-                and isinstance(raw_payable, str)
-                and len(raw_payable) == 10
-                and isinstance(raw_id, str)
-                and raw_id.strip()
-                and not row.get("due_bill_on_date")
-                and not row.get("due_bill_off_date")
-                and not row.get("sub_type")
+                and all(
+                    payable is not None and row_id is not None and not unsupported
+                    for _, payable, row_id, unsupported in group
+                )
             ):
-                try:
-                    payable = date.fromisoformat(raw_payable)
-                except ValueError:
-                    payable = None
-                if payable is not None and payable >= session:
-                    payment_date = payable
+                unique_payables = {payable for _, payable, _, _ in group}
+                if len(unique_payables) == 1:
+                    payment_date = next(iter(unique_payables))
                     payment_source = self.SOURCE
-                    payment_reference = raw_id.strip()
+                    ids = [str(row_id) for _, _, row_id, _ in group]
+                    payment_reference = (
+                        ids[0] if len(ids) == 1 else "+".join(sorted(ids))
+                    )
                     payment_observed_at = observed
             actions.append(
                 CorporateAction(
@@ -655,14 +711,14 @@ class AlpacaCorporateActionsSource:
                         symbol,
                         session,
                         "cash_dividend",
-                        cash_per_share,
+                        total_rate,
                         self.SOURCE,
                     ),
                     ticker=symbol,
                     session=session,
                     action_type="cash_dividend",
                     ratio=None,
-                    cash_per_share=cash_per_share,
+                    cash_per_share=total_rate,
                     source=self.SOURCE,
                     fetched_at=observed,
                     verified=True,
@@ -675,11 +731,12 @@ class AlpacaCorporateActionsSource:
 
         for kind in ("forward_splits", "reverse_splits"):
             for row in buckets[kind]:
-                symbol = row.get("symbol")
-                if not isinstance(symbol, str) or not symbol.strip():
+                raw_symbol = row.get("symbol")
+                if not isinstance(raw_symbol, str) or not raw_symbol.strip():
                     raise CorporateActionValidationError(f"missing symbol in {kind}")
-                ex_date = _parse_iso_date_strict(row.get("ex_date"), f"{kind}.ex_date")
-                if ex_date != session:
+                symbol = raw_symbol.strip().upper()
+                ex_date = self._parse_action_ex_date(row, session, f"{kind}.ex_date")
+                if ex_date is None or ex_date != session:
                     continue
                 if symbol not in requested_set:
                     raise CorporateActionValidationError(
@@ -744,12 +801,12 @@ class AlpacaCorporateActionsSource:
             return list(actions)
         try:
             buckets = self._fetch_corporate_actions_pages(
-                symbols=sorted({a.ticker for a in unknown}),
+                symbols=sorted({a.ticker.strip().upper() for a in unknown}),
                 types="cash_dividend",
-                start=min(a.session for a in unknown) - timedelta(days=366),
+                start=min(a.session for a in unknown) - timedelta(days=7),
                 end=observed.date() + timedelta(days=366),
                 operation="dividend_payment_terms",
-                max_pages=3,
+                max_pages=self.MAX_PAGES,
                 custom_getter=self._payment_terms_fetcher,
             )
         except CorporateActionValidationError as exc:
@@ -763,38 +820,56 @@ class AlpacaCorporateActionsSource:
         observed = self._now()
         if session is not None and _is_late_payment_observation(observed, session):
             return list(actions)
+        grouped: dict[tuple[str, str], list[dict[str, object]]] = {}
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            sym = str(r.get("symbol") or "").strip().upper()
+            ex_s = str(r.get("ex_date") or "").strip()
+            if sym and ex_s:
+                grouped.setdefault((sym, ex_s), []).append(r)
+
         enriched: list[CorporateAction] = []
         for action in actions:
-            candidates = [
-                r
-                for r in rows
-                if isinstance(r, dict)
-                and r.get("symbol") == action.ticker
-                and r.get("ex_date") == action.session.isoformat()
-            ]
-            if action not in unknown or len(candidates) != 1:
+            candidates = grouped.get(
+                (action.ticker.strip().upper(), action.session.isoformat()), []
+            )
+            if action not in unknown or not candidates:
                 enriched.append(action)
                 continue
-            row = candidates[0]
             try:
-                payable = date.fromisoformat(row["payable_date"])
-                if (
-                    payable < action.session
-                    or row.get("foreign") is True
-                    or Decimal(str(row["rate"])) != action.cash_per_share
-                    or row.get("currency") not in (None, "", "USD")
-                    or not row.get("id")
-                    or row.get("due_bill_on_date")
-                    or row.get("due_bill_off_date")
-                    or row.get("sub_type")
-                ):
-                    raise ValueError("unsupported or mismatched payment terms")
+                rates: list[Decimal] = []
+                payables: set[date] = set()
+                ids: list[str] = []
+                for row in candidates:
+                    raw_pay = row.get("payable_date")
+                    if not isinstance(raw_pay, str) or len(raw_pay) != 10:
+                        raise ValueError("missing payable_date")
+                    payable = date.fromisoformat(raw_pay)
+                    rate = Decimal(str(row["rate"]))
+                    raw_id = row.get("id")
+                    if (
+                        payable < action.session
+                        or not rate.is_finite()
+                        or rate <= 0
+                        or not self._is_usd_currency(row.get("currency"))
+                        or not isinstance(raw_id, str)
+                        or not raw_id.strip()
+                        or self._has_unsupported_dividend_flags(row)
+                    ):
+                        raise ValueError("unsupported or mismatched payment terms")
+                    rates.append(rate)
+                    payables.add(payable)
+                    ids.append(raw_id.strip())
+                if sum(rates, Decimal("0")) != action.cash_per_share or len(payables) != 1:
+                    raise ValueError("aggregated rate or payable_date mismatch")
+                payment_ref = ids[0] if len(ids) == 1 else "+".join(sorted(ids))
                 enriched.append(
                     replace(
                         action,
-                        payment_date=payable,
+                        payment_date=next(iter(payables)),
                         payment_source=self.SOURCE,
-                        payment_reference=str(row["id"]).strip(),
+                        payment_reference=payment_ref,
                         payment_observed_at=observed,
                     )
                 )

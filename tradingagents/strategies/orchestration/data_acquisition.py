@@ -1345,7 +1345,7 @@ class DataAcquisitionService:
                     identity_mismatches = int(attr.get("identity_mismatches", 0))
                     detail_lookups_skipped = int(attr.get("detail_lookups_skipped", 0))
                     if (
-                        (attempted > 0 and lookup_failures >= attempted)
+                        (lookup_failures > 0 and (attempted <= 0 or lookup_failures >= attempted))
                         or identity_mismatches > 0
                         or detail_lookups_skipped > 0
                     ):

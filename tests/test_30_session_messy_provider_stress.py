@@ -18,7 +18,9 @@ dividends, earnings, and catch-up boundaries under realistic messy provider beha
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -38,8 +40,9 @@ from tests.long_haul import (
     VirtualPriceSource,
     build_soak_generation_config,
 )
-from tests.long_haul.virtual_exchange import _build_usaspending_payload
+from tests.long_haul.virtual_exchange import _build_price_frames, _build_usaspending_payload
 from tradingagents.strategies.config import build_cohorts_for_config
+from tradingagents.strategies.data_sources.award_identity import resolve_award_issuer
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
@@ -52,49 +55,75 @@ from tradingagents.strategies.orchestration.operational_report import (
     check_session_invariants,
 )
 from tradingagents.strategies.state.generation_db import GenerationDB
-from tradingagents.strategies.trading_calendar import next_session, session_close
+from tradingagents.strategies.trading_calendar import next_session, previous_session, session_close
 
 ET = ZoneInfo("America/New_York")
 UTC = timezone.utc
 START_DATE = date(2026, 6, 15)  # Crosses Juneteenth (6/19), Jun month-end, Jul 3 holiday, Jul month-end
 TOTAL_SESSIONS = 35
+HIGH_PRICE_TICKER = "BKNG"
+
+
+def _add_high_price_ticker(market: SyntheticMarket, symbol: str = HIGH_PRICE_TICKER, scale: Decimal = Decimal("12")) -> None:
+    """Add a high-price liquid equity (~$2,400/share) so $5k/$10k genuinely hit zero-share staging skips."""
+    for d in market.all_sessions:
+        ref = market.bars[("AAPL", d)]
+        market.bars[(symbol, d)] = replace(
+            ref,
+            open=(ref.open * scale).quantize(Decimal("0.0001")),
+            high=(ref.high * scale).quantize(Decimal("0.0001")),
+            low=(ref.low * scale).quantize(Decimal("0.0001")),
+            close=(ref.close * scale).quantize(Decimal("0.0001")),
+            adj_close=(ref.adj_close * scale).quantize(Decimal("0.0001")),
+        )
+    market.price_frames.update(_build_price_frames(market.bars, market.all_sessions, (symbol,)))
 
 
 def _inject_partial_usaspending_timeout(
     market: SyntheticMarket, session: date, tag: str
 ) -> None:
-    """Inject a 1-of-2 USASpending detail timeout (isolated; never degrades all 16 books)."""
-    iso = session.isoformat()
+    """Inject a 1-of-2 USASpending detail timeout (isolated; LMT admitted, never degrades 16 books)."""
+    prev_iso = previous_session(session).isoformat()
     obs_ts = (session_close(session).astimezone(UTC) - timedelta(hours=2)).isoformat()
-    contracts = [
-        {
-            "award_id": f"STRESS-OK-{tag}",
-            "generated_internal_id": f"CONT_AWD_STRESS_OK_{tag}",
-            "recipient": "LOCKHEED MARTIN CORP",
-            "recipient_uei": "Z11111111111",
-            "amount": 950_000_000.0,
-            "agency": "Department of Defense",
-            "start_date": iso,
-            "available_at": obs_ts,
-            "observed_at": obs_ts,
-            "recipient_identity_status": "native_award_verified",
-            "issuer_ticker": "LMT",
-        },
-        {
-            "award_id": f"STRESS-TMO-{tag}",
-            "generated_internal_id": f"CONT_AWD_STRESS_TMO_{tag}",
-            "recipient": "ACME PRIVATE HOLDINGS LLC",
-            "recipient_uei": "Z99999999999",
-            "amount": 250_000_000.0,
-            "agency": "Department of Defense",
-            "start_date": iso,
-            "available_at": obs_ts,
-            "observed_at": obs_ts,
-            "recipient_identity_status": "lookup_failed",
-        },
-    ]
+    ok_contract: dict[str, Any] = {
+        "award_id": f"STRESS-OK-{tag}",
+        "award_key": f"usaspending:STRESS-OK-{tag}",
+        "generated_internal_id": f"CONT_AWD_STRESS_OK_{tag}",
+        "recipient_name": "LOCKHEED MARTIN CORPORATION",
+        "recipient_uei": "H7PNSVNN5827",
+        "recipient_id": "REC-H7PNSVNN5827",
+        "parent_recipient_uei": "",
+        "parent_recipient_name": "",
+        "recipient_identity_status": "native_award_verified",
+        "recipient_identity_source": "virtual_usaspending",
+        "amount": 1_500_000_000.0,
+        "agency": "Department of Defense",
+        "base_obligation_date": prev_iso,
+        "award_scope": "new_awards_only",
+        "amount_basis": "cumulative_award_obligations",
+        "observed_at": obs_ts,
+    }
+    ok_contract["issuer_attribution"] = resolve_award_issuer(ok_contract)
+    failed_contract: dict[str, Any] = {
+        "award_id": f"STRESS-TMO-{tag}",
+        "award_key": f"usaspending:STRESS-TMO-{tag}",
+        "generated_internal_id": f"CONT_AWD_STRESS_TMO_{tag}",
+        "recipient_name": "ACME PRIVATE HOLDINGS LLC",
+        "recipient_uei": "Z99999999999",
+        "recipient_id": "REC-Z99999999999",
+        "parent_recipient_uei": "",
+        "parent_recipient_name": "",
+        "recipient_identity_status": "lookup_failed",
+        "recipient_identity_source": "virtual_usaspending",
+        "amount": 250_000_000.0,
+        "agency": "Department of Defense",
+        "base_obligation_date": prev_iso,
+        "award_scope": "new_awards_only",
+        "amount_basis": "cumulative_award_obligations",
+        "observed_at": obs_ts,
+    }
     market.usaspending_by_session[session] = _build_usaspending_payload(
-        session, contracts, detail_lookups_performed=2
+        session, [ok_contract, failed_contract], detail_lookups_performed=2
     )
 
 
@@ -136,6 +165,54 @@ def test_35_session_messy_provider_stress(
 
     for idx in usaspending_partial_idxs:
         _inject_partial_usaspending_timeout(market, sessions[idx], f"s{idx}")
+
+    # IR-M4: add a high-price (~$2,400/sh) liquid ticker so $5k/$10k genuinely fire staging_sizing_skips.
+    _add_high_price_ticker(market)
+    for hp_idx, hp_yr in ((2, 20261), (14, 20262)):
+        hp_day = sessions[hp_idx]
+        hp_obs = (session_close(hp_day).astimezone(UTC) - timedelta(hours=1)).isoformat()
+        bucket = market.finnhub_by_session.setdefault(hp_day, {})
+        cal = list(bucket.get("earnings_calendar", ()))
+        cal.append(
+            {
+                "symbol": HIGH_PRICE_TICKER,
+                "year": hp_yr,
+                "quarter": 2,
+                "date": hp_day.isoformat(),
+                "hour": "bmo",
+                "epsActual": 42.50,
+                "epsEstimate": 31.00,
+                "revenueActual": 8_500_000_000,
+                "observed_at": hp_obs,
+            }
+        )
+        bucket["earnings_calendar"] = cal
+
+    # IR-M4: inject deterministic short-side supply-chain disruptions on fresh universe equities (DE, BA)
+    # so $50k/$100k genuinely execute short entries while $5k/$10k remain strictly long-only.
+    for sc_idx, sc_sym, sc_headline in (
+        (1, "DE", "DE faces supply chain factory shutdown and severe component shortage case 1"),
+        (3, "BA", "BA faces supply chain factory shutdown and severe component shortage case 1"),
+    ):
+        sc_day = sessions[sc_idx]
+        sc_obs = (session_close(sc_day).astimezone(UTC) - timedelta(hours=1)).isoformat()
+        bucket = market.finnhub_by_session.setdefault(sc_day, {})
+        news = list(bucket.get("disruption_news", ()))
+        news.append(
+            {
+                "id": f"stress-short-{sc_idx}-{sc_sym}",
+                "symbol": sc_sym,
+                "headline": sc_headline,
+                "summary": "Tier-1 suppliers reported backlog.",
+                "source": "virtual-wire",
+                "url": f"https://example.invalid/stress-short/{sc_idx}/{sc_sym}",
+                "published_at": sc_obs,
+            }
+        )
+        bucket["disruption_news"] = news
+        chains = dict(bucket.get("supply_chains") or {})
+        chains[sc_sym] = ["AAPL", "CAT", "DE"]
+        bucket["supply_chains"] = chains
 
     # Inject a persistent newly-IPO'd candidate across sessions 6 and 7 to prove skipped_events stops loops.
     ipo_ticker = QUARANTINE_TICKER
@@ -229,9 +306,17 @@ def test_35_session_messy_provider_stress(
 
     def _messy_fetch_profiles(tickers: Any) -> dict[str, Any]:
         out = orig_fetch_profiles(tickers)
+        profiles = dict(out.get("profiles") or {}) if isinstance(out, dict) else {}
+        if HIGH_PRICE_TICKER in profiles:
+            profiles[HIGH_PRICE_TICKER] = {
+                "sector": "Consumer Cyclical",
+                "market_cap": 1.4e11,
+                "pre_session_market_cap": 1.4e11,
+                "asset_type": "EQUITY",
+            }
         if state["session_idx"] in (ipo_short_history_idx, ipo_short_history_idx + 1):
-            out.pop(ipo_ticker, None)
-        return out
+            profiles.pop(ipo_ticker, None)
+        return {**out, "profiles": profiles} if isinstance(out, dict) else out
 
     price_source.fetch_close_history = _messy_fetch_close_history  # type: ignore[method-assign]
     price_source.get_total_return_closes = _messy_get_benchmarks  # type: ignore[method-assign]
@@ -247,8 +332,25 @@ def test_35_session_messy_provider_stress(
         data_acquisition=data_acq,
     )
 
+    # Supply synthetic borrow-rate quotes for DE/BA so short-eligible tiers ($50k/$100k)
+    # actually execute short fills and carry short lots through P0 accounting/invariants,
+    # while $5k/$10k stay strictly long-only.
+    synthetic_borrow = {"DE": Decimal("0.015"), "BA": Decimal("0.015")}
+    for book in runner.cohorts:
+        orig_exec = book.executor.execute_open_and_mark
+
+        def _exec_with_borrow(
+            sess, ep_id, src_or_bundle, borrow_rates, proc_at, *, _orig=orig_exec, **kw
+        ):
+            rates = dict(borrow_rates) if borrow_rates else dict(synthetic_borrow)
+            return _orig(sess, ep_id, src_or_bundle, rates, proc_at, **kw)
+
+        book.executor.execute_open_and_mark = _exec_with_borrow  # type: ignore[method-assign]
+
     clean_sessions = 0
     fallback_verified = False
+    staging_sizing_skips_by_tier: dict[str, int] = {"5k": 0, "10k": 0, "50k": 0, "100k": 0}
+    govt_partial_lmt_sessions: set[int] = set()
     try:
         with clock.patch(), gemini.patch():
             for idx, session in enumerate(sessions):
@@ -321,6 +423,12 @@ def test_35_session_messy_provider_stress(
                         for r in res.values()
                     ), f"Session {day_str} (idx={idx}) not clean: { {k: (v.get('error'), v.get('invalid_reason'), v.get('staging_valid')) for k, v in res.items()} }"
 
+                # Track staging_sizing_skips per tier across all 35 sessions.
+                for cid, row in res.items():
+                    tier = cid.rsplit("_size_", 1)[-1]
+                    if tier in staging_sizing_skips_by_tier:
+                        staging_sizing_skips_by_tier[tier] += len(row.get("staging_sizing_skips") or ())
+
                 # Verify operational report & invariants on every session.
                 report = build_operational_report(tmp_path, gen_info.gen_id, day_str)
                 assert report["accounting_valid"] is True, f"Session {day_str} accounting invalid"
@@ -343,6 +451,25 @@ def test_35_session_messy_provider_stress(
                     assert violations == [], f"Session {day_str} check_session_invariants: {violations}"
                     epoch = ro_db.load_epoch(runner._epoch_id)
                     assert epoch is not None and epoch.status == "open"
+                    if idx in usaspending_partial_idxs:
+                        govt_health = [
+                            h
+                            for h in ro_db.read_strategy_health(runner._epoch_id, session=session)
+                            if h.strategy == "govt_contracts"
+                        ]
+                        assert govt_health and all(h.status == "signals" for h in govt_health), (
+                            f"Partial USASpending timeout on {day_str} must isolate 1/2 lookup_failed and emit LMT: "
+                            f"{[(h.policy_id, h.status, h.evidence.get('provider_errors')) for h in govt_health]}"
+                        )
+                        assert all(
+                            any(r.get("ticker") == "LMT" for r in h.evidence.get("admission_manifest", {}).get("admitted", ()))
+                            for h in govt_health
+                        ), f"Expected LMT admitted in govt_contracts manifest on {day_str}"
+                        assert any(
+                            any(s.get("strategy") == "govt_contracts" and s.get("ticker") == "LMT" for s in (row.get("signals") or ()))
+                            for row in res.values()
+                        ), f"Expected LMT govt_contracts signal emitted on partial-timeout session {day_str}"
+                        govt_partial_lmt_sessions.add(idx)
 
                 # On session 6 verify skipped_events recorded ipo_ticker; on session 7 verify zero re-admission!
                 if idx == ipo_short_history_idx:
@@ -373,14 +500,19 @@ def test_35_session_messy_provider_stress(
         # Verify all messy scenarios actually executed and held invariants.
         assert clean_sessions == TOTAL_SESSIONS
         assert fallback_verified is True
+        assert govt_partial_lmt_sessions == usaspending_partial_idxs
         assert state["benchmark_outages_triggered"] >= len(missing_benchmark_idxs)
         assert yfinance_calls == [], f"Live yfinance calls detected: {yfinance_calls}"
 
-        # Verify $5k and $10k sub-floor slot reclamation (fills > 0 and min_value_rejections == 0).
+        # Verify $5k and $10k sub-floor slot reclamation (staging_sizing_skips > 0, fills > 0, min_value_rejections == 0),
+        # and verify $50k/$100k executed shorts while $5k/$10k remained strictly long-only (IR-M4).
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
             assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
             for tier in ("5k", "10k"):
+                assert staging_sizing_skips_by_tier[tier] > 0, (
+                    f"Size tier {tier} expected staging_sizing_skips > 0 on high-price ticker {HIGH_PRICE_TICKER}"
+                )
                 fills = int(
                     conn.execute(
                         "SELECT COUNT(*) FROM fills WHERE cohort_id LIKE ? AND side = 'buy'",
@@ -388,6 +520,21 @@ def test_35_session_messy_provider_stress(
                     ).fetchone()[0]
                 )
                 assert fills > 0, f"Size tier {tier} starved across 35 sessions"
+                short_fills = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM fills WHERE cohort_id LIKE ? AND side = 'short'",
+                        (f"%_size_{tier}",),
+                    ).fetchone()[0]
+                )
+                short_intents = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM order_intents WHERE cohort_id LIKE ? AND side = 'short'",
+                        (f"%_size_{tier}",),
+                    ).fetchone()[0]
+                )
+                assert short_fills == 0 and short_intents == 0, (
+                    f"Long-only tier {tier} must never stage or fill shorts (fills={short_fills}, intents={short_intents})"
+                )
                 min_val_rej = int(
                     conn.execute(
                         "SELECT COUNT(*) FROM order_intents "
@@ -397,6 +544,15 @@ def test_35_session_messy_provider_stress(
                     ).fetchone()[0]
                 )
                 assert min_val_rej == 0, f"Size tier {tier} had {min_val_rej} min_position_value rejections"
+
+            for tier in ("50k", "100k"):
+                short_fills = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM fills WHERE cohort_id LIKE ? AND side = 'short'",
+                        (f"%_size_{tier}",),
+                    ).fetchone()[0]
+                )
+                assert short_fills > 0, f"Short-eligible tier {tier} must execute at least one short across 35 sessions"
         finally:
             conn.close()
     finally:

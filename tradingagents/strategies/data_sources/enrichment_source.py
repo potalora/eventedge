@@ -76,19 +76,30 @@ def _normalize_profile(ticker: str, payload: Any) -> dict[str, Any]:
         ):
             raise SourceFetchError("Mismatched profile symbol", reason_code="invalid_response")
     name = payload.get("name")
-    industry = payload.get("finnhubIndustry")
-    if not source_text(name) or not source_text(industry):
+    if not source_text(name):
         raise SourceFetchError("Profile unavailable", reason_code="invalid_response")
+    raw_industry = payload.get("finnhubIndustry")
+    if source_text(raw_industry):
+        clean_industry = str(raw_industry).strip()
+        sector = clean_industry
+    else:
+        clean_industry = ""
+        sector = "Unknown"
+    raw_currency = payload.get("currency")
+    currency_usd = (
+        raw_currency is None
+        or (isinstance(raw_currency, str) and raw_currency.strip() in {"", "USD", "usd"})
+        or (isinstance(raw_currency, str) and raw_currency.strip().upper() == "USD")
+    )
     raw_cap = payload.get("marketCapitalization")
     market_cap: float | None = None
-    if source_number(raw_cap, minimum=0):
+    if currency_usd and source_number(raw_cap, minimum=0):
         scaled = float(raw_cap) * 1_000_000.0
         if math.isfinite(scaled) and scaled > 0.0:
             market_cap = scaled
-    clean_industry = str(industry).strip()
     return {
         "name": str(name).strip(),
-        "sector": clean_industry,
+        "sector": sector,
         "industry": clean_industry,
         "market_cap": market_cap,
         "description": "",
@@ -162,10 +173,10 @@ class EnrichmentSource:
         enrichment_dl = current_provider_deadline("enrichment")
         if finnhub_dl is not None:
             abs_dl = min(finnhub_dl, enrichment_dl) if enrichment_dl is not None else finnhub_dl
-            with provider_subbudget("finnhub", maximum_seconds=20.0, absolute_deadline=abs_dl):
+            with provider_subbudget("finnhub", maximum_seconds=75.0, absolute_deadline=abs_dl):
                 result = _request()
         else:
-            default_dl = time.monotonic() + 20.0
+            default_dl = time.monotonic() + 75.0
             budget_dl = min(default_dl, enrichment_dl) if enrichment_dl is not None else default_dl
             with provider_budget("finnhub", budget_dl):
                 result = _request()

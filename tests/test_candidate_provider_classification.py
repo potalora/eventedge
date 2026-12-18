@@ -58,7 +58,8 @@ def _run_case(tmp_path, monkeypatch, *, failure=None, healthy=True, source_error
     (SourceFetchError("outage", reason_code="provider_error"), True, False, True),
     (SourceFetchError("symbol absent", reason_code="invalid_response", failed_operations={"UI": "invalid_response"}), False, False, True),
     (None, False, False, False),
-    (None, True, True, True),
+    (None, False, False, True),
+    (None, False, True, False),
 ])
 def test_unproven_candidate_failure_holds_all_books(tmp_path, monkeypatch, failure, healthy, source_error, use_sip):
     owner, results, calls, staged = _run_case(

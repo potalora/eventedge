@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 import hashlib
 import json
 from pathlib import Path
@@ -39,6 +40,7 @@ from tradingagents.strategies.state.generation_db import (
     GenerationDB,
 )
 from tradingagents.strategies.state.ledger.corporate_actions import (
+    _snap_split_fraction,
     parse_split_application_detail,
     parse_split_cil_realized_pnl,
     scale_split_quantity,
@@ -858,17 +860,23 @@ def check_session_invariants(
                                 {**base, "reason": "lot_closure_quantity_mismatch", "expected_open_qty": str(qty_walk)}
                             )
                     else:
-                        adj_closed = _ZERO
+                        adj_closed_f = Fraction(0)
                         for q, fs in closures:
-                            scaled = Decimal(q)
+                            scaled_f = Fraction(q)
                             for split_sess, _aid, ratio, _dmap in lot_splits:
                                 if split_sess > fs:
-                                    scaled *= ratio
-                            adj_closed += scaled
-                        if adj_closed >= orig and open_q != 0:
-                            violations.append({**base, "reason": "closed_lot_nonzero_open_qty", "closed_qty": str(adj_closed)})
-                        elif 0 <= open_q <= orig and Decimal(open_q) + adj_closed != Decimal(orig):
-                            violations.append({**base, "reason": "lot_closure_quantity_mismatch", "closed_qty": str(adj_closed)})
+                                    snapped = _snap_split_fraction(ratio)
+                                    scaled_f *= snapped if snapped is not None else Fraction(ratio)
+                            adj_closed_f += scaled_f
+                        closed_str = (
+                            str(adj_closed_f.numerator)
+                            if adj_closed_f.denominator == 1
+                            else str(Decimal(adj_closed_f.numerator) / Decimal(adj_closed_f.denominator))
+                        )
+                        if adj_closed_f >= orig and open_q != 0:
+                            violations.append({**base, "reason": "closed_lot_nonzero_open_qty", "closed_qty": closed_str})
+                        elif 0 <= open_q <= orig and Fraction(open_q) + adj_closed_f != Fraction(orig):
+                            violations.append({**base, "reason": "lot_closure_quantity_mismatch", "closed_qty": closed_str})
 
         # (c) Latest-session staged open lots: exact SUM(eil.quantity) == open_qty, valid price_rule & stop_price > 0.
         if staged_cohorts is not None:
@@ -1052,10 +1060,21 @@ def check_session_invariants(
             "AND status NOT IN ('signals', 'legitimate_no_event', 'disabled_by_policy') LIMIT 1",
             (session, epoch_id, epoch_id),
         ).fetchone() is not None
+        epoch_invalidated_on_session = False
+        if epoch_id is not None:
+            erow = conn.execute(
+                "SELECT status, end_session FROM metric_epochs WHERE epoch_id = ?",
+                (epoch_id,),
+            ).fetchone()
+            epoch_invalidated_on_session = bool(
+                erow is not None
+                and str(erow[0] or "") == "invalid"
+                and str(erow[1] or "") == session
+            )
         expected_outcome = _derive_session_outcome(
             epoch_id=epoch_id,
             has_any_run=bool(run_cnt),
-            has_explicit_failure=bool(fail_cnt),
+            has_explicit_failure=bool(fail_cnt) or epoch_invalidated_on_session,
             accounting_valid=bool(report.get("accounting_valid")),
             staging_complete=bool(report.get("staging_complete")),
             staging_valid=bool(report.get("staging_valid", report.get("staging_complete"))),
@@ -1374,7 +1393,7 @@ def _select_epoch_row(
 ) -> sqlite3.Row | None:
     if session is not None:
         row = conn.execute(
-            f"""SELECT epoch_id, status FROM metric_epochs
+            f"""SELECT epoch_id, status, end_session FROM metric_epochs
                 WHERE generation_id = ? AND start_session <= ?
                   AND (end_session IS NULL OR end_session >= ?)
                 {_EPOCH_ORDER_SQL} LIMIT 1""",
@@ -1383,7 +1402,7 @@ def _select_epoch_row(
         if row is not None:
             return row
     return conn.execute(
-        f"SELECT epoch_id, status FROM metric_epochs WHERE generation_id = ? {_EPOCH_ORDER_SQL} LIMIT 1",
+        f"SELECT epoch_id, status, end_session FROM metric_epochs WHERE generation_id = ? {_EPOCH_ORDER_SQL} LIMIT 1",
         (generation,),
     ).fetchone()
 
@@ -1632,10 +1651,18 @@ def build_operational_report(
 
     db = GenerationDB.open_readonly(db_path)
     with db.connect(readonly=True) as conn:
-        epoch_id = _select_epoch_id(conn, generation, session)
+        epoch_row = _select_epoch_row(conn, generation, session)
+        epoch_id = None if epoch_row is None else str(epoch_row["epoch_id"])
+        epoch_invalidated_on_session = bool(
+            epoch_row is not None
+            and str(epoch_row["status"] or "") == "invalid"
+            and str(epoch_row["end_session"] or "") == session
+        )
         report["epoch_id"] = epoch_id
         if epoch_id is None:
             diagnose("epoch_missing")
+        elif epoch_invalidated_on_session:
+            diagnose("epoch_invalidated")
 
         session_runs = {
             str(r["cohort_id"]): {"valid": bool(r["valid"]), "invalid_reason": str(r["invalid_reason"] or "")}
@@ -1773,7 +1800,7 @@ def build_operational_report(
 
         cohorts_out: dict[str, dict[str, Any]] = {}
         has_any_run = False
-        has_explicit_failure = False
+        has_explicit_failure = epoch_invalidated_on_session
         staging_issues_ok = not has_blocking_candidate_issues(candidate_issues)
         for name in cohorts:
             srun = session_runs.get(name)

@@ -89,7 +89,14 @@ def test_unproven_exclusion_fails_before_any_book_is_staged(tmp_path, monkeypatc
         with pytest.raises(ValueError, match="missing exact raw reference bar|missing annualized volatility"):
             _run_staging_matrix(tmp_path, monkeypatch, histories, signal_tickers=("NCL", "UI"), stage_observations=staged)
     else:
-        orch, results, _ = _run_staging_matrix(tmp_path, monkeypatch, histories, signal_tickers=("NCL", "UI"), stage_observations=staged)
+        ps_outage = SimpleNamespace(
+            fetch_close_history=lambda tks, *_a, **_kw: CloseHistoryResult(
+                closes={}, missing=tuple(tks), provider_outage=True
+            )
+        )
+        orch, results, _ = _run_staging_matrix(
+            tmp_path, monkeypatch, histories, signal_tickers=("NCL", "UI"), stage_observations=staged, price_source=ps_outage
+        )
         try:
             assert not staged and all(r["error"] and not r["staging_valid"] for r in results.values())
         finally:

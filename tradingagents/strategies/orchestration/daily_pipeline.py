@@ -12,7 +12,7 @@ Lifecycle states across all configured cohorts for a session ``D``:
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta, timezone
@@ -45,6 +45,7 @@ from tradingagents.strategies.execution.price_source import (
 )
 from tradingagents.strategies.learning.llm_analyzer import AnalysisResult, LLMAnalyzer
 from tradingagents.strategies.learning.signal_journal import JournalEntry
+from tradingagents.strategies.metrics.epochs import matches_epoch_context
 from tradingagents.strategies.metrics.health import classify_strategy_run
 from tradingagents.strategies.metrics.identity import _stable_id as metric_stable_id, signal_id as metric_signal_id
 from tradingagents.strategies.metrics.models import (
@@ -131,8 +132,17 @@ _KNOWN_ANALYSIS_ERR_PREFIXES = (
 )
 
 
-def _build_regime_model(data: Mapping[str, Any], config: GenerationConfig) -> dict[str, Any]:
-    return _sc.build_regime_model(data, config, timestamp=datetime.now(timezone.utc).isoformat())
+def _build_regime_model(
+    data: Mapping[str, Any],
+    config: GenerationConfig,
+    trading_date: str | date | None = None,
+) -> dict[str, Any]:
+    return _sc.build_regime_model(
+        data,
+        config,
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        trading_date=trading_date,
+    )
 
 
 def _log_boundary_failure(boundary: str, session: date, error: Exception) -> None:
@@ -293,10 +303,10 @@ class DailyRunner:
 
     def _assert_shared_connection(self) -> None:
         conn = self.generation_db.shared_connection
-        assert conn is not None and all(b.ledger.connection is conn for b in self.cohorts), (
-            "all cohort ledgers must share GenerationDB.shared_connection"
-        )
-        assert not conn.in_transaction, "shared_connection must be idle before atomic TX"
+        if conn is None or not all(b.ledger.connection is conn for b in self.cohorts):
+            raise RuntimeError("all cohort ledgers must share GenerationDB.shared_connection")
+        if conn.in_transaction:
+            raise RuntimeError("shared_connection must be idle before atomic TX")
 
     def _needed_sources(self) -> set[str]:
         needed: set[str] = {"yfinance", "fred"}
@@ -326,6 +336,29 @@ class DailyRunner:
             return {}
 
         logger.info("=== DailyRunner session: %s ===", trading_date)
+        # ST-M7: Verify mixed_partial & already-completed session epoch conflicts BEFORE
+        # calling ensure_metric_epoch (which can close/create metric_epochs rows).
+        pre_p0_flags = [
+            bool(b.ledger.session_completed(session))
+            for b in self.cohorts
+            if hasattr(b.ledger, "session_completed")
+        ]
+        if len(pre_p0_flags) == len(self.cohorts):
+            if any(pre_p0_flags) and not all(pre_p0_flags):
+                raise LedgerConflictError(f"mixed partial cross-cohort state for session {session}")
+            if any(pre_p0_flags) and self.generation_db is not None:
+                existing_epoch = self.generation_db.current_epoch()
+                if existing_epoch is not None:
+                    if not matches_epoch_context(existing_epoch, self._metric_epoch_context):
+                        raise LedgerConflictError(
+                            f"metric epoch context conflict for already-completed session {session}"
+                        )
+                    if existing_epoch.status != "open" and not (
+                        existing_epoch.status == "invalid" and existing_epoch.end_session == session
+                    ):
+                        raise LedgerConflictError(
+                            f"cannot reopen {existing_epoch.status} metric epoch for already-completed session {session}"
+                        )
         metric_epoch = self.cohorts[0].executor.ensure_metric_epoch(self._metric_epoch_context, session)
         epoch_id = self._epoch_id = metric_epoch.epoch_id
 
@@ -382,6 +415,7 @@ class DailyRunner:
         self, session: date, epoch_id: str, snaps_by_book: Mapping[str, AccountSnapshot]
     ) -> dict[str, Any]:
         all_names = sorted(b.config.name for b in self.cohorts)
+        replayed_regime = self.generation_db.load_regime_snapshot(session) or {}
         issues_valid, raw_refs = self.generation_db.inspect_session_candidate_input_issues(epoch_id, session)
         issue_refs = [{**r, "affected_cohorts": all_names} for r in raw_refs]
         blocking = (not issues_valid) or has_blocking_candidate_issues(issue_refs)
@@ -393,7 +427,7 @@ class DailyRunner:
             fills = book.ledger.read_fills(session, session)
             results[name] = {
                 "signals": [s.__dict__ for s in sigs], "recommendations": [], "intents_staged": [],
-                "staging_sizing_skips": [], "cutoff_late": [], "regime": {},
+                "staging_sizing_skips": [], "cutoff_late": [], "regime": dict(replayed_regime),
                 "account": snaps_by_book[name].__dict__,
                 "trades_opened": [f.fill_id for f in fills if f.side in {"buy", "short"}],
                 "trades_closed": [f.fill_id for f in fills if f.side in {"sell", "cover"}],
@@ -439,14 +473,22 @@ class DailyRunner:
             return inv, bdl, cohort_scopes, processed_at
 
         governed_tickers = tuple(sorted({t for sc in cohort_scopes.values() for t in sc}))
+        sorted_benchmarks = tuple(sorted(benchmarks))
+        benchmark_anchors: dict[str, date] = {}
+        if sorted_benchmarks and self.cohorts:
+            prior_obs = self.cohorts[0].ledger.latest_benchmark_observations_before(
+                session, epoch_id, sorted_benchmarks
+            )
+            benchmark_anchors = {sym: obs.session for sym, obs in prior_obs.items()}
         bundle = None
         try:
             bundle = SessionExecutor.fetch_input_bundle(
-                session, governed_tickers, self._price_source, tuple(sorted(benchmarks)),
+                session, governed_tickers, self._price_source, sorted_benchmarks,
                 governed=True, processed_at=processed_at,
                 continuity_requirements={d: tuple(sorted(ts)) for d, ts in continuity_reqs.items()},
                 dividend_actions=tuple(pending_divs[k] for k in sorted(pending_divs)),
                 max_fetch_age=timedelta(hours=float(self.config.paper_ledger.bar_max_age_hours)),
+                benchmark_anchor_sessions=benchmark_anchors or None,
             )
             if bundle.governed_failure_map:
                 raise GovernedMarketDataError(bundle.governed_failure_map)
@@ -485,8 +527,10 @@ class DailyRunner:
             return _abort(preflight_gap, "critical_market_data_gap", ca_errs=ca_errors or None, bdl=bundle)
 
         # Atomic TX 1: execute_open_and_mark across all cohorts
+        self._assert_shared_connection()
         exec_gap: Exception | None = None
         exec_ca: dict[str, Any] = {}
+        abort_reason = "cross-cohort P0 execution aborted"
         valid_snaps: list[tuple[CohortBook, AccountSnapshot]] = []
         try:
             with self.generation_db.transaction(immediate=True):
@@ -497,6 +541,7 @@ class DailyRunner:
                     )
                     if not lc.valid or lc.snapshot is None:
                         results[name] = failure_result(lc.invalid_reason)
+                        abort_reason = lc.invalid_reason or abort_reason
                         if isinstance(lc.error, MARKET_DATA_GAP_ERRORS):
                             exec_gap = lc.error
                             if isinstance(lc.error, CorporateActionBatchError):
@@ -508,8 +553,26 @@ class DailyRunner:
                 book.ledger.clear_session_opening_equity(session)
             if exec_gap is not None:
                 return _abort(exec_gap, "critical_market_data_gap", ca_errs=exec_ca or None, bdl=bundle)
-            for book in self.cohorts:
-                results.setdefault(book.config.name, failure_result("cross-cohort P0 execution aborted"))
+            self._assert_shared_connection()
+            fail_flags: dict[str, Any] = {
+                "degraded": False,
+                "execution_valid": False,
+                "staging_valid": False,
+                "candidate_bar_quarantines": [],
+                "governed_failure_map": {},
+            }
+            with self.generation_db.transaction(immediate=True) as conn:
+                for book in self.cohorts:
+                    tx_conn = conn if book.ledger.path == self.generation_db.path else None
+                    if not book.ledger.session_invalid_reason(session):
+                        book.ledger.invalidate_session_and_cancel_due(
+                            session, abort_reason, processed_at, conn=tx_conn
+                        )
+                    entry = results.setdefault(book.config.name, failure_result(abort_reason))
+                    if isinstance(entry, dict):
+                        for k, v in fail_flags.items():
+                            entry.setdefault(k, list(v) if isinstance(v, list) else dict(v) if isinstance(v, dict) else v)
+                self.generation_db.invalidate_epoch(epoch_id, session, abort_reason, conn=conn)
             return results, bundle, cohort_scopes, processed_at
         except BaseException:
             for book in self.cohorts:
@@ -615,7 +678,9 @@ class DailyRunner:
             detail: str = "", severity: CandidateIssueSeverity = "provider_outage",
         ) -> None:
             issue = _make_issue(epoch_id, session, dep_kind, ticker, reason_code, issue_stamp, detail=detail, severity=severity)
-            pending_issues.setdefault(issue.issue_id, issue)
+            existing = pending_issues.get(issue.issue_id)
+            if existing is None or (existing.severity != "provider_outage" and issue.severity == "provider_outage"):
+                pending_issues[issue.issue_id] = issue
             horizons = {h for h, (sigs, _, _) in hsigs.items() if any(str(s.get("ticker", "")).strip().upper() == issue.ticker for s in sigs)}
             affected = [b.config.name for b in self.cohorts if b.config.horizon in horizons] or all_names
             pending_cohorts.setdefault(issue.issue_id, set()).update(affected)
@@ -632,21 +697,37 @@ class DailyRunner:
                         if ek and st:
                             pending_skips.setdefault(pid, set()).add((ek, st))
 
+        self._active_governed_bars: Mapping[str, Any] = governed_bars
         try:
             # Phase 2: fetch, prefilter, screen, LLM enrich, R5 containment, R12 validate, cutoff partition
             phase2 = self._run_phase2_screening(trading_date, session, epoch_id, processed_at, prior_timely)
             shared_data = phase2["shared_data"]
             if phase2["unclassified_silence"]:
+                self._commit_protective_exits_fallback(session, governed_bars, shared_data)
                 self.generation_db.invalidate_epoch(epoch_id, session, "unclassified_strategy_silence")
                 return self._finalize_projection(
-                    session, epoch_id, {b.config.name: failure_result("unclassified_strategy_silence") for b in self.cohorts}
+                    session,
+                    epoch_id,
+                    {
+                        b.config.name: failure_result(
+                            "unclassified_strategy_silence",
+                            degraded=False,
+                            execution_valid=True,
+                            staging_valid=False,
+                        )
+                        for b in self.cohorts
+                    },
                 )
             horizon_signals = phase2["horizon_signals"]
+            retained_by_horizon = phase2.get("retained_keys_by_horizon", {})
             for h, faults in phase2["isolated_by_horizon"].items():
                 pid = self._policy_id_for_horizon(h)
+                retained_keys = retained_by_horizon.get(h, frozenset())
                 for f in faults:
-                    _stage_issue(horizon_signals, f.dependency_kind, f.ticker, f.reason_code, f.detail, "isolated")
-                    if f.event_key and f.strategy:
+                    if f.event_key and f.strategy and (f.event_key, f.strategy) in retained_keys:
+                        continue
+                    _stage_issue(horizon_signals, f.dependency_kind, f.ticker, f.reason_code, f.detail, f.severity)
+                    if f.severity == "isolated" and f.event_key and f.strategy:
                         pending_skips.setdefault(pid, set()).add((f.event_key, f.strategy))
 
             # Phase 3A: candidate reference bars
@@ -677,6 +758,14 @@ class DailyRunner:
                 abort.reason, degraded=abort.degraded or has_blocking_candidate_issues(refs),
                 refs=refs, quarantines=sorted(bar_quarantines), data=shared_data,
             )
+        except Exception:
+            try:
+                self._commit_protective_exits_fallback(session, governed_bars, shared_data)
+            except Exception as fb_err:
+                logger.exception("Best-effort protective-exit fallback failed after Phase 2-4A error: %s", fb_err)
+            raise
+        finally:
+            self._active_governed_bars = {}
 
         # TX 2: atomic cross-cohort commit of all 12 staging tables + staging_runs
         return self._commit_staging_tx2(
@@ -740,7 +829,8 @@ class DailyRunner:
         model_deadline = min(time.monotonic() + model_phase_budget_seconds(self.config), outer if outer is not None else float("inf"))
         prior_govt = _sc.intersect_prior_event_keys(prior_timely, all_pids, "govt_contracts")
         profiles, profile_errors = self._prefetch_govt_market_caps(
-            trading_date, session, processed_at, shared_data, prior_govt, model_deadline
+            trading_date, session, processed_at, shared_data, prior_govt, model_deadline,
+            now_fn=lambda: datetime.now(timezone.utc),
         )
 
         horizons = tuple(sorted({b.config.horizon for b in self.cohorts}))
@@ -760,6 +850,7 @@ class DailyRunner:
                 if h_iso:
                     isolated_by_horizon[h] = h_iso
 
+        retained_keys_by_horizon: dict[str, set[tuple[str, str]]] = {}
         for h in horizons:
             sigs, reg, hlth = horizon_signals[h]
             try:
@@ -768,6 +859,26 @@ class DailyRunner:
                 _log_boundary_failure("retained_late_signals", session, exc)
                 raise _StagingOutageAbort("retained_candidate_evidence_invalid") from exc
             horizon_signals[h] = (sigs, reg, hlth)
+            ret_keys: set[tuple[str, str]] = set()
+            for sig in sigs:
+                meta = sig.get("metadata") if isinstance(sig.get("metadata"), Mapping) else {}
+                if meta.get("retained_from_signal_id"):
+                    st = str(sig.get("strategy", "")).strip()
+                    tk = str(sig.get("ticker", "")).strip().upper()
+                    if st and tk:
+                        try:
+                            ek = _sc.resolve_signal_event_key(st, tk, meta, session)
+                        except (TypeError, ValueError):
+                            ek = str(sig.get("event_key") or "")
+                        if ek:
+                            ret_keys.add((ek, st))
+            if ret_keys:
+                retained_keys_by_horizon[h] = ret_keys
+                if h in isolated_by_horizon:
+                    isolated_by_horizon[h] = [
+                        f for f in isolated_by_horizon[h]
+                        if not (f.event_key and f.strategy and (f.event_key, f.strategy) in ret_keys)
+                    ]
             logger.info("Horizon %s: %d signals", h, len(sigs))
 
         combined = [s for sigs, _, _ in horizon_signals.values() for s in sigs]
@@ -776,7 +887,7 @@ class DailyRunner:
         if model_sample_incomplete(combined, phase_hlth):
             model_coverage = {"complete": False, "reason": "model_deadline_exhausted"}
             for h, (sigs, reg, hlth) in list(horizon_signals.items()):
-                _, hlth = hold_incomplete_model_sample(combined, hlth, incomplete=True)
+                sigs, hlth = hold_incomplete_model_sample(sigs, hlth, incomplete=True)
                 horizon_signals[h] = (sigs, reg, hlth)
 
         for h, (_, _, hlth) in sorted(horizon_signals.items()):
@@ -788,13 +899,44 @@ class DailyRunner:
             ):
                 return {"shared_data": shared_data, "unclassified_silence": True}
 
-        # R12: validate all candidate identities, directions, event_keys, observed_at once at Phase 2 exit
-        try:
-            for _, (sigs, _, _) in horizon_signals.items():
-                _sc.validate_phase2_signals(sigs, session)
-        except (TypeError, ValueError) as exc:
-            _log_boundary_failure("phase2_signal_validation", session, exc)
-            raise _StagingOutageAbort("candidate identity is incomplete", degraded=False) from exc
+        # R12: validate candidate identities per strategy; isolate defects into strategy_health.
+        for h, (sigs, reg, hlth) in list(horizon_signals.items()):
+            defective: dict[str, str] = {}
+            for sig in sigs:
+                strat_name = str(sig.get("strategy", "")).strip()
+                try:
+                    _sc.validate_phase2_signals([sig], session)
+                except (TypeError, ValueError) as exc:
+                    _log_boundary_failure("phase2_signal_validation", session, exc)
+                    if strat_name:
+                        defective.setdefault(strat_name, str(exc))
+                    else:
+                        raise _StagingOutageAbort("candidate identity is incomplete", degraded=False) from exc
+            if defective:
+                clean_sigs = [s for s in sigs if str(s.get("strategy", "")).strip() not in defective]
+                new_hlth: list[StrategyHealthRecord] = []
+                for rec in hlth:
+                    if rec.strategy in defective:
+                        new_hlth.append(
+                            replace(
+                                rec,
+                                status="strategy_defect",
+                                signal_count=0,
+                                evidence={
+                                    **rec.evidence,
+                                    "actionable_candidate_count": 0,
+                                    "exception_type": "ValueError",
+                                    "validation_error": defective[rec.strategy][:160],
+                                },
+                            )
+                        )
+                    else:
+                        new_hlth.append(rec)
+                horizon_signals[h] = (clean_sigs, reg, new_hlth)
+                if h in isolated_by_horizon:
+                    isolated_by_horizon[h] = [
+                        f for f in isolated_by_horizon[h] if f.strategy not in defective
+                    ]
 
         cutoff = session_close(session)
         horizon_non_actionable: dict[str, list[dict[str, Any]]] = {}
@@ -815,7 +957,9 @@ class DailyRunner:
             "shared_data": shared_data, "horizon_signals": horizon_signals,
             "horizon_non_actionable": horizon_non_actionable, "model_deadline": model_deadline,
             "model_coverage": model_coverage, "profiles": profiles, "profile_errors": profile_errors,
-            "isolated_by_horizon": isolated_by_horizon, "unclassified_silence": False,
+            "isolated_by_horizon": isolated_by_horizon,
+            "retained_keys_by_horizon": retained_keys_by_horizon,
+            "unclassified_silence": False,
         }
 
     def _prefilter_earnings_liquidity(
@@ -864,6 +1008,7 @@ class DailyRunner:
     def _prefetch_govt_market_caps(
         self, trading_date: str, session: date, processed_at: datetime,
         shared_data: dict[str, Any], prior_govt_keys: Collection[str], model_deadline: float,
+        *, now_fn: Callable[[], datetime] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         if (
             "govt_contracts" not in self._active_strategy_names or "govt_contracts" in self._disabled_strategies
@@ -894,6 +1039,7 @@ class DailyRunner:
 
         profiles, profile_errors = {}, {}
         src = self.data_acquisition.registry.get("enrichment") or self.data_acquisition.registry.get("openbb")
+        fetch_started = time.monotonic()
         if src is not None and src.is_available():
             try:
                 with provider_budget("enrichment", model_deadline):
@@ -904,10 +1050,37 @@ class DailyRunner:
             except Exception as exc:
                 rc = exc.reason_code if isinstance(exc, SourceFetchError) else "provider_error"
                 profile_errors = {t: {"status": "unavailable", "reason_code": rc} for t in govt_tickers}
+        else:
+            profile_errors = {t: {"status": "unavailable", "reason_code": "unavailable"} for t in govt_tickers}
 
-        # R4: causal for session T strictly when processed_at < session_open(next_session(T))
-        obs_date = session.isoformat() if processed_at < session_open(next_session(session)) else exchange_date(processed_at).isoformat()
-        shared_data["market_caps"] = _sc.causal_market_caps_from_enrichment({"profiles": profiles}, observed_date=obs_date)
+        # R4 / DC-M8: evaluate causality using post-fetch clock (live now_fn when running via
+        # run_daily, or deterministic processed_at + elapsed when called directly in tests).
+        elapsed_s = max(0.0, time.monotonic() - fetch_started)
+        post_fetch_at = (
+            max(processed_at, now_fn())
+            if now_fn is not None
+            else processed_at + timedelta(seconds=elapsed_s)
+        )
+        obs_date = (
+            session.isoformat()
+            if post_fetch_at < session_open(next_session(session))
+            else exchange_date(post_fetch_at).isoformat()
+        )
+        mcap_entries = _sc.causal_market_caps_from_enrichment({"profiles": profiles}, observed_date=obs_date)
+        if obs_date > session.isoformat():
+            for t in govt_tickers:
+                tk_u = str(t).strip().upper()
+                if tk_u in profile_errors:
+                    continue
+                entry = mcap_entries.get(tk_u)
+                entry_date = (
+                    str(entry.get("as_of_date") or entry.get("as_of") or entry.get("observed_at") or "")[:10]
+                    if isinstance(entry, Mapping)
+                    else ""
+                )
+                if not entry_date or entry_date > session.isoformat():
+                    profile_errors[tk_u] = {"status": "non_causal", "reason_code": "non_causal_market_cap"}
+        shared_data["market_caps"] = mcap_entries
         return profiles, profile_errors
 
     def _screen_for_horizon(
@@ -924,7 +1097,7 @@ class DailyRunner:
         h_pids = {b.policy_id for b in getattr(self, "cohorts", ()) if b.config.horizon == horizon}
         session_date = date.fromisoformat(trading_date)
         signal_data = dict(data)
-        regime_model = _build_regime_model(signal_data, self.config)
+        regime_model = _build_regime_model(signal_data, self.config, trading_date)
         breaker = evaluate_strategy_circuit_breaker(signal_data, self.strategies)
         regime_model["strategy_circuit_breaker"] = breaker
 
@@ -1247,10 +1420,12 @@ class DailyRunner:
         inv = lambda ts: _sc.invalid_volatility_tickers(price_cache, ts, lookback=lookback, floor=floor, expected_sessions=expected)
 
         vol_q: set[str] = set()
+        governed_bars = getattr(self, "_active_governed_bars", None) or {}
         try:
             need = inv(cand_tickers)
             yf_payload = shared_data.get("yfinance") if isinstance(shared_data, Mapping) else None
             fetch_hist = getattr(self._price_source, "fetch_close_history", None)
+            sip_closes: dict[str, Any] = {}
             sip_missing: set[str] = set()
             sip_ok = False
             if need and callable(fetch_hist):
@@ -1259,20 +1434,37 @@ class DailyRunner:
                 res = fetch_hist(sorted(need), expected[0], expected[-1], adjustment="split", now=processed_at)
                 if not isinstance(res, CloseHistoryResult) or res.provider_outage:
                     raise RuntimeError("price history provider outage")
-                price_cache.update(res.closes)
+                sip_closes = dict(res.closes)
+                price_cache.update(sip_closes)
                 sip_missing = {str(t).strip().upper() for t in res.missing}
                 sip_ok = True
 
             to_q = sorted(set(inv(need)) | (sip_missing & set(need)))
             if to_q:
-                if _has_yfinance_price_outage(yf_payload):
+                if not sip_ok and _has_yfinance_price_outage(yf_payload):
                     raise RuntimeError("price history provider outage")
-                if not sip_ok and not any(not inv([p]) for p in sorted(set(price_cache) - set(to_q))):
+                has_valid_peer = any(not inv([p]) for p in sorted(set(price_cache) - set(to_q)))
+                has_peer = has_valid_peer or bool(governed_bars)
+                reasons_by_tk = {tk: _classify_volatility_reason(price_cache, tk, expected) for tk in to_q}
+                unproven = [
+                    tk for tk, rc in reasons_by_tk.items()
+                    if rc in {"missing_data", "stale_data", "invalid_data"} and not has_peer
+                ]
+                if unproven or (not sip_ok and not has_peer):
+                    for tk in to_q:
+                        stage_issue(
+                            horizon_signals,
+                            "volatility_history",
+                            tk,
+                            reasons_by_tk[tk] if reasons_by_tk[tk] in VALID_CANDIDATE_REASON_CODES else "provider_error",
+                            "unproven_volatility_miss_without_healthy_peer",
+                            "provider_outage",
+                        )
                     raise RuntimeError("unproven candidate volatility miss without healthy peer")
-            for tk in to_q:
-                stage_issue(horizon_signals, "volatility_history", tk, _classify_volatility_reason(price_cache, tk, expected), "", "isolated")
-                record_skips(horizon_signals, tk)
-                vol_q.add(tk)
+                for tk in to_q:
+                    stage_issue(horizon_signals, "volatility_history", tk, reasons_by_tk[tk], "", "isolated")
+                    record_skips(horizon_signals, tk)
+                    vol_q.add(tk)
             return build_annualized_volatility_evidence(price_cache, cand_tickers - vol_q, lookback_sessions=lookback, floor=floor, expected_sessions=expected), vol_q
         except Exception as err:
             _log_boundary_failure("staging_volatility", session, err)
@@ -1333,18 +1525,12 @@ class DailyRunner:
         for h, (hsigs, _, _) in sorted(horizon_signals.items()):
             hbooks = [b for b in self.cohorts if b.config.horizon == h]
             has_cm = any(str(s.get("strategy", "")) == "commodity_macro" for s in hsigs)
-            if not has_cm and all(b.config.committee_mode == "committee" and b.config.allowed_strategies is None for b in hbooks):
-                ckey: tuple[Any, ...] = (h, any(b.config.use_llm for b in hbooks), "committee", None, None)
-                books_by_key[ckey] = list(hbooks)
-                for b in hbooks:
-                    key_by_book[b.config.name] = ckey
-            else:
-                for b in hbooks:
-                    alw = tuple(sorted(b.config.allowed_strategies)) if b.config.allowed_strategies is not None else None
-                    cm = (bool(b.size_profile.commodity_eligible), tuple(sorted(b.size_profile.commodity_instruments))) if has_cm else None
-                    ckey = (h, bool(b.config.use_llm), b.config.committee_mode, alw, cm)
-                    key_by_book[b.config.name] = ckey
-                    books_by_key.setdefault(ckey, []).append(b)
+            for b in hbooks:
+                alw = tuple(sorted(b.config.allowed_strategies)) if b.config.allowed_strategies is not None else None
+                cm = (bool(b.size_profile.commodity_eligible), tuple(sorted(b.size_profile.commodity_instruments))) if has_cm else None
+                ckey: tuple[Any, ...] = (h, bool(b.config.use_llm), b.config.committee_mode, alw, cm)
+                key_by_book[b.config.name] = ckey
+                books_by_key.setdefault(ckey, []).append(b)
 
         cache: dict[tuple[Any, ...], tuple[list[TradeRecommendation], dict[str, Any]]] = {}
         for ckey in sorted(books_by_key, key=lambda k: (k[0], k[1], k[2], k[3] is not None, k[3] or (), str(k[4]))):
@@ -1488,7 +1674,7 @@ class DailyRunner:
             # 4. Shared: regime_snapshots
             if canonical_regime is not None:
                 snap_valid, snap_q = staging_valid, set(bar_quarantines)
-                for p in self.generation_db.read_session_candidate_input_issues(epoch_id, session):
+                for p in pending_issues:
                     if p.dependency_kind == "reference_bar":
                         snap_q.add(p.ticker)
                     if is_blocking_candidate_issue(p):
@@ -1635,7 +1821,7 @@ class DailyRunner:
         existing_pending_bp = sum(
             (
                 abs(Decimal(str(r["marked_value"]))) * short_dep
-                if str(r.get("direction")) == "short" and short_dep > 0
+                if str(r.get("direction")) == "short"
                 else abs(Decimal(str(r["marked_value"])))
                 for r in pending_proj
             ),
@@ -1699,6 +1885,10 @@ class DailyRunner:
                 tk: str(sd.max_allowed_notional)
                 for tk, sd in policy.last_sizing_decisions.items()
             }
+            approved_qtys = {
+                tk: int(sd.approved_qty)
+                for tk, sd in policy.last_sizing_decisions.items()
+            }
             dstat = dict(horizon_status)
             dstat.setdefault("model_coverage", phase_cov)
             dstat.setdefault("shared_horizon_synthesis", True)
@@ -1717,6 +1907,7 @@ class DailyRunner:
                 "policy_decisions": [asdict(d) for d in p_decs],
                 "staging_sizing_skips": policy_skips,
                 "staged_cap_notionals": staged_cap_notionals,
+                "approved_qtys": approved_qtys,
             }
             book.ledger.record_committee_decision(session, epoch_id, policy_id, frozen)
         else:
@@ -1724,6 +1915,7 @@ class DailyRunner:
             dstat = frozen["status"]
             policy_skips = list(frozen.get("staging_sizing_skips", ()))
             staged_cap_notionals = dict(frozen.get("staged_cap_notionals", {}))
+            approved_qtys = {str(k): int(v) for k, v in (frozen.get("approved_qtys") or {}).items()}
 
         bridge = ExecutionBridge(book.cohort_config, ledger=book.ledger)
         rec_specs: list[tuple[TradeRecommendation, tuple[SignalRecord, ...]]] = []
@@ -1765,7 +1957,15 @@ class DailyRunner:
                     **({"staged_cap_notional": stage_cap} if stage_cap is not None else {}),
                 }
                 try:
-                    intent = bridge.stage_intent(rec, contribs, book.ledger.account_state(max_mark_session=session), cutoff, elig, meta=meta)
+                    intent = bridge.stage_intent(
+                        rec,
+                        contribs,
+                        book.ledger.account_state(max_mark_session=session),
+                        cutoff,
+                        elig,
+                        meta=meta,
+                        approved_qty=approved_qtys.get(rec.ticker),
+                    )
                     staged_ids.append(intent.intent_id)
                 except (SubFloorIntentError, ZeroShareIntentError) as err:
                     kind = "sub_floor_notional" if isinstance(err, SubFloorIntentError) else "zero_share_truncation"
@@ -1831,8 +2031,12 @@ class DailyRunner:
             res = finalized.get(b.config.name)
             if isinstance(res, dict) and epoch_id is not None:
                 if (dec := b.ledger.committee_decision(session, epoch_id, b.policy_id)) is not None:
-                    res["committee_decision_status"] = dec["status"]
-                    if dec["status"].get("degraded"):
+                    st = dec["status"]
+                    res["committee_decision_status"] = st
+                    if (
+                        (isinstance(st, Mapping) and (st.get("status") == "degraded" or bool(st.get("degraded"))))
+                        or st == "degraded"
+                    ):
                         res["degraded"] = True
         return finalized
 

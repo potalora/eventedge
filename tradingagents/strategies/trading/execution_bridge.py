@@ -87,6 +87,7 @@ class ExecutionBridge:
             self._daily_loss_limit_pct = float(rg_cfg.get("daily_loss_limit_pct", 0.03))
             self._max_drawdown_pct = float(rg_cfg.get("max_drawdown_pct", 0.15))
             raw_long_only = rg_cfg.get("long_only", None)
+            self._margin_requirement = PaperCostModel(pl_cfg).margin_requirement
         else:
             mode = getattr(config, "execution_mode", "paper")
             raw_borrow = config.short_selling.borrow_cost_reject_above
@@ -100,6 +101,17 @@ class ExecutionBridge:
             self._daily_loss_limit_pct = float(rg.daily_loss_limit_pct)
             self._max_drawdown_pct = float(rg.max_drawdown_pct)
             raw_long_only = rg.long_only
+            if paper_ledger_obj is not None and (
+                isinstance(paper_ledger_obj, Mapping) or hasattr(paper_ledger_obj, "to_dict")
+            ):
+                self._margin_requirement = PaperCostModel(paper_ledger_obj).margin_requirement
+            else:
+                raw_mr = getattr(paper_ledger_obj, "margin_requirement", None)
+                self._margin_requirement = (
+                    PaperCostModel({"margin_requirement": raw_mr}).margin_requirement
+                    if raw_mr is not None
+                    else PaperCostModel().margin_requirement
+                )
 
         if mode != "paper":
             raise ValueError("EventEdge cohort execution must remain paper-only")
@@ -134,6 +146,7 @@ class ExecutionBridge:
         eligible_session: date,
         *,
         meta: IntentMeta | Mapping[str, object] | None = None,
+        approved_qty: int | None = None,
     ) -> OrderIntent:
         """Persist a deterministic next-open intent without mutating accounting."""
         self._require_aware(decision_at, "decision_at")
@@ -211,21 +224,33 @@ class ExecutionBridge:
             or reference_price <= 0
         ):
             raise ValueError("invalid intent sizing inputs")
-        allocation = min(
-            marked_account.net_equity * approved_pct,
-            marked_account.buying_power,
-        )
-        requested_qty = int(allocation / reference_price)
-        if requested_qty <= 0:
-            raise ZeroShareIntentError("approved recommendation sizes to zero shares")
+        side = "short" if recommendation.direction == "short" else "buy"
+        short_deposit = max(self._margin_requirement - Decimal("1"), Decimal("0"))
+        target_alloc = marked_account.net_equity * approved_pct
+        if side == "short":
+            if short_deposit > 0:
+                bp_cap = marked_account.buying_power / short_deposit
+            else:
+                bp_cap = target_alloc if marked_account.buying_power >= 0 else Decimal("0")
+        else:
+            bp_cap = marked_account.buying_power
+        allocation = min(target_alloc, bp_cap)
+        if approved_qty is not None:
+            if type(approved_qty) is not int:
+                raise ValueError("approved_qty must be an int")
+            if approved_qty <= 0:
+                raise ZeroShareIntentError("approved recommendation sizes to zero shares")
+            requested_qty = approved_qty
+        else:
+            requested_qty = int(allocation / reference_price)
+            if requested_qty <= 0:
+                raise ZeroShareIntentError("approved recommendation sizes to zero shares")
         staged_notional = Decimal(requested_qty) * reference_price
         if self._min_position_value > 0 and staged_notional < self._min_position_value:
             raise SubFloorIntentError(
                 f"min_position_value: staged notional ${staged_notional:.2f} "
                 f"< floor ${self._min_position_value:.2f}"
             )
-
-        side = "short" if recommendation.direction == "short" else "buy"
         intent = OrderIntent(
             stable_id(
                 "intent",
@@ -260,6 +285,9 @@ class ExecutionBridge:
         }
         if meta:
             intent_meta.update(meta)
+        intent_meta.setdefault(
+            "staged_cap_notional", str(max(Decimal("0"), allocation))
+        )
         self.ledger.stage_intent(intent, meta=intent_meta)
         return intent
 
@@ -375,7 +403,7 @@ class ExecutionBridge:
                 pending_value = Decimal(pending.requested_qty) * pending_price
                 pending_bp_used += (
                     pending_value * short_margin_deposit
-                    if pending.side == "short" and short_margin_deposit > 0
+                    if pending.side == "short"
                     else pending_value
                 )
                 for strat in {s.strategy for s in pending_signals}:
@@ -402,9 +430,17 @@ class ExecutionBridge:
                 abs_gap_pct = 0.0
 
             raw_stage_cap = intent_meta.get("staged_cap_notional")
-            staged_cap_notional = (
-                Decimal(str(raw_stage_cap)) if raw_stage_cap is not None else None
-            )
+            if raw_stage_cap is not None:
+                if isinstance(raw_stage_cap, bool):
+                    raise ValueError("invalid staged_cap_notional")
+                try:
+                    staged_cap_notional = Decimal(str(raw_stage_cap))
+                except (InvalidOperation, ValueError) as error:
+                    raise ValueError("invalid staged_cap_notional") from error
+                if not staged_cap_notional.is_finite() or staged_cap_notional < 0:
+                    raise ValueError("invalid staged_cap_notional")
+            else:
+                staged_cap_notional = None
             base_rec: TradeRecommendation | None = risk_context.get("recommendation")
             if base_rec is None:
                 default_strats = tuple(sorted({s.strategy for s in signals}))

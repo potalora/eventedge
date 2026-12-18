@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timezone
 import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -23,10 +24,13 @@ from tests.helpers.pipeline_harness import (
     two_horizon_cohorts,
 )
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+from tradingagents.strategies.data_sources import usaspending_source
 from tradingagents.strategies.modules.commodity_macro import CommodityMacroStrategy
 from tradingagents.strategies.modules.earnings_call import EarningsCallStrategy
+from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner, _issue_reference
 
+_ET = ZoneInfo("America/New_York")
 DAY1, DAY2, _COMMIT = date(2026, 12, 7), date(2026, 12, 8), "pra-e2e-commit"
 
 
@@ -208,3 +212,156 @@ def test_tampered_isolated_candidate_issue_fails_closed_on_completed_replay(tmp_
                 assert not row["staging_valid"] and row["degraded"]
                 ipo = [i for i in (row.get("candidate_input_issues") or []) if i["ticker"] == "IPO"]
                 assert len(ipo) == 1 and ipo[0]["severity"] == "provider_outage"
+
+
+def test_e2e_deferred_govt_contracts_preserves_prior_and_blocked_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    awards = [
+        {
+            "internal_id": 990001,
+            "generated_internal_id": "CONT_AWD_E2E_LMT_0001",
+            "Award ID": "E2E-LMT-0001",
+            "Recipient Name": "LOCKHEED MARTIN CORPORATION",
+            "Recipient UEI": "H7PNSVNN5827",
+            "recipient_id": "lmt-hash-1",
+            "Award Amount": 2_500_000_000.0,
+            "Awarding Agency": "Department of Defense",
+            "Base Obligation Date": "2026-12-04",
+            "Start Date": "2026-12-04",
+            "Last Modified Date": "2026-12-04 12:00:00",
+        },
+        {
+            "internal_id": 990002,
+            "generated_internal_id": "CONT_AWD_E2E_GD_0002",
+            "Award ID": "E2E-GD-0002",
+            "Recipient Name": "GENERAL DYNAMICS CORPORATION",
+            "Recipient UEI": "SMNWM6HN79X5",
+            "recipient_id": "gd-hash-2",
+            "Award Amount": 3_000_000_000.0,
+            "Awarding Agency": "Department of Defense",
+            "Base Obligation Date": "2026-12-04",
+            "Start Date": "2026-12-04",
+            "Last Modified Date": "2026-12-04 12:00:00",
+        },
+    ]
+
+    def _usa_override(req: httpx.Request) -> httpx.Response | None:
+        host, path = req.url.host, req.url.path
+        if host == "api.usaspending.gov" and path.endswith("/search/spending_by_award/"):
+            return json_resp(
+                req,
+                {"results": awards, "page_metadata": {"page": 1, "hasNext": False}},
+            )
+        if host == "api.usaspending.gov" and "/awards/" in path:
+            award_key = path.rstrip("/").split("/awards/", 1)[1]
+            for row in awards:
+                if row["generated_internal_id"] == award_key:
+                    return json_resp(
+                        req,
+                        {
+                            "id": row["internal_id"],
+                            "generated_unique_award_id": award_key,
+                            "piid": row["Award ID"],
+                            "recipient": {
+                                "recipient_hash": row["recipient_id"],
+                                "recipient_name": row["Recipient Name"],
+                                "recipient_uei": row["Recipient UEI"],
+                                "parent_recipient_name": row["Recipient Name"],
+                                "parent_recipient_uei": row["Recipient UEI"],
+                            },
+                        },
+                    )
+        return None
+
+    cfg = replace(
+        DEFAULT_GENERATION_CONFIG,
+        enabled_strategies=("govt_contracts",),
+        blocked_tickers=("GD",),
+        usaspending=replace(
+            DEFAULT_GENERATION_CONFIG.usaspending,
+            scoring_mode="cap_normalized",
+            min_award_amount=10_000_000.0,
+            min_award_to_mcap=0.001,
+            full_score_ratio=0.05,
+        ),
+        paper_ledger=replace(
+            DEFAULT_GENERATION_CONFIG.paper_ledger,
+            benchmark_symbols=("SPY", "BIL"),
+        ),
+    )
+
+    # Day 1 (2026-12-07): LMT admitted after cap-norm; GD blocked pre-profile-fetch.
+    now_d1 = after_close(DAY1)
+    patch_pipeline_clock(monkeypatch, now_d1)
+    obs_d1 = datetime.combine(DAY1, time(15, 0), _ET).astimezone(timezone.utc)
+
+    class _ObsD1(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return obs_d1 if tz is None else obs_d1.astimezone(tz)
+
+    monkeypatch.setattr(usaspending_source, "datetime", _ObsD1)
+    with RealWireReplay(session_date=DAY1.isoformat(), now=now_d1, http_override=_usa_override):
+        with DailyRunner(
+            two_horizon_cohorts(tmp_path, use_llm=False),
+            cfg,
+            generation_id="gen-pra-e2e-govt",
+            generation_commit=_COMMIT,
+            state_dir=tmp_path,
+            price_source=real_price_source(now_d1),
+            strategies=[GovtContractsStrategy()],
+        ) as runner:
+            res_d1 = runner.run_daily(DAY1.isoformat())
+            _assert_clean(res_d1)
+            for row in res_d1.values():
+                assert [s["ticker"] for s in row["signals"]] == ["LMT"]
+
+            health_d1 = runner.generation_db.read_strategy_health(runner._epoch_id, session=DAY1)
+            assert len(health_d1) == 2
+            for rec in health_d1:
+                assert rec.strategy == "govt_contracts" and rec.status == "signals"
+                assert "cap_normalization_deferred" not in rec.evidence
+                assert (rec.evidence["discovered_count"], rec.evidence["admitted_count"], rec.evidence["excluded_count"]) == (2, 1, 1)
+                manifest = rec.evidence["admission_manifest"]
+                assert {r["ticker"] for r in manifest["discovered"]} == {"LMT", "GD"}
+                assert {r["ticker"]: r["reason"] for r in manifest["excluded"]} == {"GD": "blocked_ticker"}
+
+    # Day 2 (2026-12-08): LMT prior_evaluated + GD blocked_ticker -> discovered_count still 2!
+    now_d2 = after_close(DAY2)
+    patch_pipeline_clock(monkeypatch, now_d2)
+    obs_d2 = datetime.combine(DAY2, time(15, 0), _ET).astimezone(timezone.utc)
+
+    class _ObsD2(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return obs_d2 if tz is None else obs_d2.astimezone(tz)
+
+    monkeypatch.setattr(usaspending_source, "datetime", _ObsD2)
+    with RealWireReplay(session_date=DAY2.isoformat(), now=now_d2, http_override=_usa_override):
+        with DailyRunner(
+            two_horizon_cohorts(tmp_path, use_llm=False),
+            cfg,
+            generation_id="gen-pra-e2e-govt",
+            generation_commit=_COMMIT,
+            state_dir=tmp_path,
+            price_source=real_price_source(now_d2),
+            strategies=[GovtContractsStrategy()],
+        ) as runner:
+            res_d2 = runner.run_daily(DAY2.isoformat())
+            _assert_clean(res_d2)
+            for row in res_d2.values():
+                assert row["signals"] == []
+
+            health_d2 = runner.generation_db.read_strategy_health(runner._epoch_id, session=DAY2)
+            assert len(health_d2) == 2
+            for rec in health_d2:
+                assert rec.strategy == "govt_contracts" and rec.status == "legitimate_no_event" and rec.signal_count == 0
+                assert "cap_normalization_deferred" not in rec.evidence
+                assert (rec.evidence["discovered_count"], rec.evidence["admitted_count"], rec.evidence["excluded_count"]) == (2, 0, 2)
+                manifest = rec.evidence["admission_manifest"]
+                assert {r["ticker"] for r in manifest["discovered"]} == {"LMT", "GD"}
+                assert {r["ticker"]: r["reason"] for r in manifest["excluded"]} == {
+                    "LMT": "prior_evaluated",
+                    "GD": "blocked_ticker",
+                }

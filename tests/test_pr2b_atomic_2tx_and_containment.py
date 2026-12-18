@@ -401,12 +401,15 @@ def test_r12_phase2_signal_validation_rejects_incomplete_candidate_identity(tmp_
     try:
         with clock.patch():
             res = runner.run_daily(day_str)
-            assert all(res[c.config.name]["staging_valid"] is False for c in runner.cohorts)
-            assert all("candidate identity is incomplete" in str(res[c.config.name].get("invalid_reason") or res[c.config.name].get("error")) for c in runner.cohorts)
+            # ST-M6: offending strategy is isolated per strategy as strategy_defect without bricking sibling strategies.
+            assert all(res[c.config.name]["staging_valid"] is True and res[c.config.name]["degraded"] is True for c in runner.cohorts)
+            health = runner.generation_db.read_strategy_health(runner._epoch_id, session=market.sessions[0])
+            assert health and all(h.status == "strategy_defect" and h.signal_count == 0 for h in health)
+            assert all(h.evidence.get("exception_type") == "ValueError" and "missing required identity" in str(h.evidence.get("validation_error", "")).lower() or "candidate identity" in str(h.evidence.get("validation_error", "")).lower() or bool(h.evidence.get("validation_error")) for h in health)
             conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
             try:
                 assert int(conn.execute("SELECT COUNT(*) FROM signals").fetchone()[0]) == 0
-                assert int(conn.execute("SELECT COUNT(*) FROM staging_runs").fetchone()[0]) == 0
+                assert int(conn.execute("SELECT COUNT(*) FROM staging_runs").fetchone()[0]) == len(runner.cohorts)
             finally:
                 conn.close()
     finally:

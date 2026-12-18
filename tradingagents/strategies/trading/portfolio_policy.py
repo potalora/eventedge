@@ -651,18 +651,21 @@ class PortfolioPolicy:
                     continue
                 self.last_sizing_decisions[recommendation.ticker] = sd
                 net_eq = working.net_equity if working.net_equity is not None else Decimal(str(working.portfolio_value))
-                raw_qty = int(min(net_eq * Decimal(str(approved_weight)), sd.max_allowed_notional) // ref_px)
+                raw_qty = int((net_eq * Decimal(str(approved_weight))) // ref_px)
                 if sd.approved_qty < raw_qty and net_eq > 0:
                     adj_w = min(
                         approved_weight,
-                        float(((Decimal(sd.approved_qty) + Decimal("0.5")) * ref_px) / net_eq),
+                        float((Decimal(sd.approved_qty) * ref_px) / net_eq),
                     )
                     constrained = replace(constrained, position_size_pct=adj_w)
+                    if not trimmed:
+                        trimmed = True
+                        reason = sd.reason or "costed_notional_cap"
                 side = "short" if constrained.direction == "short" else "buy"
                 short_dep = max(Decimal(str(working.config.margin_requirement)) - Decimal("1"), Decimal("0"))
                 pos_val = Decimal(sd.approved_qty) * ref_px
                 e_cost = cost_fn(sd.approved_qty, ref_px, side) if cost_fn is not None else Decimal("0")
-                bp_delta = (pos_val * short_dep if (side == "short" and short_dep > 0) else pos_val) + e_cost
+                bp_delta = (pos_val * short_dep if side == "short" else pos_val) + e_cost
             accepted.append(constrained)
             decisions.append(
                 PortfolioPolicyDecision(
@@ -769,7 +772,13 @@ class PortfolioPolicy:
             exp_reason = ""
             if eff_bp is not None:
                 avail_bp = eff_bp - context.pending_bp_used
-                bounds.append(avail_bp / short_deposit if (side == "short" and short_deposit > 0) else avail_bp)
+                if side == "short":
+                    if short_deposit > 0:
+                        bounds.append(avail_bp / short_deposit)
+                    elif avail_bp < 0:
+                        bounds.append(Decimal("0"))
+                else:
+                    bounds.append(avail_bp)
             if context.policy_enabled:
                 if eff_eq <= 0:
                     return Decimal("0"), Decimal("0"), True, "collateral_deficiency: insufficient costed buying power"
@@ -792,7 +801,7 @@ class PortfolioPolicy:
                 return eff_eq, exp_cap, False, exp_reason
             return max(Decimal("0"), min(bounds)), exp_cap, False, exp_reason
 
-        max_at_marked, _, marked_hard, marked_reason = _cap_at(net_equity, cash_dec, buying_power)
+        max_at_marked, exp_at_marked, marked_hard, marked_reason = _cap_at(net_equity, cash_dec, buying_power)
         if marked_hard:
             return SizingDecision(0, Decimal("0"), True, marked_reason)
 
@@ -807,7 +816,11 @@ class PortfolioPolicy:
                 return False, True, "collateral_deficiency: insufficient costed buying power", Decimal("0")
             if (err := _check_equity_hard_gates(eff_eq)) is not None:
                 return False, True, err, Decimal("0")
-            eff_cap, exp_cap, is_hard, exp_reason = _cap_at(eff_eq, eff_cash, eff_bp)
+            # For buys, tested_exposure already includes entry_cost (pos_val + entry_cost), so pass
+            # pre-cost cash_dec to avoid double-counting entry_cost in cash_reserve; shorts compare
+            # 1.0x pos_val against margin_cash_buffer so they keep post-cost eff_cash.
+            cap_cash = cash_dec if side == "buy" else eff_cash
+            eff_cap, exp_cap, is_hard, exp_reason = _cap_at(eff_eq, cap_cash, eff_bp)
             if is_hard:
                 return False, True, exp_reason, Decimal("0")
             if exp_cap is not None:
@@ -817,7 +830,7 @@ class PortfolioPolicy:
                     return False, False, exp_reason, eff_cap
             if eff_bp is not None:
                 avail_bp = eff_bp - context.pending_bp_used
-                req_bp = pos_val * short_deposit if (side == "short" and short_deposit > 0) else pos_val
+                req_bp = pos_val * short_deposit if side == "short" else pos_val
                 if req_bp > avail_bp:
                     return (
                         False, False,
@@ -838,16 +851,24 @@ class PortfolioPolicy:
             req_w = self.target_weight(recommendation, context)
             if req_w <= self._EPSILON:
                 return SizingDecision(0, max_at_marked, True, "portfolio_policy:nonpositive_weight")
-            target_notional = min(net_equity * Decimal(str(req_w)), max_at_marked)
+            raw_target_notional = net_equity * Decimal(str(req_w))
+            target_notional = min(raw_target_notional, max_at_marked)
+            trim_reason = ""
+            if max_at_marked + Decimal("1e-9") < raw_target_notional:
+                if exp_at_marked is None or max_at_marked + Decimal("1e-9") < exp_at_marked:
+                    trim_reason = "buying_power"
+                else:
+                    trim_reason = marked_reason or "costed_notional_cap"
             qty = int(target_notional // reference_price)
             if qty <= 0:
                 return SizingDecision(0, max_at_marked, False, "zero_share_truncation: approved recommendation sizes to zero shares")
             while qty > 0:
                 ok, is_hard, fail_r, _ = _eval_qty(qty)
                 if ok:
-                    return SizingDecision(qty, max_at_marked, False, "")
+                    return SizingDecision(qty, max_at_marked, False, trim_reason)
                 if is_hard:
                     return SizingDecision(0, max_at_marked, True, fail_r)
+                trim_reason = fail_r
                 qty -= 1
             return SizingDecision(0, max_at_marked, False, "zero_share_truncation: approved recommendation sizes to zero shares")
 
@@ -867,10 +888,10 @@ class PortfolioPolicy:
         )
         if staged_notional is None or staged_notional > effective_stage_cap + Decimal("1e-6"):
             return SizingDecision(0, max_at_marked, False, fail_r, trimmed_at_open=False)
-        if abs_gap_pct is not None and float(abs_gap_pct) > context.config.max_open_chase_pct + self._EPSILON:
+        if adverse_gap_pct is not None and float(adverse_gap_pct) > context.config.max_open_chase_pct + self._EPSILON:
             return SizingDecision(
                 0, max_at_marked, True,
-                f"max_open_chase_pct: overnight gap {abs_gap_pct:.2%} > {context.config.max_open_chase_pct:.2%}",
+                f"max_open_chase_pct: overnight gap {adverse_gap_pct:.2%} > {context.config.max_open_chase_pct:.2%}",
                 trimmed_at_open=False,
             )
 

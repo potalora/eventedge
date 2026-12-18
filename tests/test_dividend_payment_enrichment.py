@@ -42,15 +42,16 @@ def test_alpaca_payment_enrichment_normal_optional_currency_pagination_and_rejec
         p = {"corporate_actions": {"cash_dividends": [native_row(**chg)]}, "next_page_token": None}
         assert provider(monkeypatch, pay, payment_terms_fetcher=lambda *a, _p=p, **kw: _p).enrich_dividend_payment_terms([action()]) == [action()]
 
+    max_pages = AlpacaCorporateActionsSource.MAX_PAGES
+    assert max_pages == 32
     pages = [
         {"corporate_actions": {"cash_dividends": [native_row(), native_row(id="other")]}, "next_page_token": None},
-        {"corporate_actions": {"cash_dividends": [native_row()]}, "next_page_token": "p2"},
-        {"corporate_actions": {"cash_dividends": []}, "next_page_token": "p3"},
-        {"corporate_actions": {"cash_dividends": []}, "next_page_token": "p4"},
+        {"corporate_actions": {"cash_dividends": [native_row()]}, "next_page_token": "p1"},
+        *({"corporate_actions": {"cash_dividends": []}, "next_page_token": f"p{i}"} for i in range(2, max_pages + 1)),
     ]
     req = Mock(side_effect=pages)
     s_amb = provider(monkeypatch, pay, payment_terms_fetcher=req)
-    assert s_amb.enrich_dividend_payment_terms([action()]) == [action()] and s_amb.enrich_dividend_payment_terms([action()]) == [action()] and req.call_count == 4
+    assert s_amb.enrich_dividend_payment_terms([action()]) == [action()] and s_amb.enrich_dividend_payment_terms([action()]) == [action()] and req.call_count == 1 + max_pages
 
     for cur in (None, ""):
         p = {"corporate_actions": {"cash_dividends": [native_row(currency=cur)]}, "next_page_token": None}

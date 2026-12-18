@@ -215,6 +215,30 @@ def test_finnhub_and_fred_source_regressions(monkeypatch) -> None:
     assert exc_u.value.reason_code == "invalid_response" and exc_u.value.partial_data["UNRATE"].tolist() == [4.0]
 
 
+def test_fred_trailing_dot_cap_allows_five_and_rejects_six(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _payload(dot_count: int) -> dict[str, object]:
+        rows = [_fred_row("2027-10-08", "3.45", "2027-10-16")]
+        for i in range(dot_count):
+            day = (date(2027, 10, 11) + timedelta(days=i)).isoformat()
+            rows.append(_fred_row(day, ".", "2027-10-16"))
+        return {"count": len(rows), "offset": 0, "limit": 100000, "observations": rows}
+
+    # 5 consecutive trailing '.' rows still pass (<= R15 cap)
+    monkeypatch.setattr(http_client, "httpx_request", lambda *_a, **_kw: httpx.Response(200, json=_payload(5)))
+    src = fred_source.FREDSource("offline")
+    ok = src.fetch_series("BAMLH0A0HYM2", "2027-10-08", "2027-10-16", as_of="2027-10-16")
+    assert len(ok) == 6
+    assert _latest_value(ok) == pytest.approx(3.45)
+
+    # 6 consecutive trailing '.' rows fail closed (stale / discontinued series)
+    monkeypatch.setattr(http_client, "httpx_request", lambda *_a, **_kw: httpx.Response(200, json=_payload(6)))
+    with pytest.raises(SourceFetchError) as exc:
+        src.fetch_series("BAMLH0A0HYM2", "2027-10-08", "2027-10-16", as_of="2027-10-16")
+    assert exc.value.reason_code == "invalid_response"
+    assert exc.value.partial_data["BAMLH0A0HYM2"].tolist() == [3.45]
+    assert not hasattr(src, "_cache")
+
+
 def test_noaa_budget_normals_cache_and_usda_november_wheat(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(request_policy, "PROVIDER_LIMITS", {})
     clock = _Clock(0.0)
