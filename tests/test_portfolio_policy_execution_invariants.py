@@ -191,7 +191,8 @@ def _stage_entry(
     return intent
 
 
-def _policy_position(ticker: str, weight: float, volatility: float) -> PolicyPosition:
+def _policy_position(ticker: str, weight: float, volatility: float = 0.0) -> PolicyPosition:
+    _ = volatility
     return PolicyPosition(
         ticker=ticker,
         direction="long",
@@ -199,7 +200,6 @@ def _policy_position(ticker: str, weight: float, volatility: float) -> PolicyPos
         sector=ticker,
         strategy_tags=(f"strategy:{ticker}",),
         risk_tags=(f"event:{ticker}",),
-        annualized_volatility=volatility,
     )
 
 
@@ -441,8 +441,8 @@ def test_sequential_intent_rebuild_preserves_current_pending_and_self_volatility
             baseline,
         )
 
-        assert rebuilt.positions[0].annualized_volatility == 0.75
-        assert rebuilt.pending_positions[0].annualized_volatility == 0.85
+        assert [p.ticker for p in rebuilt.positions] == ["HELD"]
+        assert [p.ticker for p in rebuilt.pending_positions] == ["FUTURE"]
         assert rebuilt.annualized_volatility == {
             "HELD": 0.75,
             "DUE": 1.0,

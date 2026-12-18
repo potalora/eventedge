@@ -36,14 +36,13 @@ MOCK_CONSTRUCTORS: frozenset[str] = frozenset(
 # Never add new files or increase limits; lower/remove entries as legacy tests migrate to RealWireReplay.
 LEGACY_BOUNDARY_MOCK_LIMITS: dict[str, int] = {
     "tests/long_haul/virtual_exchange.py": 1,
-    "tests/test_30day_simulation.py": 6,
+    "tests/test_30day_simulation.py": 5,
     "tests/test_candidate_provider_classification.py": 2,
     "tests/test_cohort_lifecycle.py": 5,
     "tests/test_cohort_signal_membership.py": 1,
     "tests/test_enrichment_deadline.py": 1,
     "tests/test_full_year_lifecycle.py": 2,
     "tests/test_multi_cohort_shared_db_lifecycle.py": 2,
-    "tests/test_outcome_availability.py": 1,
     "tests/test_reset_part_b_regressions.py": 1,
     "tests/test_runtime_model_budget.py": 2,
     "tests/test_shared_policy_volatility_evidence.py": 3,

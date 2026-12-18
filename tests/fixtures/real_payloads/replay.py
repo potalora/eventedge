@@ -363,18 +363,41 @@ class RealWireReplay:
             }
             return self._json_resp(req, {"bars": filtered_bars, "next_page_token": page["next_page_token"]})
         tape = _load_market_tape()
+        adj = (params.get("adjustment") or "raw").strip().lower()
         symbols = [s.strip() for s in params.get("symbols", "").split(",") if s.strip()]
         bars: dict[str, list[dict[str, Any]]] = {}
         for sym in symbols:
             src_sym = self.ticker_aliases.get(sym, sym)
             day_map = tape.get(src_sym, {})
+            cum_after: dict[str, float] = {}
+            if adj in ("split", "dividend"):
+                factor = 1.0
+                for d_str in sorted(day_map, reverse=True):
+                    cum_after[d_str] = factor
+                    sp = day_map[d_str].get("split")
+                    if sp:
+                        factor *= float(sp)
             matched = []
             for d_str in sorted(day_map):
                 if start_day <= d_str <= end_day:
                     r = day_map[d_str]
+                    raw_o, raw_h, raw_l, raw_c = float(r["o"]), float(r["h"]), float(r["l"]), float(r["c"])
+                    if adj == "split":
+                        f = cum_after[d_str]
+                        o, h, l, c = raw_o / f, raw_h / f, raw_l / f, raw_c / f
+                    elif adj == "all":
+                        c = float(r["adj_close"])
+                        scale = (c / raw_c) if raw_c > 0 else 1.0
+                        o, h, l = raw_o * scale, raw_h * scale, raw_l * scale
+                    elif adj == "dividend":
+                        c = float(r["adj_close"]) * cum_after[d_str]
+                        scale = (c / raw_c) if raw_c > 0 else 1.0
+                        o, h, l = raw_o * scale, raw_h * scale, raw_l * scale
+                    else:
+                        o, h, l, c = raw_o, raw_h, raw_l, raw_c
                     matched.append({
-                        "t": r["t"], "o": float(r["o"]), "h": float(r["h"]),
-                        "l": float(r["l"]), "c": float(r["c"]),
+                        "t": r["t"], "o": o, "h": h,
+                        "l": l, "c": c,
                         "v": int(float(r["v"])), "n": int(float(r["n"])),
                     })
             if matched:
@@ -472,6 +495,31 @@ class RealWireReplay:
         if path.endswith("/stock/peers"):
             sym = params.get("symbol", "")
             return self._json_resp(req, fh["stock_peers"].get(sym, [sym] if sym else []))
+        if path.endswith("/stock/profile2"):
+            from tradingagents.strategies.data_sources.enrichment_source import KNOWN_ETF_SYMBOLS
+
+            sym = params.get("symbol", "").strip().upper()
+            if not sym or sym in KNOWN_ETF_SYMBOLS:
+                return self._json_resp(req, {})
+            infos = _load_fixture(REAL_PAYLOADS_DIR / "yfinance_ticker_info_equity_etf.json")
+            src_sym = self.ticker_aliases.get(sym, sym)
+            info = infos.get(src_sym)
+            if info is not None:
+                if str(info.get("quoteType", "")).upper() == "ETF":
+                    return self._json_resp(req, {})
+                cap = info.get("marketCap")
+                return self._json_resp(req, {
+                    "ticker": sym,
+                    "name": info.get("shortName") or f"{sym} Corp",
+                    "finnhubIndustry": info.get("industry") or info.get("sector") or "Industrials",
+                    "marketCapitalization": round(float(cap) / 1_000_000.0, 2) if cap else 10000.0,
+                })
+            return self._json_resp(req, {
+                "ticker": sym,
+                "name": f"{sym} Corporation",
+                "finnhubIndustry": "Industrials",
+                "marketCapitalization": 50000.0,
+            })
         raise AssertionError(f"Unmatched Finnhub path: {path}")
 
     def _yf_download(self, tickers: Any, **kwargs: Any) -> pd.DataFrame:

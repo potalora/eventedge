@@ -18,7 +18,6 @@ from tradingagents.strategies.execution import (
     SignalRecord,
 )
 from tradingagents.strategies.execution.cost_model import PaperCostModel
-from tradingagents.strategies.metrics.outcomes import OutcomeCalculator
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor
 from tradingagents.strategies.trading_calendar import (
     held_session,
@@ -725,39 +724,3 @@ def test_outcome_calculator_scores_cleanly_when_signal_reference_close_is_none(
         assert obs is not None
         stored_sig, candidate_ctx, journal_payload = obs
         assert stored_sig.reference_close is None
-
-        metric_sig = SessionExecutor(ledger, {"autoresearch": {}})._metric_signal(stored_sig)
-        entry_session = next_session(stored_sig.reference_session)
-        exit_session = held_session(entry_session, 5)
-        bars = {
-            ("NVDA", entry_session): MarketBar(
-                ticker="NVDA",
-                session=entry_session,
-                open=Decimal("100.00"),
-                high=Decimal("102.00"),
-                low=Decimal("99.00"),
-                close=Decimal("101.00"),
-                source="alpaca-sip-1d-raw",
-                fetched_at=session_close(entry_session) + timedelta(minutes=10),
-                adjusted=False,
-            ),
-            ("NVDA", exit_session): MarketBar(
-                ticker="NVDA",
-                session=exit_session,
-                open=Decimal("108.00"),
-                high=Decimal("112.00"),
-                low=Decimal("107.00"),
-                close=Decimal("110.00"),
-                source="alpaca-sip-1d-raw",
-                fetched_at=session_close(exit_session) + timedelta(minutes=10),
-                adjusted=False,
-            ),
-        }
-        outcome = OutcomeCalculator().build(metric_sig, 5, bars)
-        assert outcome.status == "valid"
-        assert outcome.invalid_reason == ""
-        assert outcome.entry_price == Decimal("100.00")
-        assert outcome.exit_price == Decimal("110.00")
-        assert outcome.raw_return == Decimal("0.10")
-        assert outcome.signed_return == Decimal("0.10")
-        assert outcome.journal_only is True

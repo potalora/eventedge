@@ -29,6 +29,10 @@ DEFAULT_MIN_BUDGET_SECONDS = 120.0
 _FALLBACK_SECONDS_PER_REQUEST = 0.5
 
 
+class _RecipientIdentityMismatchError(ValueError):
+    """Raised when award-detail recipient identity conflicts with search metadata."""
+
+
 def _validate_min_amount(min_amount: float | None) -> float | None:
     if min_amount is not None and not source_number(min_amount, minimum=0):
         raise SourceFetchError("USASpending min_amount invalid", reason_code="invalid_response")
@@ -387,6 +391,7 @@ class USASpendingSource:
             "resolved": resolved,
             "unresolved": len(records) - resolved,
             "lookup_failures": sum(row.get("recipient_identity_status") == "lookup_failed" for row in records),
+            "identity_mismatches": sum(row.get("recipient_identity_status") == "identity_mismatch" for row in records),
             "crosswalk_version": CROSSWALK_VERSION,
         }
         if detail_state is not None:
@@ -441,29 +446,33 @@ class USASpendingSource:
                 if response.status_code == 404:
                     return
                 if response.status_code != 200:
-                    raise ValueError("identity lookup unavailable")
+                    raise SourceFetchError(
+                        "USASpending identity lookup unavailable",
+                        reason_code="http_error",
+                        http_status=response.status_code,
+                    )
                 raw = read_bounded_response(response, provider="usaspending", max_bytes=2 * 1024 * 1024)
             finally:
                 response.close()
             detail = json.loads(raw)
             recipient = detail.get("recipient") if isinstance(detail, dict) else None
             if not isinstance(recipient, dict):
-                raise ValueError("identity detail invalid")
+                raise TypeError("identity detail invalid")
             if (contract.get("generated_internal_id") and
                     detail.get("generated_unique_award_id") != contract["generated_internal_id"]):
-                raise ValueError("award identity mismatch")
+                raise _RecipientIdentityMismatchError("award identity mismatch")
             if contract.get("internal_id") is not None and (
                     type(detail.get("id")) is not int or detail["id"] != contract["internal_id"]):
-                raise ValueError("award internal identity mismatch")
+                raise _RecipientIdentityMismatchError("award internal identity mismatch")
             uei = native_uei(recipient.get("recipient_uei"))
             if (not uei or (contract["recipient_uei"] and contract["recipient_uei"] != uei)
                     or (contract["recipient_id"] and contract["recipient_id"] != recipient.get("recipient_hash"))):
-                raise ValueError("recipient identity mismatch")
+                raise _RecipientIdentityMismatchError("recipient identity mismatch")
             parent = recipient.get("parent_recipient_uei")
             if isinstance(parent, str) and not parent.strip():
                 parent = None
             if parent is not None and not native_uei(parent):
-                raise ValueError("parent identity invalid")
+                raise _RecipientIdentityMismatchError("parent identity invalid")
             raw_parent_name = recipient.get("parent_recipient_name")
             parent_name = raw_parent_name.strip() if isinstance(raw_parent_name, str) else ""
             search_had_uei = bool(contract["recipient_uei"])
@@ -487,7 +496,9 @@ class USASpendingSource:
                     and not distinct_parent_name
                 ):
                     detail_state["recipient_seen"].add(recipient_key)
-        except Exception:
+        except _RecipientIdentityMismatchError:
+            contract["recipient_identity_status"] = "identity_mismatch"
+        except (SourceFetchError, json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError):
             # Award acquisition remains complete. Attribution is separately
             # incomplete and cannot create an actionable issuer or guessed ID.
             contract["recipient_identity_status"] = "lookup_failed"
@@ -541,7 +552,12 @@ class USASpendingSource:
             if isinstance(attr_cov, dict)
             else sum(row.get("recipient_identity_status") == "lookup_failed" for row in results)
         )
-        if lookup_failures == 0:
+        identity_mismatches = (
+            int(attr_cov.get("identity_mismatches", 0))
+            if isinstance(attr_cov, dict)
+            else sum(row.get("recipient_identity_status") == "identity_mismatch" for row in results)
+        )
+        if lookup_failures == 0 and identity_mismatches == 0:
             self._cache[cache_key] = results
         return results
 

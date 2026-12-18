@@ -104,6 +104,15 @@ class TransportFixture:
                 for row in combined[mask].to_dict(orient='records')
             ]
             return self.response(rows)
+        if "data.alpaca.markets" in url and "/v1/corporate-actions" in url:
+            return self.response({
+                "corporate_actions": {
+                    "cash_dividends": [],
+                    "forward_splits": [],
+                    "reverse_splits": [],
+                },
+                "next_page_token": None,
+            })
         if "data.alpaca.markets" in url:
             from datetime import time as day_time
             from zoneinfo import ZoneInfo
@@ -177,9 +186,9 @@ class TransportFixture:
                 earnings = [{"symbol": "NVDA", "date": "2026-10-01", "year": 2026,
                     "quarter": 3, "epsActual": 1.25, "epsEstimate": 1.05,
                     "revenueActual": 46_000_000_000, "revenueEstimate": 44_000_000_000}]
-                if self.session > SESSION:
+                if self.session > SESSION or self.fault == "sip_unsupported":
                     # A distinct issuer/fiscal event keeps later staging and
-                    # crash-boundary tests active without replaying NVDA's event.
+                    # SIP peer-isolation tests active without replaying NVDA's event.
                     earnings.append(dict(earnings[0], symbol="AAPL", date=str(self.session)))
                 return self.response({"earningsCalendar": earnings})
             if url.endswith("/company-news"):
@@ -197,6 +206,18 @@ class TransportFixture:
                 return self.response([])
             if url.endswith("/stock/peers"):
                 return self.response([])
+            if url.endswith("/stock/profile2"):
+                from tradingagents.strategies.data_sources.enrichment_source import KNOWN_ETF_SYMBOLS
+
+                sym = str(params.get("symbol") or "").strip().upper()
+                if not sym or sym in KNOWN_ETF_SYMBOLS:
+                    return self.response({})
+                return self.response({
+                    "ticker": sym,
+                    "name": f"{sym} Corporation",
+                    "finnhubIndustry": "Semiconductors" if sym == "NVDA" else "Technology",
+                    "marketCapitalization": 1_000_000.0,
+                })
         if "efts.sec.gov" in url:
             call = self.calls[url]
             if self.fault in {"edgar_500_then_200", "edgar_429_then_200"} and call == 1:
@@ -323,7 +344,7 @@ class TransportFixture:
             raise AssertionError("accepted session attempted FRED SDK call")
         self.calls["fred_sdk"] += 1
         value = {"UNRATE": 4, "CPIAUCSL": 320, "PAYEMS": 160000, "ICSA": 210000,
-                 "BAMLH0A0HYM2": 3.5, "BAMLC0A4CBBB": 1.2}.get(series_id, 2)
+                 "BAMLH0A0HYM2": 3.5, "BAMLC0A4CBBB": 1.2, "VIXCLS": 18.5}.get(series_id, 2)
         frequency = "MS" if series_id in {"UNRATE", "CPIAUCSL", "PAYEMS", "FEDFUNDS"} else "W-THU" if series_id == "ICSA" else "B"
         return pd.Series(value, index=pd.date_range(kwargs["observation_start"], kwargs["observation_end"], freq=frequency))
 
@@ -544,15 +565,15 @@ def test_current_full_pipeline_has_20_healthy_records_and_16_valid_books(pipelin
     assert sum(len(cohort.ledger.pending_intents(date(2026, 10, 5))) for cohort in orchestrator.cohorts) >= 1
     assert all(not cohort.ledger.read_fills() for cohort in orchestrator.cohorts)
     assert all(float(signal["reference_close"]) == 184 for row in wire.values() for signal in row["signals"] if signal["ticker"] == "NVDA")
-    requests = [(url, params) for url, params in fixture.request_trace if "data.alpaca.markets" in url]
-    assert requests and all(params["feed"] == "sip" and params["adjustment"] == "raw" and params["timeframe"] == "1Day" for _, params in requests)
+    requests = [(url, params) for url, params in fixture.request_trace if "data.alpaca.markets" in url and "/bars" in url]
+    assert requests and all(params["feed"] == "sip" and params["adjustment"] in {"raw", "split", "all"} and params["timeframe"] == "1Day" for _, params in requests)
     requested_symbols = {symbol for url, params in requests
                          for symbol in (params["symbols"].split(",") if "symbols" in params
                                         else [url.split("/")[-2]])}
     assert requested_symbols >= {"SPY", "BIL", "NVDA"}
     for cohort in orchestrator.cohorts:
         marks = cohort.ledger.read_marks(SESSION)
-        assert marks and {bar.source for bar in marks.values()} == {"alpaca-sip-1d-raw"}
+        assert marks == {}
         bms = cohort.ledger.read_benchmark_observations(SESSION, SESSION)
         assert bms and {bm.return_basis for bm in bms} == {"paired_total_return_index_v2"}
 

@@ -24,8 +24,8 @@ from tradingagents.strategies.config import CohortConfig, GenerationConfig, Risk
 from tradingagents.strategies.data_sources import usaspending_source
 from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaHistoricalSIPSource
 from tradingagents.strategies.execution.price_source import (
+    AlpacaCorporateActionsSource,
     AlpacaSIPPriceSource,
-    YahooActionsBenchmarksSource,
 )
 from tradingagents.strategies.modules.earnings_call import EarningsCallStrategy
 from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
@@ -80,7 +80,7 @@ def _alpaca_bar(session: date, *, close: float, volume: int, trades: int = 500) 
 def _real_price_source(now_utc: datetime) -> AlpacaSIPPriceSource:
     return AlpacaSIPPriceSource(
         sip_source=AlpacaHistoricalSIPSource(),
-        actions_source=YahooActionsBenchmarksSource(now=lambda: now_utc),
+        actions_source=AlpacaCorporateActionsSource(now=lambda: now_utc),
         now=lambda: now_utc,
     )
 
@@ -917,18 +917,18 @@ def test_e2e_single_pass_govt_contracts_cap_norm_prefetch_reuse_and_unreviewed_a
     _patch_pipeline_clock(monkeypatch, now_d1)
     _patch_usaspending_clock(monkeypatch, obs_d1)
     profile_fetches_d1: list[str] = []
+
+    def _usa_d1_override(req: httpx.Request) -> httpx.Response | None:
+        if req.url.host == "api.finnhub.io" and req.url.path.endswith("/stock/profile2"):
+            profile_fetches_d1.append(str(req.url.params.get("symbol") or "").strip().upper())
+            return None
+        return _usa_override(req)
+
     with RealWireReplay(
         session_date=DAY1.isoformat(),
         now=now_d1,
-        http_override=_usa_override,
+        http_override=_usa_d1_override,
     ) as replay_d1:
-        orig_get_info = replay_d1._yf_get_info
-
-        def _track_info_d1(ticker_obj: Any, *a: Any, **kw: Any) -> dict[str, Any]:
-            profile_fetches_d1.append(str(getattr(ticker_obj, "ticker", "")).strip().upper())
-            return orig_get_info(ticker_obj, *a, **kw)
-
-        replay_d1._yf_get_info = _track_info_d1  # type: ignore[method-assign]
         with DailyRunner(
             cohorts,
             cfg,
@@ -948,8 +948,9 @@ def test_e2e_single_pass_govt_contracts_cap_norm_prefetch_reuse_and_unreviewed_a
                 assert row["signals"][0]["reference_close"] is not None
                 assert row["intents_staged"]
 
-            # LMT prefetched ONCE in Phase 2 and reused in Phase 4 enrichment; GD blocked (0 fetches)!
+            # LMT prefetched ONCE via Finnhub /stock/profile2 and reused; GD blocked & 0 Yahoo calls!
             assert profile_fetches_d1 == ["LMT"]
+            assert replay_d1.yfinance_calls == []
 
             health_d1 = runner._metric_store.read_strategy_health(runner._epoch_id, session=DAY1)
             assert len(health_d1) == 2
@@ -986,18 +987,18 @@ def test_e2e_single_pass_govt_contracts_cap_norm_prefetch_reuse_and_unreviewed_a
     _patch_pipeline_clock(monkeypatch, now_d2)
     _patch_usaspending_clock(monkeypatch, obs_d2)
     profile_fetches_d2: list[str] = []
+
+    def _usa_d2_override(req: httpx.Request) -> httpx.Response | None:
+        if req.url.host == "api.finnhub.io" and req.url.path.endswith("/stock/profile2"):
+            profile_fetches_d2.append(str(req.url.params.get("symbol") or "").strip().upper())
+            return None
+        return _usa_override(req)
+
     with RealWireReplay(
         session_date=DAY2.isoformat(),
         now=now_d2,
-        http_override=_usa_override,
+        http_override=_usa_d2_override,
     ) as replay_d2:
-        orig_get_info2 = replay_d2._yf_get_info
-
-        def _track_info_d2(ticker_obj: Any, *a: Any, **kw: Any) -> dict[str, Any]:
-            profile_fetches_d2.append(str(getattr(ticker_obj, "ticker", "")).strip().upper())
-            return orig_get_info2(ticker_obj, *a, **kw)
-
-        replay_d2._yf_get_info = _track_info_d2  # type: ignore[method-assign]
         with DailyRunner(
             cohorts,
             cfg,
@@ -1016,8 +1017,9 @@ def test_e2e_single_pass_govt_contracts_cap_norm_prefetch_reuse_and_unreviewed_a
                 assert row["signals"] == []
                 assert row["trades_opened"], f"{name}: expected Day-1 LMT intent to execute on Day 2"
 
-            # ZERO Yahoo profile fetches on Day 2 (LMT prior_evaluated, GD blocked, UNV unverified)!
+            # ZERO profile fetches on Day 2 (LMT prior_evaluated, GD blocked, UNV unverified) and 0 Yahoo calls!
             assert profile_fetches_d2 == []
+            assert replay_d2.yfinance_calls == []
 
             health_d2 = runner._metric_store.read_strategy_health(runner._epoch_id, session=DAY2)
             assert len(health_d2) == 2

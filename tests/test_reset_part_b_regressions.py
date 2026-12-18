@@ -80,11 +80,8 @@ def test_all_active_tier2_fetchers_emit_uniform_coverage_on_error(monkeypatch):
     """Every active Tier-2 fetcher emits uniform _coverage on error without dropping payload shape."""
     err = SourceFetchError("upstream 503", reason_code="http_error", http_status=503, attempts=2)
 
-    class _YFinanceStub(YFinanceSource):
-        def fetch_prices(self, *args, **kwargs):
-            raise err
-
-        def fetch_vix(self, *args, **kwargs):
+    class _PriceSourceStub:
+        def fetch_close_history(self, *args, **kwargs):
             raise err
 
     class _FinnhubStub:
@@ -179,7 +176,6 @@ def test_all_active_tier2_fetchers_emit_uniform_coverage_on_error(monkeypatch):
 
     registry = DataSourceRegistry()
     for stub in (
-        _YFinanceStub(),
         _FinnhubStub(),
         _FredStub(),
         _UsaSpendingStub(),
@@ -193,6 +189,7 @@ def test_all_active_tier2_fetchers_emit_uniform_coverage_on_error(monkeypatch):
     service = DataAcquisitionService(
         config={"autoresearch": {"supply_chain_universe": ["AAPL"]}},
         registry=registry,
+        price_source=_PriceSourceStub(),
     )
     payloads = {
         "yfinance": service.fetch_yfinance_data("2026-06-01", "2026-07-15"),
@@ -220,25 +217,25 @@ def test_all_active_tier2_fetchers_emit_uniform_coverage_on_error(monkeypatch):
 
 
 def test_governed_refetch_evicts_stale_cached_frame_before_fetching(tmp_path, monkeypatch):
-    """Tier-1 governed_refetch must evict stale/short cached frames before calling _fetch_missing_prices."""
+    """Candidate refetch must evict stale/short cached frames before calling _price_source.fetch_close_history."""
+    from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
     from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
     from test_shared_policy_volatility_evidence import SESSION, _history, _run_staging_matrix
 
-    full_open = _history(0.021)
-    stale_open = full_open.tail(10)
-    source = YFinanceSource()
+    full_ncl = _history(0.033)
+    stale_ncl = full_ncl.tail(10)
     fetched_batches: list[list[str]] = []
 
-    def fetch_prices(tickers, start, end):
+    def fetch_close_history(tickers, start, end, *, adjustment="split", now=None):
         fetched_batches.append(list(tickers))
-        return full_open
+        return CloseHistoryResult(closes={tk: full_ncl for tk in tickers}, missing=(), provider_outage=False)
 
-    monkeypatch.setattr(source, "fetch_prices", fetch_prices)
+    ps = SimpleNamespace(fetch_close_history=fetch_close_history)
     original = DailyRunner._run_candidate_volatility_validation
 
     def validate(self, state):
         service = self.data_acquisition
-        monkeypatch.setattr(service, "registry", SimpleNamespace(get=lambda _name: source))
+        monkeypatch.setattr(service, "_price_source", ps)
         monkeypatch.setattr(
             service,
             "fetch_missing_prices",
@@ -251,14 +248,14 @@ def test_governed_refetch_evicts_stale_cached_frame_before_fetching(tmp_path, mo
     orchestrator, results, _ = _run_staging_matrix(
         tmp_path,
         monkeypatch,
-        {"OPEN": stale_open, "PENDING": _history(0.027), "NCL": _history(0.033)},
+        {"OPEN": _history(0.021), "PENDING": _history(0.027), "NCL": stale_ncl},
         signal_tickers=("NCL",),
         open_tickers=("OPEN",),
         pending_tickers=("PENDING",),
         stage_observations=staged,
     )
     try:
-        assert fetched_batches == [["OPEN"]]
+        assert fetched_batches == [["NCL"]]
         assert len(staged) == 16
         assert all(
             not row["error"] and row["execution_valid"] and row["staging_valid"] and not row["degraded"]

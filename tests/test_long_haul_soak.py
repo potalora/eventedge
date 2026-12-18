@@ -791,7 +791,7 @@ def test_soak_full_year_layout(tmp_path: Path, layout: str, expected_cohorts: in
     assert {"benign", "stressed", "normal"}.issubset(set(report.regimes_seen))
     assert report.total_signals > 0 and report.total_fills > 0
     assert report.stop_fills > 0 and report.open_chase_rejections > 0
-    assert report.dividends_paid > 0 and report.splits_applied > 0 and report.outcomes_scored > 0
+    assert report.dividends_paid > 0 and report.splits_applied > 0 and report.outcomes_scored == 0
     max_scaling_ratio = 6.5
     assert report.scaling_ratio < max_scaling_ratio, (
         f"latency degradation ratio={report.scaling_ratio} >= {max_scaling_ratio} ({layout})"

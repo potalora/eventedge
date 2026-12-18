@@ -39,7 +39,10 @@ from tradingagents.strategies.data_sources.usaspending_source import (
 )
 from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
 from tradingagents.strategies.execution import CorporateAction, MarketBar, stable_id
-from tradingagents.strategies.execution.alpaca_daily_bar import SOURCE as SIP_BAR_SOURCE
+from tradingagents.strategies.execution.alpaca_daily_bar import (
+    CloseHistoryResult,
+    SOURCE as SIP_BAR_SOURCE,
+)
 from tradingagents.strategies.execution.price_source import (
     AdjustedClose,
     CandidateBarAttempt,
@@ -896,6 +899,63 @@ class VirtualPriceSource:
                         out[(tk, day)] = bar
         return out
 
+    def fetch_close_history(
+        self,
+        tickers: Sequence[str],
+        start: date,
+        end: date,
+        *,
+        adjustment: str = "split",
+        now: datetime | None = None,
+    ) -> CloseHistoryResult:
+        fetched_at = now if now is not None else self.clock.utc_now()
+        closes: dict[str, pd.DataFrame] = {}
+        missing: list[str] = []
+        seen: set[str] = set()
+        split_events_by_ticker: dict[str, list[tuple[date, Decimal]]] = {}
+        if adjustment == "split":
+            for sess, acts in self.market.actions_by_session.items():
+                for act in acts:
+                    if act.action_type == "split" and act.ratio is not None and act.ratio > 0:
+                        split_events_by_ticker.setdefault(act.ticker, []).append((sess, act.ratio))
+        for raw_t in tickers:
+            if raw_t is None:
+                continue
+            tk = str(raw_t).strip().upper()
+            if not tk or tk in seen:
+                continue
+            seen.add(tk)
+            per_session: dict[date, Decimal] = {}
+            splits = split_events_by_ticker.get(tk, ())
+            for day in self.market.all_sessions:
+                if not (start <= day <= end):
+                    continue
+                spec = self.market.bars.get((tk, day))
+                if spec is None:
+                    continue
+                if adjustment == "all":
+                    per_session[day] = spec.adj_close
+                elif adjustment == "split":
+                    factor = Decimal("1")
+                    for sp_day, ratio in splits:
+                        if sp_day > day:
+                            factor *= ratio
+                    per_session[day] = spec.close / factor
+                else:
+                    per_session[day] = spec.close
+            if not per_session:
+                missing.append(tk)
+                continue
+            sorted_dates = sorted(per_session)
+            frame = pd.DataFrame(
+                {"Close": [float(per_session[d]) for d in sorted_dates]},
+                index=pd.DatetimeIndex([pd.Timestamp(d) for d in sorted_dates], name="Date"),
+            )
+            frame.attrs["decimal_closes"] = dict(per_session)
+            frame.attrs["fetched_at"] = fetched_at
+            closes[tk] = frame
+        return CloseHistoryResult(closes=closes, missing=tuple(missing), provider_outage=False)
+
     def get_corporate_actions(self, tickers: list[str], session: date) -> list[CorporateAction]:
         now = self.clock.utc_now()
         wanted = {str(t).strip().upper() for t in tickers}
@@ -1083,12 +1143,11 @@ class _VirtualEnrichmentSource:
         return True
 
     def fetch_profiles(self, tickers: Sequence[str]) -> dict[str, Any]:
-        as_of = self._clock.utc_now().date().isoformat()
         profiles = {}
         for raw in tickers:
             tk = str(raw).strip().upper()
             _, sector, mcap, asset_type = _TICKER_META.get(tk, (100.0, "ETF", 2.5e10, "ETF"))
-            profiles[tk] = {"sector": sector, "market_cap": mcap, "pre_session_market_cap": mcap, "asset_type": asset_type, "as_of_date": as_of}
+            profiles[tk] = {"sector": sector, "market_cap": mcap, "pre_session_market_cap": mcap, "asset_type": asset_type}
         return {"profiles": profiles, "errors": {}}
 
     def fetch(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1120,13 +1179,14 @@ class VirtualDataAcquisition(DataAcquisitionService):
         faults: FaultSchedule | None = None,
         *,
         use_llm: bool = False,
+        price_source: Any | None = None,
     ) -> None:
         registry = DataSourceRegistry()
         registry.register(_VirtualYFinanceSource(market))
         registry.register(_VirtualEnrichmentSource(clock))
         for name in ("finnhub", "fred", "usaspending", "noaa", "usda", "drought_monitor", "cftc"):
             registry.register(_VirtualStubSource(name))
-        super().__init__(config, registry=registry)
+        super().__init__(config, registry=registry, price_source=price_source)
         self.market = market
         self.clock = clock
         self.faults = faults or FaultSchedule()
@@ -1468,7 +1528,9 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
     expected_cohort_names = tuple(c.name for c in cohort_configs)
 
     price_source = VirtualPriceSource(syn_market, clock, schedule)
-    data_acq = VirtualDataAcquisition(gen_config, syn_market, clock, schedule, use_llm=cfg.use_llm)
+    data_acq = VirtualDataAcquisition(
+        gen_config, syn_market, clock, schedule, use_llm=cfg.use_llm, price_source=price_source
+    )
     gemini = VirtualGeminiTransport(seed=cfg.seed)
     oracle = SessionOracle(
         slippage_bps=gen_config.paper_ledger.slippage_bps,

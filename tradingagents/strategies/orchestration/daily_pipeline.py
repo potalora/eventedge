@@ -101,6 +101,7 @@ from tradingagents.strategies.trading_calendar import (
     next_session,
     previous_session,
     session_close,
+    session_open,
 )
 from tradingagents.strategies.runtime_deadline import (
     ModelDeadlineExceeded,
@@ -826,8 +827,8 @@ def _classify_regime(vix: float | None, credit_bps: float | None, yc_slope: floa
 def _build_regime_model(data: Mapping[str, Any], config: GenerationConfig) -> dict[str, Any]:
     vix_data = (data.get("yfinance") or {}).get("vix") if isinstance(data.get("yfinance"), Mapping) else None
     vix_level = None
-    if vix_data is not None and not vix_data.empty:
-        vix_level = float(vix_data["Close"].iloc[-1])
+    if vix_data is not None and not vix_data.empty and "Close" in vix_data.columns:
+        vix_level = _latest_value(vix_data["Close"])
 
     fred = data.get("fred", {}) if isinstance(data.get("fred"), Mapping) else {}
     hy_level = _latest_value(fred.get("hy_spread", fred.get("BAMLH0A0HYM2")))
@@ -893,14 +894,18 @@ def _classify_volatility_reason(
     if not isinstance(frame, pd.DataFrame) or "Close" not in frame.columns or frame.empty:
         return "missing_data"
     observed: list[date] = []
-    for idx in frame.index:
+    eligible_pos: list[int] = []
+    cutoff_session = expected_sessions[-1]
+    for pos, idx in enumerate(frame.index):
         try:
             d = idx.date() if hasattr(idx, "date") else idx
             if isinstance(d, date) and is_session(d):
-                observed.append(d)
+                if d <= cutoff_session:
+                    observed.append(d)
+                    eligible_pos.append(pos)
         except (TypeError, ValueError, OverflowError):
             return "invalid_data"
-    closes = frame["Close"]
+    closes = frame["Close"].iloc[eligible_pos]
     if any(
         not isinstance(v, (int, float))
         or isinstance(v, bool)
@@ -1112,8 +1117,15 @@ class DailyRunner:
 
         self.generation_db = GenerationDB.for_state_dir(self.state_dir, shared_connection=True)
         self._metric_store = MetricStore(self.generation_db)
-        self.data_acquisition = data_acquisition or DataAcquisitionService(config)
         self._price_source = price_source or build_price_source(config)
+        if data_acquisition is None:
+            self.data_acquisition = DataAcquisitionService(
+                config, price_source=self._price_source
+            )
+        else:
+            self.data_acquisition = data_acquisition
+            if getattr(self.data_acquisition, "_price_source", None) is None:
+                self.data_acquisition._price_source = self._price_source
         self._analyzer = (
             analyzer
             if analyzer is not None
@@ -1216,8 +1228,11 @@ class DailyRunner:
         processed_at = datetime.now(timezone.utc)
         if not is_session(session):
             raise ValueError(f"{session} is not an XNYS session")
-        if processed_at < session_close(session):
-            raise ValueError("daily cohort run cannot precede the exact XNYS close")
+        readiness_delay = getattr(self._price_source, "readiness_delay", timedelta(0))
+        if not isinstance(readiness_delay, timedelta):
+            readiness_delay = timedelta(0)
+        if processed_at < session_close(session) + readiness_delay:
+            raise ValueError("daily cohort run cannot precede session close readiness")
 
         logger.info("=== DailyRunner session: %s ===", trading_date)
         state = DailyRunState(
@@ -1362,41 +1377,6 @@ class DailyRunner:
             return state.fail_candidates("candidate reference-bar validation failed", degraded=True)
         return None
 
-    def _record_due_outcomes(
-        self, state: DailyRunState, books: Iterable[CohortBook]
-    ) -> None:
-        seen_outcome_ids: set[str] = set()
-        fetched_bars_cache: dict[tuple[str, date], Any] = {}
-        fetched_errors_cache: dict[tuple[str, date], str] = {}
-        fetched_actions_cache: dict[tuple[str, date], Any] = {}
-        fetched_action_errors_cache: dict[tuple[str, date], str] = {}
-        raw_bars = state.bundle.bars if state.bundle is not None else {}
-        current_actions = state.bundle.actions if state.bundle is not None else ()
-        replay_without_fetch = state.bundle is None and not state.fresh
-        price_source = None if replay_without_fetch else self._price_source
-        for book in books:
-            due = book.executor.due_outcome_signals(state.session, state.epoch_id)
-            if not due:
-                continue
-            try:
-                book.executor.record_due_outcomes(
-                    state.session,
-                    state.epoch_id,
-                    raw_bars,
-                    preserve_existing_valid=replay_without_fetch,
-                    seen_outcome_ids=seen_outcome_ids,
-                    price_source=price_source,
-                    current_actions=current_actions,
-                    fetched_bars_cache=fetched_bars_cache,
-                    fetched_errors_cache=fetched_errors_cache,
-                    fetched_actions_cache=fetched_actions_cache,
-                    fetched_action_errors_cache=fetched_action_errors_cache,
-                    due=due,
-                )
-            except Exception as error:
-                _log_boundary_failure("due_outcomes", state.session, error)
-                raise
-
     def _run_governed_execution(self, state: DailyRunState) -> dict[str, Any] | None:
         session = state.session
         if state.fresh:
@@ -1404,20 +1384,10 @@ class DailyRunner:
             for book in state.fresh:
                 required = set(book.executor.required_tickers(session, state.epoch_id))
                 benchmarks.update(book.executor.benchmark_symbols)
-                state.cohort_scopes[book.config.name] = tuple(
-                    sorted(required | set(book.executor.benchmark_symbols))
-                )
+                state.cohort_scopes[book.config.name] = tuple(sorted(required))
             governed_tickers = tuple(
                 sorted({t for scope in state.cohort_scopes.values() for t in scope})
             )
-            memberships: dict[str, set[str]] = {}
-            for book in self.cohorts:
-                required = set(book.executor.required_tickers(session, state.epoch_id))
-                for ticker in sorted(
-                    (required | set(book.executor.benchmark_symbols)) & set(governed_tickers)
-                ):
-                    memberships.setdefault(ticker, set()).add(book.config.name)
-            cohort_ids = {t: tuple(sorted(memberships[t])) for t in governed_tickers}
             continuity_requirements: dict[date, set[str]] = {}
             pending_dividends: dict[str, Any] = {}
             for book in state.fresh:
@@ -1431,11 +1401,8 @@ class DailyRunner:
                     governed_tickers,
                     self._price_source,
                     tuple(sorted(benchmarks)),
-                    metric_store=self._metric_store,
-                    epoch_id=state.epoch_id,
-                    cohort_ids_by_ticker=cohort_ids,
+                    governed=True,
                     processed_at=state.processed_at,
-                    persist=True,
                     continuity_requirements={
                         d: tuple(sorted(ts)) for d, ts in continuity_requirements.items()
                     },
@@ -1505,12 +1472,7 @@ class DailyRunner:
             corporate_errors = {}
             for book in state.fresh:
                 name = book.config.name
-                governed = tuple(
-                    sorted(
-                        set(book.executor.required_tickers(session, state.epoch_id))
-                        | set(book.executor.benchmark_symbols)
-                    )
-                )
+                governed = state.cohort_scopes[name]
                 try:
                     book.executor.validate_execution_input_bundle(
                         session, state.epoch_id, state.bundle.for_tickers(governed), state.processed_at
@@ -1537,7 +1499,6 @@ class DailyRunner:
                     corporate_action_errors=corporate_errors,
                 )
 
-        self._record_due_outcomes(state, state.completed)
         if not state.execution_needed and not state.stage_only:
             return self._finalize_results(state, state.results)
 
@@ -1593,7 +1554,6 @@ class DailyRunner:
 
         if not state.valid:
             return self._finalize_results(state, state.results)
-        self._record_due_outcomes(state, state.valid)
         return None
 
     def _invalidate_epoch_for_market_data_gap(
@@ -1613,12 +1573,11 @@ class DailyRunner:
             raise error
         if self._epoch_id is None:
             raise RuntimeError("metric epoch is not initialized")
+        _ = raw_bars
         epoch_id = self._epoch_id
-        bars = raw_bars or {}
         failure_map = dict(sorted((governed_failure_map or {}).items()))
 
         with self._metric_store.db.transaction(immediate=True) as conn:
-            seen_outcome_ids: set[str] = set()
             for book in self.cohorts:
                 name, ledger, executor = book.config.name, book.ledger, book.executor
                 tx_conn = conn if ledger.path == self._metric_store.path else None
@@ -1626,20 +1585,6 @@ class DailyRunner:
                     ledger.session_completed(session)
                     and ledger.read_snapshots(session, session, epoch_id=epoch_id, valid_only=True)
                 )
-                due = executor.due_outcome_signals(session, epoch_id)
-                if due:
-                    _, invalid_reasons = executor.validated_outcome_bars(
-                        session, epoch_id, bars, processed_at
-                    )
-                    for signal, _ in due:
-                        invalid_reasons.setdefault(signal.ticker, "critical_market_data_gap")
-                    executor.record_due_invalid_outcomes(
-                        session,
-                        epoch_id,
-                        invalid_reasons,
-                        preserve_existing=True,
-                        seen_outcome_ids=seen_outcome_ids,
-                    )
                 action_error = (corporate_action_errors or {}).get(name)
                 if action_error is not None:
                     ledger.reject_corporate_action_batch(
@@ -2714,7 +2659,12 @@ class DailyRunner:
                 state.prefetched_profile_errors.update(err_map)
                 profile_errors.update(err_map)
 
-        observed_date = exchange_date(state.processed_at).isoformat()
+        next_open = session_open(next_session(state.session))
+        observed_date = (
+            state.session.isoformat()
+            if state.processed_at < next_open
+            else exchange_date(state.processed_at).isoformat()
+        )
         state.shared_data["market_caps"] = _causal_market_caps_from_enrichment(
             pre_enrichment, observed_date=observed_date
         )
@@ -2726,8 +2676,12 @@ class DailyRunner:
         prior_earnings_event_keys = _intersect_prior_event_keys(
             state.prior_timely_by_policy, all_policy_ids, "earnings_call"
         )
+        lookback_days = max(
+            120, 2 * int(self.config.portfolio_policy.volatility_lookback_sessions)
+        )
         lookback_start = (
-            datetime.strptime(state.trading_date, "%Y-%m-%d") - timedelta(days=90)
+            datetime.strptime(state.trading_date, "%Y-%m-%d")
+            - timedelta(days=lookback_days)
         ).strftime("%Y-%m-%d")
         fetch_kwargs: dict[str, Any] = {"needed_sources": self._needed_sources()}
         if _accepts_kwarg(
@@ -3112,7 +3066,9 @@ class DailyRunner:
             for s in signals
             if str(s.get("ticker", "")).strip()
         }
-        governed_tickers = set(state.governed_reference_bars)
+        if not candidate_tickers:
+            state.shared_volatility_evidence = {}
+            return None
         lookback = int(self.config.portfolio_policy.volatility_lookback_sessions)
         floor = float(self.config.portfolio_policy.annualized_volatility_floor)
         descending = [previous_session(state.session)]
@@ -3124,40 +3080,9 @@ class DailyRunner:
             (datetime.strptime(state.trading_date, "%Y-%m-%d") - timedelta(days=buffer_days)).date(),
             expected_sessions[0],
         ).isoformat()
+        volatility_end = expected_sessions[-1].isoformat()
 
         try:
-            for book in self.cohorts:
-                governed_tickers.update(
-                    str(r["ticker"]).strip().upper()
-                    for r in book.ledger.policy_open_lot_projection(state.session)
-                )
-                governed_tickers.update(
-                    str(r["ticker"]).strip().upper()
-                    for r in book.ledger.policy_pending_entry_projection()
-                )
-            candidate_tickers -= governed_tickers
-
-            governed_refetch = _invalid_volatility_tickers(
-                price_cache,
-                governed_tickers,
-                lookback=lookback,
-                floor=floor,
-                expected_sessions=expected_sessions,
-            )
-            if governed_refetch:
-                for tk in governed_refetch:
-                    price_cache.pop(tk, None)
-                self.data_acquisition.fetch_missing_prices(
-                    governed_refetch, volatility_start, state.trading_date, strict=True
-                )
-            governed_evidence = build_annualized_volatility_evidence(
-                price_cache,
-                governed_tickers,
-                lookback_sessions=lookback,
-                floor=floor,
-                expected_sessions=expected_sessions,
-            )
-
             candidate_refetch = _invalid_volatility_tickers(
                 price_cache,
                 candidate_tickers,
@@ -3181,46 +3106,13 @@ class DailyRunner:
                 else set()
             )
             refetch_fn = self.data_acquisition.fetch_missing_prices
-            accepts_canary = _accepts_kwarg(refetch_fn, "canary_ticker")
-            canary_ticker: str | None = None
-            if accepts_canary and not _has_yfinance_price_outage(yf_payload):
-                invalid_set = set(candidate_refetch) | known_failed_core
-                canary_order: list[str] = []
-                if "SPY" in price_cache and "SPY" not in invalid_set:
-                    canary_order.append("SPY")
-                canary_order.extend(
-                    sorted(set(price_cache) - candidate_tickers - invalid_set - {"SPY"})
-                )
-                canary_order.extend(
-                    sorted((set(price_cache) & candidate_tickers) - invalid_set - {"SPY"})
-                )
-                for peer in canary_order:
-                    if not _invalid_volatility_tickers(
-                        price_cache,
-                        [peer],
-                        lookback=lookback,
-                        floor=floor,
-                        expected_sessions=expected_sessions,
-                    ):
-                        canary_ticker = peer
-                        break
-
             fetch_errors: dict[str, str] = {}
             for ticker in candidate_refetch:
                 price_cache.pop(ticker, None)
                 try:
-                    if accepts_canary and canary_ticker is not None and canary_ticker != ticker:
-                        refetch_fn(
-                            [ticker],
-                            volatility_start,
-                            state.trading_date,
-                            strict=True,
-                            canary_ticker=canary_ticker,
-                        )
-                    else:
-                        refetch_fn(
-                            [ticker], volatility_start, state.trading_date, strict=True
-                        )
+                    refetch_fn(
+                        [ticker], volatility_start, volatility_end, strict=True
+                    )
                 except SourceFetchError as exc:
                     failed_ops = getattr(exc, "failed_operations", None) or {}
                     if exc.reason_code == "invalid_response" and (
@@ -3243,7 +3135,7 @@ class DailyRunner:
             to_quarantine = sorted(set(fetch_errors) | still_invalid)
             if to_quarantine:
                 if _has_yfinance_price_outage(yf_payload):
-                    raise RuntimeError("yahoo provider outage")
+                    raise RuntimeError("price history provider outage")
                 peer_candidates = sorted(
                     set(price_cache) - set(to_quarantine) - known_failed_core
                 )
@@ -3282,7 +3174,7 @@ class DailyRunner:
                 floor=floor,
                 expected_sessions=expected_sessions,
             )
-            state.shared_volatility_evidence = {**governed_evidence, **candidate_evidence}
+            state.shared_volatility_evidence = candidate_evidence
         except Exception as error:
             _log_boundary_failure("staging_volatility", state.session, error)
             reason_code = (
@@ -3861,13 +3753,20 @@ class DailyRunner:
             for rec, contributor_records in rec_specs:
                 if rec.ticker in held or book.ledger.pending_exit_intents(rec.ticker):
                     continue
+                cand_vol = risk_context.annualized_volatility.get(
+                    rec.ticker.strip().upper()
+                )
                 intent_meta = {
                     "sector": str(risk_context.sectors.get(rec.ticker, "Unknown")),
                     "event_key": rec.event_key,
                     "source_event_keys": list(rec.source_event_keys),
                     "strategy_tags": list(rec.strategy_tags),
                     "risk_tags": list(rec.risk_tags),
-                    "annualized_volatility": dict(risk_context.annualized_volatility),
+                    **(
+                        {"candidate_annualized_volatility": float(cand_vol)}
+                        if cand_vol is not None
+                        else {}
+                    ),
                 }
                 try:
                     intent = bridge.stage_intent(
@@ -3939,12 +3838,7 @@ class DailyRunner:
                 str(s.get("ticker", "")).strip().upper() in state.volatility_quarantines
                 for s in all_signals
             )
-            leaked_scope = any(
-                str(tk).strip().upper() in state.volatility_quarantines
-                for scope in state.cohort_scopes.values()
-                for tk in scope
-            )
-            if _has_yfinance_price_outage(yf_payload) or leaked_signal or leaked_scope:
+            if _has_yfinance_price_outage(yf_payload) or leaked_signal:
                 return state.fail_candidates("unproven candidate exclusion", degraded=False)
 
         blocking_degraded = has_blocking_candidate_issues(state.candidate_issue_references)

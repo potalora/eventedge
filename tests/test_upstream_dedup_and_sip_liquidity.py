@@ -600,11 +600,21 @@ class TestUpstreamAdmissionAndFiveStrategies:
         )
 
     def test_weather_ag_stable_event_key_with_nested_drought_and_scalar_backcompat(self) -> None:
-        with RealWireReplay(session_date=SESSION.isoformat(), now=NOW):
-            svc = DataAcquisitionService({})
+        from tradingagents.strategies.execution.price_source import (
+            AlpacaCorporateActionsSource,
+            AlpacaSIPPriceSource,
+        )
+
+        with RealWireReplay(session_date=SESSION.isoformat(), now=NOW) as replay:
+            ps = AlpacaSIPPriceSource(
+                actions_source=AlpacaCorporateActionsSource(now=lambda: NOW),
+                now=lambda: NOW,
+            )
+            svc = DataAcquisitionService({}, price_source=ps)
             yf_data = svc.fetch_yfinance_data("2026-09-01", SESSION.isoformat())
             drought = svc.fetch_drought_data(SESSION.isoformat(), vintage_as_of=SESSION.isoformat())
             noaa = svc.fetch_noaa_data(SESSION.isoformat(), vintage_as_of=SESSION.isoformat())
+            assert replay.yfinance_calls == []
 
         # Ensure drought composite triggers gate cleanly while keeping genuine nested state observation_date
         drought_trigger = {**drought, "composite_score": 1.8}
@@ -670,97 +680,84 @@ class TestUpstreamAdmissionAndFiveStrategies:
 # ---------------------------------------------------------------------------
 
 
-class TestYahooDay1IPOCanaryProbe:
-    def test_day1_ipo_absent_symbol_isolated_when_canary_is_live(self) -> None:
+class TestAlpacaSIPCloseHistoryProbes:
+    def test_day1_ipo_absent_symbol_isolated_when_peer_is_live(self) -> None:
+        from tradingagents.strategies.execution.price_source import (
+            AlpacaCorporateActionsSource,
+            AlpacaSIPPriceSource,
+        )
+
         with RealWireReplay(session_date=SESSION.isoformat(), now=NOW) as replay:
-            svc = DataAcquisitionService({})
+            ps = AlpacaSIPPriceSource(
+                actions_source=AlpacaCorporateActionsSource(now=lambda: NOW),
+                now=lambda: NOW,
+            )
+            svc = DataAcquisitionService({}, price_source=ps)
             with pytest.raises(SourceFetchError) as exc_info:
                 svc.fetch_missing_prices(
                     ["DAY1IPO"],
                     "2026-09-01",
-                    "2026-12-09",
+                    SESSION.isoformat(),
                     strict=True,
-                    canary_ticker="SPY",
                 )
+            assert replay.yfinance_calls == []
         assert exc_info.value.reason_code == "invalid_response"
         assert exc_info.value.failed_operations == {"DAY1IPO": "invalid_response"}
-        assert len(replay.yfinance_calls) == 2
-        assert replay.yfinance_calls[0]["tickers"] == ["DAY1IPO"]
-        assert replay.yfinance_calls[1]["tickers"] == ["DAY1IPO", "SPY"]
 
-    def test_true_yahoo_outage_fails_closed_when_canary_also_empty(self) -> None:
-        # Date window outside captured tape -> BOTH initial call and canary probe return empty!
-        with RealWireReplay(session_date=SESSION.isoformat(), now=NOW) as replay:
-            svc = DataAcquisitionService({})
-            with pytest.raises(SourceFetchError) as exc_info:
-                svc.fetch_missing_prices(
-                    ["DAY1IPO"],
-                    "2020-01-01",
-                    "2020-02-01",
-                    strict=True,
-                    canary_ticker="SPY",
+    def test_sip_outage_raises_provider_error(self) -> None:
+        from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
+
+        svc = DataAcquisitionService(
+            {},
+            price_source=SimpleNamespace(
+                fetch_close_history=lambda *_a, **_kw: CloseHistoryResult(
+                    closes={}, missing=("DAY1IPO",), provider_outage=True
                 )
-        assert exc_info.value.reason_code == "invalid_response"
-        assert exc_info.value.failed_operations == {}
-        assert len(replay.yfinance_calls) == 2
-        assert replay.yfinance_calls[0]["tickers"] == ["DAY1IPO"]
-        assert replay.yfinance_calls[1]["tickers"] == ["DAY1IPO", "SPY"]
-
-    def test_virtual_source_nonraising_partial_df_and_transient_recovery(self) -> None:
-        dates = pd.bdate_range("2026-10-01", periods=30)
-        spy_cols = {
-            ("Open", "SPY"): [500.0] * 30,
-            ("High", "SPY"): [505.0] * 30,
-            ("Low", "SPY"): [495.0] * 30,
-            ("Close", "SPY"): [502.0] * 30,
-            ("Volume", "SPY"): [1_000_000.0] * 30,
-        }
-        good_target_cols = {
-            ("Open", "RECOVER"): [25.0] * 30,
-            ("High", "RECOVER"): [26.0] * 30,
-            ("Low", "RECOVER"): [24.0] * 30,
-            ("Close", "RECOVER"): [25.5] * 30,
-            ("Volume", "RECOVER"): [500_000.0] * 30,
-        }
-
-        class _PartialOnlyYFinance(YFinanceSource):
-            def __init__(self, mode: str) -> None:
-                super().__init__()
-                self.mode = mode
-                self.calls: list[list[str]] = []
-
-            def fetch_prices(self, tickers: list[str], start: str, end: str) -> pd.DataFrame:
-                self.calls.append(list(tickers))
-                if len(self.calls) == 1:
-                    return pd.DataFrame()
-                if self.mode == "canary_only":
-                    df = pd.DataFrame(spy_cols, index=dates)
-                    df.columns = pd.MultiIndex.from_tuples(df.columns, names=["Price", "Ticker"])
-                    return df
-                df = pd.DataFrame({**spy_cols, **good_target_cols}, index=dates)
-                df.columns = pd.MultiIndex.from_tuples(df.columns, names=["Price", "Ticker"])
-                return df
-
-        # Case A: non-raising partial DF with usable canary & missing target -> isolated failed_operations
-        src_partial = _PartialOnlyYFinance("canary_only")
-        svc_partial = DataAcquisitionService(
-            {}, registry=SimpleNamespace(get=lambda name: src_partial if name == "yfinance" else None)
+            ),
         )
         with pytest.raises(SourceFetchError) as exc_info:
-            svc_partial.fetch_missing_prices(
-                ["DAY1IPO"], "2026-10-01", "2026-12-08", strict=True, canary_ticker="SPY"
+            svc.fetch_missing_prices(
+                ["DAY1IPO"],
+                "2026-09-01",
+                SESSION.isoformat(),
+                strict=True,
             )
-        assert exc_info.value.failed_operations == {"DAY1IPO": "invalid_response"}
-        assert src_partial.calls == [["DAY1IPO"], ["DAY1IPO", "SPY"]]
+        assert exc_info.value.reason_code == "provider_error"
 
-        # Case B: transient blip recovers on probe -> populates price_cache & succeeds
-        src_recover = _PartialOnlyYFinance("both_valid")
-        svc_recover = DataAcquisitionService(
-            {}, registry=SimpleNamespace(get=lambda name: src_recover if name == "yfinance" else None)
+    def test_sip_partial_closes_and_transient_recovery(self) -> None:
+        from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
+
+        dates = pd.bdate_range("2026-10-01", periods=30)
+        recover_df = pd.DataFrame(
+            {"Close": [25.5] * 30},
+            index=dates,
         )
+        calls: list[list[str]] = []
+
+        class _SeqPriceSource:
+            def fetch_close_history(self, tickers, start, end, *, adjustment="split", now=None):
+                calls.append(list(tickers))
+                if len(calls) == 1:
+                    return CloseHistoryResult(closes={}, missing=tuple(tickers), provider_outage=False)
+                return CloseHistoryResult(closes={"RECOVER": recover_df}, missing=(), provider_outage=False)
+
+        # Case A: missing symbol fails closed cleanly
+        svc_partial = DataAcquisitionService({}, price_source=_SeqPriceSource())
+        with pytest.raises(SourceFetchError) as exc_info:
+            svc_partial.fetch_missing_prices(
+                ["DAY1IPO"], "2026-10-01", SESSION.isoformat(), strict=True
+            )
+        assert exc_info.value.reason_code == "invalid_response"
+        assert exc_info.value.failed_operations == {"DAY1IPO": "invalid_response"}
+
+        # Case B: healthy SIP fetch populates price_cache & succeeds
+        calls.clear()
+        ps = _SeqPriceSource()
+        ps.fetch_close_history(["warmup"], SESSION, SESSION)
+        svc_recover = DataAcquisitionService({}, price_source=ps)
         recovered = svc_recover.fetch_missing_prices(
-            ["RECOVER"], "2026-10-01", "2026-12-08", strict=True, canary_ticker="SPY"
+            ["RECOVER"], "2026-10-01", SESSION.isoformat(), strict=True
         )
         assert "RECOVER" in recovered and "RECOVER" in svc_recover.price_cache
         assert len(recovered["RECOVER"]) == 30
-        assert src_recover.calls == [["RECOVER"], ["RECOVER", "SPY"]]
+        assert calls == [["warmup"], ["RECOVER"]]

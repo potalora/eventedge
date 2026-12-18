@@ -4,18 +4,19 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from unittest.mock import patch
+import json
 
-import pandas as pd
+import httpx
 import pytest
 
 from tradingagents.strategies.config import GenerationConfig
+from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaHistoricalSIPSource
 from tradingagents.strategies.execution.models import MarketBar
 from tradingagents.strategies.execution.price_source import (
+    AlpacaCorporateActionsSource,
     AlpacaSIPPriceSource,
     BarValidationError,
     CorporateActionValidationError,
-    YahooActionsBenchmarksSource,
     build_price_source,
     validate_required_bars,
 )
@@ -56,8 +57,8 @@ def test_xnys_weekend_holiday_and_early_close():
     assert session_close(date(2026, 11, 27)).hour == 18
 
 
-def test_yahoo_actions_benchmarks_source_has_no_daily_or_intraday_bar_methods():
-    source = YahooActionsBenchmarksSource(now=lambda: _AS_OF)
+def test_alpaca_corporate_actions_source_has_no_daily_or_intraday_bar_methods():
+    source = AlpacaCorporateActionsSource(now=lambda: _AS_OF)
     for removed in (
         "get_daily_bars",
         "refresh_daily_bars",
@@ -82,55 +83,61 @@ def test_build_price_source_accepts_generation_config_and_mapping():
     )
 
 
-@patch("tradingagents.strategies.execution.price_source.yf.download")
-def test_benchmark_closes_are_total_return_adjusted(mock_download):
-    columns = pd.MultiIndex.from_product([["Close"], ["SPY", "BIL"]])
-    mock_download.return_value = pd.DataFrame(
-        [[550.0, 91.5]],
-        index=pd.DatetimeIndex(["2026-07-31"]),
-        columns=columns,
-    )
-    source = YahooActionsBenchmarksSource(now=lambda: _AS_OF)
+def test_benchmark_closes_are_total_return_adjusted(monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY", "test-key")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "test-secret")
+    seen: list[dict[str, object]] = []
+    payload = {
+        "bars": {
+            "SPY": [{"t": "2026-07-31T04:00:00Z", "o": 550.0, "h": 551.0, "l": 549.0, "c": 550.0, "v": 1000, "n": 10}],
+            "BIL": [{"t": "2026-07-31T04:00:00Z", "o": 91.5, "h": 91.6, "l": 91.4, "c": 91.5, "v": 1000, "n": 10}],
+        },
+        "next_page_token": None,
+    }
+    raw = json.dumps(payload).encode("utf-8")
+
+    def fake_get(_url, *, params=None, **_kwargs):
+        seen.append(dict(params or {}))
+        return httpx.Response(200, headers={"Content-Type": "application/json", "Content-Length": str(len(raw))}, content=raw)
+
+    source = AlpacaCorporateActionsSource(now=lambda: _AS_OF, sip_source=AlpacaHistoricalSIPSource(get=fake_get))
     closes = source.get_total_return_closes(["SPY", "BIL"], _SESSION, _SESSION)
 
-    kwargs = mock_download.call_args.kwargs
-    assert kwargs["end"] == "2026-08-01"
-    assert kwargs["auto_adjust"] is True
-    assert kwargs["actions"] is False
+    assert seen[0]["adjustment"] == "all"
+    assert seen[0]["feed"] == "sip"
     observation = closes[("SPY", _SESSION)]
-    assert observation.close == Decimal("550.0")
-    assert observation.source == "yfinance-adjusted"
+    assert observation.close == Decimal("550")
+    assert observation.source == "alpaca-sip-1d-all"
     assert observation.fetched_at == _AS_OF
 
 
-@patch("tradingagents.strategies.execution.price_source.yf.download")
-def test_multi_symbol_flat_adjusted_close_response_fails_closed(mock_download):
-    mock_download.return_value = pd.DataFrame(
-        [[550.0]],
-        index=pd.DatetimeIndex(["2026-07-31"]),
-        columns=["Close"],
+def test_sip_benchmark_outage_fails_closed(monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY", "test-key")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "test-secret")
+    source = AlpacaCorporateActionsSource(
+        now=lambda: _AS_OF,
+        sip_source=AlpacaHistoricalSIPSource(get=lambda *_a, **_kw: httpx.Response(503, json={})),
     )
-
-    with pytest.raises(BarValidationError, match="ambiguous flat columns"):
-        YahooActionsBenchmarksSource(now=lambda: _AS_OF).get_total_return_closes(
-            ["SPY", "BIL"], _SESSION, _SESSION
-        )
+    with pytest.raises(BarValidationError, match="unavailable"):
+        source.get_total_return_closes(["SPY", "BIL"], _SESSION, _SESSION)
 
 
 @pytest.mark.parametrize("close", [0, -1])
-@patch("tradingagents.strategies.execution.price_source.yf.download")
-def test_nonpositive_adjusted_benchmark_close_fails_closed(mock_download, close):
-    columns = pd.MultiIndex.from_product([["Close"], ["SPY"]])
-    mock_download.return_value = pd.DataFrame(
-        [[close]],
-        index=pd.DatetimeIndex(["2026-07-31"]),
-        columns=columns,
+def test_nonpositive_adjusted_benchmark_close_fails_closed(monkeypatch, close):
+    monkeypatch.setenv("ALPACA_API_KEY", "test-key")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "test-secret")
+    raw = json.dumps({
+        "bars": {"SPY": [{"t": "2026-07-31T04:00:00Z", "o": 10.0, "h": 11.0, "l": 9.0, "c": close, "v": 1000, "n": 10}]},
+        "next_page_token": None,
+    }).encode("utf-8")
+    source = AlpacaCorporateActionsSource(
+        now=lambda: _AS_OF,
+        sip_source=AlpacaHistoricalSIPSource(
+            get=lambda *_a, **_kw: httpx.Response(200, headers={"Content-Type": "application/json", "Content-Length": str(len(raw))}, content=raw)
+        ),
     )
-
-    with pytest.raises(BarValidationError, match="invalid SPY/2026-07-31 close"):
-        YahooActionsBenchmarksSource(now=lambda: _AS_OF).get_total_return_closes(
-            ["SPY"], _SESSION, _SESSION
-        )
+    with pytest.raises(BarValidationError, match="missing benchmark closes"):
+        source.get_total_return_closes(["SPY"], _SESSION, _SESSION)
 
 
 @pytest.mark.parametrize(
@@ -156,15 +163,21 @@ def test_missing_required_bar_fails_closed():
         validate_required_bars({}, {"AAPL"}, _SESSION, _AS_OF)
 
 
-@patch("tradingagents.strategies.execution.price_source.yf.download")
-def test_corporate_actions_are_verified_and_stably_identified(mock_download):
-    columns = pd.MultiIndex.from_product([["Stock Splits", "Dividends"], ["AAPL"]])
-    mock_download.return_value = pd.DataFrame(
-        [[2.0, 0.24]],
-        index=pd.DatetimeIndex(["2026-07-31"]),
-        columns=columns,
+def test_corporate_actions_are_verified_and_stably_identified(monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY", "test-key")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "test-secret")
+    raw = json.dumps({
+        "corporate_actions": {
+            "cash_dividends": [{"symbol": "AAPL", "ex_date": "2026-07-31", "rate": 0.24}],
+            "forward_splits": [{"symbol": "AAPL", "ex_date": "2026-07-31", "new_rate": 2, "old_rate": 1}],
+            "reverse_splits": [],
+        },
+        "next_page_token": None,
+    }).encode("utf-8")
+    source = AlpacaCorporateActionsSource(
+        now=lambda: _AS_OF,
+        get=lambda *_a, **_kw: httpx.Response(200, headers={"Content-Type": "application/json", "Content-Length": str(len(raw))}, content=raw),
     )
-    source = YahooActionsBenchmarksSource(now=lambda: _AS_OF)
 
     first = source.get_corporate_actions(["AAPL"], _SESSION)
     second = source.get_corporate_actions(["AAPL"], _SESSION)
@@ -172,8 +185,8 @@ def test_corporate_actions_are_verified_and_stably_identified(mock_download):
     assert [
         (action.action_type, action.ratio, action.cash_per_share) for action in first
     ] == [
-        ("split", Decimal("2.0"), None),
         ("cash_dividend", None, Decimal("0.24")),
+        ("split", Decimal("2"), None),
     ]
     assert all(action.verified for action in first)
     assert [action.action_id for action in first] == [
@@ -181,16 +194,21 @@ def test_corporate_actions_are_verified_and_stably_identified(mock_download):
     ]
 
 
-@patch("tradingagents.strategies.execution.price_source.yf.download")
-def test_unparseable_nonzero_corporate_action_fails_closed(mock_download):
-    columns = pd.MultiIndex.from_product([["Stock Splits"], ["AAPL"]])
-    mock_download.return_value = pd.DataFrame(
-        [["not-a-ratio"]],
-        index=pd.DatetimeIndex(["2026-07-31"]),
-        columns=columns,
+def test_unparseable_nonzero_corporate_action_fails_closed(monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY", "test-key")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "test-secret")
+    raw = json.dumps({
+        "corporate_actions": {
+            "cash_dividends": [],
+            "forward_splits": [{"symbol": "AAPL", "ex_date": "2026-07-31", "new_rate": "not-a-ratio", "old_rate": 1}],
+            "reverse_splits": [],
+        },
+        "next_page_token": None,
+    }).encode("utf-8")
+    source = AlpacaCorporateActionsSource(
+        now=lambda: _AS_OF,
+        get=lambda *_a, **_kw: httpx.Response(200, headers={"Content-Type": "application/json", "Content-Length": str(len(raw))}, content=raw),
     )
 
     with pytest.raises(CorporateActionValidationError, match="AAPL/2026-07-31"):
-        YahooActionsBenchmarksSource(now=lambda: _AS_OF).get_corporate_actions(
-            ["AAPL"], _SESSION
-        )
+        source.get_corporate_actions(["AAPL"], _SESSION)

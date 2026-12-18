@@ -10,6 +10,7 @@ import fcntl
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -29,6 +30,7 @@ from tradingagents.strategies.config import (
 )
 from tradingagents.strategies._io import SECRET_ENV_ALLOWLIST
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+from tradingagents.strategies.execution.alpaca_daily_bar import HISTORICAL_DELAY
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.data_acquisition import (
     check_sources,
@@ -189,8 +191,12 @@ def _resolve_run_session(explicit_date: str | None, *, now: datetime | None = No
     if not is_session(today_et):
         logger.info("Skipping run: %s is not an XNYS trading session", today_et.isoformat())
         return None
-    if utc_now < session_close(today_et):
-        logger.info("Skipping run: %s has not reached XNYS session close", today_et.isoformat())
+    if utc_now < session_close(today_et) + HISTORICAL_DELAY:
+        logger.info(
+            "Skipping run: %s has not reached SIP readiness (XNYS close + %dm)",
+            today_et.isoformat(),
+            int(HISTORICAL_DELAY.total_seconds() // 60),
+        )
         return None
     return today_et.isoformat()
 
@@ -201,6 +207,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
     _configure_logging(repo_root, verbose=args.verbose)
     raise_fd_limit()
     _load_secret_dotenv(repo_root)
+
+    retry_delay_s = float(getattr(args, "incomplete_retry_delay_s", 120.0))
+    if not math.isfinite(retry_delay_s) or retry_delay_s < 0.0:
+        raise ValueError("--incomplete-retry-delay-s must be a finite number >= 0")
 
     with _repo_lock(repo_root):
         trading_date = _resolve_run_session(args.date)
@@ -291,28 +301,46 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     )
                 continue
 
-            started = time.monotonic()
-            with DailyRunner(
-                cohort_configs,
-                config,
-                generation_id=gen.gen_id,
-                generation_commit=gen.git_commit or (head_commit or "unknown"),
-                state_dir=state_dir,
-            ) as runner:
-                runner.run_daily(trading_date)
-            elapsed_s = round(time.monotonic() - started, 2)
+            def _run_and_report() -> dict[str, Any]:
+                started = time.monotonic()
+                with DailyRunner(
+                    cohort_configs,
+                    config,
+                    generation_id=gen.gen_id,
+                    generation_commit=gen.git_commit or (head_commit or "unknown"),
+                    state_dir=state_dir,
+                ) as runner:
+                    runner.run_daily(trading_date)
+                elapsed_s = round(time.monotonic() - started, 2)
 
-            rep = build_operational_report(
-                repo_root,
-                gen.gen_id,
-                trading_date,
-                state_dir=state_dir,
-                expected_cohorts=expected_cohorts,
-            )
-            write_operational_report(rep, reports_dir)
+                built = build_operational_report(
+                    repo_root,
+                    gen.gen_id,
+                    trading_date,
+                    state_dir=state_dir,
+                    expected_cohorts=expected_cohorts,
+                )
+                write_operational_report(built, reports_dir)
+                mgr.record_run_history(
+                    gen.gen_id,
+                    history_entry_from_report(built, elapsed_s=elapsed_s),
+                )
+                return built
 
-            history_entry = history_entry_from_report(rep, elapsed_s=elapsed_s)
-            mgr.record_run_history(gen.gen_id, history_entry)
+            rep = _run_and_report()
+            if (
+                rep["outcome"] == "incomplete"
+                and not rep.get("invariant_violations")
+                and retry_delay_s > 0.0
+            ):
+                logger.warning(
+                    "%s session %s incomplete; sleeping %.1fs before 1-shot retry",
+                    gen.gen_id,
+                    trading_date,
+                    retry_delay_s,
+                )
+                time.sleep(retry_delay_s)
+                rep = _run_and_report()
 
             if rep["outcome"] not in ("clean", "degraded") or bool(rep.get("invariant_violations")):
                 any_failed = True
@@ -513,6 +541,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--gen", default=None, help="Specific generation ID (default: active generations)")
     p_run.add_argument("--allow-commit-drift", action="store_true", help="Allow running when HEAD != gen.git_commit")
     p_run.add_argument("--no-llm", action="store_true", help="Disable LLM calls for cohorts")
+    p_run.add_argument(
+        "--incomplete-retry-delay-s",
+        type=float,
+        default=120.0,
+        help="Seconds to sleep before one bounded retry on transient 'incomplete' outcome (0 disables)",
+    )
     p_run.set_defaults(func=_cmd_run)
 
     p_start = sub.add_parser("start", parents=[common_repo], help="Start a new generation with a frozen config profile")

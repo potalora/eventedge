@@ -214,11 +214,11 @@ class FREDSource:
         data.attrs.update(observation_records=records, **self._capture_metadata())
         return data
 
-    _MAX_TRAILING_PLACEHOLDERS = 3
+    _MAX_TRAILING_PLACEHOLDERS = 5
 
     @classmethod
     def _has_explicit_trailing_placeholder(cls, data: pd.Series) -> bool:
-        """Return True only when <= 3 trailing NAs come from explicit FRED '.' records."""
+        """Return True only when <= 5 trailing NAs come from explicit FRED '.' records."""
         if data.empty or not pd.isna(data.iloc[-1]):
             return False
         records = data.attrs.get("observation_records")

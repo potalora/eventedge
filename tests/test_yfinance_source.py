@@ -1,8 +1,4 @@
-"""Dedicated offline tests for YFinanceSource, YahooActionsBenchmarksSource, and EnrichmentSource profiles.
-
-Uses the genuine captured Yahoo Finance MultiIndex OHLCV/VIX/Actions and Ticker.get_info()
-fixtures via ``RealWireReplay`` with live sockets and native ``curl_cffi`` denied.
-"""
+"""Dedicated offline tests for YFinanceSource, AlpacaCorporateActionsSource, and Finnhub EnrichmentSource profiles."""
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
@@ -26,7 +22,7 @@ from tradingagents.strategies.data_sources.yfinance_source import (
     normalize_ticker,
     normalize_tickers,
 )
-from tradingagents.strategies.execution.price_source import YahooActionsBenchmarksSource
+from tradingagents.strategies.execution.price_source import AlpacaCorporateActionsSource
 
 _ET = ZoneInfo("America/New_York")
 
@@ -95,14 +91,14 @@ def test_yfinance_source_rejects_empty_nan_and_preserves_partial_failures(tmp_pa
         assert "NVDA" in exc_nan.value.failed_operations
         assert "SPY" not in exc_nan.value.failed_operations
 
-    # 3. Empty DataFrame fails closed for both prices and VIX
+    # 3. Empty DataFrame fails closed for both prices and VIX (R10 provider_maintenance)
     with patch("yfinance.download", return_value=pd.DataFrame()):
         with pytest.raises(SourceFetchError) as exc_empty:
             YFinanceSource().fetch_prices(["SPY"], "2026-11-01", "2026-12-09")
-        assert exc_empty.value.reason_code == "invalid_response"
+        assert exc_empty.value.reason_code == "provider_maintenance"
         with pytest.raises(SourceFetchError) as exc_vix:
             YFinanceSource().fetch_vix("2026-11-01", "2026-12-09")
-        assert exc_vix.value.reason_code == "invalid_response"
+        assert exc_vix.value.reason_code == "provider_maintenance"
 
     # 4. Non-positive VIX close fails closed
     bad_vix = load_captured_yfinance_frame("vix").copy()
@@ -125,13 +121,13 @@ def test_yfinance_source_remaps_slash_tickers_back(tmp_path: Path) -> None:
         assert ("Close", "BRK/B") in res.columns
 
 
-def test_yahoo_actions_benchmarks_source_real_actions_and_total_return_closes(tmp_path: Path) -> None:
-    """YahooActionsBenchmarksSource parses real splits, dividends (+ Alpaca payable enrichment), and adj closes."""
+def test_alpaca_corporate_actions_source_real_actions_and_total_return_closes(tmp_path: Path) -> None:
+    """AlpacaCorporateActionsSource parses real splits, dividends, and adjustment='all' closes."""
     # Real AAPL dividend on 2025-11-10 + total-return benchmark closes for SPY
     day = date(2025, 11, 10)
     now = datetime(2025, 11, 10, 17, 0, tzinfo=_ET).astimezone(timezone.utc)
-    with RealWireReplay(session_date="2025-11-10", now=now, cache_dir=tmp_path / "yf"):
-        src = YahooActionsBenchmarksSource(now=lambda: now)
+    with RealWireReplay(session_date="2025-11-10", now=now, cache_dir=tmp_path / "yf") as replay:
+        src = AlpacaCorporateActionsSource(now=lambda: now)
         actions = src.get_corporate_actions(["AAPL"], day)
         assert len(actions) == 1
         div = actions[0]
@@ -142,35 +138,37 @@ def test_yahoo_actions_benchmarks_source_real_actions_and_total_return_closes(tm
 
         closes = src.get_total_return_closes(["SPY"], date(2025, 11, 7), day)
         assert ("SPY", date(2025, 11, 7)) in closes and ("SPY", day) in closes
-        assert closes[("SPY", day)].source == "yfinance-adjusted"
+        assert closes[("SPY", day)].source == "alpaca-sip-1d-all"
         assert closes[("SPY", day)].close > Decimal("0")
+        assert replay.yfinance_calls == []
 
     # Real CRWD 4:1 forward split on 2026-07-02
     split_day = date(2026, 7, 2)
     split_now = datetime(2026, 7, 2, 17, 0, tzinfo=_ET).astimezone(timezone.utc)
     with RealWireReplay(session_date="2026-07-02", now=split_now, cache_dir=tmp_path / "yf2"):
-        actions = YahooActionsBenchmarksSource(now=lambda: split_now).get_corporate_actions(["CRWD"], split_day)
+        actions = AlpacaCorporateActionsSource(now=lambda: split_now).get_corporate_actions(["CRWD"], split_day)
         assert len(actions) == 1
         assert actions[0].action_type == "split"
         assert actions[0].ratio == Decimal("4")
 
 
 def test_enrichment_source_fetch_profiles_captured_equity_vs_etf(tmp_path: Path) -> None:
-    """EnrichmentSource.fetch_profiles handles genuine captured Yahoo equity (AAPL, LMT) vs ETF (SPY, DBA) info."""
-    with RealWireReplay(session_date="2026-12-08", cache_dir=tmp_path / "yf"):
+    """EnrichmentSource.fetch_profiles handles Finnhub /stock/profile2 equities (AAPL, LMT) vs ETFs (SPY, DBA) with 0 Yahoo calls."""
+    with RealWireReplay(session_date="2026-12-08", cache_dir=tmp_path / "yf") as replay:
         es = EnrichmentSource()
         res = es.fetch_profiles(["AAPL", "LMT", "SPY", "DBA"])
         assert res["errors"] == {}
+        assert replay.yfinance_calls == []
         profiles = res["profiles"]
         assert set(profiles) == {"AAPL", "LMT", "SPY", "DBA"}
-        # Equities carry sector/industry/marketCap
-        assert profiles["AAPL"]["sector"] == "Technology"
+        # Equities carry sector/industry/market_cap from Finnhub /stock/profile2
+        assert profiles["AAPL"]["sector"] == "Consumer Electronics"
         assert profiles["AAPL"]["industry"] == "Consumer Electronics"
-        assert profiles["LMT"]["sector"] == "Industrials"
+        assert profiles["LMT"]["sector"] == "Aerospace & Defense"
         assert profiles["AAPL"]["market_cap"] > 0
         # ETFs normalize with asset_type='ETF' and corporate_sector_status='not_applicable'
         for etf in ("SPY", "DBA"):
             assert profiles[etf]["asset_type"] == "ETF"
             assert profiles[etf]["corporate_sector_status"] == "not_applicable"
-            assert profiles[etf]["market_cap"] > 0
+            assert profiles[etf]["market_cap"] is None
             assert "sector" not in profiles[etf]

@@ -13,15 +13,16 @@ Covers:
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-import pandas as pd
+import httpx
 import pytest
 
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
@@ -36,10 +37,10 @@ from tradingagents.strategies.execution import (
 from tradingagents.strategies.execution.cost_model import PaperCostModel
 from tradingagents.strategies.execution.price_source import (
     AdjustedClose,
+    AlpacaCorporateActionsSource,
     AlpacaSIPPriceSource,
     BarValidationError,
     CorporateActionValidationError,
-    YahooActionsBenchmarksSource,
 )
 from tradingagents.strategies.orchestration.session_executor import (
     CorporateActionBatchError,
@@ -386,24 +387,24 @@ def test_bug2_get_corporate_actions_skips_enrichment_on_catchup_and_post_midnigh
 ) -> None:
     monkeypatch.setenv("ALPACA_API_KEY", "test-key")
     monkeypatch.setenv("ALPACA_SECRET_KEY", "test-secret")
-    frame = pd.DataFrame(
-        {"Dividends": [1.0], "Stock Splits": [0.0]},
-        index=pd.to_datetime([DEC_24]),
-    )
-    payload = _alpaca_div_payload(DEC_24, DEC_28)
+    raw_body = json.dumps(_alpaca_div_payload(DEC_24, DEC_28)).encode("utf-8")
 
-    # 1) Catch-up run on Dec 28 for Dec 24 session: skip enrichment without HTTP call.
+    def _ok_resp(*_a, **_kw) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/json", "Content-Length": str(len(raw_body))},
+            content=raw_body,
+        )
+
+    # 1) Catch-up run on Dec 28 for Dec 24 session: skip payment terms even when payload has payable_date.
     catchup_now = datetime(2026, 12, 28, 17, 0, tzinfo=ET).astimezone(UTC)
-    fetcher = MagicMock(return_value=payload)
-    src = YahooActionsBenchmarksSource(now=lambda: catchup_now, payment_terms_fetcher=fetcher)
-    with patch.object(src, "_raw_frame", return_value=(frame, catchup_now)):
-        actions = src.get_corporate_actions(["AAPL"], DEC_24)
+    src = AlpacaCorporateActionsSource(now=lambda: catchup_now, get=_ok_resp)
+    actions = src.get_corporate_actions(["AAPL"], DEC_24)
     assert len(actions) == 1
     assert actions[0].payment_date is None
     assert actions[0].payment_observed_at is None
-    assert actions[0].payment_source == ""
-    assert actions[0].payment_reference == ""
-    assert fetcher.call_count == 0
+    assert actions[0].payment_source is None
+    assert actions[0].payment_reference is None
 
     # End-to-end P0 on Dec 24 caught up on Dec 28 accrues cleanly without quarantine.
     ledger = PortfolioLedger(tmp_path / "catchup.db", COHORT, Decimal("10000"))
@@ -426,44 +427,30 @@ def test_bug2_get_corporate_actions_skips_enrichment_on_catchup_and_post_midnigh
     finally:
         ledger.close()
 
-    # 2) Post-midnight ET (00:01 ET on Dec 25): skip enrichment.
+    # 2) Post-midnight ET (00:01 ET on Dec 25): skip payment terms.
     post_midnight_et = datetime(2026, 12, 25, 0, 1, tzinfo=ET).astimezone(UTC)
-    fetcher_pm = MagicMock(return_value=payload)
-    src_pm = YahooActionsBenchmarksSource(now=lambda: post_midnight_et, payment_terms_fetcher=fetcher_pm)
-    with patch.object(src_pm, "_raw_frame", return_value=(frame, post_midnight_et)):
-        act_pm = src_pm.get_corporate_actions(["AAPL"], DEC_24)[0]
+    src_pm = AlpacaCorporateActionsSource(now=lambda: post_midnight_et, get=_ok_resp)
+    act_pm = src_pm.get_corporate_actions(["AAPL"], DEC_24)[0]
     assert act_pm.payment_date is None
     assert act_pm.payment_observed_at is None
-    assert fetcher_pm.call_count == 0
 
     # 3) Same ET day after UTC midnight (20:00 ET on Dec 24 == 01:00Z on Dec 25): MUST enrich.
     same_et_after_utc_midnight = datetime(2026, 12, 24, 20, 0, tzinfo=ET).astimezone(UTC)
     assert same_et_after_utc_midnight.date() == date(2026, 12, 25)
-    fetcher_ok = MagicMock(return_value=payload)
-    src_ok = YahooActionsBenchmarksSource(
-        now=lambda: same_et_after_utc_midnight, payment_terms_fetcher=fetcher_ok
-    )
-    with patch.object(src_ok, "_raw_frame", return_value=(frame, same_et_after_utc_midnight)):
-        act_ok = src_ok.get_corporate_actions(["AAPL"], DEC_24)[0]
+    src_ok = AlpacaCorporateActionsSource(now=lambda: same_et_after_utc_midnight, get=_ok_resp)
+    act_ok = src_ok.get_corporate_actions(["AAPL"], DEC_24)[0]
     assert act_ok.payment_date == DEC_28
     assert act_ok.payment_observed_at == same_et_after_utc_midnight
-    assert fetcher_ok.call_count == 1
 
     # 4) Clock crosses midnight ET mid-HTTP-call: post-fetch guard drops payment terms.
-    ticks = iter(
-        [
-            datetime(2026, 12, 24, 23, 59, 59, tzinfo=ET).astimezone(UTC),
-            datetime(2026, 12, 25, 0, 0, 1, tzinfo=ET).astimezone(UTC),
-        ]
-    )
-    fetcher_roll = MagicMock(return_value=payload)
-    src_roll = YahooActionsBenchmarksSource(
-        now=lambda: next(ticks), payment_terms_fetcher=fetcher_roll
-    )
-    raw_stamp = datetime(2026, 12, 24, 23, 59, 58, tzinfo=ET).astimezone(UTC)
-    with patch.object(src_roll, "_raw_frame", return_value=(frame, raw_stamp)):
-        act_roll = src_roll.get_corporate_actions(["AAPL"], DEC_24)[0]
-    assert fetcher_roll.call_count == 1
+    cur_now = [datetime(2026, 12, 24, 23, 59, 59, tzinfo=ET).astimezone(UTC)]
+
+    def _roll_resp(*_a, **_kw) -> httpx.Response:
+        cur_now[0] = datetime(2026, 12, 25, 0, 0, 1, tzinfo=ET).astimezone(UTC)
+        return _ok_resp()
+
+    src_roll = AlpacaCorporateActionsSource(now=lambda: cur_now[0], get=_roll_resp)
+    act_roll = src_roll.get_corporate_actions(["AAPL"], DEC_24)[0]
     assert act_roll.payment_date is None
     assert act_roll.payment_observed_at is None
 
@@ -490,12 +477,17 @@ def test_bug2_pending_dividend_refresh_skips_late_observation_and_preserves_back
         pending = ledger.pending_dividend_actions()
         assert len(pending) == 1
 
-        # Catch-up run for TUE executed on WED via AlpacaSIPPriceSource wrapping YahooActionsBenchmarksSource.
-        fetcher = MagicMock(return_value=_alpaca_div_payload(MON, TUE))
-        yahoo = YahooActionsBenchmarksSource(now=lambda: _at(wed), payment_terms_fetcher=fetcher)
-        sip_wrapper = AlpacaSIPPriceSource(actions_source=yahoo, now=lambda: _at(wed))
+        # Catch-up run for TUE executed on WED via AlpacaSIPPriceSource wrapping AlpacaCorporateActionsSource.
+        called = {"count": 0}
+
+        def _late_pt_fetcher(*_a, **_kw):
+            called["count"] += 1
+            return _alpaca_div_payload(MON, TUE)
+
+        actions_src = AlpacaCorporateActionsSource(now=lambda: _at(wed), payment_terms_fetcher=_late_pt_fetcher)
+        sip_wrapper = AlpacaSIPPriceSource(actions_source=actions_src, now=lambda: _at(wed))
         assert sip_wrapper.enrich_dividend_payment_terms(pending, session=TUE) == list(pending)
-        assert fetcher.call_count == 0
+        assert called["count"] == 0
 
         # Catch-up run for TUE executed on WED via 1-arg enrich adapter stamping WED observation.
         late_source = _SimpleSource(
@@ -736,194 +728,6 @@ def test_bug3_t1_open_execution_separates_equity_from_unknown_etf_and_caps_same_
         assert "correlated_short" in reason_c
     finally:
         l3.close()
-
-
-# ---------------------------------------------------------------------------
-# Bug #4 (P1): record_due_outcomes corporate action coverage for unheld/exited
-# ---------------------------------------------------------------------------
-
-
-def _session_chain(start: date, count: int) -> list[date]:
-    days = [start]
-    for _ in range(count - 1):
-        days.append(next_session(days[-1]))
-    return days
-
-
-def test_bug4_record_due_outcomes_fetches_actions_for_unheld_and_exited_signals(
-    tmp_path: Path,
-) -> None:
-    days = _session_chain(FRI, 6)  # days[0]=FRI ref, days[1]=MON entry, days[5]=5d exit
-    ledger = PortfolioLedger(tmp_path / "outcomes.db", COHORT, Decimal("10000"))
-    try:
-        ex = SessionExecutor(ledger, _cfg())
-        # Unheld long signal experiencing a 10:1 split on days[3] (100 -> 10.50 => +5% gross return).
-        _record_signal(ledger, "sig-split", "SPLT", days[0], ref_close="100", direction="long")
-        # Unheld short signal experiencing a $2 cash dividend on days[4] (100 -> 98 => 0% total return).
-        _record_signal(ledger, "sig-div", "DIVS", days[0], ref_close="100", direction="short")
-        # Held & early-exited long signal: opened days[1], exited days[2], 2:1 split on days[4], exit close $55 => +10%.
-        exit_entry, exit_lot = _seed_lot(
-            ledger, "exited", "EXIT", "buy", 10, price="100", ref_session=days[0], opened_session=days[1]
-        )
-        ledger.record_session_complete(days[1], _at(days[1]))
-        exit_intent = OrderIntent(
-            "int-exit-close",
-            exit_entry.signal_ids,
-            COHORT,
-            "sell",
-            10,
-            session_close(days[1]),
-            days[2],
-            "next_session_open",
-            "pending",
-            None,
-            None,
-        )
-        ledger.stage_exit_intent(exit_intent, ((exit_lot, 10),))
-        ledger.apply_fill(
-            exit_intent,
-            Fill(
-                "fill-exit-close",
-                exit_intent.intent_id,
-                "sell",
-                days[2],
-                session_open(days[2]),
-                _at(days[2]),
-                Decimal("100"),
-                Decimal("100"),
-                10,
-                Decimal("0"),
-                Decimal("0"),
-                Decimal("0"),
-            ),
-        )
-        ledger.record_session_complete(days[2], _at(days[2]))
-
-        bars = {
-            ("SPLT", days[1]): _bar("SPLT", days[1], open_="100", close="100"),
-            ("SPLT", days[5]): _bar("SPLT", days[5], open_="10.50", close="10.50"),
-            ("DIVS", days[1]): _bar("DIVS", days[1], open_="100", close="100"),
-            ("DIVS", days[5]): _bar("DIVS", days[5], open_="98", close="98"),
-            ("EXIT", days[5]): _bar("EXIT", days[5], open_="55", close="55"),
-        }
-        actions = [
-            CorporateAction(
-                "act-splt-10x", "SPLT", days[3], "split", Decimal("10"), None, "yfinance", _at(days[3]), True
-            ),
-            CorporateAction(
-                "act-divs-2", "DIVS", days[4], "cash_dividend", None, Decimal("2"), "yfinance", _at(days[4]), True
-            ),
-            CorporateAction(
-                "act-exit-2x", "EXIT", days[4], "split", Decimal("2"), None, "yfinance", _at(days[4]), True
-            ),
-        ]
-        source = _SimpleSource(bars=bars, actions=actions)
-        actions_cache: dict[tuple[str, date], tuple[CorporateAction, ...] | None] = {}
-        written = ex.record_due_outcomes(
-            days[5],
-            "epoch",
-            {},
-            price_source=source,
-            fetched_actions_cache=actions_cache,
-        )
-        assert written == 3
-        by_sig = {o.signal_id: o for o in ex.metric_store.read_outcomes("epoch")}
-        assert by_sig["sig-split"].status == "valid"
-        assert by_sig["sig-split"].raw_return == Decimal("0.05")
-        assert by_sig["sig-div"].status == "valid"
-        assert by_sig["sig-div"].signed_return == Decimal("0")
-        assert by_sig["sig-exited"].status == "valid"
-        assert by_sig["sig-exited"].raw_return == Decimal("0.10")
-        # EXIT was held entering days[2] with a valid completed session_run -> skipped redundant fetch on days[2].
-        assert (("EXIT",), days[2]) not in source.action_calls
-        assert (("EXIT",), days[4]) in source.action_calls
-
-        # Replay with price_source=None performs zero fetches.
-        before = len(source.action_calls)
-        ex.record_due_outcomes(days[5], "epoch", {}, preserve_existing_valid=True, price_source=None)
-        assert len(source.action_calls) == before
-    finally:
-        ledger.close()
-
-
-def test_bug4_action_fetch_failures_and_pre_close_mark_invalid_while_db_errors_reraise(
-    tmp_path: Path,
-) -> None:
-    days = _session_chain(FRI, 6)
-    ledger = PortfolioLedger(tmp_path / "outcomes_err.db", COHORT, Decimal("10000"))
-    try:
-        ex = SessionExecutor(ledger, _cfg())
-        # Held healthy ticker AAPL across entire window.
-        _seed_lot(ledger, "aapl", "AAPL", "buy", 10, price="100", ref_session=days[0], opened_session=days[1])
-        ledger.record_session_complete(days[1], _at(days[1]))
-        for d in days[2:]:
-            ledger.record_marks(d, {"AAPL": _bar("AAPL", d, "105")}, _at(d), persist_all=True)
-            ledger.record_session_complete(d, _at(d))
-
-        # Unheld ticker whose intermediate action fetch raises.
-        _record_signal(ledger, "sig-fail", "FAIL", days[0])
-        # Unheld ticker whose fetched action is pre-close.
-        _record_signal(ledger, "sig-pre", "PREC", days[0])
-        # Unheld ticker whose fetched action conflicts with persisted action economics.
-        _record_signal(ledger, "sig-conf", "CONF", days[0])
-        persisted_conf = CorporateAction(
-            "conf-act", "CONF", days[2], "split", Decimal("2"), None, "yfinance", _at(days[2]), True
-        )
-        ledger.apply_corporate_actions(days[2], [persisted_conf], _at(days[2]))
-
-        class _FaultySource(_SimpleSource):
-            def get_corporate_actions(self, tickers: list[str], session: date):
-                if "FAIL" in tickers and session == days[3]:
-                    raise CorporateActionValidationError("provider outage")
-                if "PREC" in tickers and session == days[2]:
-                    return [
-                        CorporateAction(
-                            "pre-act",
-                            "PREC",
-                            days[2],
-                            "split",
-                            Decimal("2"),
-                            None,
-                            "yfinance",
-                            session_close(days[2]) - timedelta(minutes=1),
-                            True,
-                        )
-                    ]
-                if "CONF" in tickers and session == days[2]:
-                    return [replace(persisted_conf, ratio=Decimal("3"))]
-                return []
-
-        source = _FaultySource(
-            bars={
-                ("FAIL", days[1]): _bar("FAIL", days[1], "100"),
-                ("FAIL", days[5]): _bar("FAIL", days[5], "50"),
-                ("PREC", days[1]): _bar("PREC", days[1], "100"),
-                ("PREC", days[5]): _bar("PREC", days[5], "50"),
-                ("CONF", days[1]): _bar("CONF", days[1], "100"),
-                ("CONF", days[5]): _bar("CONF", days[5], "50"),
-            }
-        )
-        ex.record_due_outcomes(days[5], "epoch", {}, price_source=source)
-        by_sig = {o.signal_id: o for o in ex.metric_store.read_outcomes("epoch")}
-        assert by_sig["sig-aapl"].status == "valid"
-        assert by_sig["sig-fail"].status == "invalid"
-        assert by_sig["sig-fail"].invalid_reason == "unavailable_actions:CorporateActionValidationError"
-        assert by_sig["sig-fail"].raw_return is None
-        assert by_sig["sig-pre"].status == "invalid"
-        assert by_sig["sig-pre"].invalid_reason == "unavailable_actions:pre_close"
-        assert by_sig["sig-conf"].status == "invalid"
-        assert by_sig["sig-conf"].invalid_reason == "conflicting_corporate_action"
-
-        # Internal DB errors outside the provider fetch boundary MUST still propagate.
-        with (
-            patch.object(
-                ex, "_has_verified_held_action_coverage", side_effect=sqlite3.OperationalError("db locked")
-            ),
-            pytest.raises(sqlite3.OperationalError, match="db locked"),
-        ):
-            ex.record_due_outcomes(days[5], "epoch", {}, price_source=source)
-    finally:
-        ledger.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1251,33 +1055,29 @@ def test_bug11_bar_max_age_hours_propagates_across_fetch_borrow_bridge_and_marks
             return_value=processed_48h_later,
         ),
     ):
-        # Default (omitted -> 24h) fails stale on 48h-old bars and benchmarks.
+        # Default (omitted -> 24h) fails stale on 48h-old governed bars while benchmarks are decoupled (G3).
         default_bundle = SessionExecutor.fetch_input_bundle(
             MON,
             ("AAPL",),
             source,
-            metric_store=MagicMock(),
-            epoch_id="epoch",
-            cohort_ids_by_ticker={"AAPL": (COHORT,)},
+            governed=True,
             processed_at=processed_48h_later,
-            persist=True,
         )
         assert "AAPL" in default_bundle.governed_failure_map
-        assert "SPY" in default_bundle.governed_failure_map
+        assert "SPY" not in default_bundle.governed_failure_map
+        assert default_bundle.benchmarks == {}
 
         # Configured 72h passes both governed bar and benchmark validation.
         wide_bundle = SessionExecutor.fetch_input_bundle(
             MON,
             ("AAPL", "SHRT"),
             source,
-            metric_store=MagicMock(),
-            epoch_id="epoch",
-            cohort_ids_by_ticker={"AAPL": (COHORT,), "SHRT": (COHORT,)},
+            governed=True,
             processed_at=processed_48h_later,
-            persist=True,
             max_fetch_age=timedelta(hours=72),
         )
         assert wide_bundle.governed_failure_map == {}
+        assert ("SPY", MON) in wide_bundle.benchmarks
 
     # Full P0 execution with open short (accrue_borrow), pending entry (ExecutionBridge), and record_marks.
     ledger = PortfolioLedger(tmp_path / "age72.db", COHORT, Decimal("10000"))
@@ -1399,15 +1199,13 @@ def test_bug14_historical_replay_benchmarks_and_reference_bars_respect_processed
             hist_session,
             ("AAPL",),
             hist_source,
-            metric_store=MagicMock(),
-            epoch_id="epoch",
-            cohort_ids_by_ticker={"AAPL": (COHORT,)},
+            governed=True,
             processed_at=hist_now,
-            persist=True,
         )
         assert bundle.governed_failure_map == {}
+        assert ("SPY", hist_session) in bundle.benchmarks
 
-        # Stale relative to historical processed_at still fails closed.
+        # Stale benchmark relative to historical processed_at is skipped cleanly (G3) without governed failure.
         stale_bm_source = _SimpleSource(
             bars={("AAPL", hist_session): hist_bar},
             benchmarks=_benchmarks(hist_session, fetched_at=hist_now - timedelta(hours=25)),
@@ -1416,13 +1214,11 @@ def test_bug14_historical_replay_benchmarks_and_reference_bars_respect_processed
             hist_session,
             ("AAPL",),
             stale_bm_source,
-            metric_store=MagicMock(),
-            epoch_id="epoch",
-            cohort_ids_by_ticker={"AAPL": (COHORT,)},
+            governed=True,
             processed_at=hist_now,
-            persist=True,
         )
-        assert set(stale_bundle.governed_failure_map) == {"SPY", "BIL"}
+        assert stale_bundle.governed_failure_map == {}
+        assert stale_bundle.benchmarks == {}
 
         # ensure_reference_bars succeeds for historical processed_at, fails stale/future relative to it.
         resolved = ensure_reference_bars(hist_source, {"AAPL"}, hist_session, hist_now)
@@ -1458,9 +1254,7 @@ def test_bug14_historical_replay_benchmarks_and_reference_bars_respect_processed
 # ---------------------------------------------------------------------------
 
 
-def test_bug15_trading_calendar_lru_cache_and_oct_2027_lookahead_cliff(
-    tmp_path: Path,
-) -> None:
+def test_bug15_trading_calendar_lru_cache_hits() -> None:
     from tradingagents.strategies import trading_calendar as tc
 
     for fn in (
@@ -1478,120 +1272,6 @@ def test_bug15_trading_calendar_lru_cache_and_oct_2027_lookahead_cliff(
     assert tc.is_session(MON) is True
     assert tc.is_session(MON) is True
     assert tc.is_session.cache_info().hits >= 1
-
-    # Near XNYS last_session (2027-12-03): 30-session forward window exceeds calendar bounds.
-    last_cal = tc._XNYS.last_session.date()
-    late_session = tc.previous_session(tc.previous_session(last_cal))
-    entry_5d = late_session
-    for _ in range(4):
-        entry_5d = tc.previous_session(entry_5d)
-    ref_5d = tc.previous_session(entry_5d)
-
-    ledger = PortfolioLedger(tmp_path / "cliff.db", COHORT, Decimal("10000"))
-    try:
-        ex = SessionExecutor(ledger, _cfg())
-        _record_signal(ledger, "sig-late-5d", "AAPL", ref_5d)
-        _record_signal(ledger, "sig-same-day-last", "MSFT", last_cal)
-
-        # Must NOT raise ValueError / RequestedSessionOutOfBounds on late_session or last_cal.
-        due = ex.due_outcome_signals(late_session, "epoch")
-        assert [(sig.signal_id, win) for sig, win in due] == [("sig-late-5d", 5)]
-
-        plan = ex.outcome_dependency_plan(late_session)
-        assert plan["AAPL"] == {"price": True, "actions": True}
-
-        due_last = ex.due_outcome_signals(last_cal, "epoch")
-        assert ("sig-late-5d", 5) in [(sig.signal_id, win) for sig, win in due_last]
-        assert all(sig.signal_id != "sig-same-day-last" for sig, _ in due_last)
-        assert "MSFT" not in ex.outcome_dependency_plan(last_cal)
-    finally:
-        ledger.close()
-
-
-def test_bug15_due_outcome_signals_avoids_n_plus_1_and_record_accepts_due_kwarg(
-    tmp_path: Path,
-) -> None:
-    days = _session_chain(FRI, 8)
-    ledger = PortfolioLedger(tmp_path / "perf.db", COHORT, Decimal("10000"))
-    try:
-        ex = SessionExecutor(ledger, _cfg())
-        _record_signal(ledger, "sig-old", "OLD", days[0])
-        _record_signal(ledger, "sig-due", "DUE", days[1])
-        _record_signal(ledger, "sig-immature", "NEW", days[5])
-
-        # Record 5d outcome for sig-old on days[5] so it is already completed on days[6].
-        ex.record_due_outcomes(
-            days[5],
-            "epoch",
-            {
-                ("OLD", days[1]): _bar("OLD", days[1], "100"),
-                ("OLD", days[5]): _bar("OLD", days[5], "102"),
-            },
-        )
-
-        with patch.object(
-            ledger, "signal_observation", wraps=ledger.signal_observation
-        ) as obs_spy:
-            due = ex.due_outcome_signals(days[6], "epoch")
-        assert [(sig.signal_id, win) for sig, win in due] == [("sig-due", 5)]
-        # signal_observation invoked ONLY for the 1 due signal, not completed/immature ones.
-        assert obs_spy.call_count == 1
-        assert obs_spy.call_args.args == ("sig-due",)
-
-        # Passing precomputed due=... avoids a redundant second due_outcome_signals scan.
-        with patch.object(
-            ex,
-            "due_outcome_signals",
-            side_effect=AssertionError("should not re-scan when due is supplied"),
-        ):
-            written = ex.record_due_outcomes(
-                days[6],
-                "epoch",
-                {
-                    ("DUE", days[2]): _bar("DUE", days[2], "100"),
-                    ("DUE", days[6]): _bar("DUE", days[6], "105"),
-                },
-                due=due,
-            )
-        assert written == 1
-    finally:
-        ledger.close()
-
-
-def test_backfilled_unheld_outcome_without_held_coverage_marks_invalid(
-    tmp_path: Path,
-) -> None:
-    days = _session_chain(FRI, 7)  # days[5] is 5d exit, days[6] is later backfill run
-    ledger = PortfolioLedger(tmp_path / "backfill.db", COHORT, Decimal("10000"))
-    try:
-        ex = SessionExecutor(ledger, _cfg())
-        # Held ticker with verified session_runs across every day in (days[1], days[5]].
-        _seed_lot(
-            ledger, "held", "HELD", "buy", 10, price="100", ref_session=days[0], opened_session=days[1]
-        )
-        ledger.record_session_complete(days[1], _at(days[1]))
-        for d in days[2:6]:
-            ledger.record_marks(d, {"HELD": _bar("HELD", d, "110")}, _at(d), persist_all=True)
-            ledger.record_session_complete(d, _at(d))
-
-        # Unheld ticker that happens to have raw entry/exit marks (e.g., 2:1 split inside window).
-        _record_signal(ledger, "sig-unheld", "SPLT", days[0], ref_close="100")
-        raw_bars = {
-            ("SPLT", days[1]): _bar("SPLT", days[1], "100"),
-            ("SPLT", days[5]): _bar("SPLT", days[5], "50"),
-        }
-        source = _SimpleSource()
-        written = ex.record_due_outcomes(days[6], "epoch", raw_bars, price_source=source)
-        assert written == 2
-        assert source.action_calls == []  # allow_fetch=False when exit_session < session
-        by_sig = {o.signal_id: o for o in ex.metric_store.read_outcomes("epoch")}
-        assert by_sig["sig-held"].status == "valid"
-        assert by_sig["sig-held"].raw_return == Decimal("0.1")
-        assert by_sig["sig-unheld"].status == "invalid"
-        assert by_sig["sig-unheld"].invalid_reason == "unavailable_actions:backfill_unverified"
-        assert by_sig["sig-unheld"].raw_return is None
-    finally:
-        ledger.close()
 
 
 def test_bug14_ensure_reference_bars_accepts_bar_cached_between_processed_at_and_call() -> None:
@@ -1632,6 +1312,8 @@ def test_intent_meta_contract_canonical_ratio_fail_closed_decode_and_consumed_li
         "strategy_tags",
         "risk_tags",
         "annualized_volatility",
+        "candidate_annualized_volatility",
+        "staged_cap_notional",
         "exit_reason",
         "signal_ref_close",
         "split_adjustment_ratio",

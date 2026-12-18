@@ -673,12 +673,16 @@ def test_16_cohort_three_session_heterogeneous_unified_vs_isolated_parity(
             epoch_id = owner._epoch_id
             assert epoch_id is not None
             assert owner._metric_store.load_epoch(epoch_id).status == "open"
-            # Verify Session 1 (0 open lots!) persisted governed benchmark bars in marks
-            # so staging crash-resume with bundle=None still resolves execution reference bars.
-            s1_ref_bars = owner.cohorts[0].executor.validated_execution_reference_bars(
-                S1, epoch_id, bundle=None
-            )
-            assert {"SPY", "BIL"} <= set(s1_ref_bars)
+            # Verify Session 1 (0 open lots!) persisted decoupled benchmark observations
+            # (benchmarks no longer live in governed `marks` under G3).
+            s1_benchmarks = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT symbol FROM benchmark_observations WHERE session = ? AND valid = 1",
+                    (S1.isoformat(),),
+                ).fetchall()
+            }
+            assert {"SPY", "BIL"} <= s1_benchmarks
 
             # --- Session 2 (T1 — exact gen_007 repro) ---
             # Early cohorts (horizon_30d_*) fill nothing; 3m/6m/1y fill disjoint tickers.
@@ -834,7 +838,6 @@ def test_16_cohort_three_session_heterogeneous_unified_vs_isolated_parity(
     [
         "validated_execution_reference_bars",
         "read_signals",
-        "record_due_outcomes",
         "fetch_input_bundle",
         "validate_execution_input_bundle",
         "execute_open_and_mark_validate_bundle",
@@ -888,16 +891,6 @@ def test_negative_epoch_safety_matrix(
             # Exact gen_007 amplifier site on S2.
             with patch.object(
                 SessionExecutor, "validated_execution_reference_bars", side_effect=_boom
-            ):
-                with pytest.raises(expected_type):
-                    _run_session_at(owner, price_source, S2)
-        elif site == "record_due_outcomes":
-            # Force due_outcome_signals non-empty and inject fault in record_due_outcomes.
-            with (
-                patch.object(
-                    SessionExecutor, "due_outcome_signals", return_value=((object(), 5),)
-                ),
-                patch.object(SessionExecutor, "record_due_outcomes", side_effect=_boom),
             ):
                 with pytest.raises(expected_type):
                     _run_session_at(owner, price_source, S2)

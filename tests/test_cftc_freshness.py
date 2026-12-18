@@ -66,20 +66,6 @@ def test_release_boundary_and_holiday_delay_using_zip_dates(monkeypatch, acquire
     assert result["coverage"]["mode"] == "report_date_freshness"
 
 
-def test_as_of_date_in_form_column_supported(monkeypatch):
-    result = fetch(
-        install(
-            monkeypatch,
-            latest="2027-01-12",
-            acquired="2027-01-15T21:00:00+00:00",
-            col="As_of_Date_in_Form_YYYY-MM-DD",
-        ),
-        "2027-01-15",
-    )
-    assert "error" not in result
-    assert result["gold"]["observation_date"] == "2027-01-12"
-
-
 def test_unpublished_future_row_is_not_used(monkeypatch):
     result = fetch(install(monkeypatch, latest="2026-10-20", acquired="2026-10-21T22:00:00+00:00"))
     assert "error" not in result

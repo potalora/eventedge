@@ -139,7 +139,7 @@ class DroughtMonitorSource:
                 operation="severity",
                 params=params,
                 headers={"Accept": "application/json"},
-                timeout=60,
+                timeout=(5.0, 15.0),
                 stream=True,
             )
             try:

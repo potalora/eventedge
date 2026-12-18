@@ -35,6 +35,7 @@ if str(_SCRIPT_REPO_ROOT) not in sys.path:
 
 from tradingagents.cli import SECRET_ENV_ALLOWLIST
 from tradingagents.strategies.data_sources.http_client import strip_url_query
+from tradingagents.strategies.execution.alpaca_daily_bar import HISTORICAL_DELAY
 from tradingagents.strategies.trading_calendar import (
     is_session,
     latest_completed_session,
@@ -100,7 +101,7 @@ def _snapshot_live_hashes(repo_root: Path) -> dict[str, str | None]:
 
 def _resolve_sessions(raw: str | None) -> tuple[str, str]:
     if raw is None:
-        s2 = latest_completed_session()
+        s2 = latest_completed_session(datetime.now(timezone.utc) - HISTORICAL_DELAY)
         s1 = previous_session(s2)
         return s1.isoformat(), s2.isoformat()
     parts = [p.strip() for p in raw.split(",") if p.strip()]

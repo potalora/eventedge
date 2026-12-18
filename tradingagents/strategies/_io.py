@@ -65,7 +65,7 @@ class SourceTaxonomy:
     accounting_sources: frozenset[str] = frozenset(
         {
             "alpaca_sip",
-            "yfinance_actions_benchmarks",
+            "alpaca_corporate_actions",
         }
     )
     strategy_sources: frozenset[str] = frozenset(

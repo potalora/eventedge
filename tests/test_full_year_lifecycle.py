@@ -56,8 +56,7 @@ from tradingagents.strategies.data_sources.usda_source import condition_scope
 from tradingagents.strategies.execution import MarketBar
 from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaBarFailure, AlpacaHistoricalSIPSource
 from tradingagents.strategies.execution.price_source import AdjustedClose
-from tradingagents.strategies.metrics.models import OUTCOME_WINDOWS, SignalMetricRecord
-from tradingagents.strategies.metrics.outcomes import OutcomeCalculator
+from tradingagents.strategies.metrics.models import SignalMetricRecord
 from tradingagents.strategies.modules.base import Candidate
 from tradingagents.strategies.modules.earnings_call import EarningsCallStrategy
 from tradingagents.strategies.modules.weather_ag import AG_TICKERS_FULL, AG_TICKERS_WINTER, WeatherAgStrategy
@@ -253,7 +252,7 @@ def _wire_offline_research_data(runner: DailyRunner) -> None:
 
     def _fetch_missing(tickers: list[str], start: str, end: str, **_kwargs: Any) -> dict[str, pd.DataFrame]:
         s_day = date.fromisoformat(str(start))
-        end_inc = date.fromisoformat(str(end)) - timedelta(days=1)
+        end_inc = date.fromisoformat(str(end))
         if not is_session(end_inc):
             end_inc = previous_session(end_inc)
         out: dict[str, pd.DataFrame] = {}
@@ -894,101 +893,6 @@ class TestApril2027GrowingSeasonFlip:
         noaa_lag = svc_lag.fetch_noaa_data("2027-04-01", "2027-04-01")
         assert "error" not in noaa_lag and noaa_lag["coverage"]["complete"] is True
         assert noaa_lag["observation_lag_days"] == 1 and noaa_lag["observation_date"] == "2027-03-31"
-
-
-# ===========================================================================
-# 5. Signal Maturity Outcomes (5d, 10d, 20d, 30d + 60d + Delisted Resilience)
-# ===========================================================================
-
-
-class TestSignalMaturityOutcomes:
-    """Verify _record_due_outcomes fires cleanly at each exact maturity window."""
-
-    def test_due_outcomes_fire_at_5d_10d_20d_30d_and_60d_window(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        assert OUTCOME_WINDOWS == (5, 10, 20, 30)
-        sessions = _xnys_sessions(date(2027, 1, 4), 62)
-        s0, entry_session = sessions[0], sessions[1]
-        due_map = {w: held_session(entry_session, w) for w in OUTCOME_WINDOWS}
-        due_60 = held_session(entry_session, 60)
-
-        bar_overrides = {
-            ("AAPL", sess): (Decimal("100") + Decimal(i), Decimal("101") + Decimal(i), Decimal("99") + Decimal(i), Decimal("100.5") + Decimal(i))
-            for i, sess in enumerate(sessions)
-        }
-        clock = _SimulatedClock(session_close(s0) + timedelta(minutes=20))
-        clock.install(monkeypatch)
-        strat = ScriptedStrategy("maturity_strat", schedule={s0.isoformat(): [_make_candidate("AAPL", s0, strategy="maturity_strat")]})
-        source = ScenarioPriceSource(bar_overrides=bar_overrides)
-        runner = _build_runner(tmp_path, price_source=source, strategies=[strat])
-        try:
-            with _patched_committee(0.15):
-                store = runner._metric_store
-                for sess in sessions[:32]:
-                    clock.set_post_close(sess)
-                    assert next(iter(runner.run_daily(sess.isoformat()).values()))["execution_valid"] is True
-                    matured = {o.holding_sessions: o for o in store.read_outcomes(runner._epoch_id)}
-                    expected = {w for w, due_d in due_map.items() if sess >= due_d}
-                    assert set(matured.keys()) == expected
-                    for w in expected:
-                        rec = matured[w]
-                        entry_open = bar_overrides[("AAPL", entry_session)][0]
-                        exit_close = bar_overrides[("AAPL", due_map[w])][3]
-                        assert rec.status == "valid" and rec.entry_price == entry_open and rec.exit_price == exit_close
-                        assert rec.raw_return == (exit_close - entry_open) / entry_open == rec.signed_return
-
-                # Idempotent replay on 30d maturity session must not duplicate outcomes.
-                before = len(store.read_outcomes(runner._epoch_id))
-                runner.run_daily(due_map[30].isoformat())
-                assert len(store.read_outcomes(runner._epoch_id)) == before
-
-                # 60d horizon calculation via OutcomeCalculator over exact XNYS bars.
-                sig = runner.cohorts[0].ledger.read_signals(s0, s0)[0]
-                metric_sig = SignalMetricRecord(
-                    sig.event_key, sig.signal_id, sig.epoch_id, sig.policy_id, sig.strategy, sig.ticker, sig.direction, sig.decision_at, sig.reference_session
-                )
-                bars_60 = {
-                    **source.get_daily_bars(["AAPL"], entry_session, entry_session, adjusted=False),
-                    **source.get_daily_bars(["AAPL"], due_60, due_60, adjusted=False),
-                }
-                out_60 = OutcomeCalculator().build(metric_sig, 60, bars_60)
-                assert out_60.status == "valid" and out_60.exit_session == due_60
-                assert out_60.raw_return == (bar_overrides[("AAPL", due_60)][3] - bar_overrides[("AAPL", entry_session)][0]) / bar_overrides[("AAPL", entry_session)][0]
-                assert _assert_conservation(runner, s0, sessions[31]) == 32
-        finally:
-            runner.close()
-
-    def test_delisted_signal_outcome_fails_gracefully_without_aborting_tier1_accounting(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        sessions = _xnys_sessions(date(2027, 1, 11), 8)
-        s0, s_entry = sessions[0], sessions[1]
-        due_5d = held_session(s_entry, 5)
-        clock = _SimulatedClock(session_close(s0) + timedelta(minutes=20))
-        clock.install(monkeypatch)
-        strat = ScriptedStrategy("delist_strat", schedule={s0.isoformat(): [_make_candidate("DLST", s0, strategy="delist_strat")]})
-
-        class _DelistingPriceSource(ScenarioPriceSource):
-            def get_daily_bars(self, tickers: list[str], start_session: date, end_session_inclusive: date, adjusted: bool = False) -> dict[tuple[str, date], MarketBar]:
-                bars = super().get_daily_bars(tickers, start_session, end_session_inclusive, adjusted=adjusted)
-                if start_session >= due_5d:
-                    bars.pop(("DLST", start_session), None)
-                return bars
-
-        runner = _build_runner(tmp_path, price_source=_DelistingPriceSource(default_price=Decimal("50")), strategies=[strat])
-        try:
-            with _patched_committee(abstain=True):
-                for sess in sessions:
-                    clock.set_post_close(sess)
-                    row = next(iter(runner.run_daily(sess.isoformat()).values()))
-                    assert row["error"] is False and row["execution_valid"] is True
-
-                outcomes = [o for o in runner._metric_store.read_outcomes(runner._epoch_id) if o.ticker == "DLST" and o.holding_sessions == 5]
-                assert len(outcomes) == 1 and outcomes[0].status == "invalid" and outcomes[0].invalid_reason == "missing_exit_bar"
-                assert _assert_conservation(runner, s0, sessions[-1]) == len(sessions)
-        finally:
-            runner.close()
 
 
 # ===========================================================================

@@ -38,14 +38,11 @@ def normalize_tickers(tickers: list[str]) -> list[str]:
 
 
 class YFinanceSource:
-    """Data source backed by the yfinance library.
+    """Offline historical data source backed by the yfinance library.
 
-    Provides raw price history, ETF returns, VIX data, and earnings dates.
-    Execution and ledger code must use ``AlpacaPriceSource`` /
-    ``YahooActionsBenchmarksSource`` rather than this strategy-screen
-    DataFrame interface.
-    All results are cached in-memory for the duration of one generation run;
-    call ``clear_cache()`` between generations.
+    Retained strictly for offline ``scripts/run_historical_source_acceptance.py``
+    replay. Live execution, corporate actions, benchmarks, and Tier-2 equity
+    history use authenticated Alpaca SIP / Alpaca Corporate Actions v1 / FRED.
     """
 
     name: str = "yfinance"
@@ -114,18 +111,25 @@ class YFinanceSource:
 
         try:
             yf_tickers = normalize_tickers(tickers)
-            df = provider_call("yfinance", "history", lambda: yf.download(
-                yf_tickers,
-                start=start,
-                end=end,
-                auto_adjust=False,
-                progress=False,
-                timeout=provider_timeout("yfinance", 30),
-            ))
-            if not isinstance(df, pd.DataFrame) or df.empty:
-                # yfinance also returns an empty frame for swallowed HTTP failures;
-                # research history needs explicit usable observations.
-                raise SourceFetchError("Yahoo research history unavailable", reason_code="invalid_response")
+
+            def _download_prices() -> pd.DataFrame:
+                frame = yf.download(
+                    yf_tickers,
+                    start=start,
+                    end=end,
+                    auto_adjust=False,
+                    progress=False,
+                    timeout=provider_timeout("yfinance", 30),
+                )
+                if not isinstance(frame, pd.DataFrame) or frame.empty:
+                    # yfinance swallows HTTP 429 into an empty frame; retry inside provider_call.
+                    raise SourceFetchError(
+                        "Yahoo research history unavailable",
+                        reason_code="provider_maintenance",
+                    )
+                return frame
+
+            df = provider_call("yfinance", "history", _download_prices)
 
             # Remap normalized ticker names back to original names so callers
             # can continue using original ticker symbols (e.g. BRK/B).
@@ -168,16 +172,23 @@ class YFinanceSource:
         ensure_yfinance_tz_cache()
 
         try:
-            df = provider_call("yfinance", "history", lambda: yf.download(
-                "^VIX",
-                start=start,
-                end=end,
-                auto_adjust=False,
-                progress=False,
-                timeout=provider_timeout("yfinance", 30),
-            ))
-            if not isinstance(df, pd.DataFrame) or df.empty:
-                raise SourceFetchError("Yahoo VIX history unavailable", reason_code="invalid_response")
+            def _download_vix() -> pd.DataFrame:
+                frame = yf.download(
+                    "^VIX",
+                    start=start,
+                    end=end,
+                    auto_adjust=False,
+                    progress=False,
+                    timeout=provider_timeout("yfinance", 30),
+                )
+                if not isinstance(frame, pd.DataFrame) or frame.empty:
+                    raise SourceFetchError(
+                        "Yahoo VIX history unavailable",
+                        reason_code="provider_maintenance",
+                    )
+                return frame
+
+            df = provider_call("yfinance", "history", _download_vix)
             # Flatten MultiIndex if present (single ticker)
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.get_level_values(0)

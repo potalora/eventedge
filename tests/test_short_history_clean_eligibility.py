@@ -168,7 +168,7 @@ def test_short_history_candidates_stay_clean_across_16_books_and_replay(
         excluded = set(short_tickers)
         for cohort in orchestrator.cohorts:
             ledger = cohort.ledger
-            assert set(_observed_intent_volatility(cohort)) == {"OPEN", "PENDING", "NCL"}
+            assert set(_observed_intent_volatility(cohort)) == {"NCL"}
             assert not any(
                 signal.ticker in excluded
                 for signal in ledger.read_signals(

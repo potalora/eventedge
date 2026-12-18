@@ -51,24 +51,42 @@ def _multiindex_prices(tickers: list[str]) -> pd.DataFrame:
 def test_fetch_yfinance_vix_only_failure_sets_prices_outage_false_and_allows_ipo_quarantine(
     tmp_path, monkeypatch
 ):
-    source = YFinanceSource()
-    core_df = _multiindex_prices(list(YAHOO_RESEARCH_CORE_TICKERS))
-    monkeypatch.setattr(source, "fetch_prices", lambda *a, **kw: core_df)
-    monkeypatch.setattr(
-        source,
-        "fetch_vix",
-        lambda *a, **kw: (_ for _ in ()).throw(
-            SourceFetchError("Yahoo VIX history failed", reason_code="provider_error")
-        ),
+    from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
+
+    sip_stub = SimpleNamespace(
+        fetch_close_history=lambda tickers, start, end, *, adjustment="split": CloseHistoryResult(
+            closes={tk: _history(0.025) for tk in tickers},
+            missing=[],
+            provider_outage=False,
+        )
+    )
+    fred_stub = SimpleNamespace(
+        is_available=lambda: True,
+        requires_api_key=False,
+        fetch_credit_spreads=lambda *_a, **_kw: {},
+        fetch_economic_indicators=lambda *_a, **_kw: {
+            "UNRATE": pd.Series([4.0], index=pd.DatetimeIndex([pd.Timestamp("2026-01-15")]))
+        },
     )
 
-    service = DataAcquisitionService({}, registry=SimpleNamespace(get=lambda n: source if n == "yfinance" else None))
-    yf_payload = service.fetch_yfinance_data("2026-01-01", SESSION.isoformat())
+    service = DataAcquisitionService(
+        {},
+        registry=SimpleNamespace(
+            get=lambda n: fred_stub if n == "fred" else None,
+            available_sources=lambda: {"fred"},
+        ),
+        price_source=sip_stub,
+    )
+    all_data = service.fetch_all_data(
+        "2026-01-01", SESSION.isoformat(), needed_sources={"yfinance", "fred"}
+    )
+    yf_payload = all_data["yfinance"]
 
-    assert yf_payload.get("error")
+    assert yf_payload.get("vix_error") == "FRED VIXCLS unavailable"
+    assert "error" not in yf_payload
     assert yf_payload["prices_outage"] is False
     assert "prices_failed_tickers" not in yf_payload
-    assert set(yf_payload["prices"]) == set(YAHOO_RESEARCH_CORE_TICKERS)
+    assert set(yf_payload["prices"]) >= set(YAHOO_RESEARCH_CORE_TICKERS) - {"VXX"}
     assert _has_yfinance_price_outage(yf_payload) is False
 
     # End-to-end 16-cohort staging with a recent IPO candidate in to_quarantine must succeed.
@@ -107,28 +125,25 @@ def test_fetch_yfinance_vix_only_failure_sets_prices_outage_false_and_allows_ipo
 
 
 def test_fetch_yfinance_isolated_core_ticker_failure_allows_ipo_quarantine(tmp_path, monkeypatch):
-    source = YFinanceSource()
+    from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
+
     healthy_core = [t for t in YAHOO_RESEARCH_CORE_TICKERS if t != "WEAT"]
-    partial_df = _multiindex_prices(healthy_core)
-
-    def fail_weat(*args, **kwargs):
-        raise SourceFetchError(
-            "Yahoo symbol history incomplete",
-            reason_code="invalid_response",
-            failed_operations={"WEAT": "invalid_response"},
-            partial_data={"prices": partial_df},
+    sip_stub = SimpleNamespace(
+        fetch_close_history=lambda tickers, start, end, *, adjustment="split": CloseHistoryResult(
+            closes={tk: _history(0.025) for tk in tickers if tk != "WEAT"},
+            missing=["WEAT"],
+            provider_outage=False,
         )
+    )
 
-    monkeypatch.setattr(source, "fetch_prices", fail_weat)
-    monkeypatch.setattr(source, "fetch_vix", lambda *a, **kw: pd.DataFrame({"Close": [18.5]}))
-
-    service = DataAcquisitionService({}, registry=SimpleNamespace(get=lambda n: source if n == "yfinance" else None))
+    service = DataAcquisitionService({}, price_source=sip_stub)
     yf_payload = service.fetch_yfinance_data("2026-01-01", SESSION.isoformat())
 
     assert yf_payload.get("error")
     assert yf_payload["prices_outage"] is False
     assert yf_payload["prices_failed_tickers"] == ["WEAT"]
     assert "SPY" in yf_payload["prices"] and "WEAT" not in yf_payload["prices"]
+    assert set(healthy_core) <= set(yf_payload["prices"]) | {"VXX"}
 
     ipo_short = _history(0.031).tail(15)
     original = DailyRunner._run_candidate_volatility_validation

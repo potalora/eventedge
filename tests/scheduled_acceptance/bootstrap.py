@@ -18,7 +18,7 @@ import time
 from types import ModuleType
 
 REAL_DATETIME = clock_module.datetime
-SYMBOLS = ['SPY', 'BIL', 'SHY', 'TLT', 'VTI', 'VT', 'DBA', 'AAPL', 'MSFT', 'GOOGL', 'AMZN', 'META', 'NVDA', 'TSLA', 'JPM']
+SYMBOLS = ['SPY', 'BIL', 'SHY', 'TLT', 'VTI', 'VT', 'DBA', 'AAPL', 'MSFT', 'GOOGL', 'AMZN', 'META', 'NVDA', 'TSLA', 'JPM', 'GIS', 'KO', 'MDLZ', 'MOO', 'PEP']
 
 
 def scenario():
@@ -208,6 +208,29 @@ def _install():
                     }
                 ]
             )
+        if 'finnhub.io' in url and url.endswith('/stock/peers'):
+            return fixture.response([])
+        if 'finnhub.io' in url and url.endswith('/stock/profile2'):
+            from tradingagents.strategies.data_sources.enrichment_source import KNOWN_ETF_SYMBOLS
+
+            sym = str(params.get('symbol') or '').strip().upper()
+            if not sym or sym in KNOWN_ETF_SYMBOLS:
+                return fixture.response({})
+            return fixture.response({
+                'ticker': sym,
+                'name': f'{sym} Corporation',
+                'finnhubIndustry': 'Semiconductors' if sym == 'NVDA' else 'Technology',
+                'marketCapitalization': 1_000_000.0,
+            })
+        if 'data.alpaca.markets' in url and '/v1/corporate-actions' in url:
+            return fixture.response({
+                'corporate_actions': {
+                    'cash_dividends': [],
+                    'forward_splits': [],
+                    'reverse_splits': [],
+                },
+                'next_page_token': None,
+            })
         result = fixture.http(method, url, **kwargs)
         if 'quickstats.nass.usda.gov' in url and params.get('commodity_desc') == 'WHEAT' and int(params['year']) > fixture.session.year:
             # NASS fall winter wheat is labeled with the next harvest year.
@@ -220,6 +243,7 @@ def _install():
 
             et = ZoneInfo('America/New_York')
             body = result.json()
+            adj = str(params.get('adjustment') or 'raw').lower()
             groups = body['bars'].values() if isinstance(body['bars'], dict) else [body['bars']]
             for rows in groups:
                 for row in rows:
@@ -230,6 +254,10 @@ def _install():
                         .isoformat()
                         .replace('+00:00', 'Z')
                     )
+                    if adj in ('split', 'dividend', 'all'):
+                        for fld in ('o', 'h', 'l', 'c'):
+                            if fld in row:
+                                row[fld] = float(row[fld])
             result = fixture.response(body)
         result.url = url
         return result

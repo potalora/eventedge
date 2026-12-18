@@ -14,7 +14,6 @@ from .models import (
     SignalMetricRecord,
     StrategyHealthRecord,
 )
-from .outcomes import DirectionalAccuracy, OutcomeCalculator, directional_accuracy
 from .store import MetricStore
 
 __all__ = [
@@ -27,15 +26,12 @@ __all__ = [
     "HealthStatus",
     "MetricEpoch",
     "MetricStore",
-    "DirectionalAccuracy",
-    "OutcomeCalculator",
     "OutcomeRecord",
     "OutcomeStatus",
     "SignalMetricRecord",
     "StrategyHealthRecord",
     "XNYSCalendar",
     "event_key",
-    "directional_accuracy",
     "signal_id",
     "classify_strategy_run",
 ]

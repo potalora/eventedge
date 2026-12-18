@@ -30,11 +30,7 @@ from tradingagents.strategies.execution.price_source import (
     CandidateBarAttempt,
     CandidateBarResolution,
 )
-from tradingagents.strategies.metrics.models import OutcomeRecord, SignalMetricRecord
-from tradingagents.strategies.metrics.outcomes import (
-    OutcomeCalculator,
-    directional_accuracy,
-)
+from tradingagents.strategies.metrics.models import SignalMetricRecord
 from tradingagents.strategies.state.generation_db import GenerationDB
 from tradingagents.strategies.modules.base import Candidate
 
@@ -133,96 +129,6 @@ def state(state_dir):
 
 
 # ---------------------------------------------------------------------------
-# Test: exact-session derived outcomes
-# ---------------------------------------------------------------------------
-
-
-class TestExactSessionOutcomes:
-    def test_five_session_outcome_uses_next_session_open(self):
-        signal = SignalMetricRecord(
-            event_key="event-aapl",
-            signal_id="signal-aapl",
-            epoch_id="epoch",
-            policy_id="30d",
-            strategy="fake_strat",
-            ticker="AAPL",
-            direction="long",
-            decision_at=datetime(2026, 8, 3, 20, tzinfo=UTC),
-            reference_session=date(2026, 8, 3),
-        )
-        bars = {
-            ("AAPL", date(2026, 8, 4)): MarketBar(
-                "AAPL",
-                date(2026, 8, 4),
-                Decimal("100"),
-                Decimal("101"),
-                Decimal("99"),
-                Decimal("101"),
-                "fixture",
-                datetime(2026, 8, 4, 22, tzinfo=UTC),
-                False,
-            ),
-            ("AAPL", date(2026, 8, 10)): MarketBar(
-                "AAPL",
-                date(2026, 8, 10),
-                Decimal("109"),
-                Decimal("111"),
-                Decimal("108"),
-                Decimal("110"),
-                "fixture",
-                datetime(2026, 8, 10, 22, tzinfo=UTC),
-                False,
-            ),
-        }
-
-        outcome = OutcomeCalculator().build(signal, 5, bars)
-
-        assert outcome.entry_session == date(2026, 8, 4)
-        assert outcome.exit_session == date(2026, 8, 10)
-        assert outcome.entry_price == Decimal("100")
-        assert outcome.exit_price == Decimal("110")
-
-
-# ---------------------------------------------------------------------------
-# Test: Learning loop reads PnL and updates weights
-# ---------------------------------------------------------------------------
-
-
-class TestLearningLoop:
-    @staticmethod
-    def _outcome(index: int, *, hit: bool) -> OutcomeRecord:
-        signed_return = Decimal("0.05" if hit else "-0.05")
-        return OutcomeRecord(
-            outcome_id=f"outcome-{index}",
-            signal_id=f"signal-{index}",
-            event_key=f"event-{index}",
-            epoch_id="epoch-1",
-            strategy="fake_strat",
-            policy_id="policy-1",
-            ticker="AAPL",
-            direction="long",
-            holding_sessions=5,
-            entry_session=date(2026, 3, 2),
-            exit_session=date(2026, 3, 9),
-            entry_price=Decimal("100"),
-            exit_price=Decimal("105" if hit else "95"),
-            raw_return=signed_return,
-            signed_return=signed_return,
-            status="valid",
-            invalid_reason="",
-        )
-
-    def test_directional_accuracy_uses_governed_outcomes(self, tmp_path):
-        """The learning diagnostic formula remains a pure v2 outcome calculation."""
-        outcomes = tuple(self._outcome(index, hit=index < 2) for index in range(3))
-
-        accuracy = directional_accuracy(outcomes)
-
-        assert accuracy.rate == pytest.approx(2 / 3)
-        assert accuracy.actionable_count == 3
-
-
-# ---------------------------------------------------------------------------
 # Test: Full 30-day multi-day simulation
 # ---------------------------------------------------------------------------
 
@@ -281,7 +187,6 @@ class TestMultiDaySimulation:
         assert set(result) == {"cohort_0", "cohort_1"}
         assert len(source.benchmark_calls) == 1
         assert source.raw_calls == [
-            (("BIL", "SPY"), session),
             (("AAPL", "MSFT"), session),
         ]
         assert all(
@@ -501,9 +406,10 @@ def _candidate_lifecycle_orchestrator(tmp_path, source, *, overlap_only=False):
     )
 
     def _offline_missing_prices(tickers, start, end, strict=False):
-        from tradingagents.strategies.trading_calendar import previous_session
+        from tradingagents.strategies.trading_calendar import is_session, previous_session
 
-        sessions = [previous_session(date.fromisoformat(end))]
+        end_d = date.fromisoformat(end)
+        sessions = [end_d if is_session(end_d) else previous_session(end_d)]
         for _ in range(70):
             sessions.append(previous_session(sessions[-1]))
         frame_index = pd.DatetimeIndex(reversed(sessions))
@@ -790,8 +696,8 @@ class TestCandidateBarLifecycle:
             return CandidateBarResolution(
                 bars={
                     **resolution.bars,
-                    ("SPY", session): MarketBar(
-                        ticker="SPY",
+                    ("AAPL", session): MarketBar(
+                        ticker="AAPL",
                         session=session,
                         open=candidate_bar.open,
                         high=candidate_bar.high,
@@ -821,7 +727,7 @@ class TestCandidateBarLifecycle:
             and item["execution_valid"] is True
             and item["staging_valid"] is False
             and "candidate/governed classification conflict" in item["invalid_reason"]
-            and "SPY" in item["invalid_reason"]
+            and "AAPL" in item["invalid_reason"]
             for item in result.values()
         )
         assert orchestrator._metric_store.load_epoch(orchestrator._epoch_id).status == "open"
@@ -1011,29 +917,49 @@ class TestCandidateBarLifecycle:
         ):
             result = orchestrator.run_daily(session.isoformat())
 
-        assert source.candidate_calls == []
-        assert source.raw_calls == [(("BIL", "SPY"), session)]
+        assert source.candidate_calls == [(("SPY",), session)]
         assert result["cohort_0"]["error"] is False
         assert result["cohort_0"]["staging_valid"] is True
         assert [signal["ticker"] for signal in result["cohort_0"]["signals"]] == ["SPY"]
         assert raw_reference_bars[0]["SPY"].adjusted is False
 
-    def test_invalid_raw_benchmark_bar_fails_closed_in_p0(self, tmp_path):
-        from test_30day_simulation import _authoritative_orchestrator
+    def test_decoupled_benchmark_failure_does_not_abort_p0_while_held_bar_fails_closed(self, tmp_path):
+        from test_30day_simulation import _authoritative_committee, _authoritative_orchestrator
+        from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+        from tradingagents.strategies.trading_calendar import next_session
 
         source = _CandidateRecoveryPriceSource("valid")
-        source.governed_invalid = "SPY"
-        session = date(2026, 3, 30)
+        first_session = date(2026, 3, 30)
         orchestrator, _ = _authoritative_orchestrator(
             tmp_path,
-            strategy_modules=[_CandidateLifecycleStrategy(session)],
+            strategy_modules=[_CandidateLifecycleStrategy(first_session)],
             source=source,
         )
+        with patch(
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
+            side_effect=_authoritative_committee,
+        ):
+            assert orchestrator.run_daily(first_session.isoformat())["cohort_0"]["execution_valid"] is True
 
-        result = orchestrator.run_daily(session.isoformat())
+        # Decoupled benchmark outage on session 2 must NOT abort P0 or critical epoch.
+        session2 = next_session(first_session)
+        orig_bm = source.get_total_return_closes
+        source.get_total_return_closes = lambda *a, **kw: (_ for _ in ()).throw(
+            SourceFetchError("benchmark outage")
+        )
+        with patch(
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
+            side_effect=_authoritative_committee,
+        ):
+            res_bm = orchestrator.run_daily(session2.isoformat())
+        assert res_bm["cohort_0"]["execution_valid"] is True
+        assert orchestrator._metric_store.load_epoch(orchestrator._epoch_id).status == "open"
 
-        assert source.candidate_calls == []
-        assert source.raw_calls == [(("BIL", "SPY"), session)]
+        # Held ticker bar corruption MUST still fail closed in P0.
+        source.get_total_return_closes = orig_bm
+        session3 = next_session(session2)
+        source.governed_invalid = "AAPL"
+        result = orchestrator.run_daily(session3.isoformat())
         assert all(
             item["error"] is True
             and item["degraded"] is False
@@ -1099,7 +1025,7 @@ class TestCandidateBarLifecycle:
         assert len(source.candidate_calls) == calls_after_first
         assert len(calls) == 2
         assert calls[0] == calls[1]
-        assert set(calls[1][0]) == {"AAPL", "BIL", "MSFT", "SPY"}
+        assert set(calls[1][0]) == {"AAPL", "MSFT"}
         assert [signal["ticker"] for signal in calls[1][1]] == ["MSFT"]
         assert all(
             result["error"] is False
@@ -1351,8 +1277,8 @@ class TestCandidateBarLifecycle:
         assert replay["horizon_3m"]["error"] is False
         assert len(source.candidate_calls) == candidate_calls_before_replay
         assert replay_reference_bars == [
-            {"AAPL", "BIL", "SPY"},
-            {"AAPL", "BIL", "SPY"},
+            {"AAPL"},
+            {"AAPL"},
         ]
 
     def test_partial_replay_ignores_stored_candidates_from_completed_horizons(

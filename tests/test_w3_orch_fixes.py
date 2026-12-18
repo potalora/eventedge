@@ -286,7 +286,7 @@ def test_cli_run_fails_closed_exit_1_on_incomplete_outcome(tmp_path: Path, monke
             return {}
 
     monkeypatch.setattr(cli, "DailyRunner", PartialStageRunner)
-    rc = cli.main(["run", "--repo-root", str(repo), "--date", session])
+    rc = cli.main(["run", "--repo-root", str(repo), "--date", session, "--incomplete-retry-delay-s", "0"])
     captured = capsys.readouterr()
     assert rc == 1
     assert captured.out == ""
@@ -471,7 +471,6 @@ def test_short_margin_cash_buffer_accounts_for_pending_longs_and_net_reg_t_depos
         sector="Technology",
         strategy_tags=("earnings_call",),
         risk_tags=(),
-        annualized_volatility=0.25,
     )
     ctx = PortfolioRiskContext(
         portfolio_value=100_000.0,

@@ -63,7 +63,6 @@ def _source(monkeypatch, *, mutation=None, now=NOW):
             body["next_page_token"] = single.get("next_page_token")
         return httpx.Response(200, json=body)
 
-    monkeypatch.setattr(prices.yf, "download", Mock(side_effect=AssertionError("Yahoo daily prices forbidden")))
     return prices.AlpacaSIPPriceSource(
         sip_source=AlpacaHistoricalSIPSource(get=get), now=lambda: now
     )
@@ -178,11 +177,11 @@ def test_primary_executor_rejects_yahoo_raw_even_when_coherent(tmp_path):
 
 def test_total_return_benchmark_dependency_is_explicit_and_not_raw_sip(monkeypatch):
     source = _source(monkeypatch)
-    close = prices.AdjustedClose("SPY", SESSION, Decimal("640"), "yfinance-adjusted", NOW)
-    research = Mock(get_total_return_closes=Mock(return_value={("SPY", SESSION): close}))
-    source._research_source = research
+    close = prices.AdjustedClose("SPY", SESSION, Decimal("640"), "alpaca-sip-1d-all", NOW)
+    actions = Mock(get_total_return_closes=Mock(return_value={("SPY", SESSION): close}))
+    source._actions_source = actions
     assert source.get_total_return_closes(["SPY"], SESSION, SESSION)["SPY", SESSION] == close
-    assert "total_return_adjusted_benchmarks" in source.yahoo_dependencies
+    assert source.yahoo_dependencies == ()
 
 
 def test_epoch_context_accepts_current_primary_source_contract():

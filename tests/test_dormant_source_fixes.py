@@ -204,26 +204,26 @@ def test_fred_unverified_trailing_nan_without_dot_record_still_fails_closed(
     assert not src._cache
 
 
-def test_fred_trailing_dot_cap_allows_three_and_rejects_four(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fred_trailing_dot_cap_allows_five_and_rejects_six(monkeypatch: pytest.MonkeyPatch) -> None:
     def _payload(dot_count: int) -> dict[str, object]:
-        rows = [_fred_row("2027-10-08", "3.45", "2027-10-15")]
+        rows = [_fred_row("2027-10-08", "3.45", "2027-10-16")]
         for i in range(dot_count):
             day = (date(2027, 10, 11) + timedelta(days=i)).isoformat()
-            rows.append(_fred_row(day, ".", "2027-10-15"))
+            rows.append(_fred_row(day, ".", "2027-10-16"))
         return {"count": len(rows), "offset": 0, "limit": 100000, "observations": rows}
 
-    # 3 consecutive trailing '.' rows still pass (<= cap)
-    monkeypatch.setattr(http_client, "httpx_request", lambda *_a, **_kw: httpx.Response(200, json=_payload(3)))
+    # 5 consecutive trailing '.' rows still pass (<= R15 cap)
+    monkeypatch.setattr(http_client, "httpx_request", lambda *_a, **_kw: httpx.Response(200, json=_payload(5)))
     src = fred_source.FREDSource("offline")
-    ok = src.fetch_series("BAMLH0A0HYM2", "2027-10-08", "2027-10-15", as_of="2027-10-15")
-    assert len(ok) == 4
+    ok = src.fetch_series("BAMLH0A0HYM2", "2027-10-08", "2027-10-16", as_of="2027-10-16")
+    assert len(ok) == 6
     assert _latest_value(ok) == pytest.approx(3.45)
 
-    # 4 consecutive trailing '.' rows fail closed (stale / discontinued series)
+    # 6 consecutive trailing '.' rows fail closed (stale / discontinued series)
     src.clear_cache()
-    monkeypatch.setattr(http_client, "httpx_request", lambda *_a, **_kw: httpx.Response(200, json=_payload(4)))
+    monkeypatch.setattr(http_client, "httpx_request", lambda *_a, **_kw: httpx.Response(200, json=_payload(6)))
     with pytest.raises(SourceFetchError) as exc:
-        src.fetch_series("BAMLH0A0HYM2", "2027-10-08", "2027-10-15", as_of="2027-10-15")
+        src.fetch_series("BAMLH0A0HYM2", "2027-10-08", "2027-10-16", as_of="2027-10-16")
     assert exc.value.reason_code == "invalid_response"
     assert exc.value.partial_data["BAMLH0A0HYM2"].tolist() == [3.45]
     assert not src._cache

@@ -121,6 +121,18 @@ def _build_mock_transport(
         if host == "data.alpaca.markets":
             if alpaca_status != 200:
                 return httpx.Response(alpaca_status, json={"message": "forbidden"})
+            if "/corporate-actions" in request.url.path:
+                return httpx.Response(
+                    200,
+                    json={
+                        "corporate_actions": {
+                            "cash_dividends": [],
+                            "forward_splits": [],
+                            "reverse_splits": [],
+                        },
+                        "next_page_token": None,
+                    },
+                )
             bar = {
                 "t": alpaca_bar_ts,
                 "o": 580.0,
@@ -275,8 +287,8 @@ def test_probe_live_all_pass_with_off_season_noaa_usda(
     assert "gemini" not in payload
     assert payload["tier1"]["alpaca_sip"]["ok"] is True
     assert payload["tier1"]["alpaca_sip"]["symbol"] == "SPY"
-    assert payload["tier1"]["yfinance_actions_benchmarks"]["ok"] is True
-    assert payload["tier1"]["yfinance_actions_benchmarks"]["symbol"] == "SPY"
+    assert payload["tier1"]["alpaca_corporate_actions"]["ok"] is True
+    assert payload["tier1"]["alpaca_corporate_actions"]["symbol"] == "SPY"
     assert set(payload["tier2"]) == {
         "cftc",
         "drought_monitor",
@@ -285,13 +297,12 @@ def test_probe_live_all_pass_with_off_season_noaa_usda(
         "noaa",
         "usaspending",
         "usda",
-        "yfinance",
     }
     assert payload["tier2"]["noaa"]["ok"] is True
     assert payload["tier2"]["noaa"]["status"] == "off_season_skipped"
     assert payload["tier2"]["usda"]["ok"] is True
     assert payload["tier2"]["usda"]["status"] == "off_season_skipped"
-    for name in ("cftc", "drought_monitor", "finnhub", "fred", "usaspending", "yfinance"):
+    for name in ("cftc", "drought_monitor", "finnhub", "fred", "usaspending"):
         assert payload["tier2"][name]["ok"] is True
         assert payload["tier2"][name]["status"] == "ok"
     assert not (repo / "data").exists()
@@ -354,7 +365,7 @@ def test_probe_live_single_tier2_failure_cftc_403_does_not_abort_siblings(
     assert payload["tier2"]["cftc"]["ok"] is False
     assert "403" in payload["tier2"]["cftc"]["error"]
     assert payload["tier1"]["alpaca_sip"]["ok"] is True
-    for sibling in ("drought_monitor", "finnhub", "fred", "noaa", "usaspending", "usda", "yfinance"):
+    for sibling in ("drought_monitor", "finnhub", "fred", "noaa", "usaspending", "usda"):
         assert payload["tier2"][sibling]["ok"] is True
 
 
@@ -367,7 +378,10 @@ def test_probe_live_alpaca_sip_failure_and_zero_activity_rejection(
     today_str = current_session_date()
     alpaca_sess = latest_completed_session()
 
-    for kwargs in ({"alpaca_status": 403}, {"alpaca_zero_activity": True}):
+    for kwargs, expected_failed in (
+        ({"alpaca_status": 403}, ["tier1:alpaca_corporate_actions", "tier1:alpaca_sip"]),
+        ({"alpaca_zero_activity": True}, ["tier1:alpaca_sip"]),
+    ):
         transport = _build_mock_transport(
             alpaca_session=alpaca_sess,
             tier2_end=today_str,
@@ -382,7 +396,7 @@ def test_probe_live_alpaca_sip_failure_and_zero_activity_rejection(
         assert rc == 1
         assert payload["ok"] is False
         assert payload["tier1"]["alpaca_sip"]["ok"] is False
-        assert payload["failed"] == ["tier1:alpaca_sip"]
+        assert payload["failed"] == expected_failed
         assert payload["tier2"]["fred"]["ok"] is True
 
 
@@ -594,7 +608,8 @@ def test_probe_live_respects_enabled_strategies_and_mapping_usaspending_and_shar
 
     monkeypatch.setattr(USASpendingSource, "get_recent_large_contracts", _recording_usa)
 
-    # 1. Subset enabled_strategies only probes cftc, fred, yfinance (plus both Tier-1 sources)
+    # 1. Subset enabled_strategies only probes cftc, fred (plus both Tier-1 Alpaca sources)
+    #    and never calls yfinance.download (Zero-Yahoo R6).
     subset_cfg = {
         "autoresearch": {
             "enabled_strategies": ["commodity_macro"],
@@ -602,9 +617,9 @@ def test_probe_live_respects_enabled_strategies_and_mapping_usaspending_and_shar
     }
     res_subset = probe_live_sources(subset_cfg, winter_date, timeout_s=5.0)
     assert res_subset["ok"] is True
-    assert set(res_subset["tier2"]) == {"cftc", "fred", "yfinance"}
-    # yfinance Tier-2 end_date is exclusive: (2026-01-15 + 1d) == 2026-01-16
-    assert any(end == "2026-01-16" for _, end in seen_yf_ranges)
+    assert set(res_subset["tier2"]) == {"cftc", "fred"}
+    assert set(res_subset["tier1"]) == {"alpaca_sip", "alpaca_corporate_actions"}
+    assert seen_yf_ranges == []
 
     # 2. Mapping config passes usaspending.min_fetch_amount cleanly
     usa_cfg = {
@@ -615,8 +630,9 @@ def test_probe_live_respects_enabled_strategies_and_mapping_usaspending_and_shar
     }
     res_usa = probe_live_sources(usa_cfg, winter_date, timeout_s=5.0)
     assert res_usa["ok"] is True
-    assert set(res_usa["tier2"]) == {"fred", "usaspending", "yfinance"}
+    assert set(res_usa["tier2"]) == {"fred", "usaspending"}
     assert seen_usa_amounts == [12_345_678.0]
+    assert seen_yf_ranges == []
 
 
 def test_python310_ast_compatibility_for_modified_modules() -> None:

@@ -79,7 +79,6 @@ def build_default_registry(config: Any = None) -> DataSourceRegistry:
         if hasattr(config, "finnhub_reliability"):
             finnhub_reliability = config.finnhub_reliability.to_dict()
 
-    from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
     from tradingagents.strategies.data_sources.usaspending_source import (
         USASpendingSource,
     )
@@ -96,7 +95,6 @@ def build_default_registry(config: Any = None) -> DataSourceRegistry:
     from tradingagents.strategies.data_sources.enrichment_source import EnrichmentSource
 
     registry = DataSourceRegistry()
-    registry.register(YFinanceSource())
     registry.register(
         FinnhubSource(
             api_key=finnhub_api_key,
@@ -109,5 +107,5 @@ def build_default_registry(config: Any = None) -> DataSourceRegistry:
     registry.register(DroughtMonitorSource())
     registry.register(CFTCSource())
     registry.register(FREDSource(api_key=fred_api_key))
-    registry.register(EnrichmentSource())
+    registry.register(EnrichmentSource(api_key=finnhub_api_key))
     return registry

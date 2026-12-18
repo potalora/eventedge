@@ -43,8 +43,8 @@ def test_real_ledger_retains_four_etfs(tmp_path):
 
 
 @pytest.mark.parametrize("missing", [False, True])
-def test_executor_requires_every_configured_etf_pair_before_acceptance(tmp_path, missing):
-    from tradingagents.strategies.execution.price_source import AdjustedClose, BarValidationError
+def test_executor_decouples_missing_etf_pair_while_persisting_present_benchmarks(tmp_path, missing):
+    from tradingagents.strategies.execution.price_source import AdjustedClose
     from tradingagents.strategies.orchestration.session_executor import SessionExecutor, SessionInputBundle
     from tradingagents.strategies.trading_calendar import previous_session
 
@@ -52,6 +52,7 @@ def test_executor_requires_every_configured_etf_pair_before_acceptance(tmp_path,
     processed = datetime(2026, 8, 3, 22, tzinfo=UTC)
     ledger = PortfolioLedger(tmp_path / "executor.db", "etf-executor", Decimal("100000"))
     config = DEFAULT_GENERATION_CONFIG
+    expected = set(SYMBOLS) - ({"VT"} if missing else set())
     benchmarks = {(symbol, session): AdjustedClose(
         symbol=symbol, session=session, close=Decimal("100"), source="fixture-adjusted",
         fetched_at=processed, previous_session=previous_session(session), previous_close=Decimal("99"),
@@ -59,41 +60,48 @@ def test_executor_requires_every_configured_etf_pair_before_acceptance(tmp_path,
     bundle = SessionInputBundle(session, (), {}, (), benchmarks)
     try:
         executor = SessionExecutor(ledger, config)
-        if missing:
-            with pytest.raises(BarValidationError, match="VT"):
-                executor.validate_execution_input_bundle(session, "epoch-etf", bundle, processed)
-            assert ledger.read_snapshots() == []
-            assert ledger.read_benchmark_observations() == []
-        else:
-            executor.validate_execution_input_bundle(session, "epoch-etf", bundle, processed)
-            result = executor.execute_open_and_mark(session, "epoch-etf", bundle, {}, processed)
-            assert result.valid
-            assert {row.symbol for row in ledger.read_benchmark_observations()} == set(SYMBOLS)
+        executor.validate_execution_input_bundle(session, "epoch-etf", bundle, processed)
+        result = executor.execute_open_and_mark(session, "epoch-etf", bundle, {}, processed)
+        assert result.valid
+        assert {row.symbol for row in ledger.read_benchmark_observations()} == expected
     finally:
         ledger.close()
 
 
-def test_native_yahoo_multi_ticker_adjusted_shape_supports_all_four_etf_pairs(monkeypatch):
-    import pandas as pd
+def test_alpaca_sip_total_return_closes_supports_all_four_etf_pairs(monkeypatch):
+    import json
+    import httpx
     from tradingagents.strategies.execution import price_source as prices
+    from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaHistoricalSIPSource
     from tradingagents.strategies.trading_calendar import previous_session
 
+    monkeypatch.setenv("ALPACA_API_KEY", "offline-key")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "offline-secret")
     session = date(2026, 8, 3)
     prior = previous_session(session)
     observed = datetime(2026, 8, 3, 22, tzinfo=UTC)
-    frame = pd.DataFrame(
-        [[100., 90., 300., 130.], [101., 90.01, 303., 131.]],
-        index=pd.to_datetime([prior, session]),
-        columns=pd.MultiIndex.from_product([["Close"], SYMBOLS]),
-    )
     calls = []
+    bars_payload = {
+        "bars": {
+            "SPY": [{"t": f"{prior}T04:00:00Z", "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.0, "v": 1000, "n": 10},
+                    {"t": f"{session}T04:00:00Z", "o": 101.0, "h": 102.0, "l": 100.0, "c": 101.0, "v": 1000, "n": 10}],
+            "BIL": [{"t": f"{prior}T04:00:00Z", "o": 90.0, "h": 90.5, "l": 89.5, "c": 90.0, "v": 1000, "n": 10},
+                    {"t": f"{session}T04:00:00Z", "o": 90.01, "h": 90.5, "l": 89.5, "c": 90.01, "v": 1000, "n": 10}],
+            "VTI": [{"t": f"{prior}T04:00:00Z", "o": 300.0, "h": 301.0, "l": 299.0, "c": 300.0, "v": 1000, "n": 10},
+                    {"t": f"{session}T04:00:00Z", "o": 303.0, "h": 304.0, "l": 302.0, "c": 303.0, "v": 1000, "n": 10}],
+            "VT": [{"t": f"{prior}T04:00:00Z", "o": 130.0, "h": 131.0, "l": 129.0, "c": 130.0, "v": 1000, "n": 10},
+                   {"t": f"{session}T04:00:00Z", "o": 131.0, "h": 132.0, "l": 130.0, "c": 131.0, "v": 1000, "n": 10}],
+        },
+        "next_page_token": None,
+    }
 
-    def download(symbols, **options):
-        calls.append((symbols, options))
-        return frame
+    def fake_get(url, *, params=None, headers=None, timeout=None, **_kwargs):
+        calls.append((url, dict(params or {})))
+        body = json.dumps(bars_payload).encode("utf-8")
+        return httpx.Response(200, headers={"Content-Type": "application/json", "Content-Length": str(len(body))}, content=body)
 
-    monkeypatch.setattr(prices.yf, "download", download)
-    closes = prices.YahooActionsBenchmarksSource(now=lambda: observed).get_total_return_closes(
+    sip = AlpacaHistoricalSIPSource(get=fake_get)
+    closes = prices.AlpacaCorporateActionsSource(now=lambda: observed, sip_source=sip).get_total_return_closes(
         list(SYMBOLS), prior, session)
     paired = prices.paired_adjusted_closes(closes, SYMBOLS, session)
     prices.validate_benchmark_pairs(paired, set(SYMBOLS), session)
@@ -101,6 +109,5 @@ def test_native_yahoo_multi_ticker_adjusted_shape_supports_all_four_etf_pairs(mo
     assert paired["VTI", session].close == Decimal("303")
     assert paired["VTI", session].previous_close == Decimal("300")
     assert paired["VT", session].previous_close == Decimal("130")
-    assert calls[0][0] == list(SYMBOLS)
-    assert calls[0][1]["auto_adjust"] is True
-    assert {row.source for row in paired.values()} == {"yfinance-adjusted"}
+    assert calls[0][1]["adjustment"] == "all"
+    assert {row.source for row in paired.values()} == {"alpaca-sip-1d-all"}

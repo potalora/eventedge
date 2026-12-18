@@ -149,6 +149,7 @@ def test_invalid_metric_epoch_exit_lazily_hydrates_persisted_candidate_issue(
             return None
 
     orchestrator = DailyRunner.__new__(DailyRunner)
+    orchestrator._price_source = None
     orchestrator.config = (
         replace(
             DEFAULT_GENERATION_CONFIG,
@@ -188,6 +189,7 @@ def test_invalid_metric_epoch_exit_lazily_hydrates_persisted_candidate_issue(
 
 def test_orchestrator_reset_refuses_before_deleting_ledger_state():
     orchestrator = DailyRunner.__new__(DailyRunner)
+    orchestrator._price_source = None
     orchestrator.cohorts = []
     orchestrator.generation_db = None
 

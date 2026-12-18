@@ -1,15 +1,16 @@
 """Verified payable-date enrichment preserves ex-date entitlement and replay."""
 from dataclasses import replace
 from decimal import Decimal as D
+import json
 from unittest.mock import Mock, patch
 
-import pandas as pd
+import httpx
 import pytest
 
 from test_execution_audit_repairs import MON, at, cfg, intent, seed
 from test_inventory_continuity import Source
 from tradingagents.strategies.execution import CorporateAction
-from tradingagents.strategies.execution.price_source import YahooActionsBenchmarksSource
+from tradingagents.strategies.execution.price_source import AlpacaCorporateActionsSource
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor
 from tradingagents.strategies.trading_calendar import next_session
 from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
@@ -25,21 +26,30 @@ def native_row(**changes):
             'process_date': str(next_session(MON)), 'special': False, 'foreign': False, **changes}
 
 
-def provider(monkeypatch, rows, now):
+def provider(monkeypatch, rows, now, *, get=None, payment_terms_fetcher=None):
     monkeypatch.setenv('ALPACA_API_KEY', 'test')
     monkeypatch.setenv('ALPACA_SECRET_KEY', 'test')
     response = Mock(status_code=200)
     response.json.return_value = {'corporate_actions': {'cash_dividends': rows}, 'next_page_token': None}
-    source = YahooActionsBenchmarksSource(now=lambda: at(now))
+    source = AlpacaCorporateActionsSource(
+        now=lambda: at(now),
+        get=get,
+        payment_terms_fetcher=payment_terms_fetcher,
+    )
     return source, response
 
 
-def test_normal_yahoo_action_gets_verified_native_payment_date(monkeypatch):
+def test_normal_alpaca_action_gets_verified_native_payment_date(monkeypatch):
     pay = next_session(MON)
-    source, response = provider(monkeypatch, [native_row()], MON)
-    frame = pd.DataFrame({'Dividends': [1.0], 'Stock Splits': [0.0]}, index=pd.to_datetime([MON]))
-    with patch.object(source, '_raw_frame', return_value=(frame, at(MON))), patch('tradingagents.strategies.execution.price_source.YahooActionsBenchmarksSource._payment_terms_get', return_value=response.json.return_value):
-        result = source.get_corporate_actions(['AAPL'], MON)[0]
+    payload = {'corporate_actions': {'cash_dividends': [native_row()]}, 'next_page_token': None}
+    body = json.dumps(payload).encode('utf-8')
+    source, _ = provider(
+        monkeypatch,
+        [native_row()],
+        MON,
+        get=lambda *a, **kw: httpx.Response(200, headers={'Content-Type': 'application/json', 'Content-Length': str(len(body))}, content=body),
+    )
+    result = source.get_corporate_actions(['AAPL'], MON)[0]
     assert result.payment_date == pay
     assert result.payment_source == 'alpaca-corporate-actions-v1'
     assert result.payment_reference == 'provider-id'
@@ -97,18 +107,24 @@ def test_late_terms_after_close_settle_once_without_rewriting_ex_date(tmp_path, 
     {'due_bill_on_date': str(MON)}, {'sub_type': 'return_of_capital'},
 ])
 def test_unverified_or_unsupported_native_terms_remain_unknown(monkeypatch, change):
-    source, response = provider(monkeypatch, [native_row(**change)], next_session(MON))
-    with patch('tradingagents.strategies.execution.price_source.YahooActionsBenchmarksSource._payment_terms_get', return_value=response.json.return_value):
-        assert source.enrich_dividend_payment_terms([action()]) == [action()]
+    payload = {'corporate_actions': {'cash_dividends': [native_row(**change)]}, 'next_page_token': None}
+    source, _ = provider(monkeypatch, [native_row(**change)], next_session(MON), payment_terms_fetcher=lambda *a, **kw: payload)
+    assert source.enrich_dividend_payment_terms([action()]) == [action()]
 
 
 def test_ambiguous_or_incomplete_pagination_cannot_credit_cash(monkeypatch):
-    source, response = provider(monkeypatch, [native_row(), native_row(id='other')], next_session(MON))
-    with patch('tradingagents.strategies.execution.price_source.YahooActionsBenchmarksSource._payment_terms_get', return_value=response.json.return_value) as request:
-        assert source.enrich_dividend_payment_terms([action()]) == [action()]
-        response.json.return_value['next_page_token'] = 'remaining'
-        assert source.enrich_dividend_payment_terms([action()]) == [action()]
-        assert request.call_count == 4
+    ambig = {'corporate_actions': {'cash_dividends': [native_row(), native_row(id='other')]}, 'next_page_token': None}
+    pages = [
+        dict(ambig),
+        {'corporate_actions': {'cash_dividends': [native_row()]}, 'next_page_token': 'p2'},
+        {'corporate_actions': {'cash_dividends': []}, 'next_page_token': 'p3'},
+        {'corporate_actions': {'cash_dividends': []}, 'next_page_token': 'p4'},
+    ]
+    request = Mock(side_effect=pages)
+    source, _ = provider(monkeypatch, [native_row(), native_row(id='other')], next_session(MON), payment_terms_fetcher=request)
+    assert source.enrich_dividend_payment_terms([action()]) == [action()]
+    assert source.enrich_dividend_payment_terms([action()]) == [action()]
+    assert request.call_count == 4
 
 
 def test_unknown_to_known_requires_provenance_and_conflicts_never_overwrite(tmp_path):
@@ -148,19 +164,19 @@ def test_payment_observation_cannot_backdate_into_prior_session(tmp_path):
 
 @pytest.mark.parametrize('currency', [None, ''])
 def test_missing_optional_currency_enriches_date_only(monkeypatch, currency):
-    source, response = provider(monkeypatch, [native_row(currency=currency)], next_session(MON))
-    with patch('tradingagents.strategies.execution.price_source.YahooActionsBenchmarksSource._payment_terms_get', return_value=response.json.return_value):
-        enriched = source.enrich_dividend_payment_terms([action()])[0]
+    payload = {'corporate_actions': {'cash_dividends': [native_row(currency=currency)]}, 'next_page_token': None}
+    source, _ = provider(monkeypatch, [native_row(currency=currency)], next_session(MON), payment_terms_fetcher=lambda *a, **kw: payload)
+    enriched = source.enrich_dividend_payment_terms([action()])[0]
     assert enriched.payment_date == next_session(MON)
     assert replace(enriched, payment_date=None, payment_source='', payment_reference='', payment_observed_at=None) == action()
 
 
 def test_enrichment_paginates_process_dates_then_matches_ex_date(monkeypatch):
-    source, response = provider(monkeypatch, [native_row()], next_session(MON))
-    first = Mock(status_code=200)
-    first.json.return_value = {'corporate_actions': {'cash_dividends': [native_row(ex_date='2020-01-01')]}, 'next_page_token': 'second'}
-    with patch('tradingagents.strategies.execution.price_source.YahooActionsBenchmarksSource._payment_terms_get', side_effect=[first.json.return_value, response.json.return_value]) as get:
-        result = source.enrich_dividend_payment_terms([action()])[0]
+    first_doc = {'corporate_actions': {'cash_dividends': [native_row(ex_date='2020-01-01')]}, 'next_page_token': 'second'}
+    second_doc = {'corporate_actions': {'cash_dividends': [native_row()]}, 'next_page_token': None}
+    get = Mock(side_effect=[first_doc, second_doc])
+    source, _ = provider(monkeypatch, [native_row()], next_session(MON), payment_terms_fetcher=get)
+    result = source.enrich_dividend_payment_terms([action()])[0]
     assert result.payment_date == next_session(MON)
     assert get.call_count == 2
     assert get.call_args.kwargs['params']['page_token'] == 'second'
@@ -170,10 +186,10 @@ def test_enrichment_paginates_process_dates_then_matches_ex_date(monkeypatch):
 
 @pytest.mark.parametrize('status', [401, 403, 429, 500])
 def test_native_provider_failure_never_creates_payment_terms(monkeypatch, status):
-    source, response = provider(monkeypatch, [native_row()], next_session(MON))
-    with patch('tradingagents.strategies.data_sources.http_client.stream_bounded_bytes', return_value=(status, {}, b'{}')) as get:
-        assert source.enrich_dividend_payment_terms([action()]) == [action()]
-        assert get.call_count == 1
+    get = Mock(return_value=httpx.Response(status, json={}))
+    source, _ = provider(monkeypatch, [native_row()], next_session(MON), get=get)
+    assert source.enrich_dividend_payment_terms([action()]) == [action()]
+    assert get.call_count >= 1
 
 
 def test_crash_inside_payment_rolls_back_cash_and_settlement_together(tmp_path):

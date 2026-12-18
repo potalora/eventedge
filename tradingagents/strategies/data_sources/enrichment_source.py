@@ -1,66 +1,114 @@
-"""Lean optional profile enrichment source without OpenBB SDK dependencies.
+"""Zero-Yahoo profile enrichment source (static ETF map + Finnhub /stock/profile2).
 
-Provides ``fetch_profile(ticker)`` / ``fetch_profiles(tickers)`` via direct
-``yfinance`` for sector caps and market-cap metadata.
+Provides ``fetch_profile(ticker)`` / ``fetch_profiles(tickers)`` for sector caps
+and market-cap metadata without any ``yfinance`` dependency.
 """
 from __future__ import annotations
 
+import json
 import logging
+import math
+import os
+import time
 from typing import Any
 
 from .fetch_errors import SourceFetchError, source_fetch_error, source_number, source_text
-from .request_policy import provider_call
-from .yfinance_source import ensure_yfinance_tz_cache, normalize_ticker
+from .request_policy import (
+    current_provider_deadline,
+    provider_budget,
+    provider_request,
+    provider_subbudget,
+    read_bounded_response,
+)
 
 logger = logging.getLogger(__name__)
 
+FINNHUB_PROFILE_URL = "https://api.finnhub.io/api/v1/stock/profile2"
+_PROFILE_TIMEOUT = (5.0, 15.0)
+_MAX_PROFILE_BYTES = 1024 * 1024
 
-def _normalize_profile(ticker: str, info: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(info, dict) or not info:
-        raise SourceFetchError("Profile unavailable", reason_code="invalid_response")
-    returned_symbol = info.get("symbol")
-    if returned_symbol is not None and returned_symbol != normalize_ticker(ticker) and returned_symbol != ticker:
-        raise SourceFetchError("Mismatched profile symbol", reason_code="invalid_response")
-    quote_type = str(info.get("quoteType") or "").upper()
-    is_etf = quote_type == "ETF"
-    name = info.get("shortName") or info.get("longName") or info.get("name")
-    sector = info.get("sector") or ""
-    market_cap = info.get("marketCap")
-    if market_cap is None:
-        market_cap = info.get("totalAssets")
-    if not source_text(name):
-        raise SourceFetchError("Profile name unavailable", reason_code="invalid_response")
-    if not is_etf and not source_text(sector):
-        raise SourceFetchError("Profile sector unavailable", reason_code="invalid_response")
-    if market_cap is not None and not source_number(market_cap, minimum=0):
-        raise SourceFetchError("Profile market cap invalid", reason_code="invalid_response")
-    result: dict[str, Any] = {
-        "market_cap": float(market_cap) if market_cap is not None else None,
-        "name": str(name).strip(),
-        "description": str(info.get("longBusinessSummary") or info.get("description") or "")[:500],
+KNOWN_ETF_SYMBOLS: frozenset[str] = frozenset(
+    {
+        "SPY",
+        "SHY",
+        "TLT",
+        "BIL",
+        "VTI",
+        "VT",
+        "GLD",
+        "SLV",
+        "PDBC",
+        "COPX",
+        "XLE",
+        "USO",
+        "UNG",
+        "MOO",
+        "DBA",
+        "CORN",
+        "WEAT",
+        "SOYB",
     }
-    if is_etf:
-        result.update(
-            asset_type="ETF",
-            corporate_sector_status="not_applicable",
-            lookthrough_sector_status="unknown",
-        )
-    else:
-        result.update(
-            sector=str(sector).strip(),
-            industry=str(info.get("industry") or info.get("industryDisp") or "").strip(),
-        )
-    return result
+)
+
+
+def _etf_profile(symbol: str) -> dict[str, Any]:
+    return {
+        "name": symbol,
+        "market_cap": None,
+        "description": "",
+        "asset_type": "ETF",
+        "corporate_sector_status": "not_applicable",
+        "lookthrough_sector_status": "unknown",
+    }
+
+
+def _normalize_profile(ticker: str, payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict) or not payload:
+        raise SourceFetchError("Profile unavailable", reason_code="invalid_response")
+    returned_symbol = payload.get("ticker")
+    if returned_symbol is not None:
+        ret_norm = str(returned_symbol).strip().upper()
+        req_norm = ticker.strip().upper()
+        if (
+            ret_norm
+            and ret_norm != req_norm
+            and ret_norm.replace("-", ".") != req_norm.replace("-", ".")
+        ):
+            raise SourceFetchError("Mismatched profile symbol", reason_code="invalid_response")
+    name = payload.get("name")
+    industry = payload.get("finnhubIndustry")
+    if not source_text(name) or not source_text(industry):
+        raise SourceFetchError("Profile unavailable", reason_code="invalid_response")
+    raw_cap = payload.get("marketCapitalization")
+    market_cap: float | None = None
+    if source_number(raw_cap, minimum=0):
+        scaled = float(raw_cap) * 1_000_000.0
+        if math.isfinite(scaled) and scaled > 0.0:
+            market_cap = scaled
+    clean_industry = str(industry).strip()
+    return {
+        "name": str(name).strip(),
+        "sector": clean_industry,
+        "industry": clean_industry,
+        "market_cap": market_cap,
+        "description": "",
+    }
 
 
 class EnrichmentSource:
-    """Direct optional enrichment source (yfinance profile)."""
+    """Zero-Yahoo profile enrichment source (static ETFs + Finnhub /stock/profile2)."""
 
     name: str = "enrichment"
     requires_api_key: bool = False
 
-    def __init__(self) -> None:
+    def __init__(self, api_key: str | None = None) -> None:
+        self._api_key = api_key
         self._cache: dict[str, Any] = {}
+
+    def _resolve_api_key(self) -> str:
+        if self._api_key is not None and str(self._api_key).strip():
+            return str(self._api_key).strip()
+        return os.environ.get("FINNHUB_API_KEY", "").strip()
 
     def is_available(self) -> bool:
         return True
@@ -84,19 +132,50 @@ class EnrichmentSource:
     def fetch_profile(self, ticker: str) -> dict[str, Any]:
         if not isinstance(ticker, str) or not ticker.strip() or "," in ticker:
             raise SourceFetchError("Invalid profile symbol", reason_code="invalid_response")
-        ckey = f"equity_profile|{ticker}"
+        symbol = ticker.strip().upper()
+        if symbol in KNOWN_ETF_SYMBOLS:
+            return _etf_profile(symbol)
+        ckey = f"equity_profile|{symbol}"
         if ckey in self._cache:
             return self._cache[ckey]
-        import yfinance as yf
+        api_key = self._resolve_api_key()
+        if not api_key:
+            raise SourceFetchError("Finnhub API key unavailable", reason_code="provider_error")
 
-        ensure_yfinance_tz_cache()
+        def _request() -> dict[str, Any]:
+            response = provider_request(
+                "finnhub",
+                "GET",
+                FINNHUB_PROFILE_URL,
+                operation="stock_profile2",
+                params={"symbol": symbol, "token": api_key},
+                timeout=_PROFILE_TIMEOUT,
+                allow_redirects=False,
+                stream=True,
+            )
+            try:
+                raw = read_bounded_response(
+                    response, provider="finnhub", max_bytes=_MAX_PROFILE_BYTES
+                )
+            finally:
+                response.close()
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                raise SourceFetchError("Profile unavailable", reason_code="invalid_response") from None
+            return _normalize_profile(symbol, payload)
 
-        def lookup() -> dict[str, Any]:
-            tk = yf.Ticker(normalize_ticker(ticker))
-            info = tk.get_info() if hasattr(tk, "get_info") else tk.info
-            return _normalize_profile(ticker, info)
-
-        result = provider_call("enrichment", "equity_profile", lookup, maximum_seconds=20)
+        finnhub_dl = current_provider_deadline("finnhub")
+        enrichment_dl = current_provider_deadline("enrichment")
+        if finnhub_dl is not None:
+            abs_dl = min(finnhub_dl, enrichment_dl) if enrichment_dl is not None else finnhub_dl
+            with provider_subbudget("finnhub", maximum_seconds=20.0, absolute_deadline=abs_dl):
+                result = _request()
+        else:
+            default_dl = time.monotonic() + 20.0
+            budget_dl = min(default_dl, enrichment_dl) if enrichment_dl is not None else default_dl
+            with provider_budget("finnhub", budget_dl):
+                result = _request()
         self._cache[ckey] = result
         return result
 

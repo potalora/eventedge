@@ -194,7 +194,6 @@ def test_session_input_bundle_scopes_immutable_governed_evidence():
 
 def test_fetch_input_bundle_uses_governed_coordinator_for_p0_tickers():
     source = FakePriceSource({("AAPL", MONDAY): _bar("AAPL")})
-    store = MagicMock()
 
     with patch(
         "tradingagents.strategies.orchestration.session_executor.resolve_governed_bars",
@@ -204,11 +203,8 @@ def test_fetch_input_bundle_uses_governed_coordinator_for_p0_tickers():
             MONDAY,
             ("AAPL",),
             source,
-            metric_store=store,
-            epoch_id="epoch",
-            cohort_ids_by_ticker={"AAPL": ("cohort",)},
+            governed=True,
             processed_at=PROCESSED,
-            persist=True,
         )
 
     coordinator.assert_called_once_with(
@@ -250,14 +246,13 @@ def test_fetch_input_bundle_normalizes_invalid_benchmark_failure():
             MONDAY,
             ("AAPL",),
             source,
-            metric_store=MagicMock(),
-            epoch_id="epoch",
-            cohort_ids_by_ticker={"AAPL": ("cohort",)},
+            governed=True,
             processed_at=PROCESSED,
-            persist=True,
         )
 
-    assert bundle.governed_failure_map == {"SPY": f"invalid_benchmark SPY/{MONDAY}"}
+    assert bundle.governed_failure_map == {}
+    assert ("SPY", MONDAY) not in bundle.benchmarks
+    assert ("BIL", MONDAY) in bundle.benchmarks
 
 
 def _fetch_with_post_fetch_clock(
@@ -281,11 +276,8 @@ def _fetch_with_post_fetch_clock(
             MONDAY,
             ("AAPL",),
             source,
-            metric_store=MagicMock(),
-            epoch_id="epoch",
-            cohort_ids_by_ticker={"AAPL": ("cohort",)},
+            governed=True,
             processed_at=processed_at,
-            persist=True,
         )
 
 
@@ -309,6 +301,7 @@ def test_benchmark_fetched_after_processed_at_uses_post_fetch_clock():
     )
 
     assert bundle.governed_failure_map == {}
+    assert ("SPY", MONDAY) in bundle.benchmarks
 
 
 @pytest.mark.parametrize(
@@ -342,7 +335,8 @@ def test_benchmark_freshness_boundary_uses_post_fetch_clock(age, invalid):
         post_fetch_now=post_fetch_now,
     )
 
-    assert ("SPY" in bundle.governed_failure_map) is invalid
+    assert bundle.governed_failure_map == {}
+    assert (("SPY", MONDAY) not in bundle.benchmarks) is invalid
 
 
 @pytest.mark.parametrize(
@@ -366,7 +360,8 @@ def test_benchmark_post_close_boundary(offset, invalid):
         post_fetch_now=PROCESSED.replace(second=2),
     )
 
-    assert ("SPY" in bundle.governed_failure_map) is invalid
+    assert bundle.governed_failure_map == {}
+    assert (("SPY", MONDAY) not in bundle.benchmarks) is invalid
 
 
 def test_benchmark_future_relative_to_post_fetch_clock_is_invalid():
@@ -390,40 +385,11 @@ def test_benchmark_future_relative_to_post_fetch_clock_is_invalid():
         post_fetch_now=post_fetch_now,
     )
 
-    assert bundle.governed_failure_map == {"SPY": f"invalid_benchmark SPY/{MONDAY}"}
+    assert bundle.governed_failure_map == {}
+    assert ("SPY", MONDAY) not in bundle.benchmarks
 
 
-@pytest.mark.parametrize(
-    "governance_kwargs",
-    [
-        {"epoch_id": "epoch"},
-        {"metric_store": MagicMock()},
-        {
-            "epoch_id": "epoch",
-            "cohort_ids_by_ticker": {"AAPL": ("cohort",)},
-        },
-        {
-            "epoch_id": "epoch",
-            "cohort_ids_by_ticker": {"AAPL": ("cohort",)},
-            "processed_at": PROCESSED,
-            "metric_store": None,
-            "persist": True,
-        },
-    ],
-)
-def test_fetch_input_bundle_rejects_partial_governance_context(governance_kwargs):
-    source = FakePriceSource({("AAPL", MONDAY): _bar("AAPL")})
-
-    with pytest.raises(ValueError, match="governance context"):
-        SessionExecutor.fetch_input_bundle(
-            MONDAY,
-            ("AAPL",),
-            source,
-            **governance_kwargs,
-        )
-
-
-def test_probe_fetch_allows_complete_context_without_metric_store():
+def test_probe_fetch_with_governed_flag_controls_coordinator():
     source = FakePriceSource({("AAPL", MONDAY): _bar("AAPL")})
     with patch(
         "tradingagents.strategies.orchestration.session_executor.resolve_governed_bars",
@@ -433,14 +399,21 @@ def test_probe_fetch_allows_complete_context_without_metric_store():
             MONDAY,
             ("AAPL",),
             source,
-            metric_store=None,
-            epoch_id="epoch",
-            cohort_ids_by_ticker={"AAPL": ("cohort",)},
+            governed=True,
             processed_at=PROCESSED,
-            persist=False,
         )
+        coordinator.assert_called_once_with(source, ("AAPL",), MONDAY, now=PROCESSED)
 
-    coordinator.assert_called_once_with(source, ("AAPL",), MONDAY, now=PROCESSED)
+        coordinator.reset_mock()
+        SessionExecutor.fetch_input_bundle(
+            MONDAY,
+            ("AAPL",),
+            source,
+            governed=False,
+            processed_at=PROCESSED,
+        )
+        coordinator.assert_not_called()
+        assert len(source.raw_requests) == 1
 
 
 def test_direct_execution_does_not_infer_governed_cohort_membership(tmp_path):
@@ -1353,10 +1326,22 @@ def test_preclose_raw_adjusted_and_action_inputs_fail_before_phases(tmp_path):
                 {},
                 PROCESSED,
             )
-            assert not result.valid
-            assert "pre-close" in result.invalid_reason
-            assert ledger.intent(entry.intent_id).status == "cancelled"
-            assert not ledger.session_completed(MONDAY)
+            if unsafe == "benchmark":
+                assert result.valid
+                assert ledger.session_completed(MONDAY)
+                observed = {
+                    row["symbol"]
+                    for row in ledger.connection.execute(
+                        "SELECT symbol FROM benchmark_observations WHERE session = ?",
+                        (MONDAY.isoformat(),),
+                    ).fetchall()
+                }
+                assert observed == {"BIL"}
+            else:
+                assert not result.valid
+                assert "pre-close" in result.invalid_reason
+                assert ledger.intent(entry.intent_id).status == "cancelled"
+                assert not ledger.session_completed(MONDAY)
         finally:
             ledger.close()
 
@@ -2503,10 +2488,14 @@ def test_fresh_policy_staging_requires_complete_volatility_evidence(tmp_path, mi
             patch.object(
                 ledger, "policy_pending_entry_projection", return_value=pending_rows
             ),
-            pytest.raises(ValueError, match="annualized volatility evidence"),
         ):
-            engine.screen_and_stage(**call)
-        assert not ledger.staging_completed(FRIDAY, "epoch", "foundation-30d")
+            if missing == "candidate":
+                with pytest.raises(ValueError, match="annualized volatility evidence"):
+                    engine.screen_and_stage(**call)
+                assert not ledger.staging_completed(FRIDAY, "epoch", "foundation-30d")
+            else:
+                engine.screen_and_stage(**call)
+                assert ledger.staging_completed(FRIDAY, "epoch", "foundation-30d")
     finally:
         ledger.close()
 

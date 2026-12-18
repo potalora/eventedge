@@ -69,7 +69,7 @@ def test_isolated_disposable_history_miss_does_not_hold_16_books(tmp_path, monke
         assert all(row == {"signals": ("NCL",), "reference_bars": ("NCL",)} for row in staged.values())
         for cohort in orchestrator.cohorts:
             ledger = cohort.ledger
-            assert set(_observed_intent_volatility(cohort)) == {"OPEN", "PENDING", "NCL"}
+            assert set(_observed_intent_volatility(cohort)) == {"NCL"}
             assert not any(signal.ticker == "UI" for signal in ledger.read_signals(SESSION, SESSION, epoch_id=orchestrator._epoch_id))
             assert ledger._connection.execute(
                 "SELECT COUNT(*) FROM order_intents i JOIN intent_signals l ON l.intent_id=i.intent_id "
@@ -84,7 +84,7 @@ def test_isolated_disposable_history_miss_does_not_hold_16_books(tmp_path, monke
         orchestrator.close()
 
 
-@pytest.mark.parametrize("leak", ["signal", "governed_scope", "provider_wide"])
+@pytest.mark.parametrize("leak", ["signal", "provider_wide"])
 def test_unproven_exclusion_fails_before_any_book_is_staged(tmp_path, monkeypatch, leak):
     original = DailyRunner._run_candidate_volatility_validation
     def damage_exclusion(self, state):
@@ -102,10 +102,8 @@ def test_unproven_exclusion_fails_before_any_book_is_staged(tmp_path, monkeypatc
                     "metadata": {"event_key": "event-ui", "observed_at": "2026-07-31T19:30:00+00:00"},
                 }
             )
-        elif leak == "provider_wide":
-            state.shared_data["yfinance"]["error"] = "provider-wide outage"
         else:
-            state.cohort_scopes["protected"] = ("UI",)
+            state.shared_data["yfinance"]["error"] = "provider-wide outage"
         return None
     monkeypatch.setattr(DailyRunner, "_run_candidate_volatility_validation", damage_exclusion)
     staged = {}

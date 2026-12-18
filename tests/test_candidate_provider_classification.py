@@ -112,44 +112,48 @@ def test_real_yahoo_path_does_not_invent_symbol_evidence(monkeypatch, response):
 
 
 def test_strict_acquisition_preserves_failure_while_legacy_stays_best_effort(monkeypatch):
-    source = YFinanceSource()
-    def fail(*args):
+    def fail(*args, **kwargs):
         raise RuntimeError("unexpected strategy defect")
-    monkeypatch.setattr(source, "fetch_prices", fail)
+
+    ps = SimpleNamespace(fetch_close_history=fail)
     service = object.__new__(DataAcquisitionService)
     service.price_cache = {}
-    service.registry = SimpleNamespace(get=lambda name: source)
+    service._price_source = ps
     assert service.fetch_missing_prices(["UI"], "2026-01-01", "2026-07-31") == {}
-    with pytest.raises(RuntimeError, match="unexpected strategy defect"):
+    with pytest.raises(SourceFetchError, match="Alpaca SIP history fetch failed"):
         service.fetch_missing_prices(["UI"], "2026-01-01", "2026-07-31", strict=True)
 
 
-@pytest.mark.parametrize("response", ["full", "short", "unknown_empty", "day1_ipo"])
-def test_invalid_cached_candidate_history_reaches_strict_yahoo_acquisition(
+@pytest.mark.parametrize("response", ["full", "short", "sip_outage", "day1_ipo"])
+def test_invalid_cached_candidate_history_reaches_strict_sip_acquisition(
     tmp_path, monkeypatch, response
 ):
+    from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
     from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
+    from tradingagents.strategies.trading_calendar import previous_session
 
     full = _history(.031)
     short = full.tail(12)
     ncl_full = _history(.033)
-    source = YFinanceSource()
     requests = []
 
-    def fetch_prices(tickers, start, end):
-        requests.append((list(tickers), start, end))
+    def fetch_close_history(tickers, start, end, *, adjustment="split", now=None):
+        requests.append((list(tickers), start.isoformat(), end.isoformat()))
+        if response == "sip_outage":
+            return CloseHistoryResult(closes={}, missing=tuple(tickers), provider_outage=True)
         if response == "day1_ipo":
             if list(tickers) == ["UI"]:
-                return full.iloc[:0]
-            return pd.concat({"NCL": ncl_full}, axis=1).swaplevel(0, 1, axis=1)
-        return {"full": full, "short": short, "unknown_empty": full.iloc[:0]}[response]
+                return CloseHistoryResult(closes={}, missing=("UI",), provider_outage=False)
+            return CloseHistoryResult(closes={"NCL": ncl_full}, missing=(), provider_outage=False)
+        frame = {"full": full, "short": short}[response]
+        return CloseHistoryResult(closes={tk: frame for tk in tickers}, missing=(), provider_outage=False)
 
-    monkeypatch.setattr(source, "fetch_prices", fetch_prices)
+    ps = SimpleNamespace(fetch_close_history=fetch_close_history)
     original = DailyRunner._run_candidate_volatility_validation
 
     def validate(self, state):
         service = self.data_acquisition
-        monkeypatch.setattr(service, "registry", SimpleNamespace(get=lambda name: source))
+        monkeypatch.setattr(service, "_price_source", ps)
         monkeypatch.setattr(service, "fetch_missing_prices", DataAcquisitionService.fetch_missing_prices.__get__(service))
         return original(self, state)
 
@@ -161,13 +165,11 @@ def test_invalid_cached_candidate_history_reaches_strict_yahoo_acquisition(
         stage_observations=staged,
     )
     try:
-        expected_calls = 2 if response in {"unknown_empty", "day1_ipo"} else 1
+        expected_calls = 1
         assert len(requests) == expected_calls, "invalid cache must not satisfy the strict history refresh"
         tickers, start, end = requests[0]
         assert tickers == ["UI"] and start <= full.index[-61].date().isoformat()
-        assert end == SESSION.isoformat()
-        if expected_calls == 2:
-            assert requests[1][0] == ["UI", "NCL"]
+        assert end == previous_session(SESSION).isoformat()
         assert len(results) == 16
         issues = owner._metric_store.read_candidate_input_issues(owner._epoch_id, SESSION)
         if response == "full":

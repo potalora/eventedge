@@ -311,10 +311,12 @@ class CFTCSource:
         coverage = _report_freshness_scope(params.get('as_of') or current_session_date(), acquisition_time())
         coverage['archive_acquired_at'] = acquired_at
         expected_date = coverage['expected_observation_date']
+        expected_tuesday = date.fromisoformat(expected_date)
+        max_report_date = expected_tuesday + timedelta(days=1)
+        max_report_date_iso = max_report_date.isoformat()
         cutoff_day = date.fromisoformat(coverage['cutoff_date'])
         release_at = datetime.fromisoformat(coverage['expected_release_at'])
         acquired_dt = datetime.fromisoformat(acquired_at)
-        date_col = 'As_of_Date_in_Form_YYYY-MM-DD' if 'As_of_Date_in_Form_YYYY-MM-DD' in df.columns else COL_DATE
         for commodity in commodities:
             provider_timeout('cftc')
             code = COMMODITY_CODES.get(commodity)
@@ -329,8 +331,8 @@ class CFTCSource:
                 failures[commodity] = "invalid_response"
                 continue
 
-            commodity_df["date"] = pd.to_datetime(commodity_df[date_col])
-            commodity_df = commodity_df[commodity_df[date_col].astype(str).str[:10] <= expected_date]
+            commodity_df["date"] = pd.to_datetime(commodity_df[COL_DATE])
+            commodity_df = commodity_df[commodity_df[COL_DATE].astype(str).str[:10] <= max_report_date_iso]
             commodity_df = commodity_df.sort_values("date")
             commodity_df = commodity_df.tail(lookback_weeks)
             provider_timeout('cftc')
@@ -342,7 +344,7 @@ class CFTCSource:
             if (cutoff_day - latest_obs_date).days > MAX_COT_AGE_DAYS:
                 failures[commodity] = "invalid_response"
                 continue
-            if acquired_dt < release_at and latest_obs_date.isoformat() != expected_date:
+            if acquired_dt < release_at and latest_obs_date not in {expected_tuesday, max_report_date}:
                 failures[commodity] = "invalid_response"
                 continue
 

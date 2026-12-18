@@ -343,7 +343,7 @@ class TestOrchestrationIO:
         assert CANONICAL_COHORTS[-1] == "horizon_1y_size_100k"
 
         assert SOURCE_TAXONOMY.accounting_sources == frozenset(
-            {"alpaca_sip", "yfinance_actions_benchmarks"}
+            {"alpaca_sip", "alpaca_corporate_actions"}
         )
         assert SOURCE_TAXONOMY.strategy_sources == frozenset(
             {

@@ -79,6 +79,8 @@ class IntentMeta(TypedDict, total=False):
     strategy_tags: list[str]
     risk_tags: list[str]
     annualized_volatility: dict[str, float]
+    candidate_annualized_volatility: float
+    staged_cap_notional: str
     exit_reason: str
     signal_ref_close: str
     split_adjustment_ratio: str

@@ -22,8 +22,8 @@ from tradingagents.strategies.config import CohortConfig
 from tradingagents.strategies.data_sources import usaspending_source
 from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaHistoricalSIPSource
 from tradingagents.strategies.execution.price_source import (
+    AlpacaCorporateActionsSource,
     AlpacaSIPPriceSource,
-    YahooActionsBenchmarksSource,
 )
 from tradingagents.strategies.modules.earnings_call import EarningsCallStrategy
 from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
@@ -75,7 +75,7 @@ def _alpaca_bar(session: date, *, close: float, volume: int, trades: int = 500) 
 def _real_price_source(now_utc: datetime) -> AlpacaSIPPriceSource:
     return AlpacaSIPPriceSource(
         sip_source=AlpacaHistoricalSIPSource(),
-        actions_source=YahooActionsBenchmarksSource(now=lambda: now_utc),
+        actions_source=AlpacaCorporateActionsSource(now=lambda: now_utc),
         now=lambda: now_utc,
     )
 
@@ -214,8 +214,9 @@ def test_e2e_sip_liquidity_prefilter_excludes_absent_and_penny_pre_llm(
             if host == "data.alpaca.markets" and path == "/v2/stocks/bars":
                 start_d = params.get("start", "")[:10]
                 end_d = params.get("end", start_d)[:10]
+                adj = (params.get("adjustment") or "raw").lower()
                 syms = [s.strip() for s in params.get("symbols", "").split(",") if s.strip()]
-                if start_d < end_d:
+                if start_d < end_d and adj == "raw":
                     liquidity_bar_calls.append(syms)
                 resp = orig_alpaca_bars(req, params)
                 doc = json.loads(resp.content.decode("utf-8"))
@@ -341,7 +342,7 @@ def test_e2e_sip_liquidity_prefilter_outage_defers_without_dropping_valid_stocks
             if host == "data.alpaca.markets" and path == "/v2/stocks/bars":
                 start_d = params.get("start", "")[:10]
                 end_d = params.get("end", start_d)[:10]
-                if start_d < end_d:
+                if start_d < end_d and (params.get("adjustment") or "raw").lower() == "raw":
                     return _json_resp(req, {"message": "upstream outage"}, status=500)
             return None
 

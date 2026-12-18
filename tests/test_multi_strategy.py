@@ -99,8 +99,8 @@ class TestDataSourceRegistry:
         )
 
         registry = build_default_registry()
-        assert registry.get("yfinance") is not None
-        assert "yfinance" in registry.available_sources()
+        assert registry.get("yfinance") is None
+        assert "yfinance" not in registry.available_sources()
 
     def test_registry_passes_finnhub_reliability_config(self):
         from tradingagents.strategies.data_sources.registry import (

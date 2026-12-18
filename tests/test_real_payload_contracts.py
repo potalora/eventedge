@@ -46,8 +46,8 @@ from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaHistoricalSIPSource
 from tradingagents.strategies.execution.models import CorporateAction
 from tradingagents.strategies.execution.price_source import (
+    AlpacaCorporateActionsSource,
     AlpacaSIPPriceSource,
-    YahooActionsBenchmarksSource,
 )
 from tradingagents.strategies.modules.earnings_call import EarningsCallStrategy
 from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
@@ -750,8 +750,8 @@ def test_real_wire_alpaca_corporate_actions_dividend_enrichment(real_policy: Non
             return httpx.Response(200, headers={"Content-Type": "application/json", "Content-Length": str(len(body))}, content=body, request=req)
         return None
 
-    with RealWireReplay(session_date="2025-11-10", now=now, cache_dir=tmp_path / "yf", http_override=_serve_live_ca):
-        src = YahooActionsBenchmarksSource(now=lambda: now)
+    with RealWireReplay(session_date="2025-11-10", now=now, cache_dir=tmp_path / "yf", http_override=_serve_live_ca) as replay:
+        src = AlpacaCorporateActionsSource(now=lambda: now)
         raw_div = CorporateAction(
             action_id="ca_aapl_20251110",
             ticker="AAPL",
@@ -759,7 +759,7 @@ def test_real_wire_alpaca_corporate_actions_dividend_enrichment(real_policy: Non
             action_type="cash_dividend",
             ratio=None,
             cash_per_share=Decimal("0.26"),
-            source="yfinance",
+            source="alpaca-corporate-actions-v1",
             fetched_at=now,
             verified=True,
         )
@@ -768,6 +768,7 @@ def test_real_wire_alpaca_corporate_actions_dividend_enrichment(real_policy: Non
         assert enriched[0].payment_date == date(2025, 11, 13)
         assert enriched[0].payment_source == "alpaca-corporate-actions-v1"
         assert enriched[0].payment_reference == "add7c6e4-96ca-45a3-8de6-51a2e36db7d7"
+        assert replay.yfinance_calls == []
 
 
 def test_real_wire_sec_company_tickers_crosswalk(real_policy: None, tmp_path: Path) -> None:
@@ -929,7 +930,6 @@ def test_real_wire_full_pipeline_winter_and_growing_season_replay(
 ) -> None:
     """End-to-end DataAcquisitionService.fetch_all_data -> DailyRunner._screen_for_horizon across all 5 strategies."""
     assert request_policy.PROVIDER_LIMITS == _REAL_PROVIDER_LIMITS
-    aliases = {"GIS": "ADM", "KO": "BG", "MDLZ": "ADM", "MOO": "DBA", "PEP": "BG"}
 
     def _gemini_responder(_model: str, _body: dict[str, Any]) -> str:
         return json.dumps({
@@ -939,14 +939,15 @@ def test_real_wire_full_pipeline_winter_and_growing_season_replay(
             "evidence_claim": "Captured live wire payload supports thesis.",
         })
 
-    # 1. Winter Dec 2026: all 5 active strategies + enrichment + Gemini 4 (real request_policy enabled)
+    # 1. Winter Dec 2026: all 5 active strategies + enrichment + Gemini 4 (real request_policy enabled, 0 Yahoo calls)
     dec_day = "2026-12-08"
     dec_now = datetime(2026, 12, 8, 17, 0, tzinfo=_ET).astimezone(timezone.utc)
+    dec_ps = AlpacaSIPPriceSource(actions_source=AlpacaCorporateActionsSource(now=lambda: dec_now), now=lambda: dec_now)
     with RealWireReplay(
         session_date=dec_day, now=dec_now, cache_dir=tmp_path / "yf_dec",
-        ticker_aliases=aliases, gemini_responder=_gemini_responder,
+        gemini_responder=_gemini_responder,
     ) as replay:
-        acq = DataAcquisitionService({"autoresearch": {"supply_chain_universe": ["AAPL", "LMT"]}})
+        acq = DataAcquisitionService({"autoresearch": {"supply_chain_universe": ["AAPL", "LMT"]}}, price_source=dec_ps)
         shared = acq.fetch_all_data("2026-09-01", dec_day)
         for src_key in ("yfinance", "fred", "finnhub", "usaspending", "cftc", "drought_monitor", "noaa", "usda"):
             assert "error" not in shared[src_key], f"{src_key} failed: {shared[src_key]}"
@@ -959,7 +960,7 @@ def test_real_wire_full_pipeline_winter_and_growing_season_replay(
         )
         with DailyRunner(
             [cohort], cfg, generation_id="gen_full_dec", generation_commit="b" * 40,
-            state_dir=tmp_path / "state_dec", price_source=MagicMock(), data_acquisition=acq,
+            state_dir=tmp_path / "state_dec", price_source=dec_ps, data_acquisition=acq,
         ) as runner:
             runner._epoch_id = "epoch_full_dec"
             signals, regime, health = runner._screen_for_horizon(shared, dec_day, "3m")
@@ -974,20 +975,23 @@ def test_real_wire_full_pipeline_winter_and_growing_season_replay(
         assert any(s["strategy"] == "govt_contracts" and s["ticker"] == "MDLN" for s in signals)
         assert any("generativelanguage.googleapis.com" in u for _, u in replay.requests)
         assert replay.clock.slept_seconds >= 1.0
+        assert replay.yfinance_calls == []
 
         # Enrichment sources in the same offline replay
         es = enrichment_source.EnrichmentSource()
         profiles = es.fetch_profiles(["AAPL", "LMT", "SPY", "DBA"])
         assert profiles["errors"] == {} and set(profiles["profiles"]) == {"AAPL", "LMT", "SPY", "DBA"}
+        assert replay.yfinance_calls == []
 
     # 2. Spring Apr-May 2026: active NOAA Access v1 growing-season weather_ag replay
     spring_day = "2026-05-05"
     spring_now = datetime(2026, 5, 5, 17, 0, tzinfo=_ET).astimezone(timezone.utc)
+    spr_ps = AlpacaSIPPriceSource(actions_source=AlpacaCorporateActionsSource(now=lambda: spring_now), now=lambda: spring_now)
     with RealWireReplay(
         session_date=spring_day, now=spring_now, cache_dir=tmp_path / "yf_spr",
-        ticker_aliases=aliases, gemini_responder=_gemini_responder,
-    ):
-        acq_spr = DataAcquisitionService({"autoresearch": {"supply_chain_universe": ["AAPL", "LMT"]}})
+        gemini_responder=_gemini_responder,
+    ) as replay_spr:
+        acq_spr = DataAcquisitionService({"autoresearch": {"supply_chain_universe": ["AAPL", "LMT"]}}, price_source=spr_ps)
         shared_spr = acq_spr.fetch_all_data(
             "2026-02-01", spring_day, needed_sources={"yfinance", "fred", "noaa", "drought_monitor", "finnhub"}
         )
@@ -996,15 +1000,17 @@ def test_real_wire_full_pipeline_winter_and_growing_season_replay(
         assert shared_spr["noaa"]["states_reporting"] == 10
         assert shared_spr["noaa"]["frost_events"] >= 1
         assert shared_spr["noaa"]["coverage"]["trace_retained"] >= 100
+        assert replay_spr.yfinance_calls == []
 
     # 3. Late-season Oct 2026: active USDA CORN/SOYBEANS + USDM through DailyRunner._screen_for_horizon
     oct_day = "2026-10-04"
     oct_now = datetime(2026, 10, 4, 17, 0, tzinfo=_ET).astimezone(timezone.utc)
+    oct_ps = AlpacaSIPPriceSource(actions_source=AlpacaCorporateActionsSource(now=lambda: oct_now), now=lambda: oct_now)
     with RealWireReplay(
         session_date=oct_day, now=oct_now, cache_dir=tmp_path / "yf_oct",
-        ticker_aliases=aliases, gemini_responder=_gemini_responder,
-    ):
-        acq_oct = DataAcquisitionService({"autoresearch": {"supply_chain_universe": ["AAPL", "LMT"]}})
+        gemini_responder=_gemini_responder,
+    ) as replay_oct:
+        acq_oct = DataAcquisitionService({"autoresearch": {"supply_chain_universe": ["AAPL", "LMT"]}}, price_source=oct_ps)
         shared_oct = acq_oct.fetch_all_data(
             "2026-07-01", oct_day, needed_sources={"yfinance", "fred", "noaa", "usda", "drought_monitor", "finnhub"}
         )
@@ -1013,7 +1019,7 @@ def test_real_wire_full_pipeline_winter_and_growing_season_replay(
         with DailyRunner(
             [cohort_oct], GenerationConfig(enabled_strategies=("weather_ag", "earnings_call")),
             generation_id="gen_full_oct", generation_commit="c" * 40,
-            state_dir=tmp_path / "state_oct", price_source=MagicMock(), data_acquisition=acq_oct,
+            state_dir=tmp_path / "state_oct", price_source=oct_ps, data_acquisition=acq_oct,
         ) as runner:
             runner._epoch_id = "epoch_full_oct"
             oct_signals, _, oct_health = runner._screen_for_horizon(shared_oct, oct_day, "3m")
@@ -1021,3 +1027,4 @@ def test_real_wire_full_pipeline_winter_and_growing_season_replay(
         assert oct_by_strat["weather_ag"].status == "signals"
         assert "provider_errors" not in oct_by_strat["weather_ag"].evidence
         assert any(s["strategy"] == "weather_ag" for s in oct_signals)
+        assert replay_oct.yfinance_calls == []

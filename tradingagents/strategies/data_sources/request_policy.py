@@ -31,6 +31,11 @@ PROVIDER_LIMITS = {
     # SEC EDGAR fair-access policy caps automated clients at <=10 req/s.
     "sec_edgar": ((8, 1),),
     "usaspending": ((1, 0.5),),
+    "yfinance": ((1, 1.0),),
+    "enrichment": ((1, 0.5),),
+    "cftc": ((2, 1.0),),
+    "usda": ((2, 1.0),),
+    "drought_monitor": ((2, 1.0),),
 }
 _RETRY_STATUS = {429, 500, 502, 503, 504}
 _LOCK = threading.Lock()
@@ -297,12 +302,13 @@ def _run(provider, operation, attempt, *, before_attempt=None, return_statuses=(
             status = getattr(response, "status_code", None)
             if isinstance(status, int) and not 200 <= status < 300:
                 if status in return_statuses:
-                    # Explicitly transfer this non-retryable HTTP error to a
-                    # bounded body owner. The status remains an error in the
-                    # diagnostics; returning it does not certify acquisition.
+                    # Explicitly transfer this non-retryable HTTP status to a
+                    # bounded body owner. Only 304 Not Modified is non-error;
+                    # 4xx/5xx statuses remain errors in diagnostics.
                     provider_timeout(provider)
                     budget.diagnostics.append({"provider": _safe_identity(provider),
-                        "operation": _safe_identity(operation), "reason_code": "http_error",
+                        "operation": _safe_identity(operation),
+                        "reason_code": None if status == 304 else "http_error",
                         "http_status": status, "attempts": attempts, "recovered": False})
                     return response
                 raise SourceFetchError("Provider HTTP request failed", reason_code="http_error", http_status=status)

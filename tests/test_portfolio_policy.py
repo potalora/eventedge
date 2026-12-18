@@ -193,7 +193,6 @@ def test_policy_position_normalizes_direct_constructor_tag_lists() -> None:
         sector="Technology",
         strategy_tags=strategy_tags,
         risk_tags=risk_tags,
-        annualized_volatility=0.20,
     )
     context = PortfolioRiskContext(
         portfolio_value=10_000.0,
@@ -263,7 +262,6 @@ def _position(
     sector: str = "Diversified",
     strategies: tuple[str, ...] = ("existing",),
     risks: tuple[str, ...] = ("existing-risk",),
-    volatility: float = 0.15,
 ) -> PolicyPosition:
     return PolicyPosition(
         ticker=ticker,
@@ -272,7 +270,6 @@ def _position(
         sector=sector,
         strategy_tags=strategies,
         risk_tags=risks,
-        annualized_volatility=volatility,
     )
 
 
@@ -517,7 +514,6 @@ def test_continuous_inverse_volatility_sizing_applies_from_position_one() -> Non
             sector=f"Sector-{i}",
             strategies=(f"strategy-{i}",),
             risks=(f"risk-{i}",),
-            volatility=0.15,
         )
         for i in range(3)
     )

@@ -939,7 +939,7 @@ def test_usaspending_dedupes_and_caps_unresolved_detail_lookups_without_tripping
         with pytest.raises(SourceFetchError, match="repeated awards"):
             source.search_contracts(date_from="2026-10-01", date_to=SESSION_DATE, min_amount=1_000_000)
 
-    # Capped lookups do NOT trip DataAcquisitionService's circuit breaker.
+    # R7: capped lookups mark partial error without tripping DataAcquisitionService exception paths.
     class CappedSource(usa.USASpendingSource):
         def get_recent_large_contracts(self, min_amount=usa.DEFAULT_MIN_AMOUNT, days_back=30, as_of=None, max_pages=usa.DEFAULT_MAX_PAGES, **kw):
             return super().get_recent_large_contracts(
@@ -951,7 +951,10 @@ def test_usaspending_dedupes_and_caps_unresolved_detail_lookups_without_tripping
             {"usaspending": {"scoring_mode": "cap_normalized"}},
             registry=SimpleNamespace(get=lambda n: CappedSource() if n == "usaspending" else None),
         ).fetch_usaspending_data(SESSION_DATE)
-    assert "error" not in payload
+    assert "cap exceeded" in payload["error"]
+    assert payload["_coverage"]["status"] == "partial"
+    assert payload["_coverage"]["reason_code"] == "provider_error"
+    assert len(payload["data"]["contracts"]) == 6
     assert payload["coverage"]["issuer_attribution"]["detail_lookups_skipped"] == 2
 
 

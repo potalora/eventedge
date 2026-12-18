@@ -7,17 +7,16 @@ from decimal import Decimal
 import json
 import sqlite3
 from types import SimpleNamespace
-from unittest.mock import patch
 
-import pandas as pd
+import httpx
 import pytest
 
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.execution.models import MarketBar
 from tradingagents.strategies.execution.price_source import (
     AdjustedClose,
+    AlpacaCorporateActionsSource,
     CorporateActionValidationError,
-    YahooActionsBenchmarksSource,
 )
 from tradingagents.strategies.metrics.epochs import EpochContext, EpochManager
 from tradingagents.strategies.metrics.store import MetricStore
@@ -241,9 +240,9 @@ def test_yfinance_error_with_nonempty_quarantine_still_fails_closed(tmp_path, mo
 
 
 class _HybridSource:
-    """Minimal PriceSource pairing deterministic SIP bars with real YahooActionsBenchmarksSource."""
+    """Minimal PriceSource pairing deterministic SIP bars with real AlpacaCorporateActionsSource."""
 
-    def __init__(self, actions_source: YahooActionsBenchmarksSource) -> None:
+    def __init__(self, actions_source: AlpacaCorporateActionsSource) -> None:
         self._actions_source = actions_source
 
     def get_daily_bars(self, tickers, start_session, end_session_inclusive, *, adjusted=False):
@@ -274,86 +273,83 @@ class _HybridSource:
 
 
 @pytest.mark.parametrize(
-    "frame_factory",
+    "payload",
     [
-        lambda: pd.DataFrame(),
-        lambda: pd.DataFrame(
-            columns=pd.MultiIndex.from_product([["Stock Splits", "Dividends"], ["AAPL"]]),
-            index=pd.DatetimeIndex([]),
-        ),
-        lambda: pd.DataFrame(
-            [[0.0, 0.0]],
-            index=pd.DatetimeIndex(["2026-07-30"]),
-            columns=pd.MultiIndex.from_product([["Stock Splits", "Dividends"], ["AAPL"]]),
-        ),
-        lambda: pd.DataFrame(
-            [[0.0, 0.0], [0.0, 0.25]],
-            index=pd.DatetimeIndex(["2026-07-31", "2026-07-31"]),
-            columns=pd.MultiIndex.from_product([["Stock Splits", "Dividends"], ["AAPL"]]),
-        ),
-        lambda: pd.DataFrame(
-            [[0.0, 0.0], [0.0, 0.25]],
-            index=pd.DatetimeIndex(
-                ["2026-07-31 00:00:00-04:00", "2026-07-31 09:30:00-04:00"]
-            ),
-            columns=pd.MultiIndex.from_product([["Stock Splits", "Dividends"], ["AAPL"]]),
-        ),
+        {},
+        {"corporate_actions": None, "next_page_token": None},
+        {"corporate_actions": {"cash_dividends": ["not-a-dict"]}, "next_page_token": None},
+        {"corporate_actions": {"cash_dividends": [{"symbol": "AAPL", "ex_date": "2026-07-31", "rate": None}]}, "next_page_token": None},
+        {"corporate_actions": {"forward_splits": [{"symbol": "AAPL", "ex_date": "2026-07-31", "new_rate": 0, "old_rate": 1}]}, "next_page_token": None},
     ],
     ids=[
-        "empty_flat",
-        "empty_multiindex",
-        "missing_session_row",
-        "duplicate_identical_session_rows",
-        "duplicate_tz_session_rows",
+        "empty_envelope",
+        "null_buckets",
+        "non_dict_row",
+        "null_dividend_rate",
+        "zero_split_rate",
     ],
 )
-@patch("tradingagents.strategies.execution.price_source.yf.download")
-def test_get_corporate_actions_invalid_frames_raise_validation_error_and_wrap_in_bundle(
-    mock_download, frame_factory
+def test_get_corporate_actions_invalid_payloads_raise_validation_error_and_wrap_in_bundle(
+    monkeypatch, payload
 ):
-    mock_download.return_value = frame_factory()
-    actions_source = YahooActionsBenchmarksSource(now=lambda: _AS_OF)
+    monkeypatch.setenv("ALPACA_API_KEY", "test-key")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "test-secret")
+    raw = json.dumps(payload).encode("utf-8")
+    getter = lambda *_a, **_kw: httpx.Response(
+        200,
+        headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
+        content=raw,
+    )
+    actions_source = AlpacaCorporateActionsSource(now=lambda: _AS_OF, get=getter)
 
     with pytest.raises(CorporateActionValidationError):
         actions_source.get_corporate_actions(["AAPL"], _PRICE_SESSION)
 
-    # Fresh source (bypass cache) tested end-to-end through SessionExecutor.fetch_input_bundle.
-    hybrid = _HybridSource(YahooActionsBenchmarksSource(now=lambda: _AS_OF))
+    # Fresh source tested end-to-end through SessionExecutor.fetch_input_bundle.
+    hybrid = _HybridSource(AlpacaCorporateActionsSource(now=lambda: _AS_OF, get=getter))
     with pytest.raises(SessionInputAcquisitionError) as exc_info:
         SessionExecutor.fetch_input_bundle(_PRICE_SESSION, ("AAPL",), hybrid)
     assert isinstance(exc_info.value.__cause__, CorporateActionValidationError)
     assert exc_info.value.action_failures == {"AAPL": "CorporateActionValidationError"}
 
 
-@patch("tradingagents.strategies.execution.price_source.yf.download")
-def test_get_corporate_actions_matches_tz_aware_datetime_index_end_to_end(mock_download):
-    columns = pd.MultiIndex.from_product([["Stock Splits", "Dividends"], ["AAPL"]])
-    mock_download.return_value = pd.DataFrame(
-        [[2.0, 0.25]],
-        index=pd.DatetimeIndex(["2026-07-31 00:00:00-04:00"]),
-        columns=columns,
+def test_get_corporate_actions_matches_alpaca_split_and_dividend_end_to_end(monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY", "test-key")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "test-secret")
+    payload = {
+        "corporate_actions": {
+            "cash_dividends": [{"symbol": "AAPL", "ex_date": "2026-07-31", "rate": 0.25}],
+            "forward_splits": [{"symbol": "AAPL", "ex_date": "2026-07-31", "new_rate": 2, "old_rate": 1}],
+            "reverse_splits": [],
+        },
+        "next_page_token": None,
+    }
+    raw = json.dumps(payload).encode("utf-8")
+    getter = lambda *_a, **_kw: httpx.Response(
+        200,
+        headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
+        content=raw,
     )
-    hybrid = _HybridSource(YahooActionsBenchmarksSource(now=lambda: _AS_OF))
+    hybrid = _HybridSource(AlpacaCorporateActionsSource(now=lambda: _AS_OF, get=getter))
     bundle = SessionExecutor.fetch_input_bundle(_PRICE_SESSION, ("AAPL",), hybrid)
 
     assert [(a.action_type, a.ratio, a.cash_per_share) for a in bundle.actions] == [
-        ("split", Decimal("2.0"), None),
         ("cash_dividend", None, Decimal("0.25")),
+        ("split", Decimal("2"), None),
     ]
 
 
-@patch("tradingagents.strategies.execution.price_source.yf.download")
-def test_get_corporate_actions_rejects_duplicate_columns(mock_download):
-    columns = pd.MultiIndex.from_tuples(
-        [("Stock Splits", "AAPL"), ("Stock Splits", "AAPL"), ("Dividends", "AAPL")]
+def test_get_corporate_actions_rejects_duplicate_json_keys(monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY", "test-key")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "test-secret")
+    raw = b'{"corporate_actions": {"cash_dividends": []}, "corporate_actions": {"cash_dividends": []}, "next_page_token": null}'
+    getter = lambda *_a, **_kw: httpx.Response(
+        200,
+        headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
+        content=raw,
     )
-    mock_download.return_value = pd.DataFrame(
-        [[0.0, 2.0, 0.0]],
-        index=pd.DatetimeIndex(["2026-07-31"]),
-        columns=columns,
-    )
-    with pytest.raises(CorporateActionValidationError, match="ambiguous duplicate action column"):
-        YahooActionsBenchmarksSource(now=lambda: _AS_OF).get_corporate_actions(
+    with pytest.raises(CorporateActionValidationError, match="duplicate"):
+        AlpacaCorporateActionsSource(now=lambda: _AS_OF, get=getter).get_corporate_actions(
             ["AAPL"], _PRICE_SESSION
         )
 

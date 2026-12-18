@@ -341,8 +341,8 @@ def test_usaspending_nonempty_invalid_parent_uei_still_fails_closed():
             date_from="2026-09-15", date_to="2026-10-15"
         )
 
-    assert records[0]["recipient_identity_status"] == "lookup_failed"
-    assert records.coverage["issuer_attribution"]["lookup_failures"] == 1
+    assert records[0]["recipient_identity_status"] == "identity_mismatch"
+    assert records.coverage["issuer_attribution"]["identity_mismatches"] == 1
 
 
 # ---------------------------------------------------------------------------

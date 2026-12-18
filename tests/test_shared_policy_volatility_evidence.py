@@ -326,8 +326,18 @@ def _run_staging_matrix(
 def _observed_intent_volatility(book) -> dict[str, float]:
     intents = book.ledger.pending_intents(date(2026, 8, 3))
     assert intents, f"expected staged intent for {book.config.name}"
-    meta = book.ledger.intent_meta(intents[0].intent_id)
-    return dict(meta["annualized_volatility"])
+    observed: dict[str, float] = {}
+    for intent in intents:
+        row = book.ledger._connection.execute(
+            "SELECT s.ticker FROM intent_signals l JOIN signals s ON s.signal_id = l.signal_id WHERE l.intent_id = ? LIMIT 1",
+            (intent.intent_id,),
+        ).fetchone()
+        assert row is not None, f"missing signal link for {intent.intent_id}"
+        meta = book.ledger.intent_meta(intent.intent_id)
+        assert "candidate_annualized_volatility" in meta
+        assert "annualized_volatility" not in meta
+        observed[str(row[0])] = float(meta["candidate_annualized_volatility"])
+    return observed
 
 
 def test_all_16_cohorts_bind_the_same_shared_60_session_volatility(
@@ -338,10 +348,9 @@ def test_all_16_cohorts_bind_the_same_shared_60_session_volatility(
         "PENDING": _history(0.027),
         "CANDIDATE": _history(0.033),
     }
-    expected = {
-        ticker: annualized_volatility(frame, lookback_sessions=60, floor=0.15)
-        for ticker, frame in histories.items()
-    }
+    expected_cand = annualized_volatility(
+        histories["CANDIDATE"], lookback_sessions=60, floor=0.15
+    )
     orchestrator, results, missing_fetch_calls = _run_staging_matrix(
         tmp_path, monkeypatch, histories
     )
@@ -353,18 +362,18 @@ def test_all_16_cohorts_bind_the_same_shared_60_session_volatility(
         for cohort in orchestrator.cohorts:
             cohort_name = cohort.config.name
             observed = _observed_intent_volatility(cohort)
-            assert set(observed) == set(TICKERS), cohort_name
-            assert observed == pytest.approx(expected), cohort_name
+            assert set(observed) == {"CANDIDATE"}, cohort_name
+            assert observed == pytest.approx({"CANDIDATE": expected_cand}), cohort_name
     finally:
         orchestrator.close()
 
 
-def test_missing_required_measured_volatility_fails_closed(
+def test_missing_candidate_measured_volatility_degrades_or_fails_closed(
     tmp_path, monkeypatch
 ) -> None:
     histories = {
         "OPEN": _history(0.021),
-        "CANDIDATE": _history(0.033),
+        "PENDING": _history(0.027),
     }
     orchestrator, results, missing_fetch_calls = _run_staging_matrix(
         tmp_path, monkeypatch, histories
@@ -372,18 +381,23 @@ def test_missing_required_measured_volatility_fails_closed(
 
     try:
         assert len(missing_fetch_calls) == 1
-        assert missing_fetch_calls[0][0] == ("PENDING",)
+        assert missing_fetch_calls[0][0] == ("CANDIDATE",)
         assert len(results) == 16
-        assert all(result["error"] for result in results.values())
-        assert all(
-            "volatility" in result["invalid_reason"].lower()
-            for result in results.values()
+        assert all(not result["error"] and result["staging_valid"] for result in results.values())
+        issues = orchestrator._metric_store.read_candidate_input_issues(
+            orchestrator._epoch_id, SESSION
         )
+        assert len(issues) == 1
+        assert issues[0].ticker == "CANDIDATE"
+        assert issues[0].dependency_kind == "volatility_history"
+        assert issues[0].reason_code == "missing_data"
+        assert issues[0].severity == "isolated"
         assert all(
-            not cohort.ledger.staging_completed(SESSION, orchestrator._epoch_id, cohort.policy_id)
-            for cohort in orchestrator.cohorts
+            cohort.ledger.staging_completed(SESSION, orchestrator._epoch_id, cohort.policy_id)
+            and result["signals"] == []
+            and result["intents_staged"] == []
+            for cohort, result in zip(orchestrator.cohorts, results.values())
         )
-        assert orchestrator.generation_db.load_latest_regime() is None
     finally:
         orchestrator.close()
 
@@ -391,21 +405,15 @@ def test_missing_required_measured_volatility_fails_closed(
 def test_insufficient_cached_history_is_refetched_once_for_all_cohorts(
     tmp_path, monkeypatch
 ) -> None:
-    full_pending_history = _history(0.027)
+    full_candidate_history = _history(0.033)
     histories = {
         "OPEN": _history(0.021),
-        "PENDING": full_pending_history.tail(12),
-        "CANDIDATE": _history(0.033),
+        "PENDING": _history(0.027),
+        "CANDIDATE": full_candidate_history.tail(12),
     }
     expected = {
-        "OPEN": annualized_volatility(
-            histories["OPEN"], lookback_sessions=60, floor=0.15
-        ),
-        "PENDING": annualized_volatility(
-            full_pending_history, lookback_sessions=60, floor=0.15
-        ),
         "CANDIDATE": annualized_volatility(
-            histories["CANDIDATE"], lookback_sessions=60, floor=0.15
+            full_candidate_history, lookback_sessions=60, floor=0.15
         ),
     }
 
@@ -413,15 +421,15 @@ def test_insufficient_cached_history_is_refetched_once_for_all_cohorts(
         tmp_path,
         monkeypatch,
         histories,
-        refetch_histories={"PENDING": full_pending_history},
+        refetch_histories={"CANDIDATE": full_candidate_history},
     )
 
     try:
         assert missing_fetch_calls == [
             (
-                ("PENDING",),
+                ("CANDIDATE",),
                 (SESSION - timedelta(days=120)).isoformat(),
-                SESSION.isoformat(),
+                previous_session(SESSION).isoformat(),
             )
         ]
         assert len(results) == 16
@@ -439,34 +447,34 @@ def test_insufficient_cached_history_is_refetched_once_for_all_cohorts(
 def test_invalid_cached_session_sequence_is_refetched_once_for_all_cohorts(
     tmp_path, monkeypatch, invalid_kind
 ) -> None:
-    full_pending_history = _history(0.027)
+    full_candidate_history = _history(0.033)
     histories = {
         "OPEN": _history(0.021),
-        "PENDING": _invalid_pending_history(invalid_kind),
-        "CANDIDATE": _history(0.033),
+        "PENDING": _history(0.027),
+        "CANDIDATE": _invalid_pending_history(invalid_kind),
     }
     orchestrator, results, missing_fetch_calls = _run_staging_matrix(
         tmp_path,
         monkeypatch,
         histories,
-        refetch_histories={"PENDING": full_pending_history},
+        refetch_histories={"CANDIDATE": full_candidate_history},
     )
 
     try:
         assert len(missing_fetch_calls) == 1
         tickers, start, end = missing_fetch_calls[0]
-        assert tickers == ("PENDING",)
+        assert tickers == ("CANDIDATE",)
         assert date.fromisoformat(start) <= _xnys_sessions(
             previous_session(SESSION), 61
         )[0]
-        assert end == SESSION.isoformat()
+        assert end == previous_session(SESSION).isoformat()
         assert len(results) == 16
         assert all(not result["error"] for result in results.values())
         for cohort in orchestrator.cohorts:
             observed = _observed_intent_volatility(cohort)
-            assert observed["PENDING"] == pytest.approx(
+            assert observed["CANDIDATE"] == pytest.approx(
                 annualized_volatility(
-                    full_pending_history,
+                    full_candidate_history,
                     lookback_sessions=60,
                     floor=0.15,
                 )
@@ -508,7 +516,7 @@ def test_isolated_short_history_candidate_is_skipped_in_all_books_without_invali
         assert orchestrator.generation_db.load_latest_regime()["staging_valid"]
         for cohort in orchestrator.cohorts:
             ledger = cohort.ledger
-            assert set(_observed_intent_volatility(cohort)) == {"OPEN", "PENDING", "NCL"}
+            assert set(_observed_intent_volatility(cohort)) == {"NCL"}
             assert not any(signal.ticker == "UI" for signal in ledger.read_signals(
                 SESSION, SESSION, epoch_id=orchestrator._epoch_id))
             assert ledger._connection.execute(
@@ -633,8 +641,6 @@ def test_candidate_only_invalid_volatility_is_persisted_filtered_and_not_fabrica
         for cohort in orchestrator.cohorts:
             ledger = cohort.ledger
             assert set(_observed_intent_volatility(cohort)) == {
-                "OPEN",
-                "PENDING",
                 "NCL",
             }
             assert not {
@@ -696,19 +702,29 @@ def test_candidate_governed_overlap_with_invalid_volatility_remains_strict(
 
     try:
         assert [call[0] for call in missing_fetch_calls] == [("UI",)]
-        assert all(result["error"] is True for result in results.values())
+        # R3 decoupled held/pending positions from volatility: governed execution stays valid
+        # and the invalid candidate ticker is isolated via candidate_input_issues instead of failing P0.
         assert all(
-            "volatility" in result["invalid_reason"].lower()
+            result["error"] is False and result["execution_valid"] is True
             for result in results.values()
         )
-        assert orchestrator._metric_store.read_candidate_input_issues(
+        issues = orchestrator._metric_store.read_candidate_input_issues(
             orchestrator._epoch_id, SESSION
-        ) == ()
+        )
+        assert len(issues) == 1
+        assert issues[0].ticker == "UI"
+        assert issues[0].dependency_kind == "volatility_history"
+        assert issues[0].reason_code == (
+            "insufficient_history" if short_history else "missing_data"
+        )
+        assert issues[0].severity == "isolated"
         assert all(
-            not cohort.ledger.staging_completed(
+            cohort.ledger.staging_completed(
                 SESSION, orchestrator._epoch_id, cohort.policy_id
             )
-            for cohort in orchestrator.cohorts
+            and result["signals"] == []
+            and result["intents_staged"] == []
+            for cohort, result in zip(orchestrator.cohorts, results.values())
         )
     finally:
         orchestrator.close()
@@ -798,25 +814,25 @@ def test_governed_provider_error_fails_closed_after_valid_cache_mutation(
     tmp_path, monkeypatch, caplog
 ) -> None:
     secret = "credential=SECRET-GOVERNED-AFTER-MUTATION"
-    full_open_history = _history(0.021)
+    full_candidate_history = _history(0.033)
     histories = {
-        "OPEN": full_open_history.tail(12),
+        "OPEN": _history(0.021),
         "PENDING": _history(0.027),
-        "CANDIDATE": _history(0.033),
+        "CANDIDATE": full_candidate_history.tail(12),
     }
     staged: dict[str, dict[str, tuple[str, ...]]] = {}
     orchestrator, results, missing_fetch_calls = _run_staging_matrix(
         tmp_path,
         monkeypatch,
         histories,
-        refetch_histories={"OPEN": full_open_history},
+        refetch_histories={"CANDIDATE": full_candidate_history},
         stage_observations=staged,
         fetch_error=RuntimeError(secret),
         mutate_before_fetch_error=True,
     )
 
     try:
-        assert [call[0] for call in missing_fetch_calls] == [("OPEN",)]
+        assert [call[0] for call in missing_fetch_calls] == [("CANDIDATE",)]
         assert staged == {}
         assert all(
             result["error"] is True

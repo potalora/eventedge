@@ -41,27 +41,33 @@ def _multiindex_prices(tickers: list[str], *, frame: pd.DataFrame | None = None)
 
 
 def test_fetch_yfinance_13_of_13_failed_with_partial_usable_rows_is_outage(monkeypatch):
-    """All 13 core tickers failing with stale/NaN last bar still produce partial_data['prices'],
-    which MUST still fail closed as prices_outage=True."""
-    source = YFinanceSource()
+    """All core tickers failing with stale/NaN last bar MUST fail closed as prices_outage=True."""
+    from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
+
     stale_frame = _history(0.025).copy()
     stale_frame.iloc[-1, stale_frame.columns.get_loc("Close")] = np.nan
-    all_stale_df = _multiindex_prices(list(YAHOO_RESEARCH_CORE_TICKERS), frame=stale_frame)
 
-    import yfinance as yf
-
-    monkeypatch.setattr(yf, "download", lambda *a, **kw: all_stale_df.copy())
-    monkeypatch.setattr(source, "fetch_vix", lambda *a, **kw: pd.DataFrame({"Close": [18.5]}))
-
-    service = DataAcquisitionService(
-        {}, registry=SimpleNamespace(get=lambda n: source if n == "yfinance" else None)
+    # Verify DataAcquisitionService.fetch_yfinance_data rejects unusable closes as prices_outage=True.
+    sip_stale = SimpleNamespace(
+        fetch_close_history=lambda tickers, start, end, *, adjustment="split": CloseHistoryResult(
+            closes={tk: stale_frame.copy() for tk in tickers},
+            missing=[],
+            provider_outage=False,
+        )
     )
+    service = DataAcquisitionService({}, price_source=sip_stale)
     yf_payload = service.fetch_yfinance_data("2026-01-01", SESSION.isoformat())
-
-    # YFinanceSource retained usable rows for all 13 tickers, yet 0/13 are healthy.
-    assert len(yf_payload["prices"]) == len(YAHOO_RESEARCH_CORE_TICKERS)
+    assert yf_payload["prices"] == {}
     assert yf_payload["prices_outage"] is True
     assert _has_yfinance_price_outage(yf_payload) is True
+
+    # Also verify direct YFinanceSource research helper fails closed on all-stale rows.
+    source = YFinanceSource()
+    all_stale_df = _multiindex_prices(list(YAHOO_RESEARCH_CORE_TICKERS), frame=stale_frame)
+    import yfinance as yf
+    monkeypatch.setattr(yf, "download", lambda *a, **kw: all_stale_df.copy())
+    with pytest.raises(SourceFetchError):
+        source.fetch_prices(list(YAHOO_RESEARCH_CORE_TICKERS), "2026-01-01", SESSION.isoformat())
 
 
 def test_fetch_yfinance_non_core_failed_op_and_only_failed_partial_rows_fail_closed(monkeypatch):
@@ -106,30 +112,23 @@ def test_fetch_yfinance_non_core_failed_op_and_only_failed_partial_rows_fail_clo
 
 
 def test_fetch_yfinance_single_failed_core_with_12_healthy_peers_not_outage(monkeypatch):
-    source = YFinanceSource()
-    healthy_core = [t for t in YAHOO_RESEARCH_CORE_TICKERS if t != "FMC"]
-    partial_df = _multiindex_prices(healthy_core)
+    from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
 
-    def fail_fmc(*args, **kwargs):
-        raise SourceFetchError(
-            "Yahoo symbol history incomplete",
-            reason_code="invalid_response",
-            failed_operations={"FMC": "invalid_response"},
-            partial_data={"prices": partial_df},
+    healthy_frame = _history(0.025)
+    sip_stub = SimpleNamespace(
+        fetch_close_history=lambda tickers, start, end, *, adjustment="split": CloseHistoryResult(
+            closes={tk: healthy_frame.copy() for tk in tickers if tk != "FMC"},
+            missing=["FMC"],
+            provider_outage=False,
         )
-
-    monkeypatch.setattr(source, "fetch_prices", fail_fmc)
-    monkeypatch.setattr(source, "fetch_vix", lambda *a, **kw: pd.DataFrame({"Close": [18.5]}))
-
-    service = DataAcquisitionService(
-        {}, registry=SimpleNamespace(get=lambda n: source if n == "yfinance" else None)
     )
+    service = DataAcquisitionService({}, price_source=sip_stub)
     yf_payload = service.fetch_yfinance_data("2026-01-01", SESSION.isoformat())
 
     assert yf_payload["prices_outage"] is False
     assert _has_yfinance_price_outage(yf_payload) is False
     assert yf_payload["prices_failed_tickers"] == ["FMC"]
-    assert set(yf_payload["prices"]) == set(healthy_core)
+    assert "FMC" not in yf_payload["prices"] and "SPY" in yf_payload["prices"]
 
 
 # ---------------------------------------------------------------------------
@@ -138,25 +137,17 @@ def test_fetch_yfinance_single_failed_core_with_12_healthy_peers_not_outage(monk
 
 
 def _isolated_fmc_payload(monkeypatch) -> dict:
-    source = YFinanceSource()
-    healthy_core = [t for t in YAHOO_RESEARCH_CORE_TICKERS if t != "FMC"]
-    partial_df = _multiindex_prices(healthy_core)
-    monkeypatch.setattr(
-        source,
-        "fetch_prices",
-        lambda *a, **kw: (_ for _ in ()).throw(
-            SourceFetchError(
-                "Yahoo symbol history incomplete",
-                reason_code="invalid_response",
-                failed_operations={"FMC": "invalid_response"},
-                partial_data={"prices": partial_df},
-            )
-        ),
+    from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
+
+    healthy_frame = _history(0.025)
+    sip_stub = SimpleNamespace(
+        fetch_close_history=lambda tickers, start, end, *, adjustment="split": CloseHistoryResult(
+            closes={tk: healthy_frame.copy() for tk in tickers if tk != "FMC"},
+            missing=["FMC"],
+            provider_outage=False,
+        )
     )
-    monkeypatch.setattr(source, "fetch_vix", lambda *a, **kw: pd.DataFrame({"Close": [18.5]}))
-    service = DataAcquisitionService(
-        {}, registry=SimpleNamespace(get=lambda n: source if n == "yfinance" else None)
-    )
+    service = DataAcquisitionService({}, price_source=sip_stub)
     return service.fetch_yfinance_data("2026-01-01", SESSION.isoformat())
 
 

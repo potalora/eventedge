@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+import json
 from unittest.mock import Mock
 import sqlite3
 
@@ -26,10 +27,10 @@ from tradingagents.strategies.execution.alpaca_daily_bar import (
     SOURCE as SIP_SOURCE,
 )
 from tradingagents.strategies.execution.price_source import (
+    AlpacaCorporateActionsSource,
     AlpacaSIPPriceSource,
     GovernedMarketDataError,
     SIPPriceError,
-    YahooActionsBenchmarksSource,
     resolve_governed_bars,
 )
 from tradingagents.strategies.metrics.models import (
@@ -1106,36 +1107,40 @@ def test_single_ticker_sip_success_invokes_now_once() -> None:
 
 
 def test_dividend_payment_terms_clamps_page_timeout_positive(monkeypatch) -> None:
+    from tradingagents.strategies.data_sources import request_policy
+
     monkeypatch.setenv("ALPACA_API_KEY", "k")
     monkeypatch.setenv("ALPACA_SECRET_KEY", "s")
-    seen_timeouts: list[float] = []
-    # Advance monotonic clock beyond 15s deadline between page 1 and page 2.
-    ticks = iter([100.0, 100.0, 125.0])
-    monkeypatch.setattr(
-        "tradingagents.strategies.execution.price_source.time.monotonic",
-        lambda: next(ticks),
-    )
+    seen_timeouts: list[tuple[float, float] | float] = []
+    clock_now = [100.0]
 
     pages = [
         {"corporate_actions": {"cash_dividends": []}, "next_page_token": "p2"},
         {"corporate_actions": {"cash_dividends": []}, "next_page_token": None},
     ]
 
-    def getter(url, **kwargs):
+    def fake_get(url, **kwargs):
         seen_timeouts.append(kwargs["timeout"])
-        return pages.pop(0)
+        clock_now[0] = 114.5
+        raw = json.dumps(pages.pop(0)).encode("utf-8")
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
+            content=raw,
+        )
 
-    src = YahooActionsBenchmarksSource(
+    src = AlpacaCorporateActionsSource(
         now=lambda: datetime(2026, 8, 3, 22, 0, tzinfo=UTC),
-        payment_terms_fetcher=getter,
+        get=fake_get,
     )
     div = CorporateAction(
-        "div-1", "AAPL", MON, "cash_dividend", None, Decimal("1.00"), "yfinance", session_close(MON), True
+        "div-1", "AAPL", MON, "cash_dividend", None, Decimal("1.00"), "alpaca-corporate-actions-v1", session_close(MON), True
     )
-    src.enrich_dividend_payment_terms([div])
+    with request_policy.provider_budget("alpaca", 115.0, clock=lambda: clock_now[0]):
+        src.enrich_dividend_payment_terms([div])
     assert len(seen_timeouts) == 2
-    assert seen_timeouts[0] == 5.0
-    assert seen_timeouts[1] == 0.05
+    assert seen_timeouts[0] == (3.0, 12.0)
+    assert isinstance(seen_timeouts[1], tuple) and 0 < seen_timeouts[1][0] <= 0.6 and 0 < seen_timeouts[1][1] <= 0.6
 
 
 def test_alpaca_direct_non_200_http_response_reports_attempts_1(monkeypatch) -> None:

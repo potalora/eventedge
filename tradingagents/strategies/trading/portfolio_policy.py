@@ -71,7 +71,6 @@ class PolicyPosition:
     sector: str
     strategy_tags: tuple[str, ...]
     risk_tags: tuple[str, ...]
-    annualized_volatility: float
 
     def __post_init__(self) -> None:
         """Prevent mutable tag collections from entering a frozen position."""
@@ -210,24 +209,6 @@ class PortfolioRiskContext:
         object.__setattr__(self, "pending_positions", tuple(self.pending_positions))
         object.__setattr__(self, "sectors", _immutable_mapping(self.sectors))
         volatility_evidence = _validated_volatility_evidence(self.annualized_volatility)
-        for position in self.positions + self.pending_positions:
-            ticker = _canonical_ticker(position.ticker)
-            expected = volatility_evidence.get(ticker)
-            if (
-                not isfinite(float(position.annualized_volatility))
-                or float(position.annualized_volatility) <= 0
-            ):
-                raise ValueError(
-                    f"annualized volatility for governed position {ticker} "
-                    "must be finite and positive"
-                )
-            if (
-                expected is not None
-                and float(position.annualized_volatility) != expected
-            ):
-                raise ValueError(
-                    f"annualized volatility evidence is inconsistent for {ticker}"
-                )
         object.__setattr__(
             self,
             "annualized_volatility",
@@ -345,21 +326,27 @@ def build_annualized_volatility_evidence(
                 f"missing valid {lookback_sessions}-session volatility evidence "
                 f"for {ticker}"
             )
-        actual_sessions = tuple(normalized_session(value) for value in prices.index)
-        if len(set(actual_sessions)) != len(actual_sessions) or any(
+        raw_sessions = tuple(normalized_session(value) for value in prices.index)
+        if len(set(raw_sessions)) != len(raw_sessions) or any(
             later <= earlier
-            for earlier, later in zip(actual_sessions, actual_sessions[1:])
+            for earlier, later in zip(raw_sessions, raw_sessions[1:])
         ):
             raise ValueError(
                 f"invalid volatility session sequence for {ticker}: "
                 "sessions must be strictly increasing and unique"
             )
+        cutoff_session = expected[-1]
+        eligible_positions = [
+            idx for idx, sess in enumerate(raw_sessions) if sess <= cutoff_session
+        ]
+        actual_sessions = tuple(raw_sessions[idx] for idx in eligible_positions)
         if actual_sessions[-len(expected) :] != expected:
             raise ValueError(
                 f"invalid volatility session sequence for {ticker}: "
                 "sessions do not match the expected XNYS window"
             )
-        window = pd.to_numeric(closes, errors="coerce").tail(len(expected))
+        selected_positions = eligible_positions[-len(expected) :]
+        window = pd.to_numeric(closes.iloc[selected_positions], errors="coerce")
         values = tuple(float(value) for value in window)
         if len(values) != lookback_sessions + 1 or any(
             not isfinite(value) or value <= 0 for value in values
@@ -384,31 +371,9 @@ def build_annualized_volatility_evidence(
 def _position(
     row: Mapping[str, Any],
     portfolio_value: float,
-    price_cache: Mapping[str, pd.DataFrame],
-    config: PortfolioPolicyConfig,
-    annualized_volatility_evidence: Mapping[str, float] | None = None,
 ) -> PolicyPosition:
     ticker = str(row["ticker"])
-    evidence_ticker = _canonical_ticker(ticker)
     marked_value = float(row["marked_value"])
-    if annualized_volatility_evidence is not None:
-        try:
-            volatility = annualized_volatility_evidence[evidence_ticker]
-        except KeyError as exc:
-            raise ValueError(
-                "missing annualized volatility evidence for governed ticker "
-                f"{evidence_ticker}"
-            ) from exc
-    else:
-        volatility = (
-            annualized_volatility(
-                price_cache[ticker],
-                lookback_sessions=config.volatility_lookback_sessions,
-                floor=config.annualized_volatility_floor,
-            )
-            if ticker in price_cache
-            else config.annualized_volatility_floor
-        )
     return PolicyPosition(
         ticker=ticker,
         direction=str(row.get("direction", "long")),
@@ -416,7 +381,6 @@ def _position(
         sector=str(row.get("sector", "Unknown")),
         strategy_tags=tuple(str(tag) for tag in row.get("strategy_tags", ())),
         risk_tags=tuple(str(tag) for tag in row.get("risk_tags", ())),
-        annualized_volatility=volatility,
     )
 
 
@@ -450,14 +414,8 @@ def build_portfolio_risk_context(
         else None
     )
 
-    current = tuple(
-        _position(row, portfolio_value, cache, config, explicit_evidence)
-        for row in current_rows
-    )
-    pending = tuple(
-        _position(row, portfolio_value, cache, config, explicit_evidence)
-        for row in pending_rows
-    )
+    current = tuple(_position(row, portfolio_value) for row in current_rows)
+    pending = tuple(_position(row, portfolio_value) for row in pending_rows)
     all_positions = current + pending
     sector_map = {p.ticker: p.sector for p in all_positions}
     sector_map.update(
@@ -467,14 +425,13 @@ def build_portfolio_risk_context(
         volatility_map = explicit_evidence
     else:
         volatility_map = {
-            _canonical_ticker(p.ticker): p.annualized_volatility for p in all_positions
-        }
-        for ticker, prices in cache.items():
-            volatility_map[_canonical_ticker(ticker)] = annualized_volatility(
+            _canonical_ticker(ticker): annualized_volatility(
                 prices,
                 lookback_sessions=config.volatility_lookback_sessions,
                 floor=config.annualized_volatility_floor,
             )
+            for ticker, prices in cache.items()
+        }
     return PortfolioRiskContext(
         portfolio_value=float(portfolio_value),
         cash=float(cash),
@@ -826,7 +783,6 @@ class PortfolioPolicy:
         context: PortfolioRiskContext,
         recommendation: "TradeRecommendation",
     ) -> PortfolioRiskContext:
-        cfg = context.config
         position = PolicyPosition(
             ticker=recommendation.ticker,
             direction=recommendation.direction,
@@ -835,13 +791,6 @@ class PortfolioPolicy:
             strategy_tags=recommendation.strategy_tags
             or tuple(recommendation.contributing_strategies),
             risk_tags=recommendation.risk_tags,
-            annualized_volatility=max(
-                context.annualized_volatility.get(
-                    recommendation.ticker,
-                    cfg.annualized_volatility_floor,
-                ),
-                cfg.annualized_volatility_floor,
-            ),
         )
         return replace(
             context,

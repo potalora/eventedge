@@ -16,7 +16,7 @@ import re
 import json
 import statistics
 import time as clock_time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -25,6 +25,8 @@ from functools import partial
 from typing import Callable
 from zoneinfo import ZoneInfo
 
+import pandas as pd
+
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.data_sources.request_policy import (
     current_provider_deadline, provider_budget, provider_request,
@@ -32,6 +34,7 @@ from tradingagents.strategies.data_sources.request_policy import (
 )
 from tradingagents.strategies.execution.models import MarketBar
 from tradingagents.strategies.trading_calendar import (
+    is_session,
     previous_session,
     session_close,
 )
@@ -45,9 +48,11 @@ REQUEST_TIMEOUT = (5.0, 20.0)  # connect/read, clipped to remaining budget
 _ET = ZoneInfo("America/New_York")
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,15}\Z")
 MAX_BATCH_SYMBOLS = 100
+MAX_HISTORY_BATCH_SYMBOLS = 50
 MAX_BATCH_PAGES = 128
 MAX_BATCH_ROWS = 10000
 MAX_BATCH_BYTES = 8 * 1024 * 1024
+_VALID_ADJUSTMENTS = frozenset({"raw", "split", "dividend", "all"})
 MIN_EARNINGS_PRICE = Decimal("5.00")
 MIN_EARNINGS_MEDIAN_20D_DOLLAR_VOL = Decimal("1000000")
 MIN_EARNINGS_ACTIVE_BARS = 19
@@ -134,6 +139,15 @@ class LiquidityCheckResult:
     """Batched SIP liquidity pre-filter output with explicit outage state."""
 
     metrics: Mapping[str, LiquidityMetrics]
+    provider_outage: bool = False
+
+
+@dataclass(frozen=True)
+class CloseHistoryResult:
+    """Batched SIP close-history output separating outages from missing symbols."""
+
+    closes: dict[str, pd.DataFrame]
+    missing: tuple[str, ...]
     provider_outage: bool = False
 
 
@@ -600,3 +614,251 @@ class AlpacaHistoricalSIPSource:
         except SourceFetchError:
             return LiquidityCheckResult(metrics={}, provider_outage=True)
         return LiquidityCheckResult(metrics=metrics, provider_outage=False)
+
+    def fetch_close_history(
+        self,
+        tickers: Sequence[str],
+        start: date,
+        end: date,
+        *,
+        adjustment: str = "split",
+        now: datetime | None = None,
+    ) -> CloseHistoryResult:
+        """Fetch multi-session SIP close history in <=50-symbol paginated batches.
+
+        Returns per-symbol DataFrames indexed by ascending session date with a
+        finite positive ``Close`` float column (plus exact ``Decimal`` closes
+        and ``fetched_at`` in ``df.attrs``). Transport, auth, readiness,
+        envelope, or pagination errors surface ``provider_outage=True``;
+        absent or corrupt individual symbols are isolated in ``missing``.
+        """
+        if current_provider_deadline("alpaca") is None:
+            with provider_budget("alpaca", clock_time.monotonic() + 300):
+                return self.fetch_close_history(
+                    tickers, start, end, adjustment=adjustment, now=now
+                )
+
+        fetched_at = now if now is not None else datetime.now(timezone.utc)
+        requested: list[str] = []
+        valid_symbols: list[str] = []
+        missing_symbols: list[str] = []
+        seen: set[str] = set()
+        for raw in tickers:
+            if raw is None:
+                continue
+            sym = str(raw).strip().upper()
+            if not sym or sym in seen:
+                continue
+            seen.add(sym)
+            requested.append(sym)
+            if _SYMBOL.fullmatch(sym) is None:
+                missing_symbols.append(sym)
+            else:
+                valid_symbols.append(sym)
+
+        try:
+            if (
+                adjustment not in _VALID_ADJUSTMENTS
+                or type(start) is not date
+                or type(end) is not date
+                or start > end
+                or not isinstance(fetched_at, datetime)
+                or fetched_at.tzinfo is None
+                or fetched_at.utcoffset() is None
+            ):
+                raise ValueError("invalid close history request")
+            effective_end_session = end if is_session(end) else previous_session(end)
+            close_at = session_close(effective_end_session)
+            start_dt = datetime.combine(start, time.min, _ET)
+            next_midnight = datetime.combine(end + timedelta(days=1), time.min, _ET)
+            end_dt = min(
+                fetched_at - HISTORICAL_DELAY,
+                next_midnight - timedelta(microseconds=1),
+            ).astimezone(_ET)
+        except (ValueError, TypeError, OverflowError):
+            return CloseHistoryResult(
+                closes={}, missing=tuple(requested), provider_outage=True
+            )
+
+        if not valid_symbols:
+            return CloseHistoryResult(
+                closes={}, missing=tuple(missing_symbols), provider_outage=False
+            )
+
+        if fetched_at < close_at + HISTORICAL_DELAY:
+            return CloseHistoryResult(
+                closes={}, missing=tuple(requested), provider_outage=True
+            )
+
+        key = os.environ.get("ALPACA_API_KEY", "").strip()
+        secret = os.environ.get("ALPACA_SECRET_KEY", "").strip()
+        if not key or not secret:
+            return CloseHistoryResult(
+                closes={}, missing=tuple(requested), provider_outage=True
+            )
+
+        closes: dict[str, pd.DataFrame] = {}
+        span_days = max(1, (end - start).days + 1)
+
+        for offset in range(0, len(valid_symbols), MAX_HISTORY_BATCH_SYMBOLS):
+            chunk = valid_symbols[offset : offset + MAX_HISTORY_BATCH_SYMBOLS]
+            params = {
+                "symbols": ",".join(chunk),
+                "feed": FEED,
+                "adjustment": adjustment,
+                "timeframe": TIMEFRAME,
+                "start": start_dt.isoformat(),
+                "end": end_dt.isoformat(),
+                "asof": "-",
+                "currency": "USD",
+                "sort": "asc",
+                "limit": MAX_BATCH_ROWS,
+            }
+            rows: dict[str, list[object]] = {symbol: [] for symbol in chunk}
+            invalid_symbols: set[str] = set()
+            seen_tokens: set[str] = set()
+            token: str | None = None
+            total_bytes = 0
+            total_rows = 0
+            row_limit = max(MAX_BATCH_ROWS, len(chunk) * span_days * 2)
+
+            for _ in range(MAX_BATCH_PAGES):
+                response = None
+                try:
+                    response = provider_request(
+                        "alpaca",
+                        "GET",
+                        "https://data.alpaca.markets/v2/stocks/bars",
+                        operation="close_history",
+                        transport=self._get,
+                        params={
+                            **params,
+                            **({"page_token": token} if token is not None else {}),
+                        },
+                        headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret},
+                        timeout=REQUEST_TIMEOUT,
+                        allow_redirects=False,
+                        stream=True,
+                    )
+                    provider_timeout("alpaca")
+                    if response.status_code != 200:
+                        return CloseHistoryResult(
+                            closes={}, missing=tuple(requested), provider_outage=True
+                        )
+                    content = read_bounded_response(
+                        response,
+                        provider="alpaca",
+                        max_bytes=MAX_BATCH_BYTES - total_bytes,
+                    )
+                    total_bytes += len(content)
+                    provider_timeout("alpaca")
+                    payload = json.loads(
+                        content,
+                        parse_float=Decimal,
+                        object_pairs_hook=_unique_json_fields,
+                    )
+                    provider_timeout("alpaca")
+                    if (
+                        not isinstance(payload, dict)
+                        or not isinstance(payload.get("bars"), dict)
+                        or "next_page_token" not in payload
+                        or any(symbol not in rows for symbol in payload["bars"])
+                    ):
+                        raise ValueError("invalid batch envelope")
+                    next_token = payload["next_page_token"]
+                    if next_token is not None and (
+                        not isinstance(next_token, str)
+                        or not next_token
+                        or len(next_token) > 1024
+                        or next_token in seen_tokens
+                    ):
+                        raise ValueError("invalid pagination")
+                    for symbol, page_rows in payload["bars"].items():
+                        if not isinstance(page_rows, list):
+                            invalid_symbols.add(symbol)
+                            continue
+                        total_rows += len(page_rows)
+                        if total_rows > row_limit:
+                            raise ValueError("batch row limit")
+                        rows[symbol].extend(page_rows)
+                    if next_token is None:
+                        break
+                    seen_tokens.add(next_token)
+                    token = next_token
+                except Exception:
+                    return CloseHistoryResult(
+                        closes={}, missing=tuple(requested), provider_outage=True
+                    )
+                finally:
+                    if response is not None:
+                        try:
+                            response.close()
+                        except Exception:
+                            pass
+            else:
+                return CloseHistoryResult(
+                    closes={}, missing=tuple(requested), provider_outage=True
+                )
+
+            try:
+                provider_timeout("alpaca")
+            except SourceFetchError:
+                return CloseHistoryResult(
+                    closes={}, missing=tuple(requested), provider_outage=True
+                )
+
+            for symbol in chunk:
+                if symbol in invalid_symbols or not rows[symbol]:
+                    missing_symbols.append(symbol)
+                    continue
+                per_session: dict[date, Decimal] = {}
+                symbol_corrupt = False
+                for row in rows[symbol]:
+                    try:
+                        if not isinstance(row, dict) or not isinstance(row.get("t"), str):
+                            raise ValueError("invalid row")
+                        stamp = datetime.fromisoformat(row["t"].replace("Z", "+00:00"))
+                        if stamp.tzinfo is None or stamp.utcoffset() is None:
+                            raise ValueError("naive timestamp")
+                        local_stamp = stamp.astimezone(_ET)
+                        bar_session = local_stamp.date()
+                        if local_stamp != datetime.combine(bar_session, time.min, _ET):
+                            raise ValueError("invalid bar timestamp")
+                        if not (start <= bar_session <= end):
+                            continue
+                        if bar_session in per_session:
+                            continue
+                        close = _price(row["c"])
+                        per_session[bar_session] = close
+                    except (
+                        ValueError,
+                        TypeError,
+                        KeyError,
+                        InvalidOperation,
+                        OverflowError,
+                    ):
+                        symbol_corrupt = True
+                        break
+                if symbol_corrupt or not per_session:
+                    missing_symbols.append(symbol)
+                    continue
+                sorted_dates = sorted(per_session)
+                frame = pd.DataFrame(
+                    {"Close": [float(per_session[d]) for d in sorted_dates]},
+                    index=pd.DatetimeIndex(
+                        [pd.Timestamp(d) for d in sorted_dates], name="Date"
+                    ),
+                )
+                frame.attrs["decimal_closes"] = dict(per_session)
+                frame.attrs["fetched_at"] = fetched_at
+                closes[symbol] = frame
+
+        try:
+            provider_timeout("alpaca")
+        except SourceFetchError:
+            return CloseHistoryResult(
+                closes={}, missing=tuple(requested), provider_outage=True
+            )
+        return CloseHistoryResult(
+            closes=closes, missing=tuple(missing_symbols), provider_outage=False
+        )

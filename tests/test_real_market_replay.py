@@ -1,7 +1,7 @@
 """End-to-end market replay tests using genuine captured 1-year OHLCV & corporate actions.
 
 Exercises unmodified ``AlpacaSIPPriceSource``, ``AlpacaHistoricalSIPSource``,
-``YahooActionsBenchmarksSource``, ``SessionExecutor``, ``PortfolioLedger``, and
+``AlpacaCorporateActionsSource``, ``SessionExecutor``, ``PortfolioLedger``, and
 ``check_session_invariants()`` offline via ``RealWireReplay`` over
 ``tests/fixtures/real_market_tape/``.
 """
@@ -24,8 +24,8 @@ from tradingagents.strategies.execution import (
 )
 from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaHistoricalSIPSource
 from tradingagents.strategies.execution.price_source import (
+    AlpacaCorporateActionsSource,
     AlpacaSIPPriceSource,
-    YahooActionsBenchmarksSource,
 )
 from tradingagents.strategies.orchestration.operational_report import (
     check_session_invariants,
@@ -186,7 +186,7 @@ def _run_session(
         assert request_policy.PROVIDER_LIMITS == _REAL_PROVIDER_LIMITS
         price_src = AlpacaSIPPriceSource(
             sip_source=AlpacaHistoricalSIPSource(),
-            actions_source=YahooActionsBenchmarksSource(now=lambda: proc),
+            actions_source=AlpacaCorporateActionsSource(now=lambda: proc),
             now=lambda: proc,
         )
         res = SessionExecutor(ledger, _EXEC_CFG).execute_open_and_mark(

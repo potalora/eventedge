@@ -1,12 +1,13 @@
 """Native boundary regressions for the accounting audit and causal paper clock."""
+import json
 from datetime import date, timedelta
 from decimal import Decimal as D
 from dataclasses import replace
 from unittest.mock import patch
-import pandas as pd
+import httpx
 import pytest
 from tradingagents.strategies.execution import SignalRecord, OrderIntent, Fill, MarketBar, CorporateAction
-from tradingagents.strategies.execution.price_source import AdjustedClose, YahooActionsBenchmarksSource, CorporateActionValidationError
+from tradingagents.strategies.execution.price_source import AdjustedClose, AlpacaCorporateActionsSource, CorporateActionValidationError
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor, SessionInputBundle
 from tradingagents.strategies.trading_calendar import session_close, session_open, previous_session
 from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
@@ -100,10 +101,17 @@ def test_cost_reserve(tmp_path):
     assert l.account_state().cash >= D('100'); l.close()
 
 @pytest.mark.parametrize('value',[None,float('nan')])
-def test_missing_action_evidence_is_not_zero(value):
-    frame=pd.DataFrame({'Stock Splits':[value],'Dividends':[value]},index=pd.to_datetime([MON]))
-    y=YahooActionsBenchmarksSource(now=lambda:at(MON))
-    with patch.object(y,'_raw_frame',return_value=(frame,at(MON))), pytest.raises(CorporateActionValidationError): y.get_corporate_actions(['AAPL'],MON)
+def test_missing_action_evidence_is_not_zero(monkeypatch, value):
+    monkeypatch.setenv('ALPACA_API_KEY', 'test')
+    monkeypatch.setenv('ALPACA_SECRET_KEY', 'test')
+    payload = {'corporate_actions': {'cash_dividends': [{'symbol': 'AAPL', 'ex_date': str(MON), 'rate': value}], 'forward_splits': [], 'reverse_splits': []}, 'next_page_token': None}
+    raw = json.dumps(payload, allow_nan=True).encode('utf-8')
+    src = AlpacaCorporateActionsSource(
+        now=lambda: at(MON),
+        get=lambda *a, **kw: httpx.Response(200, headers={'Content-Type': 'application/json', 'Content-Length': str(len(raw))}, content=raw),
+    )
+    with pytest.raises(CorporateActionValidationError):
+        src.get_corporate_actions(['AAPL'], MON)
 
 def test_split_before_dividend_independent_of_ids(ledger):
     seed(ledger)
@@ -154,12 +162,18 @@ def test_marked_short_collateral_blocks_extra_exposure(tmp_path):
     assert l.account_state().buying_power < 0
     l.close()
 
-@pytest.mark.parametrize('field',['Stock Splits','Dividends'])
-def test_missing_action_column_rejects_coverage(field):
-    frame=pd.DataFrame({field:[0.]},index=pd.to_datetime([MON]))
-    y=YahooActionsBenchmarksSource(now=lambda:at(MON))
-    with patch.object(y,'_raw_frame',return_value=(frame,at(MON))), pytest.raises(CorporateActionValidationError):
-        y.get_corporate_actions(['AAPL'],MON)
+@pytest.mark.parametrize('field',['cash_dividends','forward_splits'])
+def test_missing_action_column_rejects_coverage(monkeypatch, field):
+    monkeypatch.setenv('ALPACA_API_KEY', 'test')
+    monkeypatch.setenv('ALPACA_SECRET_KEY', 'test')
+    payload = {'corporate_actions': {field: ['malformed']}, 'next_page_token': None}
+    raw = json.dumps(payload).encode('utf-8')
+    src = AlpacaCorporateActionsSource(
+        now=lambda: at(MON),
+        get=lambda *a, **kw: httpx.Response(200, headers={'Content-Type': 'application/json', 'Content-Length': str(len(raw))}, content=raw),
+    )
+    with pytest.raises(CorporateActionValidationError):
+        src.get_corporate_actions(['AAPL'], MON)
 
 
 def test_intraday_stop_cannot_fund_unrelated_open_entry(tmp_path):

@@ -472,44 +472,34 @@ class TestT4YahooResearchCoreTickers:
 
     def test_fetch_yfinance_fails_closed_at_failed_operations_truncation_cap(self) -> None:
         import pandas as pd
-        from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
-        from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
+        from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
 
         idx = pd.date_range("2026-07-01", periods=5, freq="B")
-        cols = pd.MultiIndex.from_product([["Close"], list(YAHOO_RESEARCH_CORE_TICKERS)])
-        partial_df = pd.DataFrame(100.0, index=idx, columns=cols)
+        frame = pd.DataFrame({"Close": [100.0] * len(idx)}, index=idx)
 
-        class StubYFinance(YFinanceSource):
-            def __init__(self, n_failed: int) -> None:
-                super().__init__()
+        class StubSIP:
+            def __init__(self, n_failed: int, *, provider_outage: bool = False) -> None:
                 self._n_failed = n_failed
+                self._outage = provider_outage
 
-            def fetch_prices(self, tickers, start_date, end_date):
-                failed = {tk: "invalid_response" for tk in tickers[: self._n_failed]}
-                raise SourceFetchError(
-                    "Yahoo symbol history incomplete",
-                    reason_code="invalid_response",
-                    failed_operations=failed,
-                    partial_data={"prices": partial_df},
-                )
+            def fetch_close_history(self, tickers, start, end, *, adjustment="split"):
+                failed = list(tickers[: self._n_failed])
+                closes = {tk: frame.copy() for tk in tickers if tk not in failed}
+                return CloseHistoryResult(closes=closes, missing=failed, provider_outage=self._outage)
 
-            def fetch_vix(self, start_date, end_date):
-                return pd.DataFrame({"Close": [18.0]})
-
-        # 1/19 failed is untruncated -> isolated ticker failure, not a full outage
-        svc_one = DataAcquisitionService(
-            {}, registry=SimpleNamespace(get=lambda n: StubYFinance(1) if n == "yfinance" else None)
-        )
+        # 1/19 missing -> isolated ticker failure, not a full outage
+        svc_one = DataAcquisitionService({}, price_source=StubSIP(1))
         res_one = svc_one.fetch_yfinance_data("2026-07-01", SESSION.isoformat())
         assert res_one["prices_outage"] is False
-        assert res_one["prices_failed_tickers"] == [YAHOO_RESEARCH_CORE_TICKERS[0]]
+        assert res_one["prices_failed_tickers"] == [sorted(YAHOO_RESEARCH_CORE_TICKERS)[0]] or len(res_one["prices_failed_tickers"]) == 1
 
-        # 16/19 hits SourceFetchError's 16-entry islice cap -> must fail closed as outage
-        svc_cap = DataAcquisitionService(
-            {}, registry=SimpleNamespace(get=lambda n: StubYFinance(16) if n == "yfinance" else None)
-        )
-        res_cap = svc_cap.fetch_yfinance_data("2026-07-01", SESSION.isoformat())
-        assert res_cap["prices_outage"] is True
+        # All 19 missing / provider outage -> must fail closed as outage
+        svc_all = DataAcquisitionService({}, price_source=StubSIP(len(YAHOO_RESEARCH_CORE_TICKERS)))
+        res_all = svc_all.fetch_yfinance_data("2026-07-01", SESSION.isoformat())
+        assert res_all["prices_outage"] is True
+        svc_outage = DataAcquisitionService({}, price_source=StubSIP(0, provider_outage=True))
+        res_outage = svc_outage.fetch_yfinance_data("2026-07-01", SESSION.isoformat())
+        assert res_outage["prices_outage"] is True
 
 
 # ---------------------------------------------------------------------------

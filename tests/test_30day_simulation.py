@@ -55,7 +55,6 @@ from tradingagents.strategies.trading.portfolio_committee import (
     TradeRecommendation,
 )
 from tradingagents.strategies.metrics.models import SignalMetricRecord
-from tradingagents.strategies.metrics.outcomes import OutcomeCalculator
 from tradingagents.strategies.state.generation_db import GenerationDB
 from tradingagents.strategies.modules.base import Candidate
 
@@ -202,74 +201,6 @@ def _with_health_padding(strategies: list[object]) -> list[object]:
 
 
 # ===========================================================================
-# 2. TestExactSessionOutcomePrices
-# ===========================================================================
-
-
-class TestExactSessionOutcomePrices:
-    """Verify v2 outcomes use exact raw XNYS bars and one short sign flip."""
-
-    @staticmethod
-    def _signal(direction: str) -> SignalMetricRecord:
-        return SignalMetricRecord(
-            event_key="event-aapl",
-            signal_id=f"signal-{direction}",
-            epoch_id="epoch",
-            policy_id="30d",
-            strategy="test_strat",
-            ticker="AAPL",
-            direction=direction,
-            decision_at=datetime(2026, 8, 3, 20, tzinfo=timezone.utc),
-            reference_session=date(2026, 8, 3),
-        )
-
-    @staticmethod
-    def _bars(entry_open: str, exit_close: str) -> dict[tuple[str, date], MarketBar]:
-        fetched_at = datetime(2026, 8, 10, 22, tzinfo=timezone.utc)
-        return {
-            ("AAPL", date(2026, 8, 4)): MarketBar(
-                "AAPL",
-                date(2026, 8, 4),
-                Decimal(entry_open),
-                Decimal("101"),
-                Decimal("99"),
-                Decimal("100"),
-                "fixture",
-                fetched_at,
-                False,
-            ),
-            ("AAPL", date(2026, 8, 10)): MarketBar(
-                "AAPL",
-                date(2026, 8, 10),
-                Decimal("105"),
-                Decimal("111"),
-                Decimal("104"),
-                Decimal(exit_close),
-                "fixture",
-                fetched_at,
-                False,
-            ),
-        }
-
-    def test_five_sessions_uses_exact_next_open_and_exit_close(self):
-        outcome = OutcomeCalculator().build(
-            self._signal("long"), 5, self._bars("100", "110")
-        )
-
-        assert outcome.entry_price == Decimal("100")
-        assert outcome.exit_price == Decimal("110")
-        assert outcome.raw_return == Decimal("0.1")
-
-    def test_short_negates_raw_return_once(self):
-        outcome = OutcomeCalculator().build(
-            self._signal("short"), 5, self._bars("100", "110")
-        )
-
-        assert outcome.raw_return == Decimal("0.1")
-        assert outcome.signed_return == Decimal("-0.1")
-
-
-# ===========================================================================
 # 3. TestIdempotencyDoubleRun
 # ===========================================================================
 
@@ -403,7 +334,7 @@ def _authoritative_orchestrator(
         e_day = date.fromisoformat(str(end))
         sessions: list[date] = []
         cur = s_day if _xnys.is_session(s_day) else _xnys.next_session(s_day)
-        while cur < e_day:
+        while cur <= e_day:
             sessions.append(cur)
             cur = _xnys.next_session(cur)
         idx = pd.DatetimeIndex([pd.Timestamp(d) for d in sessions])
@@ -612,7 +543,6 @@ class TestIdempotencyDoubleRun:
             )
         stored.executor._after_phase_commit = lambda _phase: None
         events = []
-        first.executor.record_due_outcomes = lambda *_args: events.append("outcome")
         original_resume = stored.executor.execute_open_and_mark
 
         def recording_resume(*args, **kwargs):
@@ -620,9 +550,6 @@ class TestIdempotencyDoubleRun:
             return original_resume(*args, **kwargs)
 
         stored.executor.execute_open_and_mark = recording_resume
-        due_signal = type("DueSignal", (), {"ticker": "SPY"})()
-        first.executor.due_outcome_signals = lambda *_args: ((due_signal, 5),)
-        first.executor.record_due_invalid_outcomes = lambda *_args, **_kwargs: None
 
         def failed_fetch(*_args, **_kwargs):
             events.append("fetch")
@@ -733,8 +660,7 @@ class TestIdempotencyDoubleRun:
                     row.event_key,
                 )
         outcomes = store.read_outcomes(epoch.epoch_id)
-        assert outcomes
-        assert {row.epoch_id for row in outcomes} == {epoch.epoch_id}
+        assert outcomes == ()
 
     def test_later_model_change_rotates_before_new_ledger_write(self, tmp_path):
         first, _ = _authoritative_orchestrator(
@@ -771,164 +697,19 @@ class TestIdempotencyDoubleRun:
         snapshots = changed.cohorts[0].ledger.read_snapshots(next_day, next_day)
         assert {row.epoch_id for row in snapshots} == {new_epoch.epoch_id}
 
-    @pytest.mark.parametrize(
-        ("gap", "expected_reason", "secondary_fetches"),
-        (
-            ("missing", "missing_exit_bar", 1),
-            ("stale", "missing_exit_bar", 1),
-        ),
-    )
-    def test_due_exit_gap_persists_invalid_then_invalidates_and_replays_read_only(
-        self, tmp_path, gap, expected_reason, secondary_fetches
-    ):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, strategy_modules=[FakeStrategy()]
-        )
-        sessions = [date(2026, 3, 30)]
-        for _ in range(5):
-            sessions.append(next_session(sessions[-1]))
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
-            side_effect=_authoritative_committee,
-        ):
-            for session in sessions[:-1]:
-                orchestrator.run_daily(session.isoformat())
-
-            original_get = source.get_daily_bars
-
-            def gap_bars(tickers, start, end, adjusted=False):
-                bars = original_get(tickers, start, end, adjusted=adjusted)
-                if start == sessions[-1] and ("AAPL", start) in bars:
-                    if gap == "missing":
-                        bars.pop(("AAPL", start))
-                    else:
-                        bars[("AAPL", start)] = replace(
-                            bars[("AAPL", start)],
-                            fetched_at=datetime.now(timezone.utc) - timedelta(hours=48),
-                        )
-                return bars
-
-            source.get_daily_bars = gap_bars
-            calls_before = (
-                len(source.raw_calls),
-                len(source.action_calls),
-                len(source.benchmark_calls),
-            )
-            result = orchestrator.run_daily(sessions[-1].isoformat())
-            calls_after = (
-                len(source.raw_calls),
-                len(source.action_calls),
-                len(source.benchmark_calls),
-            )
-            replay = orchestrator.run_daily(sessions[-1].isoformat())
-
-        ledger = orchestrator.cohorts[0].ledger
-        store = orchestrator.cohorts[0].executor.metric_store
-        invalid_epoch = store.current_epoch()
-        assert result["cohort_0"]["error"]
-        assert ledger.session_invalid_reason(sessions[-1])
-        assert invalid_epoch is not None and invalid_epoch.status == "invalid"
-        rows = store.read_outcomes(invalid_epoch.epoch_id)
-        assert len(rows) == 1
-        assert rows[0].status == "invalid"
-        assert rows[0].entry_price is not None
-        assert rows[0].exit_price is None
-        assert rows[0].signed_return is None
-        assert rows[0].invalid_reason == expected_reason
-        assert calls_after == (
-            calls_before[0] + 1,
-            calls_before[1] + 1,  # Independent action evidence survives a raw-price failure.
-            calls_before[2] + secondary_fetches,
-        )
-        assert replay["cohort_0"]["error"]
-        assert (
-            len(source.raw_calls),
-            len(source.action_calls),
-            len(source.benchmark_calls),
-        ) == calls_after
-        assert store.current_epoch() == invalid_epoch
-        assert store.read_outcomes(invalid_epoch.epoch_id) == rows
-
-        original_context = orchestrator._metric_epoch_context
-        orchestrator._metric_epoch_context = replace(
-            original_context, config_hash="same-session-conflict"
-        )
-        with pytest.raises(ValueError, match="invalidated session context conflict"):
-            orchestrator.run_daily(sessions[-1].isoformat())
-        assert (
-            len(source.raw_calls),
-            len(source.action_calls),
-            len(source.benchmark_calls),
-        ) == calls_after
-        assert store.current_epoch() == invalid_epoch
-        orchestrator._metric_epoch_context = original_context
-
-        source.get_daily_bars = original_get
-        next_day = next_session(sessions[-1])
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
-            side_effect=_authoritative_committee,
-        ):
-            clean = orchestrator.run_daily(next_day.isoformat())
-        replacement = store.current_epoch()
-        assert not clean["cohort_0"]["error"]
-        assert replacement is not None
-        assert replacement.status == "open"
-        assert replacement.epoch_id != invalid_epoch.epoch_id
-        assert replacement.start_session == next_day
-
-    def test_multi_cohort_due_gap_writes_before_one_shared_invalidation(self, tmp_path):
-        orchestrator, source = _authoritative_orchestrator(
-            tmp_path, cohorts=2, strategy_modules=[FakeStrategy()]
-        )
-        sessions = [date(2026, 3, 30)]
-        for _ in range(5):
-            sessions.append(next_session(sessions[-1]))
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
-            side_effect=_authoritative_committee,
-        ):
-            for session in sessions[:-1]:
-                orchestrator.run_daily(session.isoformat())
-            original_get = source.get_daily_bars
-
-            def missing_bars(tickers, start, end, adjusted=False):
-                bars = original_get(tickers, start, end, adjusted=adjusted)
-                bars.pop(("AAPL", start), None)
-                return bars
-
-            source.get_daily_bars = missing_bars
-            store = orchestrator.cohorts[0].executor.metric_store
-            original_upsert = store.upsert_outcome
-            original_invalidate = orchestrator.cohorts[0].executor.invalidate_metric_epoch
-            events = []
-
-            def recording_upsert(outcome):
-                events.append(("outcome", outcome.signal_id))
-                return original_upsert(outcome)
-
-            def recording_invalidate(*args, **kwargs):
-                events.append(("invalidate", "shared"))
-                return original_invalidate(*args, **kwargs)
-
-            store.upsert_outcome = recording_upsert
-            orchestrator.cohorts[0].executor.invalidate_metric_epoch = recording_invalidate
-            orchestrator._screen_for_horizon = lambda *args, **kwargs: (
-                _ for _ in ()
-            ).throw(AssertionError("screening must stop after critical gap"))
-            result = orchestrator.run_daily(sessions[-1].isoformat())
-
-        assert all(row["error"] for row in result.values())
-        assert [event[0] for event in events] == ["outcome", "invalidate"]
-        assert len(store.read_outcomes(orchestrator._epoch_id)) == 1
-
-    def test_shared_fetch_failure_without_due_outcomes_invalidates_and_stops(
+    def test_shared_fetch_failure_invalidates_and_stops(
         self, tmp_path
     ):
         orchestrator, source = _authoritative_orchestrator(
             tmp_path, strategy_modules=[FakeStrategy()]
         )
-        session = date(2026, 3, 30)
+        first_session = date(2026, 3, 30)
+        with patch(
+            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
+            side_effect=_authoritative_committee,
+        ):
+            orchestrator.run_daily(first_session.isoformat())
+        session = next_session(first_session)
         executor = orchestrator.cohorts[0].executor
         invalidations = []
         original_invalidate = executor.invalidate_metric_epoch
@@ -938,8 +719,8 @@ class TestIdempotencyDoubleRun:
             return original_invalidate(*args, **kwargs)
 
         executor.invalidate_metric_epoch = recording_invalidate
-        source.get_total_return_closes = lambda *args, **kwargs: (_ for _ in ()).throw(
-            SourceFetchError("benchmark fetch failed")
+        source.get_corporate_actions = lambda *args, **kwargs: (_ for _ in ()).throw(
+            SourceFetchError("corporate action fetch failed")
         )
         orchestrator._screen_for_horizon = lambda *args, **kwargs: (
             _ for _ in ()
@@ -993,7 +774,7 @@ class TestIdempotencyDoubleRun:
             len(source.raw_calls),
             len(source.action_calls),
             len(source.benchmark_calls),
-        ) == (1, 1, 1)
+        ) == (0, 0, 1)
 
         orchestrator._stage_cohort = original_stage
         later_session = next_session(session)
@@ -1091,48 +872,6 @@ class TestIdempotencyDoubleRun:
         assert source.action_calls == []
         assert source.benchmark_calls == []
 
-    def test_untraded_outcomes_share_independent_evidence_and_restart_idempotently(
-        self, tmp_path
-    ):
-        orchestrator, source = _authoritative_orchestrator(tmp_path, cohorts=2)
-        sessions = [date(2026, 3, 30)]
-        for _ in range(5):
-            sessions.append(next_session(sessions[-1]))
-
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
-            side_effect=_authoritative_committee,
-        ):
-            for session in sessions[:-1]:
-                orchestrator.run_daily(session.isoformat())
-            raw_before_exit = len(source.raw_calls)
-            first = orchestrator.run_daily(sessions[-1].isoformat())
-            raw_after_exit = len(source.raw_calls)
-            replay = orchestrator.run_daily(sessions[-1].isoformat())
-
-        cohort = orchestrator.cohorts[0]
-        outcomes = cohort.executor.metric_store.read_outcomes(orchestrator._epoch_id)
-        assert not first["cohort_0"]["error"]
-        assert not first["cohort_1"]["error"]
-        assert source.raw_calls[raw_before_exit:] == [
-            (("AAPL", "BIL", "SPY"), sessions[-1]),  # Portfolio accounting.
-            (("MSFT",), sessions[1]),  # Independent outcome entry evidence (shared across cohorts).
-            (("MSFT",), sessions[-1]),  # Independent outcome exit evidence (shared across cohorts).
-            (("MSFT",), sessions[-1]),  # New candidate admission evidence.
-        ]
-        assert raw_after_exit == raw_before_exit + 4
-        assert {(row.ticker, row.status) for row in outcomes} == {
-            ("AAPL", "valid"),
-            ("MSFT", "valid"),
-        }
-        assert replay["cohort_0"]["replayed"]
-        assert replay["cohort_1"]["replayed"]
-        assert len(source.raw_calls) == raw_after_exit
-        assert (
-            len(cohort.executor.metric_store.read_outcomes(orchestrator._epoch_id))
-            == 2
-        )
-
     def test_cohorts_share_generation_metric_store_not_cohort_metric_databases(
         self, tmp_path
     ):
@@ -1148,64 +887,6 @@ class TestIdempotencyDoubleRun:
             not (Path(cohort.config.state_dir) / GENERATION_DB_FILENAME).exists()
             for cohort in orchestrator.cohorts
         )
-
-    def test_completed_replay_repairs_missing_outcome_from_persisted_bars(
-        self, tmp_path
-    ):
-        orchestrator, source = _authoritative_orchestrator(tmp_path)
-        sessions = [date(2026, 3, 30)]
-        for _ in range(5):
-            sessions.append(next_session(sessions[-1]))
-
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
-            side_effect=_authoritative_committee,
-        ):
-            for session in sessions:
-                orchestrator.run_daily(session.isoformat())
-            store = orchestrator.cohorts[0].executor.metric_store
-            with sqlite3.connect(store.path) as connection:
-                connection.execute("DELETE FROM outcomes")
-            raw_before_repair = len(source.raw_calls)
-            replay = orchestrator.run_daily(sessions[-1].isoformat())
-
-        assert replay["cohort_0"]["replayed"]
-        assert len(source.raw_calls) == raw_before_repair
-        assert len(store.read_outcomes(orchestrator._epoch_id)) == 2
-
-    def test_completed_replay_fails_closed_for_conflicting_outcome_payload(
-        self, tmp_path
-    ):
-        orchestrator, source = _authoritative_orchestrator(tmp_path)
-        sessions = [date(2026, 3, 30)]
-        for _ in range(5):
-            sessions.append(next_session(sessions[-1]))
-
-        with patch(
-            "tradingagents.strategies.trading.portfolio_committee.PortfolioCommittee.synthesize_horizon",
-            side_effect=_authoritative_committee,
-        ):
-            for session in sessions:
-                orchestrator.run_daily(session.isoformat())
-            store = orchestrator.cohorts[0].executor.metric_store
-            with sqlite3.connect(store.path) as connection:
-                aapl_row = connection.execute(
-                    "SELECT outcome_id, payload_json FROM outcomes WHERE ticker = 'AAPL' ORDER BY outcome_id LIMIT 1"
-                ).fetchone()
-                assert aapl_row is not None
-                connection.execute(
-                    "UPDATE outcomes SET payload_json = ? WHERE outcome_id = ?",
-                    (aapl_row[1].replace('"status":"valid"', '"status":"invalid"'), aapl_row[0]),
-                )
-            raw_before_replay = len(source.raw_calls)
-            with pytest.raises(ValueError, match="immutable outcome_id"):
-                orchestrator.cohorts[0].executor.record_due_outcomes(
-                    sessions[-1], orchestrator._epoch_id, {}, preserve_existing_valid=False
-                )
-
-        epoch = store.current_epoch()
-        assert epoch is not None and epoch.status == "open"
-        assert len(source.raw_calls) == raw_before_replay
 
     def test_double_run_no_duplicates(self, tmp_path):
         orchestrator, source = _authoritative_orchestrator(tmp_path)
@@ -1366,7 +1047,7 @@ class TestThirtyDayCohortDivergence:
         assert not result["cohort_0"]["error"]
         assert not result["cohort_1"]["error"]
         assert len(source.benchmark_calls) == 1
-        assert len(source.raw_calls) == 2
+        assert len(source.raw_calls) == 1
         assert all(
             not hasattr(cohort.executor, "_adaptive_confidence")
             for cohort in orchestrator.cohorts
