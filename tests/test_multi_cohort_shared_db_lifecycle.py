@@ -1,27 +1,9 @@
-"""End-to-end multi-cohort unified generation.sqlite3 lifecycle, parity, and safety tests.
-
-Covers:
-1. Session 1 -> Session 2 -> Session 3 -> Session 4 16-cohort heterogeneous-fill
-   unified-DB vs isolated single-cohort DB bit-for-bit parity (exact gen_007
-   repro, Session 3 price move, 2:1 short split borrow accrual + opening_equity
-   parity, late dividend payment refresh on post-ex-date buyer, cross-horizon
-   MetricsService policy audit, staging crash-resume with bundle=None,
-   idempotent replay, and runtime sqlite3.Connection.set_trace_callback SQL
-   isolation audit over dynamically introspected non-cohort_id tables).
-2. Negative Epoch-Safety Matrix verifying LedgerConflictError,
-   sqlite3.OperationalError, and RuntimeError across all narrowed error
-   boundaries never invalidate metric_epochs, while genuine
-   GovernedMarketDataError atomically invalidates cohorts and metric_epochs in
-   one SQLite transaction with zero self-deadlock.
-3. Atomic Cross-Cohort P0 Rollback verifying mid-P0 failure on Cohort #5 leaves
-   0 of 16 cohorts committed.
-"""
-
+"""End-to-end multi-cohort unified generation.sqlite3 lifecycle, parity, and safety tests."""
 from __future__ import annotations
 
 import copy
 from dataclasses import replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 import re
@@ -33,14 +15,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from tests.helpers.pipeline_harness import empty_data_acquisition
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.config import GenerationConfig, build_default_cohorts
-from tradingagents.strategies.modules.base import Candidate
-from tradingagents.strategies.execution import (
-    CorporateAction,
-    MarketBar,
-    stable_id,
-)
+from tradingagents.strategies.execution import CorporateAction, MarketBar, stable_id
+from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
 from tradingagents.strategies.execution.price_source import (
     AdjustedClose,
     BarValidationError,
@@ -48,275 +27,96 @@ from tradingagents.strategies.execution.price_source import (
     CandidateBarResolution,
     GovernedMarketDataError,
 )
-from tradingagents.strategies.state.generation_db import GenerationDB
+from tradingagents.strategies.modules.base import Candidate
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor
-from tradingagents.strategies.trading_calendar import (
-    previous_session,
-    session_close,
-    session_open,
-)
-from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME
-from tradingagents.strategies.state.portfolio_ledger import (
-    LedgerConflictError,
-    PortfolioLedger,
-)
-from tradingagents.strategies.trading.portfolio_committee import (
-    PortfolioCommittee,
-    TradeRecommendation,
-)
+from tradingagents.strategies.state.portfolio_ledger import LedgerConflictError, PortfolioLedger
+from tradingagents.strategies.trading_calendar import previous_session, session_close, session_open
 
-
-S1 = date(2026, 8, 3)  # Monday
-S2 = date(2026, 8, 4)  # Tuesday (exact gen_007 repro)
-S3 = date(2026, 8, 5)  # Wednesday (2:1 short split on SHRT, ex-div on SLV, COPX exit, price moves)
-S4 = date(2026, 8, 6)  # Thursday (late dividend payment refresh for S3's SLV dividend)
-
-DELETED_TABLES = frozenset(
-    {
-        "session_shared_seals",
-        "session_phases",
-        "session_execution_contexts",
-        "critical_gap_markers",
-        "policy_audit_records",
-        "dividend_events",
-    }
-)
+S1, S2, S3, S4 = date(2026, 8, 3), date(2026, 8, 4), date(2026, 8, 5), date(2026, 8, 6)
+DELETED_TABLES = frozenset({
+    "session_shared_seals", "session_phases", "session_execution_contexts",
+    "critical_gap_markers", "policy_audit_records", "dividend_events",
+})
 
 
 def _session_history_df(end_session: date, close_price: float, sessions: int = 80) -> pd.DataFrame:
-    """Build deterministic valid 60+ session OHLCV history ending on prior session."""
     days = [previous_session(end_session)]
     for _ in range(sessions - 1):
         days.append(previous_session(days[-1]))
     days.reverse()
-    rng = np.arange(len(days), dtype=float)
-    closes = close_price * (1.0 + 0.008 * np.sin(rng * 0.45))
-    index = pd.DatetimeIndex([pd.Timestamp(day) for day in days])
+    closes = close_price * (1.0 + 0.008 * np.sin(np.arange(len(days), dtype=float) * 0.45))
     return pd.DataFrame(
-        {
-            "Open": closes * 0.998,
-            "High": closes * 1.006,
-            "Low": closes * 0.994,
-            "Close": closes,
-            "Volume": np.full(len(days), 2_000_000.0),
-        },
-        index=index,
+        {"Open": closes * 0.998, "High": closes * 1.006, "Low": closes * 0.994, "Close": closes, "Volume": np.full(len(days), 2_000_000.0)},
+        index=pd.DatetimeIndex([pd.Timestamp(d) for d in days]),
     )
 
 
 class _DeterministicPriceSource:
-    """Offline deterministic raw-bar, corporate-action, and paired-benchmark source."""
-
     def __init__(self) -> None:
-        # Per-session raw (open, close) for every ticker + benchmarks.
+        D = Decimal
         self._prices: dict[date, dict[str, tuple[Decimal, Decimal]]] = {
-            S1: {
-                "COPX": (Decimal("50"), Decimal("50")),
-                "SLV": (Decimal("30"), Decimal("30")),
-                "SHRT": (Decimal("40"), Decimal("40")),
-                "BRKHI": (Decimal("2500"), Decimal("2500")),
-                "XLE": (Decimal("80"), Decimal("80")),
-                "SPY": (Decimal("500"), Decimal("500")),
-                "BIL": (Decimal("91"), Decimal("91")),
-            },
-            S2: {
-                "COPX": (Decimal("50"), Decimal("52")),
-                "SLV": (Decimal("30"), Decimal("30")),
-                "SHRT": (Decimal("40"), Decimal("40")),
-                "BRKHI": (Decimal("2500"), Decimal("2510")),
-                "XLE": (Decimal("80"), Decimal("81")),
-                "SPY": (Decimal("500"), Decimal("502")),
-                "BIL": (Decimal("91"), Decimal("91.01")),
-            },
-            S3: {
-                "COPX": (Decimal("54"), Decimal("55")),
-                # Ex-date $1.00 cash dividend on SLV -> opens $29
-                "SLV": (Decimal("29"), Decimal("29.50")),
-                # 2:1 split on SHRT -> opens $20 (exact economic continuity from $40)
-                "SHRT": (Decimal("20"), Decimal("20.50")),
-                "BRKHI": (Decimal("2520"), Decimal("2530")),
-                "XLE": (Decimal("83"), Decimal("84")),
-                "SPY": (Decimal("502"), Decimal("505")),
-                "BIL": (Decimal("91.01"), Decimal("91.02")),
-            },
-            S4: {
-                "COPX": (Decimal("55"), Decimal("56")),
-                "SLV": (Decimal("29.50"), Decimal("30.00")),
-                "SHRT": (Decimal("20.50"), Decimal("21.00")),
-                "BRKHI": (Decimal("2530"), Decimal("2540")),
-                "XLE": (Decimal("84"), Decimal("85")),
-                "SPY": (Decimal("505"), Decimal("507")),
-                "BIL": (Decimal("91.02"), Decimal("91.03")),
-            },
+            S1: {"COPX": (D("50"), D("50")), "SLV": (D("30"), D("30")), "SHRT": (D("40"), D("40")), "BRKHI": (D("2500"), D("2500")), "XLE": (D("80"), D("80")), "SPY": (D("500"), D("500")), "BIL": (D("91"), D("91"))},
+            S2: {"COPX": (D("50"), D("52")), "SLV": (D("30"), D("30")), "SHRT": (D("40"), D("40")), "BRKHI": (D("2500"), D("2510")), "XLE": (D("80"), D("81")), "SPY": (D("500"), D("502")), "BIL": (D("91"), D("91.01"))},
+            S3: {"COPX": (D("54"), D("55")), "SLV": (D("29"), D("29.50")), "SHRT": (D("20"), D("20.50")), "BRKHI": (D("2520"), D("2530")), "XLE": (D("83"), D("84")), "SPY": (D("502"), D("505")), "BIL": (D("91.01"), D("91.02"))},
+            S4: {"COPX": (D("55"), D("56")), "SLV": (D("29.50"), D("30.00")), "SHRT": (D("20.50"), D("21.00")), "BRKHI": (D("2530"), D("2540")), "XLE": (D("84"), D("85")), "SPY": (D("505"), D("507")), "BIL": (D("91.02"), D("91.03"))},
         }
-        self._bench_prev: dict[date, dict[str, Decimal]] = {
-            S1: {"SPY": Decimal("499"), "BIL": Decimal("90.99")},
-            S2: {"SPY": Decimal("500"), "BIL": Decimal("91")},
-            S3: {"SPY": Decimal("502"), "BIL": Decimal("91.01")},
-            S4: {"SPY": Decimal("505"), "BIL": Decimal("91.02")},
+        self._bench_prev = {
+            S1: {"SPY": D("499"), "BIL": D("90.99")}, S2: {"SPY": D("500"), "BIL": D("91")},
+            S3: {"SPY": D("502"), "BIL": D("91.01")}, S4: {"SPY": D("505"), "BIL": D("91.02")},
         }
         self.slv_div_id = stable_id("div", "SLV", S3.isoformat())
         self.shrt_split_id = stable_id("split", "SHRT", S3.isoformat())
         self.current_session: date = S1
 
     def _bar(self, ticker: str, session: date) -> MarketBar:
-        open_p, close_p = self._prices[session][ticker]
-        high_p = max(open_p, close_p) + Decimal("0.50")
-        low_p = min(open_p, close_p) - Decimal("0.50")
-        return MarketBar(
-            ticker=ticker,
-            session=session,
-            open=open_p,
-            high=high_p,
-            low=low_p,
-            close=close_p,
-            source="alpaca-sip-1d-raw",
-            fetched_at=session_close(session) + timedelta(minutes=20),
-            adjusted=False,
-        )
+        op, cl = self._prices[session][ticker]
+        return MarketBar(ticker, session, op, max(op, cl) + Decimal("0.50"), min(op, cl) - Decimal("0.50"), cl, "alpaca-sip-1d-raw", session_close(session) + timedelta(minutes=20), False)
 
-    def get_daily_bars(
-        self,
-        tickers: list[str],
-        start_session: date,
-        end_session_inclusive: date,
-        *,
-        adjusted: bool = False,
-    ) -> dict[tuple[str, date], MarketBar]:
-        assert not adjusted
-        assert start_session == end_session_inclusive
-        return {
-            (ticker, start_session): self._bar(ticker, start_session)
-            for ticker in tickers
-        }
+    def get_daily_bars(self, tickers, start_session, end_session_inclusive, *, adjusted=False):
+        assert not adjusted and start_session == end_session_inclusive
+        return {(t, start_session): self._bar(t, start_session) for t in tickers}
 
-    def resolve_candidate_daily_bars(
-        self,
-        tickers: list[str],
-        session: date,
-        processed_at: datetime,
-        max_age: timedelta = timedelta(hours=24),
-    ) -> CandidateBarResolution:
-        bars = {(ticker, session): self._bar(ticker, session) for ticker in tickers}
-        attempts = tuple(
-            CandidateBarAttempt(
-                ticker=ticker,
-                session=session,
-                attempt=1,
-                source=bar.source,
-                fetched_at=bar.fetched_at,
-                open=bar.open,
-                high=bar.high,
-                low=bar.low,
-                close=bar.close,
-                validation_error=None,
-            )
-            for (_, _), bar in sorted(bars.items())
-            for ticker in (bar.ticker,)
-        )
-        return CandidateBarResolution(
-            bars=bars,
-            attempts=attempts,
-            recovered_tickers=frozenset(),
-            quarantined_tickers=frozenset(),
-        )
+    def resolve_candidate_daily_bars(self, tickers, session, processed_at, max_age=timedelta(hours=24)):
+        bars = {(t, session): self._bar(t, session) for t in tickers}
+        attempts = tuple(CandidateBarAttempt(b.ticker, session, 1, b.source, b.fetched_at, b.open, b.high, b.low, b.close, None) for _, b in sorted(bars.items()))
+        return CandidateBarResolution(bars, attempts, frozenset(), frozenset())
 
-    def get_corporate_actions(
-        self, tickers: list[str], session: date
-    ) -> tuple[CorporateAction, ...]:
+    def get_corporate_actions(self, tickers, session):
         if session != S3:
             return ()
-        actions: list[CorporateAction] = []
         fetched = session_close(S3) + timedelta(minutes=10)
+        actions = []
         if "SHRT" in tickers:
-            actions.append(
-                CorporateAction(
-                    action_id=self.shrt_split_id,
-                    ticker="SHRT",
-                    session=S3,
-                    action_type="split",
-                    ratio=Decimal("2"),
-                    cash_per_share=None,
-                    source="yfinance",
-                    fetched_at=fetched,
-                    verified=True,
-                )
-            )
+            actions.append(CorporateAction(self.shrt_split_id, "SHRT", S3, "split", Decimal("2"), None, "yfinance", fetched, True))
         if "SLV" in tickers:
-            actions.append(
-                CorporateAction(
-                    action_id=self.slv_div_id,
-                    ticker="SLV",
-                    session=S3,
-                    action_type="cash_dividend",
-                    ratio=None,
-                    cash_per_share=Decimal("1.00"),
-                    source="yfinance",
-                    fetched_at=fetched,
-                    verified=True,
-                    payment_date=None,
-                )
-            )
+            actions.append(CorporateAction(self.slv_div_id, "SLV", S3, "cash_dividend", None, Decimal("1.00"), "yfinance", fetched, True, payment_date=None))
         return tuple(actions)
 
-    def enrich_dividend_payment_terms(
-        self, pending: tuple[CorporateAction, ...]
-    ) -> tuple[CorporateAction, ...]:
+    def enrich_dividend_payment_terms(self, pending):
         if self.current_session < S4:
             return ()
-        enriched: list[CorporateAction] = []
-        for action in pending:
-            if action.action_id == self.slv_div_id:
-                enriched.append(
-                    CorporateAction(
-                        action_id=action.action_id,
-                        ticker=action.ticker,
-                        session=action.session,
-                        action_type=action.action_type,
-                        ratio=None,
-                        cash_per_share=action.cash_per_share,
-                        source=action.source,
-                        fetched_at=action.fetched_at,
-                        verified=True,
-                        payment_date=S4,
-                        payment_source="alpaca_corporate_actions",
-                        payment_reference="pay-slv-s4",
-                        payment_observed_at=session_open(S4) - timedelta(hours=2),
-                    )
-                )
-        return tuple(enriched)
+        return tuple(
+            CorporateAction(a.action_id, a.ticker, a.session, a.action_type, None, a.cash_per_share, a.source, a.fetched_at, True,
+                            payment_date=S4, payment_source="alpaca_corporate_actions", payment_reference="pay-slv-s4", payment_observed_at=session_open(S4) - timedelta(hours=2))
+            for a in pending if a.action_id == self.slv_div_id
+        )
 
-    def get_total_return_closes(
-        self, symbols: list[str], start_session: date, end_session_inclusive: date
-    ) -> dict[tuple[str, date], AdjustedClose]:
+    def fetch_close_history(self, tickers, start, end, *, adjustment="split", now=None):
+        day_prices = self._prices.get(self.current_session) or self._prices[S1]
+        return CloseHistoryResult(closes={tk: _session_history_df(self.current_session, float(day_prices[tk][1]) if tk in day_prices else 100.0) for tk in tickers}, missing=(), provider_outage=False)
+
+    def get_total_return_closes(self, symbols, start_session, end_session_inclusive):
         fetched = session_close(end_session_inclusive) + timedelta(minutes=20)
         out: dict[tuple[str, date], AdjustedClose] = {}
-        for symbol in symbols:
-            prev_close = self._bench_prev[end_session_inclusive][symbol]
-            curr_close = self._prices[end_session_inclusive][symbol][1]
-            out[(symbol, start_session)] = AdjustedClose(
-                symbol=symbol,
-                session=start_session,
-                close=prev_close,
-                source="yfinance-adjusted",
-                fetched_at=fetched,
-            )
-            out[(symbol, end_session_inclusive)] = AdjustedClose(
-                symbol=symbol,
-                session=end_session_inclusive,
-                close=curr_close,
-                source="yfinance-adjusted",
-                fetched_at=fetched,
-                previous_session=start_session,
-                previous_close=prev_close,
-            )
+        for sym in symbols:
+            prev_c, curr_c = self._bench_prev[end_session_inclusive][sym], self._prices[end_session_inclusive][sym][1]
+            out[(sym, start_session)] = AdjustedClose(sym, start_session, prev_c, "yfinance-adjusted", fetched)
+            out[(sym, end_session_inclusive)] = AdjustedClose(sym, end_session_inclusive, curr_c, "yfinance-adjusted", fetched, previous_session=start_session, previous_close=prev_c)
         return out
 
 
 class _HeterogeneousStrategy:
-    """Single deterministic offline strategy emitting horizon-disjoint signals."""
-
     name = "earnings_call"
     track = "paper_trade"
     data_sources = ["yfinance"]
@@ -330,165 +130,50 @@ class _HeterogeneousStrategy:
     def get_default_params(self, horizon: str = "30d") -> dict[str, Any]:
         return {"horizon": horizon, "hold_days": 30}
 
-    def screen(
-        self, data: dict, trading_date: str, params: dict
-    ) -> list[Candidate]:
-        session = date.fromisoformat(str(trading_date))
-        horizon = str(params.get("horizon", "30d"))
-        return copy.deepcopy(self._schedule.get((session, horizon), []))
+    def screen(self, data, trading_date, params):
+        return copy.deepcopy(self._schedule.get((date.fromisoformat(str(trading_date)), str(params.get("horizon", "30d"))), []))
 
-    def check_exit(
-        self,
-        ticker: str,
-        entry_price: float,
-        current_price: float,
-        holding_days: int,
-        params: dict,
-        data: dict,
-        direction: str = "long",
-    ) -> tuple[bool, str]:
-        # Exit COPX on S2 in 3m cohorts (so it fills on S3 open)
-        if params.get("horizon") == "3m" and ticker == "COPX":
-            return True, "thesis_complete"
-        return False, ""
+    def check_exit(self, ticker, entry_price, current_price, holding_days, params, data, direction="long"):
+        return (True, "thesis_complete") if params.get("horizon") == "3m" and ticker == "COPX" else (False, "")
 
-    def build_propose_prompt(self, context: dict) -> str:
+    def build_propose_prompt(self, context):
         return "test"
 
 
-def _make_signal(
-    ticker: str,
-    direction: str,
-    session: date,
-    *,
-    event_suffix: str,
-    score: float = 8.5,
-) -> Candidate:
-    obs_ts = (session_close(session) - timedelta(hours=1)).isoformat()
+def _sig(ticker: str, direction: str, session: date, suffix: str) -> Candidate:
+    obs = (session_close(session) - timedelta(hours=1)).isoformat()
     return Candidate(
-        ticker=ticker,
-        date=session.isoformat(),
-        direction=direction,
-        score=score,
-        metadata={
-            "source": "test",
-            "event_key": f"evt:{ticker}:{direction}:{session.isoformat()}:{event_suffix}",
-            "year": session.year,
-            "quarter": f"{session.isoformat()}-{direction}-{event_suffix}",
-            "observed_at": obs_ts,
-            "published_at": obs_ts,
-            "commodity": ticker,
-            "report_date": session.isoformat(),
-            "borrow_cost": "0.01",
-        },
+        ticker=ticker, date=session.isoformat(), direction=direction, score=8.5,
+        metadata={"source": "test", "event_key": f"evt:{ticker}:{direction}:{session.isoformat()}:{suffix}", "year": session.year,
+                  "quarter": f"{session.isoformat()}-{direction}-{suffix}", "observed_at": obs, "published_at": obs,
+                  "commodity": ticker, "report_date": session.isoformat(), "borrow_cost": "0.01"},
     )
 
 
-def _default_schedule() -> dict[tuple[date, str], list[dict[str, Any]]]:
+def _default_schedule() -> dict[tuple[date, str], list[Candidate]]:
     return {
-        # Session 1 (T0): 30d gets 0 signals; 3m stages COPX + SLV;
-        # 6m stages COPX + SHRT (50k/100k) + BRKHI (0 shares in 5k, >0 in 100k);
-        # 1y stages XLE + SHRT (50k/100k).
-        (S1, "30d"): [],
-        (S1, "3m"): [
-            _make_signal("COPX", "long", S1, event_suffix="s1"),
-            _make_signal("SLV", "long", S1, event_suffix="s1"),
-        ],
-        (S1, "6m"): [
-            _make_signal("COPX", "long", S1, event_suffix="s1"),
-            _make_signal("SHRT", "short", S1, event_suffix="s1"),
-            _make_signal("BRKHI", "long", S1, event_suffix="s1"),
-        ],
-        (S1, "1y"): [
-            _make_signal("XLE", "long", S1, event_suffix="s1"),
-            _make_signal("SHRT", "short", S1, event_suffix="s1"),
-        ],
-        # Session 2 (T1): 30d stages SLV (fills on S3 open, AFTER ex-div apply);
-        # 3m exits COPX (handled by check_exits).
-        (S2, "30d"): [_make_signal("SLV", "long", S2, event_suffix="s2")],
-        (S2, "3m"): [],
-        (S2, "6m"): [],
-        (S2, "1y"): [],
-        # Session 3 & 4: no new entries required; focus on split, ex-div, exit fill, late pay.
-        (S3, "30d"): [],
-        (S3, "3m"): [],
-        (S3, "6m"): [],
-        (S3, "1y"): [],
-        (S4, "30d"): [],
-        (S4, "3m"): [],
-        (S4, "6m"): [],
-        (S4, "1y"): [],
+        (S1, "3m"): [_sig("COPX", "long", S1, "s1"), _sig("SLV", "long", S1, "s1")],
+        (S1, "6m"): [_sig("COPX", "long", S1, "s1"), _sig("SHRT", "short", S1, "s1"), _sig("BRKHI", "long", S1, "s1")],
+        (S1, "1y"): [_sig("XLE", "long", S1, "s1"), _sig("SHRT", "short", S1, "s1")],
+        (S2, "30d"): [_sig("SLV", "long", S2, "s2")],
     }
 
 
-def _base_config() -> GenerationConfig:
-    return replace(
+def _build_orchestrator(state_dir: Path, price_source: _DeterministicPriceSource, schedule, *, cohort_names: set[str] | None = None) -> DailyRunner:
+    cfg = replace(
         DEFAULT_GENERATION_CONFIG,
         enabled_strategies=("earnings_call",),
-        paper_ledger=replace(
-            DEFAULT_GENERATION_CONFIG.paper_ledger,
-            policy_id="gen008-reset-policy",
-            benchmark_symbols=("SPY", "BIL"),
-            bar_max_age_hours=24,
-        ),
-        portfolio_policy=replace(
-            DEFAULT_GENERATION_CONFIG.portfolio_policy,
-            version="portfolio_policy_v2",
-            volatility_lookback_sessions=60,
-            annualized_volatility_floor=0.15,
-            max_open_chase_pct=0.05,
-        ),
+        paper_ledger=replace(DEFAULT_GENERATION_CONFIG.paper_ledger, policy_id="gen008-reset-policy", benchmark_symbols=("SPY", "BIL"), bar_max_age_hours=24),
+        portfolio_policy=replace(DEFAULT_GENERATION_CONFIG.portfolio_policy, version="portfolio_policy_v2", volatility_lookback_sessions=60, annualized_volatility_floor=0.15, max_open_chase_pct=0.05),
     )
-
-
-def _build_orchestrator(
-    state_dir: Path,
-    price_source: _DeterministicPriceSource,
-    schedule: dict[tuple[date, str], list[dict[str, Any]]],
-    *,
-    cohort_names: set[str] | None = None,
-) -> DailyRunner:
-    cfg = _base_config()
-    cohorts = build_default_cohorts(state_dir, use_llm=False)
-    if cohort_names is not None:
-        cohorts = [c for c in cohorts if c.name in cohort_names]
-    strategy = _HeterogeneousStrategy(schedule)
-    owner = DailyRunner(
-        cohorts,
-        cfg,
-        generation_id="gen_008",
-        generation_commit="abc123def456",
-        state_dir=state_dir,
-        price_source=price_source,
-        strategies=[strategy],
-    )
-
-    def _fake_fetch_all_data(start: str, end: str, **kwargs: Any) -> dict[str, Any]:
-        session = date.fromisoformat(end)
-        prices = {
-            ticker: _session_history_df(session, float(price_source._prices[session][ticker][1]))
-            for ticker in price_source._prices[session]
-        }
-        return {
-            "yfinance": {"prices": prices},
-            "regime": {"label": "normal", "vix": 16.0},
-            "_source_coverage": {
-                "sources": {"yfinance": {"status": "ok"}},
-                "unresolved": [],
-            },
-        }
-
-    owner._fetch_enrichment = lambda *_args, **_kwargs: {}
-    owner.data_acquisition.fetch_all_data = _fake_fetch_all_data
-
+    cohorts = [c for c in build_default_cohorts(state_dir, use_llm=False) if cohort_names is None or c.name in cohort_names]
+    owner = DailyRunner(cohorts, cfg, generation_id="gen_008", generation_commit="abc123def456", state_dir=state_dir,
+                        data_acquisition=empty_data_acquisition(cfg, price_source=price_source), price_source=price_source, strategies=[_HeterogeneousStrategy(schedule)])
+    owner._fetch_enrichment = lambda *_a, **_kw: {}
     return owner
 
 
-def _run_session_at(
-    owner: DailyRunner,
-    price_source: _DeterministicPriceSource,
-    session: date,
-) -> dict[str, Any]:
+def _run_session_at(owner: DailyRunner, price_source: _DeterministicPriceSource, session: date) -> dict[str, Any]:
     price_source.current_session = session
     fixed_now = session_close(session) + timedelta(minutes=20)
 
@@ -498,601 +183,170 @@ def _run_session_at(
             return fixed_now if tz is not None else fixed_now.replace(tzinfo=None)
 
     with (
-        patch(
-            "tradingagents.strategies.orchestration.daily_pipeline.datetime",
-            _FixedDateTime,
-        ),
-        patch(
-            "tradingagents.strategies.orchestration.session_executor._utc_now",
-            return_value=fixed_now,
-        ),
-        patch(
-            "tradingagents.strategies.execution.price_source._utc_now",
-            return_value=fixed_now,
-        ),
+        patch("tradingagents.strategies.orchestration.daily_pipeline.datetime", _FixedDateTime),
+        patch("tradingagents.strategies.orchestration.session_executor._utc_now", return_value=fixed_now),
+        patch("tradingagents.strategies.execution.price_source._utc_now", return_value=fixed_now),
     ):
         return owner.run_daily(session.isoformat())
 
 
-def _introspect_shared_tables(conn: sqlite3.Connection) -> frozenset[str]:
-    """Dynamically return every table in generation.sqlite3 lacking a cohort_id column."""
-    tables = [
-        str(row[0])
-        for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-        ).fetchall()
-    ]
-    shared: set[str] = set()
-    for table in tables:
-        cols = {
-            str(col[1])
-            for col in conn.execute(f"PRAGMA table_info({table})").fetchall()
-        }
-        if "cohort_id" not in cols:
-            shared.add(table)
-    return frozenset(shared)
-
-
-def _cohort_state_fingerprint(
-    ledger: PortfolioLedger,
-    metric_store: GenerationDB,
-    epoch_id: str,
-    final_session: date,
-    owner: DailyRunner,
-    book: Any,
-) -> dict[str, Any]:
-    """Collect exact financial, ledger, and policy-audit state for parity comparison."""
-    conn = ledger.connection
-    cid = ledger.cohort_id
-    lots = [
-        (
-            r["ticker"],
-            r["direction"],
-            r["opened_session"],
-            r["entry_price"],
-            r["original_qty"],
-            r["open_qty"],
-            r["margin_reserved"],
-        )
-        for r in conn.execute(
-            """SELECT ticker, direction, opened_session, entry_price,
-                      original_qty, open_qty, margin_reserved
-               FROM lots WHERE cohort_id = ?
-               ORDER BY opened_session, ticker, direction, entry_price""",
-            (cid,),
-        ).fetchall()
-    ]
-    borrows = [
-        (r["session"], r["amount"], r["annual_rate"], r["flagged"])
-        for r in conn.execute(
-            """SELECT session, amount, annual_rate, flagged
-               FROM borrow_accruals WHERE cohort_id = ?
-               ORDER BY session, accrual_id""",
-            (cid,),
-        ).fetchall()
-    ]
-    receivables = [
-        (
-            r["session"],
-            r["direction"],
-            r["amount"],
-            r["payment_date"],
-            r["settled_session"],
-        )
-        for r in conn.execute(
-            """SELECT session, direction, amount, payment_date, settled_session
-               FROM dividend_receivables WHERE cohort_id = ?
-               ORDER BY session, receivable_id""",
-            (cid,),
-        ).fetchall()
-    ]
-    fills = [
-        (
-            f.session,
-            f.side,
-            f.reference_price,
-            f.fill_price,
-            f.quantity,
-            f.slippage,
-            f.commission,
-            f.other_fees,
-        )
-        for f in ledger.read_fills()
-    ]
-    snapshots = [
-        (
-            s.session,
-            s.cash,
-            s.long_market_value,
-            s.short_liability,
-            s.margin_used,
-            s.buying_power,
-            s.realized_pnl,
-            s.unrealized_pnl,
-            s.borrow_cost,
-            s.financing_cost,
-            s.dividend_cash,
-            s.dividend_receivable,
-            s.net_equity,
-            s.high_water_mark,
-            s.valid,
-        )
-        for s in ledger.read_snapshots()
-    ]
-    del metric_store
+def _cohort_fp(ledger: PortfolioLedger, epoch_id: str, final_session: date, book: Any) -> dict[str, Any]:
+    conn, cid = ledger.connection, ledger.cohort_id
     return {
         "account_state": ledger.account_state(max_mark_session=final_session),
-        "fills": fills,
-        "lots": lots,
-        "borrows": borrows,
-        "receivables": receivables,
-        "snapshots": snapshots,
-        "pending_late_signals": [
-            (rec.signal_id, rec.ticker, rec.strategy, ctx)
-            for rec, ctx, _ in book.ledger.read_pending_cutoff_late_signals(
-                epoch_id, book.policy_id, final_session
-            )
-        ],
+        "fills": [(f.session, f.side, f.reference_price, f.fill_price, f.quantity, f.slippage, f.commission, f.other_fees) for f in ledger.read_fills()],
+        "lots": [tuple(r) for r in conn.execute("SELECT ticker, direction, opened_session, entry_price, original_qty, open_qty, margin_reserved FROM lots WHERE cohort_id = ? ORDER BY opened_session, ticker, direction, entry_price", (cid,)).fetchall()],
+        "borrows": [tuple(r) for r in conn.execute("SELECT session, amount, annual_rate, flagged FROM borrow_accruals WHERE cohort_id = ? ORDER BY session, accrual_id", (cid,)).fetchall()],
+        "receivables": [tuple(r) for r in conn.execute("SELECT session, direction, amount, payment_date, settled_session FROM dividend_receivables WHERE cohort_id = ? ORDER BY session, receivable_id", (cid,)).fetchall()],
+        "snapshots": [(s.session, s.cash, s.long_market_value, s.short_liability, s.margin_used, s.buying_power, s.realized_pnl, s.unrealized_pnl, s.borrow_cost, s.financing_cost, s.dividend_cash, s.dividend_receivable, s.net_equity, s.high_water_mark, s.valid) for s in ledger.read_snapshots()],
+        "pending_late_signals": [(rec.signal_id, rec.ticker, rec.strategy, ctx) for rec, ctx, _ in book.ledger.read_pending_cutoff_late_signals(epoch_id, book.policy_id, final_session)],
         "cohort_signal_ids": ledger.cohort_signal_ids(),
     }
 
 
-def test_16_cohort_three_session_heterogeneous_unified_vs_isolated_parity(
-    tmp_path: Path,
-) -> None:
-    """Full 16-cohort S1->S2->S3->S4 unified DB vs isolated DB bit-for-bit parity + SQL trace audit."""
+def _count(conn: sqlite3.Connection, table: str, session: date, extra: str = "") -> int:
+    return int(conn.execute(f"SELECT COUNT(*) FROM {table} WHERE session = ?{extra}", (session.isoformat(),)).fetchone()[0])
+
+
+def test_16_cohort_three_session_heterogeneous_unified_vs_isolated_parity(tmp_path: Path) -> None:
     schedule = _default_schedule()
-    unified_source = _DeterministicPriceSource()
-    unified_dir = tmp_path / "unified"
-    owner = _build_orchestrator(unified_dir, unified_source, schedule)
-    try:
+    src = _DeterministicPriceSource()
+    with _build_orchestrator(tmp_path / "unified", src, schedule) as owner:
         conn = owner.generation_db.shared_connection
-        assert conn is not None
-        # Confirm every cohort shares the exact same SQLite connection (zero self-deadlock).
-        assert all(c.ledger.connection is conn for c in owner.cohorts)
+        assert conn is not None and all(c.ledger.connection is conn for c in owner.cohorts)
+        all_tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").fetchall()}
+        shared_tables = {t for t in all_tables if "cohort_id" not in {str(c[1]) for c in conn.execute(f"PRAGMA table_info({t})").fetchall()}}
+        assert not (DELETED_TABLES & all_tables) and {"marks", "signals", "corporate_actions", "benchmark_observations"} <= shared_tables
 
-        # Dynamically introspect non-cohort_id tables and verify deleted tables are absent.
-        shared_tables = _introspect_shared_tables(conn)
-        assert not (DELETED_TABLES & shared_tables)
-        all_tables = {
-            str(r[0])
-            for r in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-            ).fetchall()
-        }
-        assert not (DELETED_TABLES & all_tables)
-        assert {"marks", "signals", "corporate_actions", "benchmark_observations"} <= shared_tables
-
-        # Attach runtime sqlite3.Connection.set_trace_callback SQL isolation audit.
         traced_sql: list[str] = []
         conn.set_trace_callback(traced_sql.append)
         try:
-            # --- Session 1 (T0): 30d has 0 signals; 3m/6m/1y stage disjoint tickers ---
-            res1 = _run_session_at(owner, unified_source, S1)
-            assert len(res1) == 16
-            for name, r in res1.items():
-                assert not r["error"], f"{name} failed on S1: {r}"
-                assert r["execution_valid"] is True
-                assert r["staging_valid"] is True
+            # S1: decoupled benchmarks persisted with 0 open lots.
+            res1 = _run_session_at(owner, src, S1)
+            assert len(res1) == 16 and all(not r["error"] and r["execution_valid"] and r["staging_valid"] for r in res1.values())
             epoch_id = owner._epoch_id
-            assert epoch_id is not None
-            assert owner.generation_db.load_epoch(epoch_id).status == "open"
-            # Verify Session 1 (0 open lots!) persisted decoupled benchmark observations
-            # (benchmarks no longer live in governed `marks` under G3).
-            s1_benchmarks = {
-                str(r[0])
-                for r in conn.execute(
-                    "SELECT symbol FROM benchmark_observations WHERE session = ? AND valid = 1",
-                    (S1.isoformat(),),
-                ).fetchall()
-            }
-            assert {"SPY", "BIL"} <= s1_benchmarks
+            assert epoch_id is not None and owner.generation_db.load_epoch(epoch_id).status == "open"
+            assert {"SPY", "BIL"} <= {str(r[0]) for r in conn.execute("SELECT symbol FROM benchmark_observations WHERE session = ? AND valid = 1", (S1.isoformat(),)).fetchall()}
 
-            # --- Session 2 (T1 — exact gen_007 repro) ---
-            # Early cohorts (horizon_30d_*) fill nothing; 3m/6m/1y fill disjoint tickers.
-            res2 = _run_session_at(owner, unified_source, S2)
-            assert len(res2) == 16
-            for name, r in res2.items():
-                assert not r["error"], f"{name} failed on S2: {r}"
-                assert r["execution_valid"] is True
-                assert r["staging_valid"] is True
-            assert owner.generation_db.load_epoch(epoch_id).status == "open"
-
-            # Verify 6m_5k sized BRKHI ($2,500) to 0 shares while 6m_100k filled BRKHI.
+            # S2: heterogeneous fills (BRKHI 0 in 5k, >0 in 100k; 30d empty) + idempotent replay.
+            res2 = _run_session_at(owner, src, S2)
+            assert all(not r["error"] and r["execution_valid"] and r["staging_valid"] for r in res2.values())
             by_name = {c.config.name: c for c in owner.cohorts}
-            tickers_6m_5k = {p["ticker"] for p in by_name["horizon_6m_size_5k"].ledger.open_positions()}
-            tickers_6m_100k = {p["ticker"] for p in by_name["horizon_6m_size_100k"].ledger.open_positions()}
-            assert "BRKHI" not in tickers_6m_5k
-            assert "BRKHI" in tickers_6m_100k
+            assert "BRKHI" not in {p["ticker"] for p in by_name["horizon_6m_size_5k"].ledger.open_positions()}
+            assert "BRKHI" in {p["ticker"] for p in by_name["horizon_6m_size_100k"].ledger.open_positions()}
             assert by_name["horizon_30d_size_5k"].ledger.open_positions() == []
+            replay2 = _run_session_at(owner, src, S2)
+            assert all(not r["error"] and r.get("replayed") is True and r["execution_valid"] for r in replay2.values())
 
-            # Idempotent replay on Session 2 must succeed cleanly with zero conflicts.
-            replay2 = _run_session_at(owner, unified_source, S2)
-            assert all(
-                not r["error"] and r.get("replayed") is True and r["execution_valid"]
-                for r in replay2.values()
-            )
-
-            # --- Session 3 (T2): 2:1 short split on SHRT + SLV ex-div + COPX exit + price moves ---
-            res3 = _run_session_at(owner, unified_source, S3)
-            for name, r in res3.items():
-                assert not r["error"], f"{name} failed on S3: {r}"
-                assert r["execution_valid"] is True
-                assert r["staging_valid"] is True
-            # Verify exited ticker COPX is STILL present in marks for crash-resume (bundle=None).
-            s3_ref_bars = by_name["horizon_3m_size_5k"].executor.validated_execution_reference_bars(
-                S3, epoch_id, bundle=None
-            )
-            assert "COPX" in s3_ref_bars
-            # Verify 30d opened SLV on S3 with 0 dividend receivables (ex-div ran before entry).
+            # S3: 2:1 short split on SHRT, SLV ex-div, COPX exit kept in marks for bundle=None, writer-order-independent benchmark PK.
+            res3 = _run_session_at(owner, src, S3)
+            assert all(not r["error"] and r["execution_valid"] and r["staging_valid"] for r in res3.values())
+            assert "COPX" in by_name["horizon_3m_size_5k"].executor.validated_execution_reference_bars(S3, epoch_id, bundle=None)
             assert by_name["horizon_30d_size_5k"].ledger.dividend_receivable() == Decimal("0")
-            # Verify 3m (held SLV since S2) accrued SLV dividend receivable.
             assert by_name["horizon_3m_size_5k"].ledger.dividend_receivable() > Decimal("0")
-            # Verify writer-order-independent benchmark_observations PK.
-            bench_rows = conn.execute(
-                "SELECT observation_id, symbol FROM benchmark_observations WHERE epoch_id = ? AND session = ?",
-                (epoch_id, S3.isoformat()),
-            ).fetchall()
-            for row in bench_rows:
-                assert row["observation_id"] == stable_id(
-                    "benchmark", epoch_id, S3, row["symbol"]
-                )
+            for row in conn.execute("SELECT observation_id, symbol FROM benchmark_observations WHERE epoch_id = ? AND session = ?", (epoch_id, S3.isoformat())).fetchall():
+                assert row["observation_id"] == stable_id("benchmark", epoch_id, S3, row["symbol"])
 
-            # --- Session 4 (T3): late dividend payment refresh for S3's SLV dividend ---
-            res4 = _run_session_at(owner, unified_source, S4)
-            for name, r in res4.items():
-                assert not r["error"], f"{name} failed on S4: {r}"
-                assert r["execution_valid"] is True
-                assert r["staging_valid"] is True
-            # 3m settled SLV dividend into cash; 30d (post-ex-date buyer) got ZERO phantom dividend!
-            snap_3m_s4 = by_name["horizon_3m_size_5k"].ledger.read_snapshots(S4, S4)[0]
-            snap_30d_s4 = by_name["horizon_30d_size_5k"].ledger.read_snapshots(S4, S4)[0]
-            assert snap_3m_s4.dividend_cash > Decimal("0")
-            assert snap_3m_s4.dividend_receivable == Decimal("0")
-            assert snap_30d_s4.dividend_cash == Decimal("0")
-            assert snap_30d_s4.dividend_receivable == Decimal("0")
+            # S4: late dividend payment refresh settles 3m cash, 0 phantom dividend for post-ex-date buyer 30d.
+            res4 = _run_session_at(owner, src, S4)
+            assert all(not r["error"] and r["execution_valid"] and r["staging_valid"] for r in res4.values())
+            s3m, s30d = by_name["horizon_3m_size_5k"].ledger.read_snapshots(S4, S4)[0], by_name["horizon_30d_size_5k"].ledger.read_snapshots(S4, S4)[0]
+            assert s3m.dividend_cash > Decimal("0") and s3m.dividend_receivable == Decimal("0")
+            assert s30d.dividend_cash == Decimal("0") and s30d.dividend_receivable == Decimal("0")
         finally:
             conn.set_trace_callback(None)
 
-        # --- Runtime SQL Trace Audit over Dynamically Introspected Shared Tables ---
+        # Runtime SQL trace audit (deleted tables + Bugs #6/#7/#8).
         assert len(traced_sql) > 50
-        normalized_sql = [" ".join(stmt.split()) for stmt in traced_sql]
-        for stmt in normalized_sql:
-            low = stmt.lower()
-            for dead_table in DELETED_TABLES:
-                assert dead_table not in low, f"Deleted table {dead_table} referenced in SQL: {stmt}"
-            # Bug #6 guard: never query corporate_actions splits without lot_action_applications.
-            assert not (
-                "from corporate_actions" in low
-                and "action_type = 'split'" in low
-                and "lot_action_applications" not in low
-            ), f"Unscoped split borrow query detected: {stmt}"
-            # Bug #7 guard: never read unscoped corporate_actions action_ids without dividend_receivables
-            # and never mutate shared dividend_events.payment_date in place.
-            assert not re.fullmatch(
-                r"select action_id from corporate_actions", low.strip()
-            ), f"Unscoped payment_ids query detected: {stmt}"
-            assert "update dividend_events" not in low, (
-                f"In-place shared dividend_events mutation detected: {stmt}"
-            )
-            # Bug #8 guard: never scan signals by epoch_id alone inside policy audit.
-            assert not re.search(
-                r"select signal_id, reference_session, policy_id from signals where epoch_id = \?",
-                low,
-            ), f"Unscoped cross-horizon signals policy audit query detected: {stmt}"
+        for stmt in (" ".join(s.split()).lower() for s in traced_sql):
+            assert not any(dt in stmt for dt in DELETED_TABLES), stmt
+            assert not ("from corporate_actions" in stmt and "action_type = 'split'" in stmt and "lot_action_applications" not in stmt), stmt
+            assert not re.fullmatch(r"select action_id from corporate_actions", stmt.strip()), stmt
+            assert "update dividend_events" not in stmt, stmt
+            assert not re.search(r"select signal_id, reference_session, policy_id from signals where epoch_id = \?", stmt), stmt
 
-        # --- Bit-for-Bit Oracle Parity: Unified 16-Cohort DB vs Isolated Single-Cohort DB ---
-        oracle_cohorts = (
-            "horizon_30d_size_5k",
-            "horizon_3m_size_5k",
-            "horizon_6m_size_50k",
-            "horizon_1y_size_100k",
-        )
-        for cohort_name in oracle_cohorts:
-            iso_source = _DeterministicPriceSource()
-            iso_dir = tmp_path / f"isolated_{cohort_name}"
-            iso_owner = _build_orchestrator(
-                iso_dir, iso_source, schedule, cohort_names={cohort_name}
-            )
-            try:
+        # Bit-for-bit oracle parity: unified 16-cohort DB vs isolated single-cohort DBs.
+        for name in ("horizon_30d_size_5k", "horizon_3m_size_5k", "horizon_6m_size_50k", "horizon_1y_size_100k"):
+            iso_src = _DeterministicPriceSource()
+            with _build_orchestrator(tmp_path / f"iso_{name}", iso_src, schedule, cohort_names={name}) as iso:
                 for sess in (S1, S2, S3, S4):
-                    iso_res = _run_session_at(iso_owner, iso_source, sess)
-                    assert not iso_res[cohort_name]["error"], (
-                        f"isolated {cohort_name} failed on {sess}: {iso_res[cohort_name]}"
-                    )
-                unified_cohort = by_name[cohort_name]
-                iso_cohort = iso_owner.cohorts[0]
-                unified_fp = _cohort_state_fingerprint(
-                    unified_cohort.ledger,
-                    owner.generation_db,
-                    epoch_id,
-                    S4,
-                    owner,
-                    unified_cohort,
-                )
-                iso_fp = _cohort_state_fingerprint(
-                    iso_cohort.ledger,
-                    iso_owner.generation_db,
-                    iso_owner._epoch_id,
-                    S4,
-                    iso_owner,
-                    iso_cohort,
-                )
-                assert unified_fp == iso_fp, (
-                    f"Unified vs isolated mismatch for {cohort_name}:\n"
-                    f"unified={unified_fp}\nisolated={iso_fp}"
-                )
-            finally:
-                iso_owner.close()
-    finally:
-        owner.close()
+                    assert not _run_session_at(iso, iso_src, sess)[name]["error"]
+                assert _cohort_fp(by_name[name].ledger, epoch_id, S4, by_name[name]) == _cohort_fp(iso.cohorts[0].ledger, iso._epoch_id, S4, iso.cohorts[0])
 
 
-@pytest.mark.parametrize(
-    "exc_factory",
-    [
-        lambda: LedgerConflictError("injected ledger conflict"),
-        lambda: sqlite3.OperationalError("injected sqlite fault"),
-        lambda: RuntimeError("injected runtime bug"),
-    ],
-    ids=["LedgerConflictError", "sqlite3.OperationalError", "RuntimeError"],
-)
-@pytest.mark.parametrize(
-    "site",
-    [
-        "validated_execution_reference_bars",
-        "read_signals",
-        "fetch_input_bundle",
-        "validate_execution_input_bundle",
-        "execute_open_and_mark_validate_bundle",
-        "direct_invalidate_guard",
-    ],
-)
-def test_negative_epoch_safety_matrix(
-    tmp_path: Path,
-    exc_factory: Any,
-    site: str,
-) -> None:
-    """Internal/ledger/SQLite/runtime errors at narrowed sites NEVER invalidate metric_epochs."""
-    schedule = _default_schedule()
-    price_source = _DeterministicPriceSource()
-    owner = _build_orchestrator(
-        tmp_path / f"neg_{site}",
-        price_source,
-        schedule,
-        cohort_names={"horizon_30d_size_5k", "horizon_3m_size_5k"},
-    )
-    try:
-        # Complete S1 cleanly so an open epoch exists (and for replay/S2 tests).
-        res1 = _run_session_at(owner, price_source, S1)
-        assert all(not r["error"] for r in res1.values())
+@pytest.mark.parametrize("exc_factory", [lambda: LedgerConflictError("conflict"), lambda: sqlite3.OperationalError("sqlite"), lambda: RuntimeError("bug")], ids=["LedgerConflictError", "sqlite3.OperationalError", "RuntimeError"])
+@pytest.mark.parametrize("site", ["validated_execution_reference_bars", "read_signals", "fetch_input_bundle", "validate_execution_input_bundle", "execute_open_and_mark_validate_bundle", "direct_invalidate_guard"])
+def test_negative_epoch_safety_matrix(tmp_path: Path, exc_factory: Any, site: str) -> None:
+    src = _DeterministicPriceSource()
+    with _build_orchestrator(tmp_path / f"neg_{site}", src, _default_schedule(), cohort_names={"horizon_30d_size_5k", "horizon_3m_size_5k"}) as owner:
+        assert all(not r["error"] for r in _run_session_at(owner, src, S1).values())
         epoch_id = owner._epoch_id
-        assert epoch_id is not None
-        assert owner.generation_db.load_epoch(epoch_id).status == "open"
-
         injected = exc_factory()
-        expected_type = type(injected)
-
-        def _boom(*args: Any, **kwargs: Any) -> Any:
-            raise injected
+        boom = lambda *_a, **_kw: (_ for _ in ()).throw(injected)
 
         if site == "direct_invalidate_guard":
-            with pytest.raises(expected_type):
-                owner._invalidate_epoch_for_market_data_gap(
-                    S2,
-                    session_close(S2) + timedelta(minutes=20),
-                    {},
-                    injected,
-                )
+            with pytest.raises(type(injected)):
+                owner._invalidate_epoch_for_market_data_gap(S2, session_close(S2) + timedelta(minutes=20), {}, injected)
         elif site == "read_signals":
-            # Replay S1 where both cohorts completed P0 + staging.
-            with patch.object(
-                PortfolioLedger, "read_signals", side_effect=_boom
-            ):
-                with pytest.raises(expected_type):
-                    _run_session_at(owner, price_source, S1)
-        elif site == "validated_execution_reference_bars":
-            # Exact gen_007 amplifier site on S2.
-            with patch.object(
-                SessionExecutor, "validated_execution_reference_bars", side_effect=_boom
-            ):
-                with pytest.raises(expected_type):
-                    _run_session_at(owner, price_source, S2)
-        elif site == "fetch_input_bundle":
-            with patch.object(SessionExecutor, "fetch_input_bundle", side_effect=_boom):
-                with pytest.raises(expected_type):
-                    _run_session_at(owner, price_source, S2)
-        elif site == "validate_execution_input_bundle":
-            with patch.object(
-                SessionExecutor, "validate_execution_input_bundle", side_effect=_boom
-            ):
-                with pytest.raises(expected_type):
-                    _run_session_at(owner, price_source, S2)
+            with patch.object(PortfolioLedger, "read_signals", side_effect=boom), pytest.raises(type(injected)):
+                _run_session_at(owner, src, S1)
         elif site == "execute_open_and_mark_validate_bundle":
-            # Pass preflight cleanly, then inject fault inside _validate_bundle during P0.
-            original_validate = SessionExecutor._validate_bundle
-            calls = {"n": 0}
-
-            def _fail_on_p0(self: SessionExecutor, *args: Any, **kwargs: Any) -> Any:
-                calls["n"] += 1
-                if calls["n"] > len(owner.cohorts):
+            orig = SessionExecutor._validate_bundle
+            calls = [0]
+            def _fail_p0(self, *a, **kw):
+                calls[0] += 1
+                if calls[0] > len(owner.cohorts):
                     raise injected
-                return original_validate(self, *args, **kwargs)
-
-            with patch.object(SessionExecutor, "_validate_bundle", _fail_on_p0):
-                with pytest.raises(expected_type):
-                    _run_session_at(owner, price_source, S2)
+                return orig(self, *a, **kw)
+            with patch.object(SessionExecutor, "_validate_bundle", _fail_p0), pytest.raises(type(injected)):
+                _run_session_at(owner, src, S2)
         else:
-            raise AssertionError(f"unknown site {site}")
+            with patch.object(SessionExecutor, site, side_effect=boom), pytest.raises(type(injected)):
+                _run_session_at(owner, src, S2)
 
-        # Mechanical invariant: metric_epochs MUST remain open!
         epoch = owner.generation_db.load_epoch(epoch_id)
-        assert epoch.status == "open", (
-            f"Site {site} with {expected_type.__name__} wrongly invalidated epoch: {epoch}"
-        )
-        assert epoch.boundary_reason != "critical_market_data_gap"
-    finally:
-        owner.close()
+        assert epoch.status == "open" and epoch.boundary_reason != "critical_market_data_gap"
 
 
-def test_genuine_governed_market_data_error_invalidates_epoch_atomically(
-    tmp_path: Path,
-) -> None:
-    """Genuine GovernedMarketDataError invalidates all uncommitted cohorts + epoch in 1 TX."""
-    schedule = _default_schedule()
-    price_source = _DeterministicPriceSource()
-    owner = _build_orchestrator(tmp_path / "genuine_gap", price_source, schedule)
-    try:
-        res1 = _run_session_at(owner, price_source, S1)
-        assert all(not r["error"] for r in res1.values())
-        epoch_id = owner._epoch_id
-        assert epoch_id is not None
-
-        gap_error = GovernedMarketDataError({"COPX": f"missing COPX/{S2.isoformat()}"})
-        with patch.object(
-            SessionExecutor, "fetch_input_bundle", side_effect=gap_error
-        ):
-            res2 = _run_session_at(owner, price_source, S2)
-
-        assert len(res2) == 16
-        assert all(r["error"] is True for r in res2.values())
-        epoch = owner.generation_db.load_epoch(epoch_id)
-        assert epoch.status == "invalid"
-        assert epoch.end_session == S2
-        assert epoch.boundary_reason == "critical_market_data_gap"
-        # All 16 cohorts have valid=0 in session_runs for S2 (no deadlock, no partial valid=1).
-        conn = owner.generation_db.shared_connection
-        assert conn is not None
-        rows = conn.execute(
-            "SELECT cohort_id, valid FROM session_runs WHERE session = ?",
-            (S2.isoformat(),),
-        ).fetchall()
-        assert len(rows) == 16
-        assert all(int(r["valid"]) == 0 for r in rows)
-    finally:
-        owner.close()
+def test_genuine_governed_market_data_error_invalidates_epoch_atomically(tmp_path: Path) -> None:
+    src = _DeterministicPriceSource()
+    with _build_orchestrator(tmp_path / "gap", src, _default_schedule()) as owner:
+        assert all(not r["error"] for r in _run_session_at(owner, src, S1).values())
+        with patch.object(SessionExecutor, "fetch_input_bundle", side_effect=GovernedMarketDataError({"COPX": f"missing COPX/{S2}"})):
+            res2 = _run_session_at(owner, src, S2)
+        assert len(res2) == 16 and all(r["error"] is True for r in res2.values())
+        epoch = owner.generation_db.load_epoch(owner._epoch_id)
+        assert (epoch.status, epoch.end_session, epoch.boundary_reason) == ("invalid", S2, "critical_market_data_gap")
+        assert _count(owner.generation_db.shared_connection, "session_runs", S2, " AND valid = 0") == 16
 
 
-def test_atomic_cross_cohort_p0_rollback_on_unexpected_error(tmp_path: Path) -> None:
-    """Mid-P0 RuntimeError on Cohort #5 rolls back Cohorts #1-#4 leaving 0 cohorts committed."""
-    schedule = _default_schedule()
-    price_source = _DeterministicPriceSource()
-    owner = _build_orchestrator(tmp_path / "atomic_rollback_err", price_source, schedule)
-    try:
-        res1 = _run_session_at(owner, price_source, S1)
-        assert all(not r["error"] for r in res1.values())
-        epoch_id = owner._epoch_id
-        assert epoch_id is not None
-
-        # Inject a crash inside Cohort #5's snapshot_account step (after Cohorts #1-#4
-        # already executed all their P0 writes inside the shared cross-cohort transaction).
-        target = owner.cohorts[4]
-        target.executor._after_phase_mutation = lambda phase: (
-            (_ for _ in ()).throw(RuntimeError("mid-P0 crash on cohort 5"))
-            if phase == "execute_entries"
-            else None
-        )
-
+def test_atomic_cross_cohort_p0_rollback_on_unexpected_error_and_mid_p0_gap(tmp_path: Path) -> None:
+    # 1. Mid-P0 RuntimeError on Cohort #5 rolls back Cohorts #1-#4; epoch stays open.
+    src1 = _DeterministicPriceSource()
+    with _build_orchestrator(tmp_path / "rb_err", src1, _default_schedule()) as owner:
+        assert all(not r["error"] for r in _run_session_at(owner, src1, S1).values())
+        owner.cohorts[4].executor._after_phase_mutation = lambda phase: (_ for _ in ()).throw(RuntimeError("mid-P0 crash on cohort 5")) if phase == "execute_entries" else None
         with pytest.raises(RuntimeError, match="mid-P0 crash on cohort 5"):
-            _run_session_at(owner, price_source, S2)
-
+            _run_session_at(owner, src1, S2)
         conn = owner.generation_db.shared_connection
-        assert conn is not None
-        assert (
-            conn.execute(
-                "SELECT COUNT(*) FROM session_runs WHERE session = ?", (S2.isoformat(),)
-            ).fetchone()[0]
-            == 0
-        )
-        assert (
-            conn.execute(
-                "SELECT COUNT(*) FROM account_snapshots WHERE session = ?",
-                (S2.isoformat(),),
-            ).fetchone()[0]
-            == 0
-        )
-        assert (
-            conn.execute(
-                "SELECT COUNT(*) FROM fills WHERE session = ?", (S2.isoformat(),)
-            ).fetchone()[0]
-            == 0
-        )
-        assert (
-            conn.execute(
-                "SELECT COUNT(*) FROM marks WHERE session = ?", (S2.isoformat(),)
-            ).fetchone()[0]
-            == 0
-        )
-        # Epoch stays open because this was an internal runtime error, not a market-data gap.
-        assert owner.generation_db.load_epoch(epoch_id).status == "open"
-    finally:
-        owner.close()
+        assert all(_count(conn, tbl, S2) == 0 for tbl in ("session_runs", "account_snapshots", "fills", "marks"))
+        assert owner.generation_db.load_epoch(owner._epoch_id).status == "open"
 
-
-def test_atomic_cross_cohort_p0_rollback_on_mid_p0_market_gap(tmp_path: Path) -> None:
-    """Mid-P0 typed market-data gap on Cohort #5 rolls back Cohorts #1-#4 then invalidates all 16."""
-    schedule = _default_schedule()
-    price_source = _DeterministicPriceSource()
-    owner = _build_orchestrator(tmp_path / "atomic_rollback_gap", price_source, schedule)
-    try:
-        res1 = _run_session_at(owner, price_source, S1)
-        assert all(not r["error"] for r in res1.values())
-        epoch_id = owner._epoch_id
-        assert epoch_id is not None
-
-        original_validate = SessionExecutor._validate_bundle
-        target_cohort_id = owner.cohorts[4].config.name
-        p0_seen = {"count": 0}
-
-        def _gap_on_cohort_5(self: SessionExecutor, *args: Any, **kwargs: Any) -> Any:
-            # First 16 calls are validate_execution_input_bundle; call 21 is Cohort #5 inside P0 TX.
-            p0_seen["count"] += 1
-            if p0_seen["count"] > 16 and self.ledger.cohort_id == target_cohort_id:
+    # 2. Mid-P0 BarValidationError on Cohort #5 rolls back #1-#4, then invalidates all 16 cleanly.
+    src2 = _DeterministicPriceSource()
+    with _build_orchestrator(tmp_path / "rb_gap", src2, _default_schedule()) as owner:
+        assert all(not r["error"] for r in _run_session_at(owner, src2, S1).values())
+        orig, target_id, seen = SessionExecutor._validate_bundle, owner.cohorts[4].config.name, [0]
+        def _gap_on_5(self, *a, **kw):
+            seen[0] += 1
+            if seen[0] > 16 and self.ledger.cohort_id == target_id:
                 raise BarValidationError("mid-P0 missing bar on cohort 5")
-            return original_validate(self, *args, **kwargs)
-
-        with patch.object(SessionExecutor, "_validate_bundle", _gap_on_cohort_5):
-            res2 = _run_session_at(owner, price_source, S2)
-
+            return orig(self, *a, **kw)
+        with patch.object(SessionExecutor, "_validate_bundle", _gap_on_5):
+            res2 = _run_session_at(owner, src2, S2)
         assert all(r["error"] is True for r in res2.values())
         conn = owner.generation_db.shared_connection
-        assert conn is not None
-        # Zero split-brain commits: 0 valid=1 session_runs, 0 snapshots, 0 fills, 0 marks for S2.
-        assert (
-            conn.execute(
-                "SELECT COUNT(*) FROM session_runs WHERE session = ? AND valid = 1",
-                (S2.isoformat(),),
-            ).fetchone()[0]
-            == 0
-        )
-        assert (
-            conn.execute(
-                "SELECT COUNT(*) FROM session_runs WHERE session = ? AND valid = 0",
-                (S2.isoformat(),),
-            ).fetchone()[0]
-            == 16
-        )
-        assert (
-            conn.execute(
-                "SELECT COUNT(*) FROM account_snapshots WHERE session = ?",
-                (S2.isoformat(),),
-            ).fetchone()[0]
-            == 0
-        )
-        assert (
-            conn.execute(
-                "SELECT COUNT(*) FROM fills WHERE session = ?", (S2.isoformat(),)
-            ).fetchone()[0]
-            == 0
-        )
-        assert (
-            conn.execute(
-                "SELECT COUNT(*) FROM marks WHERE session = ?", (S2.isoformat(),)
-            ).fetchone()[0]
-            == 0
-        )
-        epoch = owner.generation_db.load_epoch(epoch_id)
-        assert epoch.status == "invalid"
-        assert epoch.boundary_reason == "critical_market_data_gap"
-    finally:
-        owner.close()
+        assert _count(conn, "session_runs", S2, " AND valid = 1") == 0 and _count(conn, "session_runs", S2, " AND valid = 0") == 16
+        assert all(_count(conn, tbl, S2) == 0 for tbl in ("account_snapshots", "fills", "marks"))
+        epoch = owner.generation_db.load_epoch(owner._epoch_id)
+        assert epoch.status == "invalid" and epoch.boundary_reason == "critical_market_data_gap"

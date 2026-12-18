@@ -1,7 +1,9 @@
 import hashlib
 import json
 from dataclasses import fields, replace
-from datetime import UTC, date, datetime
+from datetime import date, datetime, timezone
+
+UTC = timezone.utc
 
 import pytest
 

@@ -9,110 +9,82 @@ from tradingagents.strategies.data_sources.award_identity import resolve_award_i
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
 
+CHILD_ID = "df8638e3-b642-fae8-6730-21c1ec716038-C"
 
-def Response(body):
+
+def _resp(body):
     return httpx.Response(200, json=body)
 
 
 def award(**changes):
-    return dict({
+    return {
         "Award ID": "NEW-PIID", "Recipient Name": "BOEING COUNTY PLUMBING LLC",
         "Award Amount": 250_000_000, "Base Obligation Date": "2026-10-01",
-        "generated_internal_id": "CONT_AWD_NEW-PIID_9700_-NONE-_-NONE-",
-        "internal_id": 42,
-    }, **changes)
-
-
-def parse_and_screen(row, detail=None):
-    search = Response({
-        "results": [row], "page_metadata": {"page": 1, "hasNext": False},
-    })
-    responses = [search] + ([Response(detail)] if detail is not None else [])
-    with patch.object(usa, "provider_request", side_effect=responses):
-        records = usa.USASpendingSource()._search_contracts_page(
-            date_from="2026-09-09", date_to="2026-10-09")
-    return GovtContractsStrategy().screen(
-        {"usaspending": {"data": {"contracts": records}}}, "2026-10-09", {})
-
-
-def test_boeing_substring_is_retained_without_actionable_issuer():
-    candidates = parse_and_screen(award())
-    assert len(candidates) == 0
-    scope = candidates.admission_manifest["scope_exclusions"]
-    assert scope["unverified_recipient_issuer"] == 1
-    assert scope["award_ids"] == ["NEW-PIID"]
-
-
-def test_reviewed_native_recipient_uei_resolves_without_name_matching():
-    candidates = parse_and_screen(award(**{
-        "Recipient Name": "THE BOEING COMPANY", "Recipient UEI": "WZWRLY4G3PL8",
-        "recipient_id": "22d282c6-4508-7d30-97f1-7401ea73b12a-C",
-    }))
-    assert len(candidates) == 1 and candidates[0].ticker == "BA"
-    assert not candidates[0].journal_only
-    attribution = candidates[0].metadata["issuer_attribution"]
-    assert attribution["verified"] and attribution["cik"] == "0000012927"
-    assert attribution["matched_uei"] == "WZWRLY4G3PL8"
-    assert attribution["relationship"] == "recipient"
-    assert any("sec.gov/Archives" in url for url in attribution["provenance"])
-
-
-CHILD_ID = "df8638e3-b642-fae8-6730-21c1ec716038-C"
+        "generated_internal_id": "CONT_AWD_NEW-PIID_9700_-NONE-_-NONE-", "internal_id": 42, **changes,
+    }
 
 
 def subsidiary_detail(**changes):
-    return dict({
-        "id": 42,
-        "generated_unique_award_id": "CONT_AWD_NEW-PIID_9700_-NONE-_-NONE-",
+    return {
+        "id": 42, "generated_unique_award_id": "CONT_AWD_NEW-PIID_9700_-NONE-_-NONE-",
         "recipient": {
             "recipient_hash": CHILD_ID, "recipient_name": "BOEING SPACE OPERATIONS",
-            "recipient_uei": "M6BRZ1FHEZQ1",
-            "parent_recipient_uei": "NU2UC8MX6NK1",
+            "recipient_uei": "M6BRZ1FHEZQ1", "parent_recipient_uei": "NU2UC8MX6NK1",
             "parent_recipient_name": "THE BOEING COMPANY",
-        },
-    }, **changes)
+        }, **changes,
+    }
 
 
 def child_award():
-    return award(**{"Recipient Name": "BOEING SPACE OPERATIONS",
-                    "Recipient UEI": "M6BRZ1FHEZQ1", "recipient_id": CHILD_ID})
+    return award(**{"Recipient Name": "BOEING SPACE OPERATIONS", "Recipient UEI": "M6BRZ1FHEZQ1", "recipient_id": CHILD_ID})
 
 
-def test_award_specific_native_parent_uei_verifies_subsidiary_through_admission():
-    candidates = parse_and_screen(child_award(), subsidiary_detail())
-    assert len(candidates) == 1 and candidates[0].ticker == "BA"
-    assert not candidates[0].journal_only
-    metadata = candidates[0].metadata
-    assert metadata["issuer_attribution"]["relationship"] == "parent"
-    assert metadata["issuer_attribution"]["matched_uei"] == "NU2UC8MX6NK1"
-    assert metadata["recipient_identity_status"] == "native_award_verified"
-    assert candidates.admission_manifest["admitted"][0]["journal_only"] is False
+def parse_and_screen(row, detail=None):
+    resps = [_resp({"results": [row], "page_metadata": {"page": 1, "hasNext": False}})] + ([_resp(detail)] if detail is not None else [])
+    with patch.object(usa, "provider_request", side_effect=resps):
+        records = usa.USASpendingSource()._search_contracts_page(date_from="2026-09-09", date_to="2026-10-09")
+    return GovtContractsStrategy().screen({"usaspending": {"data": {"contracts": records}}}, "2026-10-09", {})
 
 
-def test_sikorsky_native_parent_identifies_lockheed_without_subsidiary_name_alias():
-    # Identifiers/relationship from the native SPE4A125F1406 award, independently
-    # observed 2026-10-09. Amount/date/key below remain synthetic test economics.
-    row = award(**{"Recipient Name": "SIKORSKY AIRCRAFT CORPORATION",
-                   "Recipient UEI": "UTJWTSLMFNG4",
-                   "recipient_id": "d64537c9-5482-dd40-cdd4-5cf07b66329d-C"})
-    detail = subsidiary_detail()
-    detail["recipient"].update(recipient_hash="d64537c9-5482-dd40-cdd4-5cf07b66329d-C",
-                               recipient_name="SIKORSKY AIRCRAFT CORPORATION",
-                               recipient_uei="UTJWTSLMFNG4",
-                               parent_recipient_uei="ZFN2JJXBLZT3",
-                               parent_recipient_name="LOCKHEED MARTIN CORP")
-    candidates = parse_and_screen(row, detail)
-    assert len(candidates) == 1 and candidates[0].ticker == "LMT"
-    assert not candidates[0].journal_only
-    assert candidates[0].metadata["issuer_attribution"]["relationship"] == "parent"
+def test_verified_recipient_parent_sikorsky_and_unverified_exclusions():
+    # Substring without verified UEI is excluded.
+    unv = parse_and_screen(award())
+    assert len(unv) == 0 and unv.admission_manifest["scope_exclusions"]["unverified_recipient_issuer"] == 1 and unv.admission_manifest["scope_exclusions"]["award_ids"] == ["NEW-PIID"]
+
+    # Reviewed native UEI resolves directly to BA with SEC provenance.
+    ba = parse_and_screen(award(**{"Recipient Name": "THE BOEING COMPANY", "Recipient UEI": "WZWRLY4G3PL8", "recipient_id": "22d282c6-4508-7d30-97f1-7401ea73b12a-C"}))
+    attr = ba[0].metadata["issuer_attribution"]
+    assert len(ba) == 1 and ba[0].ticker == "BA" and not ba[0].journal_only and attr["verified"] and attr["cik"] == "0000012927" and attr["matched_uei"] == "WZWRLY4G3PL8" and attr["relationship"] == "recipient" and any("sec.gov/Archives" in u for u in attr["provenance"])
+
+    # Subsidiary parent UEI resolves to BA; Sikorsky resolves to LMT without name alias.
+    sub = parse_and_screen(child_award(), subsidiary_detail())
+    assert len(sub) == 1 and sub[0].ticker == "BA" and not sub[0].journal_only and sub[0].metadata["issuer_attribution"]["relationship"] == "parent" and sub[0].metadata["issuer_attribution"]["matched_uei"] == "NU2UC8MX6NK1" and sub[0].metadata["recipient_identity_status"] == "native_award_verified" and sub.admission_manifest["admitted"][0]["journal_only"] is False
+
+    sik_row = award(**{"Recipient Name": "SIKORSKY AIRCRAFT CORPORATION", "Recipient UEI": "UTJWTSLMFNG4", "recipient_id": "d64537c9-5482-dd40-cdd4-5cf07b66329d-C"})
+    sik_det = subsidiary_detail()
+    sik_det["recipient"].update(recipient_hash="d64537c9-5482-dd40-cdd4-5cf07b66329d-C", recipient_name="SIKORSKY AIRCRAFT CORPORATION", recipient_uei="UTJWTSLMFNG4", parent_recipient_uei="ZFN2JJXBLZT3", parent_recipient_name="LOCKHEED MARTIN CORP")
+    sik = parse_and_screen(sik_row, sik_det)
+    assert len(sik) == 1 and sik[0].ticker == "LMT" and not sik[0].journal_only and sik[0].metadata["issuer_attribution"]["relationship"] == "parent"
+
+    # Unrelated native parent, caller-supplied ticker without native link, and conflicting UEIs fail closed.
+    rel_row = child_award(); rel_row["Recipient Name"] = "BOEING COUNTY PLUMBING LLC"
+    rel_det = subsidiary_detail(); rel_det["recipient"]["recipient_name"] = rel_row["Recipient Name"]; rel_det["recipient"]["parent_recipient_uei"] = "UNKNOWN12345"
+    unrel = parse_and_screen(rel_row, rel_det)
+    assert len(unrel) == 0 and unrel.admission_manifest["scope_exclusions"]["unverified_recipient_issuer"] == 1
+
+    forged = GovtContractsStrategy().screen({"usaspending": {"data": {"contracts": [{
+        "award_id": "NEW-PIID", "award_key": "CONT_AWD_NEW-PIID_9700_-NONE-_-NONE-", "recipient_name": "THE BOEING COMPANY",
+        "ticker": "BA", "parent_recipient_uei": "NU2UC8MX6NK1", "issuer_attribution": {"verified": True, "ticker": "BA"},
+        "amount": 250_000_000, "base_obligation_date": "2026-10-01", "award_scope": "new_awards_only",
+        "amount_basis": "cumulative_award_obligations", "observed_at": "2026-10-09T00:00:00+00:00",
+    }]}}}, "2026-10-09", {})
+    assert len(forged) == 0 and forged.admission_manifest["scope_exclusions"]["unverified_recipient_issuer"] == 1
+    assert resolve_award_issuer({"recipient_uei": "WZWRLY4G3PL8", "parent_recipient_uei": "ZFN2JJXBLZT3", "recipient_identity_status": "native_award_verified"}) == {"verified": False, "resolved": False, "status": "unresolved", "reason": "conflicting_recipient_issuer"}
 
 
 @pytest.mark.parametrize("field,value", [
-    ("generated_unique_award_id", "CONT_AWD_DIFFERENT"),
-    ("id", 43),
-    ("recipient_uei", "WZWRLY4G3PL8"),
-    ("recipient_hash", "different-recipient-C"),
-    ("parent_recipient_uei", ["NU2UC8MX6NK1", "ZFN2JJXBLZT3"]),
+    ("generated_unique_award_id", "CONT_AWD_DIFFERENT"), ("id", 43), ("recipient_uei", "WZWRLY4G3PL8"),
+    ("recipient_hash", "different-recipient-C"), ("parent_recipient_uei", ["NU2UC8MX6NK1", "ZFN2JJXBLZT3"]),
 ])
 def test_mismatched_or_ambiguous_detail_cannot_attribute_award(field, value):
     detail = subsidiary_detail()
@@ -120,122 +92,46 @@ def test_mismatched_or_ambiguous_detail_cannot_attribute_award(field, value):
         detail[field] = value
     else:
         detail["recipient"][field] = value
-    candidates = parse_and_screen(child_award(), detail)
-    assert len(candidates) == 1 and candidates[0].ticker == ""
-    assert candidates[0].journal_only
-    assert not candidates[0].metadata["issuer_attribution"]["verified"]
+    cands = parse_and_screen(child_award(), detail)
+    assert len(cands) == 1 and cands[0].ticker == "" and cands[0].journal_only and not cands[0].metadata["issuer_attribution"]["verified"]
 
 
-def test_native_unrelated_recipient_is_explicitly_unresolved_despite_name():
-    row = child_award()
-    row["Recipient Name"] = "BOEING COUNTY PLUMBING LLC"
-    detail = subsidiary_detail()
-    detail["recipient"]["recipient_name"] = row["Recipient Name"]
-    detail["recipient"]["parent_recipient_uei"] = "UNKNOWN12345"
-    candidates = parse_and_screen(row, detail)
-    assert len(candidates) == 0
-    assert candidates.admission_manifest["scope_exclusions"]["unverified_recipient_issuer"] == 1
+def test_lookup_failure_search_fields_budget_zero_and_deterministic_priority():
+    # Lookup failure preserves award & coverage without leaking provider text.
+    with patch.object(usa, "provider_request", side_effect=[_resp({"results": [child_award()], "page_metadata": {"page": 1, "hasNext": False}}), SourceFetchError("private-provider-body", reason_code="timeout")]):
+        recs = usa.USASpendingSource().search_contracts(date_from="2026-09-09", date_to="2026-10-09")
+    assert len(recs) == 1 and recs[0]["recipient_identity_status"] == "lookup_failed" and recs.coverage["complete"]
+    ident = recs.coverage["issuer_attribution"]
+    assert ident["lookup_failures"] == 1 and ident["unresolved"] == 1 and not ident["complete"] and "private-provider-body" not in repr(recs)
+    c_fail = GovtContractsStrategy().screen({"usaspending": {"data": {"contracts": recs}}}, "2026-10-09", {})
+    assert len(c_fail) == 0 and c_fail.admission_manifest["scope_exclusions"]["lookup_failed"] == 1
 
-
-def test_name_only_and_caller_supplied_ticker_never_verify_issuer():
-    contract = {
-        "award_id": "NEW-PIID", "award_key": "CONT_AWD_NEW-PIID_9700_-NONE-_-NONE-",
-        "recipient_name": "THE BOEING COMPANY", "ticker": "BA",
-        "parent_recipient_uei": "NU2UC8MX6NK1",  # no bound native relationship
-        "issuer_attribution": {"verified": True, "ticker": "BA"},
-        "amount": 250_000_000, "base_obligation_date": "2026-10-01",
-        "award_scope": "new_awards_only", "amount_basis": "cumulative_award_obligations",
-        "observed_at": "2026-10-09T00:00:00+00:00",
-    }
-    candidates = GovtContractsStrategy().screen(
-        {"usaspending": {"data": {"contracts": [contract]}}}, "2026-10-09", {})
-    assert len(candidates) == 0
-    assert candidates.admission_manifest["scope_exclusions"]["unverified_recipient_issuer"] == 1
-
-
-def test_conflicting_verified_recipient_and_parent_are_not_actionable():
-    result = resolve_award_issuer({
-        "recipient_uei": "WZWRLY4G3PL8", "parent_recipient_uei": "ZFN2JJXBLZT3",
-        "recipient_identity_status": "native_award_verified",
-    })
-    assert result == {"verified": False, "resolved": False, "status": "unresolved", "reason": "conflicting_recipient_issuer"}
-
-
-def test_failed_native_identity_lookup_preserves_award_and_coverage_without_error_text():
-    search = Response({"results": [child_award()], "page_metadata": {"page": 1, "hasNext": False}})
-    with patch.object(usa, "provider_request", side_effect=[
-        search, SourceFetchError("private-provider-body", reason_code="timeout"),
-    ]):
-        records = usa.USASpendingSource().search_contracts(
-            date_from="2026-09-09", date_to="2026-10-09")
-    assert len(records) == 1 and records[0]["recipient_identity_status"] == "lookup_failed"
-    assert records.coverage["complete"]  # award window exhausted
-    identity = records.coverage["issuer_attribution"]
-    assert identity["lookup_failures"] == 1 and identity["unresolved"] == 1
-    assert not identity["complete"]
-    assert "private-provider-body" not in repr(records)
-    candidates = GovtContractsStrategy().screen(
-        {"usaspending": {"data": {"contracts": records}}}, "2026-10-09", {})
-    assert len(candidates) == 0
-    assert candidates.admission_manifest["scope_exclusions"]["lookup_failed"] == 1
-
-
-def test_award_search_requests_native_identity_without_changing_new_award_basis():
-    with patch.object(usa, "provider_request", return_value=Response({
-        "results": [], "page_metadata": {"page": 1, "hasNext": False},
-    })) as request:
+    # Search payload requests native identity fields under new_awards_only.
+    with patch.object(usa, "provider_request", return_value=_resp({"results": [], "page_metadata": {"page": 1, "hasNext": False}})) as req:
         usa.USASpendingSource().search_contracts(date_from="2026-09-09", date_to="2026-10-09")
-    payload = request.call_args.kwargs["json"]
+    payload = req.call_args.kwargs["json"]
     assert {"Recipient UEI", "recipient_id", "Base Obligation Date"} <= set(payload["fields"])
-    assert payload["filters"]["time_period"] == [{
-        "start_date": "2026-09-09", "end_date": "2026-10-09", "date_type": "new_awards_only",
-    }]
+    assert payload["filters"]["time_period"] == [{"start_date": "2026-09-09", "end_date": "2026-10-09", "date_type": "new_awards_only"}]
 
-
-def test_unknown_recipient_is_retained_even_when_analysis_budget_excludes_it():
-    candidates = parse_and_screen(award())
-    again = GovtContractsStrategy().screen({"usaspending": {"data": {"contracts": [{
-        "award_id": "NEW-PIID", "award_key": "CONT_AWD_NEW-PIID_9700_-NONE-_-NONE-",
-        "recipient_name": "BOEING COUNTY PLUMBING LLC", "amount": 250_000_000,
-        "base_obligation_date": "2026-10-01", "award_scope": "new_awards_only",
+    # Unknown excluded even with analysis_budget=0; verified awards prioritized deterministically regardless of input order.
+    zero_b = GovtContractsStrategy().screen({"usaspending": {"data": {"contracts": [{
+        "award_id": "NEW-PIID", "award_key": "CONT_AWD_NEW-PIID_9700_-NONE-_-NONE-", "recipient_name": "BOEING COUNTY PLUMBING LLC",
+        "amount": 250_000_000, "base_obligation_date": "2026-10-01", "award_scope": "new_awards_only",
         "amount_basis": "cumulative_award_obligations", "observed_at": "2026-10-09T00:00:00+00:00",
     }]}}}, "2026-10-09", {"analysis_budget": 0})
-    assert len(candidates) == 0 and len(again) == 0
-    assert candidates.admission_manifest["scope_exclusions"]["unverified_recipient_issuer"] == 1
-    assert again.admission_manifest["scope_exclusions"]["unverified_recipient_issuer"] == 1
+    assert len(zero_b) == 0 and zero_b.admission_manifest["scope_exclusions"]["unverified_recipient_issuer"] == 1
 
-
-def test_verified_awards_are_admitted_before_larger_unknowns_deterministically():
-    rows = [award(**{
-        "Award ID": f"NEW-{number}",
-        "generated_internal_id": f"CONT_AWD_NEW-{number}_9700_-NONE-_-NONE-",
-        "internal_id": number, "Recipient Name": name,
-        "Award Amount": amount,
-        **({"Recipient UEI": uei} if uei else {}),
-    }) for number, name, amount, uei in [
-        (1, "UNVERIFIED PRIVATE A", 900_000_000, ""),
-        (2, "UNVERIFIED PRIVATE B", 800_000_000, ""),
-        (3, "UNVERIFIED PRIVATE C", 700_000_000, ""),
-        (4, "THE BOEING COMPANY", 250_000_000, "WZWRLY4G3PL8"),
+    rows = [award(**{"Award ID": f"NEW-{n}", "generated_internal_id": f"CONT_AWD_NEW-{n}_9700_-NONE-_-NONE-", "internal_id": n, "Recipient Name": name, "Award Amount": amt, **({"Recipient UEI": uei} if uei else {})}) for n, name, amt, uei in [
+        (1, "UNVERIFIED PRIVATE A", 900_000_000, ""), (2, "UNVERIFIED PRIVATE B", 800_000_000, ""),
+        (3, "UNVERIFIED PRIVATE C", 700_000_000, ""), (4, "THE BOEING COMPANY", 250_000_000, "WZWRLY4G3PL8"),
         (5, "LOCKHEED MARTIN CORP", 150_000_000, "H7PNSVNN5827"),
     ]]
-    populations = []
-    for ordered_rows in (rows, list(reversed(rows))):
-        with patch.object(usa, "provider_request", return_value=Response({
-            "results": ordered_rows, "page_metadata": {"page": 1, "hasNext": False},
-        })):
-            records = usa.USASpendingSource()._search_contracts_page(
-                date_from="2026-09-09", date_to="2026-10-09")
-        populations.append(GovtContractsStrategy().screen(
-            {"usaspending": {"data": {"contracts": records}}},
-            "2026-10-09", {"analysis_budget": 3}))
-    for candidates in populations:
-        assert [candidate.ticker for candidate in candidates] == ["BA", "LMT"]
-        assert [candidate.metadata["award_id"] for candidate in candidates] == [
-            "NEW-4", "NEW-5"]
-        manifest = candidates.admission_manifest
-        assert manifest["policy"] == "verified_issuer_first_score_desc_ticker_source_identity_v1"
-        assert len(manifest["discovered"]) == 2
-        assert manifest["excluded"] == []
-        assert manifest["scope_exclusions"]["unverified_recipient_issuer"] == 3
-    assert populations[0].admission_manifest == populations[1].admission_manifest
+    pops = []
+    for ordered in (rows, list(reversed(rows))):
+        with patch.object(usa, "provider_request", return_value=_resp({"results": ordered, "page_metadata": {"page": 1, "hasNext": False}})):
+            r = usa.USASpendingSource()._search_contracts_page(date_from="2026-09-09", date_to="2026-10-09")
+        pops.append(GovtContractsStrategy().screen({"usaspending": {"data": {"contracts": r}}}, "2026-10-09", {"analysis_budget": 3}))
+    for pop in pops:
+        assert [c.ticker for c in pop] == ["BA", "LMT"] and [c.metadata["award_id"] for c in pop] == ["NEW-4", "NEW-5"]
+        assert pop.admission_manifest["policy"] == "verified_issuer_first_score_desc_ticker_source_identity_v1" and len(pop.admission_manifest["discovered"]) == 2 and pop.admission_manifest["excluded"] == [] and pop.admission_manifest["scope_exclusions"]["unverified_recipient_issuer"] == 3
+    assert pops[0].admission_manifest == pops[1].admission_manifest

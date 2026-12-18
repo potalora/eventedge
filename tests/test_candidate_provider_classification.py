@@ -11,6 +11,7 @@ from tradingagents.strategies.orchestration.daily_pipeline import (
     DailyRunner,
     _StagingOutageAbort,
 )
+from tests.helpers.pipeline_harness import empty_data_acquisition
 from test_shared_policy_volatility_evidence import SESSION, _history, _run_staging_matrix
 
 
@@ -76,7 +77,7 @@ def test_strict_acquisition_rejects_unknown_empty_response(tmp_path, monkeypatch
     runner.config = SimpleNamespace(
         portfolio_policy=SimpleNamespace(volatility_lookback_sessions=60, annualized_volatility_floor=0.15)
     )
-    runner.data_acquisition = SimpleNamespace(price_cache={})
+    runner.data_acquisition = empty_data_acquisition()
     runner._price_source = (
         SimpleNamespace(
             fetch_close_history=lambda *_a, **_kw: CloseHistoryResult(closes={}, missing=("UI",), provider_outage=True)
@@ -137,7 +138,7 @@ def test_strict_acquisition_preserves_failure_under_r9():
     runner.config = SimpleNamespace(
         portfolio_policy=SimpleNamespace(volatility_lookback_sessions=60, annualized_volatility_floor=0.15)
     )
-    runner.data_acquisition = SimpleNamespace(price_cache={})
+    runner.data_acquisition = empty_data_acquisition()
     runner._price_source = SimpleNamespace(fetch_close_history=fail)
     with pytest.raises(_StagingOutageAbort, match="provider_error"):
         runner._run_phase3b_candidate_volatility(

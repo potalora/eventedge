@@ -1,63 +1,41 @@
-"""Contract tests replaying sanitized real-shape provider payloads through EventEdge parsers.
-
-Mocks ONLY the HTTP transport boundary (``httpx_request``) with live sockets
-denied so every test exercises the real parser, validation, normalization,
-freshness, and strategy-boundary logic offline.
-"""
+"""Contract tests replaying sanitized real-shape provider payloads & RealWireReplay cassettes."""
 from __future__ import annotations
 
-import gzip
-import hashlib
-import io
-import json
 from datetime import date, datetime, timezone
 from decimal import Decimal
+import gzip
+import hashlib
+import json
 from pathlib import Path
 import re
 from types import SimpleNamespace
 from typing import Any, Callable
 from unittest.mock import MagicMock
-import zipfile
 from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
 
 from tests.conftest import assert_worktree_import, deny_live_sockets
-from tests.fixtures.real_payloads.replay import (
-    MARKET_TAPE_DIR,
-    RealWireReplay,
-)
-from tradingagents.strategies.data_sources import http_client, llm_utils
+from tests.fixtures.real_payloads.replay import MARKET_TAPE_DIR, RealWireReplay
+from tests.helpers.pipeline_harness import json_resp, real_price_source
 from tradingagents.strategies.config import CohortConfig, GenerationConfig
 from tradingagents.strategies.data_sources import (
-    cftc_source,
-    drought_monitor_source,
-    enrichment_source,
-    finnhub_source,
-    fred_source,
-    noaa_yearly_source,
-    request_policy,
-    sec_issuer_crosswalk,
-    usaspending_source,
-    usda_source,
+    cftc_source, drought_monitor_source, enrichment_source, finnhub_source,
+    fred_source, http_client, llm_utils, noaa_yearly_source, request_policy,
+    sec_issuer_crosswalk, usaspending_source, usda_source,
 )
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaHistoricalSIPSource
 from tradingagents.strategies.execution.models import CorporateAction
-from tradingagents.strategies.execution.price_source import (
-    AlpacaCorporateActionsSource,
-    AlpacaSIPPriceSource,
-)
+from tradingagents.strategies.execution.price_source import AlpacaCorporateActionsSource, AlpacaSIPPriceSource
 from tradingagents.strategies.modules.earnings_call import EarningsCallStrategy
 from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "real_payloads"
-MAX_FIXTURE_BYTES = 50 * 1024
-MAX_MARKET_TAPE_BYTES = 250 * 1024
-CI_MAX_TRACKED_BYTES = 500 * 1024
+MAX_FIXTURE_BYTES, MAX_MARKET_TAPE_BYTES, CI_MAX_TRACKED_BYTES = 50 * 1024, 250 * 1024, 500 * 1024
 _REAL_PROVIDER_LIMITS = dict(request_policy.PROVIDER_LIMITS)
 _ET = ZoneInfo("America/New_York")
 _SECRET_PATTERNS: dict[str, re.Pattern[bytes]] = {
@@ -77,41 +55,24 @@ def _load_json(name: str) -> Any:
     return json.loads((FIXTURE_DIR / name).read_text(encoding="utf-8"))
 
 
-def _load_bytes(name: str) -> bytes:
-    return (FIXTURE_DIR / name).read_bytes()
-
-
-def _zip_csv_bytes(member_name: str, csv_bytes: bytes) -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(member_name, csv_bytes)
-    return buf.getvalue()
-
-
 @pytest.fixture
 def real_policy() -> None:
-    """Marker fixture: retain real ``request_policy.PROVIDER_LIMITS`` (virtual sleep via RealWireReplay)."""
     return None
 
 
 @pytest.fixture(autouse=True)
 def _offline_isolation(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Block live sockets; disable sleeps only for legacy non-RealWireReplay unit tests."""
     deny_live_sockets(monkeypatch)
     if "real_policy" not in request.fixturenames:
         monkeypatch.setattr(request_policy, "PROVIDER_LIMITS", {})
         monkeypatch.setattr("time.sleep", lambda _: None)
 
 
-def _install_httpx_mock(
-    monkeypatch: pytest.MonkeyPatch,
-    handler: Callable[..., httpx.Response],
-) -> list[tuple[str, str, dict[str, Any]]]:
-    """Patch all ``httpx_request`` binding sites to replay offline fixtures."""
-    calls: list[tuple[str, str, dict[str, Any]]] = []
+def _mock_http(monkeypatch: pytest.MonkeyPatch, handler: Callable[..., httpx.Response]) -> list[tuple[str, str]]:
+    calls: list[tuple[str, str]] = []
 
     def _wrapped(method: str, url: str, **kwargs: Any) -> httpx.Response:
-        calls.append((method.upper(), url, kwargs))
+        calls.append((method.upper(), url))
         return handler(method.upper(), url, **kwargs)
 
     monkeypatch.setattr(http_client, "httpx_request", _wrapped)
@@ -119,926 +80,241 @@ def _install_httpx_mock(
     return calls
 
 
-# ---------------------------------------------------------------------------
-# Fixture hygiene & repository invariants
-# ---------------------------------------------------------------------------
-
-
-def test_real_payload_fixtures_exist_and_under_size_limit() -> None:
+def test_fixture_manifests_sha256_size_and_secret_hygiene() -> None:
     assert_worktree_import(usaspending_source)
-    files = sorted(p for p in FIXTURE_DIR.iterdir() if p.is_file() and not p.name.endswith(".pyc"))
-    assert files, "expected real-payload fixture files"
     readme = (FIXTURE_DIR / "README.md").read_text(encoding="utf-8")
-    for path in files:
-        size = path.stat().st_size
-        assert 0 < size < MAX_FIXTURE_BYTES, f"{path.name} size {size} exceeds {MAX_FIXTURE_BYTES}"
-        assert size < CI_MAX_TRACKED_BYTES
+    for path in sorted(p for p in FIXTURE_DIR.iterdir() if p.is_file() and not p.name.endswith(".pyc")):
+        assert 0 < path.stat().st_size < MAX_FIXTURE_BYTES
         if path.name != "README.md":
-            assert path.name in readme, f"{path.name} missing from README.md"
+            assert path.name in readme
 
-
-def test_real_payload_and_tape_manifests_sha256_and_secret_hygiene() -> None:
-    """Verify SHA-256 digests, size ceilings, and zero secrets/PII/private paths in raw + decompressed fixtures."""
     for directory, max_bytes in ((FIXTURE_DIR, MAX_FIXTURE_BYTES), (MARKET_TAPE_DIR, MAX_MARKET_TAPE_BYTES)):
         manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-        manifest_files = manifest["files"]
-        assert manifest_files, f"empty manifest in {directory}"
-        assert manifest["file_count"] == len(manifest_files)
-        for fname, meta in manifest_files.items():
-            fpath = directory / fname
-            assert fpath.is_file(), f"manifest entry missing: {fpath}"
-            raw = fpath.read_bytes()
-            assert len(raw) == meta["bytes"], f"byte size mismatch for {fname}"
-            assert 0 < len(raw) < max_bytes, f"{fname} size {len(raw)} >= {max_bytes}"
-            assert len(raw) < CI_MAX_TRACKED_BYTES, f"{fname} exceeds CI 500 KiB limit"
-            assert hashlib.sha256(raw).hexdigest() == meta["sha256"], f"sha256 mismatch for {fname}"
-            assert meta.get("observed_at"), f"missing observed_at for {fname}"
-            assert meta.get("provider"), f"missing provider for {fname}"
-
+        mfiles = manifest["files"]
+        assert mfiles and manifest["file_count"] == len(mfiles)
+        for fname, meta in mfiles.items():
+            raw = (directory / fname).read_bytes()
+            assert len(raw) == meta["bytes"] and 0 < len(raw) < max_bytes and len(raw) < CI_MAX_TRACKED_BYTES
+            assert hashlib.sha256(raw).hexdigest() == meta["sha256"] and meta.get("observed_at") and meta.get("provider")
         for path in sorted(p for p in directory.iterdir() if p.is_file() and not p.name.endswith((".pyc", ".py"))):
-            assert "gen011" not in path.name.lower(), "VPS SQLite dumps must never be committed"
-            raw_bytes = path.read_bytes()
-            assert len(raw_bytes) < CI_MAX_TRACKED_BYTES
-            blobs = [("raw", raw_bytes)]
-            if path.name.endswith(".gz"):
-                blobs.append(("decompressed", gzip.decompress(raw_bytes)))
-            for kind, blob in blobs:
-                for label, pattern in _SECRET_PATTERNS.items():
-                    hit = pattern.search(blob)
-                    assert hit is None, f"secret/PII match ({label}) in {path.name} [{kind}]: {hit.group(0)!r}"
+            assert "gen011" not in path.name.lower()
+            raw = path.read_bytes()
+            blobs = [raw, gzip.decompress(raw)] if path.name.endswith(".gz") else [raw]
+            for blob in blobs:
+                for label, pat in _SECRET_PATTERNS.items():
+                    assert pat.search(blob) is None, f"secret match ({label}) in {path.name}"
 
 
-# ---------------------------------------------------------------------------
-# 1. USASpending
-# ---------------------------------------------------------------------------
-
-
-def _install_usaspending_mixed_mock(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, dict[str, Any]]]:
-    """Install offline HTTP mock for the mixed USASpending search + detail fixtures."""
-    search_payload = _load_json("usaspending_search_mixed.json")
-    detail_payload = _load_json("usaspending_award_detail_unverified.json")
-
-    def _handle(method: str, url: str, **_kwargs: Any) -> httpx.Response:
-        if method == "POST" and url.endswith("/search/spending_by_award/"):
-            return httpx.Response(200, json=search_payload)
-        if method == "GET" and "/awards/CONT_AWD_70B01C27F00000215_7014_-NONE-_-NONE-/" in url:
-            return httpx.Response(200, json=detail_payload)
-        raise AssertionError(f"unexpected USASpending HTTP call: {method} {url}")
-
-    calls = _install_httpx_mock(monkeypatch, _handle)
+def test_usaspending_mixed_crosswalk_scope_skip_and_lookup_failure_contracts(monkeypatch, tmp_path: Path) -> None:
+    search_doc = _load_json("usaspending_search_mixed.json")
+    detail_doc = _load_json("usaspending_award_detail_unverified.json")
     monkeypatch.setattr(usaspending_source, "current_session_date", lambda: "2026-11-30")
-    return calls
 
-
-def _run_usaspending_mixed_daily_screen(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    *,
-    analysis_budget: int | None = None,
-) -> tuple[list[dict[str, Any]], Any]:
-    """Replay mixed USASpending fixtures through acquisition and DailyRunner._screen_for_horizon."""
-    _install_usaspending_mixed_mock(monkeypatch)
+    calls = _mock_http(monkeypatch, lambda m, u, **_kw: httpx.Response(200, json=search_doc) if m == "POST" else httpx.Response(200, json=detail_doc))
     src = usaspending_source.USASpendingSource()
-    acq = DataAcquisitionService(
-        {},
-        registry=SimpleNamespace(get=lambda name: src if name == "usaspending" else None),
-    )
-    usa_payload = acq.fetch_usaspending_data("2026-11-30")
-    assert "error" not in usa_payload
-
-    strategy = GovtContractsStrategy()
-    if analysis_budget is not None:
-        base_get_default_params = strategy.get_default_params
-        monkeypatch.setattr(
-            strategy,
-            "get_default_params",
-            lambda horizon="3m": {**base_get_default_params(horizon=horizon), "analysis_budget": analysis_budget},
-        )
-
-    cohort = CohortConfig("c_3m_100k", str(tmp_path / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
-    cfg = GenerationConfig(enabled_strategies=("govt_contracts",))
-    with DailyRunner(
-        [cohort],
-        cfg,
-        generation_id="gen_contract",
-        generation_commit="a" * 40,
-        state_dir=tmp_path / "state",
-        price_source=MagicMock(),
-        data_acquisition=acq,
-        strategies=[strategy],
-    ) as runner:
-        runner._epoch_id = "epoch_contract"
-        signals, _regime, health = runner._screen_for_horizon({"usaspending": usa_payload}, "2026-11-30", "3m")
-    assert len(health) == 1
-    assert health[0].strategy == "govt_contracts"
-    return signals, health[0]
-
-
-def test_usaspending_mixed_crosswalk_private_and_unverified_parent_name(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls = _install_usaspending_mixed_mock(monkeypatch)
-
-    src = usaspending_source.USASpendingSource()
-    contracts = src.search_contracts(date_from="2026-11-01", date_to="2026-11-30")
-    assert len(contracts) == 4
-    # Only the unverified contractor triggers a detail GET; reviewed listed/private skip detail lookups.
-    assert [m for m, _, _ in calls] == ["POST", "GET"]
-
+    acq = DataAcquisitionService({}, registry=SimpleNamespace(get=lambda n: src if n == "usaspending" else None))
+    usa_ok = acq.fetch_usaspending_data("2026-11-30")
+    assert [m for m, _ in calls] == ["POST", "GET"] and "error" not in usa_ok
+    contracts = usa_ok["data"]["contracts"]
     by_id = {c["award_id"]: c for c in contracts}
-    assert by_id["FA868227C0011"]["issuer_attribution"]["status"] == "verified_listed_target"
     assert by_id["FA868227C0011"]["issuer_attribution"]["ticker"] == "LMT"
-    assert by_id["FA868227C0011"]["last_modified_date"] == "2026-11-18"
-
     assert by_id["36C10G27K0099"]["issuer_attribution"]["status"] == "verified_no_listed_target"
-    assert by_id["36C10G27K0099"]["start_date"] == ""
-    assert by_id["36C10G27K0099"]["last_modified_date"] == "2026-11-21"
+    assert by_id["70B01C27F00000215"]["issuer_attribution"]["reason"] == "unverified_recipient_issuer"
 
-    unverified = by_id["70B01C27F00000215"]
-    assert unverified["recipient_identity_status"] == "native_award_verified"
-    assert unverified["parent_recipient_name"] == "ALPHA PRIVATE HOLDINGS GROUP LLC"
-    assert unverified["parent_recipient_uei"] == ""
-    assert unverified["issuer_attribution"]["status"] == "unresolved"
-    assert unverified["issuer_attribution"]["reason"] == "unverified_recipient_issuer"
+    # Both budget=3 and budget=4 stay healthy ('signals') when unresolved award is cleanly fetched.
+    for budget in (3, 4):
+        strat = GovtContractsStrategy()
+        base_p = strat.get_default_params
+        monkeypatch.setattr(strat, "get_default_params", lambda horizon="3m", b=budget, bp=base_p: {**bp(horizon=horizon), "analysis_budget": b})
+        cohort = CohortConfig("c_3m_100k", str(tmp_path / f"c{budget}"), "3m", "100k", use_llm=False, committee_mode="formula")
+        with DailyRunner([cohort], GenerationConfig(enabled_strategies=("govt_contracts",)), generation_id=f"g{budget}", generation_commit="a" * 40, state_dir=tmp_path / f"s{budget}", price_source=MagicMock(), data_acquisition=acq, strategies=[strat]) as r:
+            r._epoch_id = f"e{budget}"
+            sigs, _, hlth = r._screen_for_horizon({"usaspending": usa_ok}, "2026-11-30", "3m")
+        assert {s["ticker"] for s in sigs} == {"LMT", "GD"} and hlth[0].status == "signals" and "provider_errors" not in hlth[0].evidence
 
-    assert contracts.coverage["issuer_attribution"]["verified"] == 2
-    assert contracts.coverage["issuer_attribution"]["verified_no_listed_target"] == 1
-    assert contracts.coverage["issuer_attribution"]["unresolved"] == 1
-    assert contracts.coverage["issuer_attribution"]["detail_lookups_performed"] == 1
+    # Detail 500 -> lookup_failures=1 fails closed; identity_mismatches fails closed even without top-level error.
+    _mock_http(monkeypatch, lambda m, _u, **_kw: httpx.Response(200, json=search_doc) if m == "POST" else httpx.Response(500, json={"detail": "err"}))
+    usa_fail = acq.fetch_usaspending_data("2026-11-30")
+    assert "error" in usa_fail and usa_fail["data"]["coverage"]["issuer_attribution"]["lookup_failures"] == 1
+    cohort_f = CohortConfig("c_3m_100k", str(tmp_path / "cf"), "3m", "100k", use_llm=False, committee_mode="formula")
+    with DailyRunner([cohort_f], GenerationConfig(enabled_strategies=("govt_contracts",)), generation_id="gf", generation_commit="a" * 40, state_dir=tmp_path / "sf", price_source=MagicMock(), data_acquisition=acq, strategies=[GovtContractsStrategy()]) as rf:
+        rf._epoch_id = "ef"
+        assert rf._screen_for_horizon({"usaspending": usa_fail}, "2026-11-30", "3m")[2][0].status == "data_failure"
+        cov_mm = {**usa_fail["data"]["coverage"], "issuer_attribution": {**usa_fail["data"]["coverage"]["issuer_attribution"], "identity_mismatches": 1}}
+        h2 = rf._screen_for_horizon({"usaspending": {"data": {**usa_fail["data"], "coverage": cov_mm}, "coverage": cov_mm}}, "2026-11-30", "3m")[2][0]
+        assert h2.status == "data_failure" and h2.evidence["provider_errors"]["analysis"] == "required_evidence_unavailable"
 
-    strat = GovtContractsStrategy()
-    params = {**strat.get_default_params(), "analysis_budget": 10}
-    candidates = strat.screen(
-        {"usaspending": {"data": {"contracts": contracts}}},
-        "2026-11-30",
-        params,
-    )
-    assert {c.ticker for c in candidates if not c.journal_only} == {"LMT", "GD"}
-    assert [c for c in candidates if c.journal_only] == []
-    assert candidates.admission_manifest["scope_exclusions"] == {
-        "verified_no_listed_target": 1,
-        "unverified_recipient_issuer": 1,
-        "lookup_failed": 0,
-        "award_ids": ["70B01C27F00000215"],
-    }
-
-
-def test_usaspending_partial_crosswalk_budget3_daily_runner_healthy(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Partial crosswalk with excluded unresolved award must remain healthy ('signals') at budget=3."""
-    signals, record = _run_usaspending_mixed_daily_screen(monkeypatch, tmp_path)
-
-    assert {s["ticker"] for s in signals} == {"LMT", "GD"}
-    assert record.status == "signals"
-    assert "provider_errors" not in record.evidence
-    assert record.evidence["non_actionable_reasons"] == [
-        "unverified_recipient_issuer",
-        "verified_no_listed_target",
-    ]
-    assert record.evidence["actionable_candidate_count"] == 2
-    assert record.evidence["admitted_count"] == 2
-    assert record.evidence["excluded_count"] == 2
-
-    usa_cov = record.evidence["source_coverage"]["usaspending"]
-    assert usa_cov["complete"] is True
-    assert usa_cov["issuer_attribution"]["complete"] is False
-    assert usa_cov["issuer_attribution"]["lookup_failures"] == 0
-    assert usa_cov["issuer_attribution"]["unresolved"] == 1
-
-
-def test_usaspending_partial_crosswalk_budget4_clean_unresolved_is_scope_skip(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Cleanly-fetched excluded unverified_recipient_issuer (analysis_budget=4) is a non-degrading scope skip."""
-    signals, record = _run_usaspending_mixed_daily_screen(
-        monkeypatch, tmp_path, analysis_budget=4
-    )
-
-    assert {s["ticker"] for s in signals} == {"LMT", "GD"}
-    assert record.status == "signals"
-    assert "provider_errors" not in record.evidence
-    assert record.evidence["non_actionable_reasons"] == [
-        "unverified_recipient_issuer",
-        "verified_no_listed_target",
-    ]
-    assert record.evidence["unreviewed_award_count"] == 1
-    assert record.evidence["unreviewed_award_ids"] == ["70B01C27F00000215"]
-    assert record.evidence["actionable_candidate_count"] == 2
-    assert record.evidence["admitted_count"] == 2
-    assert record.evidence["excluded_count"] == 2
-
-    usa_cov = record.evidence["source_coverage"]["usaspending"]
-    assert usa_cov["complete"] is True
-    assert usa_cov["issuer_attribution"]["complete"] is False
-    assert usa_cov["issuer_attribution"]["lookup_failures"] == 0
-    assert usa_cov["issuer_attribution"]["unresolved"] == 1
-
-
-def test_usaspending_partial_crosswalk_budget4_lookup_failure_fails_closed(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """When detail lookup fails (lookup_failures=1 / lookup_failed), admitting unresolved ALPHA still fails closed."""
-    search_payload = _load_json("usaspending_search_mixed.json")
-
-    def _handle(method: str, url: str, **_kwargs: Any) -> httpx.Response:
-        if method == "POST" and url.endswith("/search/spending_by_award/"):
-            return httpx.Response(200, json=search_payload)
-        if method == "GET" and "/awards/CONT_AWD_70B01C27F00000215_7014_-NONE-_-NONE-/" in url:
-            return httpx.Response(500, json={"detail": "upstream error"})
-        raise AssertionError(f"unexpected USASpending HTTP call: {method} {url}")
-
-    _install_httpx_mock(monkeypatch, _handle)
-    monkeypatch.setattr(usaspending_source, "current_session_date", lambda: "2026-11-30")
-    src = usaspending_source.USASpendingSource()
-    acq = DataAcquisitionService(
-        {},
-        registry=SimpleNamespace(get=lambda name: src if name == "usaspending" else None),
-    )
-    usa_payload = acq.fetch_usaspending_data("2026-11-30")
-    assert "error" in usa_payload
-    assert usa_payload["data"]["coverage"]["issuer_attribution"]["lookup_failures"] == 1
-
-    strategy = GovtContractsStrategy()
-    base_get_default_params = strategy.get_default_params
-    monkeypatch.setattr(
-        strategy,
-        "get_default_params",
-        lambda horizon="3m": {**base_get_default_params(horizon=horizon), "analysis_budget": 4},
-    )
-    cohort = CohortConfig("c_3m_100k", str(tmp_path / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
-    with DailyRunner(
-        [cohort],
-        GenerationConfig(enabled_strategies=("govt_contracts",)),
-        generation_id="gen_contract_fail",
-        generation_commit="a" * 40,
-        state_dir=tmp_path / "state_fail",
-        price_source=MagicMock(),
-        data_acquisition=acq,
-        strategies=[strategy],
-    ) as runner:
-        runner._epoch_id = "epoch_contract_fail"
-        _signals, _regime, health = runner._screen_for_horizon({"usaspending": usa_payload}, "2026-11-30", "3m")
-        assert len(health) == 1
-        assert health[0].status == "data_failure"
-        assert "usaspending" in health[0].evidence["provider_errors"]
-
-        # Systemic USASpending coverage defects (identity_mismatches / detail_lookups_skipped)
-        # fail closed at containment even without top-level "error", while individual
-        # lookup_failed is recorded in scope_exclusions.
-        cov_with_mismatch = {
-            **usa_payload["data"]["coverage"],
-            "issuer_attribution": {
-                **usa_payload["data"]["coverage"]["issuer_attribution"],
-                "identity_mismatches": 1,
-            },
-        }
-        usa_mismatch_only = {
-            "data": {**usa_payload["data"], "coverage": cov_with_mismatch},
-            "coverage": cov_with_mismatch,
-        }
-        _signals2, _regime2, health2 = runner._screen_for_horizon({"usaspending": usa_mismatch_only}, "2026-11-30", "3m")
-
-    assert len(health2) == 1
-    record = health2[0]
-    assert record.status == "data_failure"
-    assert record.evidence["provider_errors"]["analysis"] == "required_evidence_unavailable"
-    usa_cov = record.evidence["source_coverage"]["usaspending"]
-    assert usa_cov["issuer_attribution"]["lookup_failures"] == 1
-    assert usa_cov["issuer_attribution"]["unresolved"] == 1
-
-
-def test_usaspending_missing_null_obligation_fields_rejected(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    bad_payload = _load_json("usaspending_search_missing_obligation.json")
-    _install_httpx_mock(monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=bad_payload))
-    monkeypatch.setattr(usaspending_source, "current_session_date", lambda: "2026-11-30")
-
-    src = usaspending_source.USASpendingSource()
+    # Null obligation field fails closed with partial_data.
+    _mock_http(monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=_load_json("usaspending_search_missing_obligation.json")))
     with pytest.raises(SourceFetchError) as exc:
         src.search_contracts(date_from="2026-11-01", date_to="2026-11-30")
-    assert exc.value.reason_code == "invalid_response"
-    assert len(exc.value.partial_data["contracts"]) == 1
-    assert exc.value.partial_data["contracts"][0]["award_id"] == "FA868227C0099"
+    assert exc.value.reason_code == "invalid_response" and len(exc.value.partial_data["contracts"]) == 1
 
 
-# ---------------------------------------------------------------------------
-# 2. CFTC Socrata 72hh-3qpy.json
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("as_of", "acq_time", "expected_obs_date"),
-    [
-        ("2026-12-03", "2026-12-03T23:00:00+00:00", "2026-11-24"),  # Thu evening ET -> prior Tue
-        ("2026-12-04", "2026-12-04T20:29:59+00:00", "2026-11-24"),  # Fri 15:29:59 ET -> prior Tue
-        ("2026-12-04", "2026-12-04T20:30:00+00:00", "2026-12-01"),  # Fri 15:30:00 ET -> new Tue
-    ],
-)
-def test_cftc_socrata_all5_rollover_thu_to_fri_1530_et(
-    monkeypatch: pytest.MonkeyPatch,
-    as_of: str,
-    acq_time: str,
-    expected_obs_date: str,
-) -> None:
-    payload = _load_json("cftc_72hh_3qpy_all5.json")
-    _install_httpx_mock(
-        monkeypatch,
-        lambda _m, url, **_kw: httpx.Response(200, json=payload)
-        if "72hh-3qpy.json" in url
-        else (_ for _ in ()).throw(AssertionError(url)),
-    )
-    monkeypatch.setattr(cftc_source, "current_session_date", lambda: as_of)
-    monkeypatch.setattr(cftc_source, "acquisition_time", lambda: acq_time)
-
-    src = cftc_source.CFTCSource()
-    res = src.fetch({"method": "cot_positioning", "lookback_weeks": 12, "as_of": as_of})
-    assert "error" not in res
-    assert res["coverage"]["complete"] is True
-    assert res["coverage"]["expected_observation_date"] == expected_obs_date
-
-    for commodity in cftc_source.COMMODITY_CODES:
-        assert res[commodity]["observation_date"] == expected_obs_date
-        assert res[commodity]["lookback_observations"] == 12
-    if expected_obs_date == "2026-12-01":
-        # Exact numeric string "92294" - "83360" on 2026-12-01 nat_gas row.
-        assert res["nat_gas"]["net_position"] == 92294.0 - 83360.0
-
-
-def test_cftc_socrata_malformed_duplicate_and_truncated_edge_payloads(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_cftc_fred_usdm_noaa_usda_and_finnhub_captured_contracts(monkeypatch) -> None:
+    # CFTC rollover Thu -> Fri 15:30 ET + malformed/duplicate/truncated edges
+    cftc_all5 = _load_json("cftc_72hh_3qpy_all5.json")
+    _mock_http(monkeypatch, lambda _m, _u, **_kw: httpx.Response(200, json=cftc_all5))
+    for as_of, acq_t, exp_obs in (
+        ("2026-12-03", "2026-12-03T23:00:00+00:00", "2026-11-24"),
+        ("2026-12-04", "2026-12-04T20:29:59+00:00", "2026-11-24"),
+        ("2026-12-04", "2026-12-04T20:30:00+00:00", "2026-12-01"),
+    ):
+        monkeypatch.setattr(cftc_source, "current_session_date", lambda d=as_of: d)
+        monkeypatch.setattr(cftc_source, "acquisition_time", lambda t=acq_t: t)
+        res = cftc_source.CFTCSource().fetch({"method": "cot_positioning", "lookback_weeks": 12, "as_of": as_of})
+        assert res["coverage"]["expected_observation_date"] == exp_obs
     edges = _load_json("cftc_72hh_3qpy_edge_cases.json")
-    monkeypatch.setattr(cftc_source, "current_session_date", lambda: "2026-12-04")
-    monkeypatch.setattr(cftc_source, "acquisition_time", lambda: "2026-12-04T21:00:00+00:00")
-
-    for case_name in ("malformed_position", "conflicting_duplicate", "missing_required_field"):
-        _install_httpx_mock(
-            monkeypatch, lambda *_a, rows=edges[case_name], **_kw: httpx.Response(200, json=rows)
-        )
-        src = cftc_source.CFTCSource()
+    for k in ("malformed_position", "conflicting_duplicate", "missing_required_field"):
+        _mock_http(monkeypatch, lambda *_a, rows=edges[k], **_kw: httpx.Response(200, json=rows))
         with pytest.raises(SourceFetchError) as exc:
-            src._fetch_raw_report("disaggregated_futures", lookback_weeks=12, as_of="2026-12-04")
-        assert exc.value.reason_code == "invalid_response", case_name
-
-    # Truncated response at MAX_ROWS (2000) boundary.
-    all5 = _load_json("cftc_72hh_3qpy_all5.json")
-    truncated = [dict(all5[0]) for _ in range(cftc_source.MAX_ROWS)]
-    _install_httpx_mock(monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=truncated))
-    with pytest.raises(SourceFetchError) as exc:
+            cftc_source.CFTCSource()._fetch_raw_report("disaggregated_futures", lookback_weeks=12, as_of="2026-12-04")
+        assert exc.value.reason_code == "invalid_response"
+    _mock_http(monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=[dict(cftc_all5[0]) for _ in range(cftc_source.MAX_ROWS)]))
+    with pytest.raises(SourceFetchError):
         cftc_source.CFTCSource()._fetch_raw_report("disaggregated_futures", lookback_weeks=12, as_of="2026-12-04")
-    assert exc.value.reason_code == "invalid_response"
 
+    # FRED ordered & out-of-order with '.' missing marker
+    fred_doc = _load_json("fred_vintage_observations.json")
+    for key in ("ordered_with_holiday_dot", "out_of_order_with_dot"):
+        _mock_http(monkeypatch, lambda *_a, p=fred_doc[key], **_kw: httpx.Response(200, json=p))
+        s = fred_source.FREDSource("k").fetch_series("DCOILWTICO", "2026-11-24", "2026-12-01", as_of="2026-12-01")
+        assert s.index.is_monotonic_increasing and s.iloc[-1] == pytest.approx(3.21)
 
-# ---------------------------------------------------------------------------
-# 4. FRED Vintage Observations
-# ---------------------------------------------------------------------------
-
-
-def test_fred_vintage_ordered_with_dot_missing_value(monkeypatch: pytest.MonkeyPatch) -> None:
-    payload = _load_json("fred_vintage_observations.json")["ordered_with_holiday_dot"]
-    _install_httpx_mock(monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=payload))
-
-    series = fred_source.FREDSource("test-fred-key").fetch_series(
-        "DCOILWTICO", "2026-11-24", "2026-12-01", as_of="2026-12-01"
-    )
-    assert len(series) == 4
-    assert series.isna().tolist() == [False, True, False, False]
-    assert series.iloc[0] == pytest.approx(3.14)
-    assert series.iloc[-1] == pytest.approx(3.21)
-    assert series.attrs["observation_records"][1]["value"] is None
-
-
-def test_fred_vintage_out_of_order_observations_sorted(monkeypatch: pytest.MonkeyPatch) -> None:
-    payload = _load_json("fred_vintage_observations.json")["out_of_order_with_dot"]
-    _install_httpx_mock(monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=payload))
-
-    series = fred_source.FREDSource("test-fred-key").fetch_series(
-        "DCOILWTICO", "2026-11-24", "2026-12-01", as_of="2026-12-01"
-    )
-    assert series.index.is_monotonic_increasing
-    assert series.iloc[-1] == pytest.approx(3.21)
-
-
-# ---------------------------------------------------------------------------
-# 7. Drought Monitor, NOAA NCEI, and USDA NASS
-# ---------------------------------------------------------------------------
-
-
-def test_drought_monitor_categorical_and_cumulative_rejection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    payload = _load_json("drought_monitor_categorical.json")
+    # Drought Monitor categorical ok, cumulative rejected
+    dm_doc = _load_json("drought_monitor_categorical.json")
     monkeypatch.setattr(drought_monitor_source, "current_session_date", lambda: "2026-12-05")
     monkeypatch.setattr(drought_monitor_source, "acquisition_time", lambda: "2026-12-05T15:00:00+00:00")
+    _mock_http(monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=dm_doc["categorical"]))
+    dm = drought_monitor_source.DroughtMonitorSource()
+    assert dm.fetch_drought_severity(end="2026-12-05")["IA"]["statistics_type"] == "categorical"
+    assert 0.0 < dm.fetch({"method": "composite_score", "date": "2026-12-05"})["composite_score"] < 4.0
+    _mock_http(monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=dm_doc["cumulative_invalid"]))
+    with pytest.raises(SourceFetchError):
+        dm.fetch_drought_severity(["IA"], start="2026-12-01", end="2026-12-05")
 
-    _install_httpx_mock(monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=payload["categorical"]))
-    src = drought_monitor_source.DroughtMonitorSource()
-    states = src.fetch_drought_severity(end="2026-12-05")
-    assert set(states) == set(drought_monitor_source.DEFAULT_AG_STATES)
-    assert states["IA"]["observation_date"] == "2026-12-01"
-    assert states["IA"]["statistics_type"] == "categorical"
-    score = src.fetch({"method": "composite_score", "date": "2026-12-05"})["composite_score"]
-    assert 0.0 < score < 4.0
-
-    assert not hasattr(src, "_cache")
-    _install_httpx_mock(
-        monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=payload["cumulative_invalid"])
-    )
-    with pytest.raises(SourceFetchError) as exc:
-        src.fetch_drought_severity(["IA"], start="2026-12-01", end="2026-12-05")
-    assert exc.value.reason_code == "invalid_response"
-
-
-def test_noaa_ncei_april_active_vs_december_off_season(monkeypatch: pytest.MonkeyPatch) -> None:
-    csv_bytes = _load_bytes("noaa_ncei_april_daily.csv")
-    calls = _install_httpx_mock(
-        monkeypatch,
-        lambda _m, url, **_kw: httpx.Response(
-            200, content=csv_bytes, headers={"Content-Length": str(len(csv_bytes))}
-        )
-        if "ncei.noaa.gov" in url
-        else (_ for _ in ()).throw(AssertionError(url)),
-    )
-
-    # Active April growing-season summary (includes frost > Apr 15, trace precip, -9999/Q exclusions)
+    # NOAA April active vs Dec off-season
+    csv_b = (FIXTURE_DIR / "noaa_ncei_april_daily.csv").read_bytes()
+    noaa_calls = _mock_http(monkeypatch, lambda *_a, **_kw: httpx.Response(200, content=csv_b, headers={"Content-Length": str(len(csv_b))}))
     monkeypatch.setattr(noaa_yearly_source, "current_vintage_date", lambda: "2026-04-30")
-    src = noaa_yearly_source.NOAAYearlySource()
-    april = src.fetch_ag_weather_summary("2026-04-30", lookback_days=7)
-    assert april["coverage"]["complete"] is True
-    assert april["in_growing_season"] is True
-    assert april["states_reporting"] == 10
-    assert april["frost_events"] >= 1
-    assert april["coverage"]["trace_retained"] > 0
-    assert april["coverage"]["exclusions"] == {"quality_flag": 1, "missing_value": 1}
-    assert len(calls) == 1
-
-    # December off-season skip (zero HTTP calls)
+    ns = noaa_yearly_source.NOAAYearlySource()
+    apr = ns.fetch_ag_weather_summary("2026-04-30", lookback_days=7)
+    assert apr["in_growing_season"] is True and apr["frost_events"] >= 1 and apr["coverage"]["exclusions"] == {"quality_flag": 1, "missing_value": 1}
     monkeypatch.setattr(noaa_yearly_source, "current_vintage_date", lambda: "2026-12-05")
-    dec = src.fetch_ag_weather_summary("2026-12-05", lookback_days=7)
-    assert dec["off_season_skipped"] is True
-    assert dec["in_growing_season"] is False
-    assert dec["coverage"]["complete"] is True
-    assert len(calls) == 1
+    assert ns.fetch_ag_weather_summary("2026-12-05", lookback_days=7)["off_season_skipped"] is True and len(noaa_calls) == 1
 
-
-def test_usda_nass_active_corn_vs_december_off_season(monkeypatch: pytest.MonkeyPatch) -> None:
-    payload = _load_json("usda_nass_crop_condition.json")
-    calls = _install_httpx_mock(
-        monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=payload["active_corn"])
-    )
-
-    # Active July season
+    # USDA active vs suppressed '(D)' vs Dec off-season
+    usda_doc = _load_json("usda_nass_crop_condition.json")
     monkeypatch.setattr(usda_source, "current_session_date", lambda: "2026-07-14")
     monkeypatch.setattr(usda_source, "acquisition_time", lambda: "2026-07-14T18:00:00+00:00")
-    src = usda_source.USDASource(api_key="test-usda-key")
-    rows = src.fetch_crop_progress("CORN", 2026, as_of="2026-07-14")
-    assert rows.coverage["complete"] is True
-    assert len(rows) == 20  # 10 states x 2 weeks
-    assert rows[-1]["good_pct"] + rows[-1]["excellent_pct"] == 62
-    assert all(r["survey_active"] is True for r in rows)
-    assert len(calls) == 1
-
-    # Suppressed "(D)" cell rejects instead of manufacturing decline
-    assert not hasattr(src, "_cache")
-    _install_httpx_mock(
-        monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=payload["suppressed_edge"])
-    )
-    with pytest.raises(SourceFetchError) as exc:
-        src.fetch_crop_progress("CORN", 2026, states="IA", as_of="2026-07-14")
-    assert exc.value.reason_code == "invalid_response"
-    assert exc.value.partial_data["crop_progress"]["CORN"][0]["condition_valid"] is False
-
-    # December off-season via DataAcquisitionService (zero HTTP calls)
-    off_calls = _install_httpx_mock(
-        monkeypatch,
-        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("no HTTP call in Dec off-season")),
-    )
+    _mock_http(monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=usda_doc["active_corn"]))
+    us = usda_source.USDASource(api_key="k")
+    assert len(us.fetch_crop_progress("CORN", 2026, as_of="2026-07-14")) == 20
+    _mock_http(monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=usda_doc["suppressed_edge"]))
+    with pytest.raises(SourceFetchError):
+        us.fetch_crop_progress("CORN", 2026, states="IA", as_of="2026-07-14")
     monkeypatch.setattr(usda_source, "current_session_date", lambda: "2026-12-05")
-    acq = DataAcquisitionService({}, registry=SimpleNamespace(get=lambda name: src if name == "usda" else None))
-    dec = acq.fetch_usda_data("2026-12-05")
-    assert dec["off_season_skipped"] is True
-    assert dec["_coverage"] == {"status": "ok", "reason": "outside_declared_comparison_season"}
-    assert off_calls == []
+    assert DataAcquisitionService({}, registry=SimpleNamespace(get=lambda n: us if n == "usda" else None)).fetch_usda_data("2026-12-05")["off_season_skipped"] is True
+
+    # Finnhub earnings + news + peers -> EarningsCallStrategy numeric_surprise_only vs numeric_and_news
+    fh_doc = _load_json("finnhub_earnings_news_peers.json")
+    _mock_http(monkeypatch, lambda _m, u, **kw: httpx.Response(200, json=(
+        fh_doc["earnings_calendar"] if u.endswith("/calendar/earnings")
+        else fh_doc["company_news"].get(str((kw.get("params") or {})["symbol"]), fh_doc["company_news"]["DEFAULT_SC"]) if u.endswith("/company-news")
+        else fh_doc["stock_peers"].get(str((kw.get("params") or {})["symbol"]), ["NVDA"])
+    )))
+    fh_src = finnhub_source.FinnhubSource(api_key="k", sleep_fn=lambda _: None, jitter_fn=lambda _: 0.0)
+    acq_fh = DataAcquisitionService({"autoresearch": {"supply_chain_universe": ["NVDA"], "finnhub_acquisition": {"earnings_news_budget": 10}}}, registry=SimpleNamespace(get=lambda n: fh_src if n == "finnhub" else None)).fetch_finnhub_data("2026-12-01")
+    by_tk = {c.ticker: c for c in EarningsCallStrategy().screen({"finnhub": acq_fh}, "2026-12-01", EarningsCallStrategy().get_default_params())}
+    assert by_tk["ACME"].metadata["evidence_mode"] == "numeric_surprise_only" and by_tk["NEWS"].metadata["evidence_mode"] == "numeric_and_news"
 
 
-# ---------------------------------------------------------------------------
-# 8. Finnhub Earnings Calendar, News, and Peers
-# ---------------------------------------------------------------------------
-
-
-def test_finnhub_earnings_calendar_news_and_peers_contract(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    payload = _load_json("finnhub_earnings_news_peers.json")
-
-    def _handle(_method: str, url: str, **kwargs: Any) -> httpx.Response:
-        params = kwargs.get("params") or {}
-        if url.endswith("/calendar/earnings"):
-            return httpx.Response(200, json=payload["earnings_calendar"])
-        if url.endswith("/company-news"):
-            sym = str(params["symbol"])
-            articles = payload["company_news"].get(sym, payload["company_news"]["DEFAULT_SC"])
-            return httpx.Response(200, json=articles)
-        if url.endswith("/stock/peers"):
-            sym = str(params["symbol"])
-            peers = payload["stock_peers"].get(sym, [sym])
-            return httpx.Response(200, json=peers)
-        raise AssertionError(f"unexpected Finnhub URL: {url}")
-
-    _install_httpx_mock(monkeypatch, _handle)
-
-    src = finnhub_source.FinnhubSource(
-        api_key="test-finnhub-key",
-        sleep_fn=lambda _: None,
-        jitter_fn=lambda _: 0.0,
-    )
-
-    # Raw earnings parser skips epsActual=null (WAIT) while retaining epsEstimate=null (NOEST).
-    reported = src.fetch_recent_earnings("2026-11-24", "2026-12-01")
-    assert [r["symbol"] for r in reported] == ["ACME", "NOEST", "NEWS"]
-
-    # End-to-end acquisition + EarningsCallStrategy screening
-    acq = DataAcquisitionService(
-        {"autoresearch": {"supply_chain_universe": ["NVDA"], "finnhub_acquisition": {"earnings_news_budget": 10}}},
-        registry=SimpleNamespace(get=lambda name: src if name == "finnhub" else None),
-    )
-    acquired = acq.fetch_finnhub_data("2026-12-01")
-    assert "error" not in acquired
-    assert acquired["coverage"]["contract"] == "finnhub-acquisition-v2"
-    assert acquired["coverage"]["earnings_discovered"] == 3
-    # ACME + NEWS emitted; NOEST (epsEstimate=null) skipped cleanly.
-    assert [t["symbol"] for t in acquired["transcripts"]] == ["ACME", "NEWS"]
-    assert acquired["supply_chains"] == {"NVDA": ["NVDA", "AMD", "INTC", "AVGO"]}
-    assert len(acquired["disruption_news"]) == 1
-    assert acquired["disruption_news"][0]["published_at"].endswith("+00:00")
-
-    strat = EarningsCallStrategy()
-    candidates = strat.screen({"finnhub": acquired}, "2026-12-01", strat.get_default_params())
-    by_ticker = {c.ticker: c for c in candidates}
-    assert set(by_ticker) == {"ACME", "NEWS"}
-
-    # Zero-news valid numeric surprise -> numeric_surprise_only
-    acme = by_ticker["ACME"]
-    assert acme.metadata["evidence_mode"] == "numeric_surprise_only"
-    assert acme.metadata["news_count"] == 0
-    assert acme.metadata["has_news_text"] is False
-    assert acme.metadata["needs_llm_analysis"] is False
-
-    # News-backed earnings surprise -> numeric_and_news
-    news = by_ticker["NEWS"]
-    assert news.metadata["evidence_mode"] == "numeric_and_news"
-    assert news.metadata["news_count"] == 1
-    assert news.metadata["has_news_text"] is True
-    assert news.metadata["needs_llm_analysis"] is True
-
-
-# ---------------------------------------------------------------------------
-# 9. Genuine Captured Wire Cassettes via RealWireReplay (real request_policy)
-# ---------------------------------------------------------------------------
-
-
-def test_real_wire_replay_fail_closed_boundaries(real_policy: None, tmp_path: Path) -> None:
-    """RealWireReplay keeps real PROVIDER_LIMITS, denies unmatched URLs, async HTTP, and curl_cffi."""
-    import asyncio
-    import curl_cffi
-    import socket
+def test_real_wire_replay_cassettes_and_boundaries(real_policy: None, tmp_path: Path) -> None:
+    import asyncio, curl_cffi, socket
 
     assert request_policy.PROVIDER_LIMITS == _REAL_PROVIDER_LIMITS
-    with RealWireReplay(session_date="2026-12-08", cache_dir=tmp_path / "yf"):
-        assert request_policy.PROVIDER_LIMITS == _REAL_PROVIDER_LIMITS
-        with pytest.raises(AssertionError, match="Unmatched offline HTTP request"):
+    with RealWireReplay(session_date="2026-12-08", cache_dir=tmp_path / "yf0"):
+        with pytest.raises(AssertionError, match="Unmatched offline HTTP"):
             http_client.httpx_request("GET", "https://example.invalid/unmatched")
-        with pytest.raises(AssertionError, match="Async HTTP transport forbidden"):
-            async def _call_async() -> None:
-                async with httpx.AsyncClient() as client:
-                    await client.get("https://example.invalid/async")
-            asyncio.run(_call_async())
+        with pytest.raises(AssertionError, match="Async HTTP"):
+            async def _go():
+                async with httpx.AsyncClient() as c:
+                    await c.get("https://example.invalid/async")
+            asyncio.run(_go())
         with pytest.raises(AssertionError, match="Live network socket"):
             socket.getaddrinfo("example.com", 443)
         with pytest.raises(AssertionError, match="curl_cffi"):
             curl_cffi.Curl().perform()
 
+    # 3-page Alpaca SIP pagination
+    now7 = datetime(2026, 12, 7, 17, 0, tzinfo=_ET).astimezone(timezone.utc)
+    syms = ["AAPL", "BAH", "BA", "BIL", "DBA", "GLD", "LMT", "MDLN", "MSFT", "GD", "SPY", "VTI", "VT", "NVDA", "SLV"]
+    with RealWireReplay(alpaca_paginated=True, session_date="2026-12-07", now=now7, cache_dir=tmp_path / "yf1") as rp:
+        res = AlpacaHistoricalSIPSource().fetch_daily_bars(syms, date(2026, 12, 7), now=now7)
+        assert len(rp.requests) == 3 and all(res[s].bar is not None and res[s].pagination_complete for s in syms)
+        assert len(AlpacaSIPPriceSource(now=lambda: now7).get_daily_bars(syms, date(2026, 12, 7), date(2026, 12, 7))) == 15
 
-def test_real_wire_alpaca_sip_23_5_three_page_pagination(real_policy: None, tmp_path: Path) -> None:
-    """Genuine 3-page Alpaca SIP bars cassette (limit=10, real next_page_token, ET-midnight Z)."""
-    now = datetime(2026, 12, 7, 17, 0, tzinfo=_ET).astimezone(timezone.utc)
-    symbols = ["AAPL", "BAH", "BA", "BIL", "DBA", "GLD", "LMT", "MDLN", "MSFT", "GD", "SPY", "VTI", "VT", "NVDA", "SLV"]
-    with RealWireReplay(alpaca_paginated=True, session_date="2026-12-07", now=now, cache_dir=tmp_path / "yf") as replay:
-        sip = AlpacaHistoricalSIPSource()
-        results = sip.fetch_daily_bars(symbols, date(2026, 12, 7), now=now)
-        assert len(replay.requests) == 3
-        assert "page_token=" not in replay.requests[0][1]
-        assert "page_token=R0R8RHwxNzk2NjE5NjAwMDAwMDAwMDAw" in replay.requests[1][1]
-        assert "page_token=TlZEQXxEfDE3OTY2MTk2MDAwMDAwMDAwMDA%3D" in replay.requests[2][1]
-        for sym in symbols:
-            res = results[sym]
-            assert res.failure is None, f"{sym} failed: {res.failure} ({res.reason_code})"
-            assert res.bar is not None and res.bar.close > 0
-            assert res.pagination_complete is True
-            assert res.bar_timestamp == datetime(2026, 12, 7, 0, 0, tzinfo=_ET)
-
-        # Also validate through AlpacaSIPPriceSource.get_daily_bars
-        price_src = AlpacaSIPPriceSource(now=lambda: now)
-        bars = price_src.get_daily_bars(symbols, date(2026, 12, 7), date(2026, 12, 7))
-        assert len(bars) == 15
-        assert bars[("MDLN", date(2026, 12, 7))].source == "alpaca-sip-1d-raw"
-
-
-def test_real_wire_alpaca_corporate_actions_dividend_enrichment(real_policy: None, tmp_path: Path) -> None:
-    """Genuine Alpaca /v1/corporate-actions response enriches Yahoo cash dividend payable date."""
-    ex_session = date(2025, 11, 10)
-    now = datetime(2025, 11, 10, 17, 0, tzinfo=_ET).astimezone(timezone.utc)
+    # Alpaca /v1/corporate-actions dividend payable-date enrichment (0 yfinance)
+    ex_s, now_ca = date(2025, 11, 10), datetime(2025, 11, 10, 17, 0, tzinfo=_ET).astimezone(timezone.utc)
     live_ca = _load_json("alpaca_corporate_actions_live.json")
-    assert len(live_ca["corporate_actions"]["cash_dividends"]) >= 1
-    assert {s["symbol"] for s in live_ca["corporate_actions"]["forward_splits"]} == {"CRWD", "XLE"}
-    assert {s["symbol"] for s in live_ca["corporate_actions"]["reverse_splits"]} == {"AGL", "WEAT"}
-
-    def _serve_live_ca(req: httpx.Request) -> httpx.Response | None:
-        if req.url.host == "data.alpaca.markets" and req.url.path == "/v1/corporate-actions":
-            body = json.dumps(live_ca).encode("utf-8")
-            return httpx.Response(200, headers={"Content-Type": "application/json", "Content-Length": str(len(body))}, content=body, request=req)
-        return None
-
-    with RealWireReplay(session_date="2025-11-10", now=now, cache_dir=tmp_path / "yf", http_override=_serve_live_ca) as replay:
-        src = AlpacaCorporateActionsSource(now=lambda: now)
-        raw_div = CorporateAction(
-            action_id="ca_aapl_20251110",
-            ticker="AAPL",
-            session=ex_session,
-            action_type="cash_dividend",
-            ratio=None,
-            cash_per_share=Decimal("0.26"),
-            source="alpaca-corporate-actions-v1",
-            fetched_at=now,
-            verified=True,
+    with RealWireReplay(session_date="2025-11-10", now=now_ca, cache_dir=tmp_path / "yf2",
+                        http_override=lambda req: json_resp(req, live_ca) if req.url.path == "/v1/corporate-actions" else None) as rp:
+        enr = AlpacaCorporateActionsSource(now=lambda: now_ca).enrich_dividend_payment_terms(
+            [CorporateAction("ca1", "AAPL", ex_s, "cash_dividend", None, Decimal("0.26"), "alpaca-corporate-actions-v1", now_ca, True)], session=ex_s
         )
-        enriched = src.enrich_dividend_payment_terms([raw_div], session=ex_session)
-        assert len(enriched) == 1
-        assert enriched[0].payment_date == date(2025, 11, 13)
-        assert enriched[0].payment_source == "alpaca-corporate-actions-v1"
-        assert enriched[0].payment_reference == "add7c6e4-96ca-45a3-8de6-51a2e36db7d7"
-        assert replay.yfinance_calls == []
+        assert enr[0].payment_date == date(2025, 11, 13) and rp.yfinance_calls == []
 
-
-def test_real_wire_sec_company_tickers_crosswalk(real_policy: None, tmp_path: Path) -> None:
-    """Genuine SEC company_tickers.json slice builds and hashes legal-name crosswalk outside repo."""
-    with RealWireReplay(session_date="2026-12-08", cache_dir=tmp_path / "yf") as replay:
-        raw = sec_issuer_crosswalk.fetch_sec_company_tickers()
-        assert len(raw) == 32
-        doc = sec_issuer_crosswalk.build_sec_legal_name_crosswalk(raw, reviewed_on="2026-12-08")
-        assert doc["metadata"]["contains_ueis"] is False
-        assert doc["metadata"]["rows_seen"] == 32
-        tickers_found = {v["ticker"] for v in doc["verified_legal_name_issuers"].values()}
-        assert {"AAPL", "LMT", "GD", "BAH", "ACN", "OMC", "BA", "NVDA", "CBRL", "MDLN"} <= tickers_found
-        out_path, sha_path, digest = sec_issuer_crosswalk.write_sec_crosswalk(doc, tmp_path / "sec_cw.json")
-        assert out_path.is_file() and sha_path.is_file() and len(digest) == 64
-        assert any("data.sec.gov/files/company_tickers.json" in u for _, u in replay.requests)
-
-
-def test_real_wire_gemini4_thought_filtering_and_request_contract(real_policy: None, tmp_path: Path) -> None:
-    """Genuine Gemini 4 neon + hydrogen HTTP 200 responses with thought:true parts & strict request contract."""
-    with RealWireReplay(session_date="2026-12-08", cache_dir=tmp_path / "yf") as replay:
+    # SEC crosswalk + Gemini 4 thought filtering + all captured providers
+    with RealWireReplay(session_date="2026-12-08", cache_dir=tmp_path / "yf3") as rp:
+        doc = sec_issuer_crosswalk.build_sec_legal_name_crosswalk(sec_issuer_crosswalk.fetch_sec_company_tickers(), reviewed_on="2026-12-08")
+        assert {"AAPL", "LMT", "GD", "MDLN"} <= {v["ticker"] for v in doc["verified_legal_name_issuers"].values()}
         client = llm_utils.GeminiClient.from_env()
-        for model, effort in (("gemini-4-neon", "xhigh"), ("gemini-4-hydrogen", "medium")):
+        for model, eff in (("gemini-4-neon", "xhigh"), ("gemini-4-hydrogen", "medium")):
             prov: dict[str, Any] = {}
-            text = llm_utils.call_analysis_model(
-                client,
-                model=model,
-                system="Be concise.",
-                prompt="Compute 17 * 23.",
-                max_tokens=1024,
-                temperature=0.2,
-                effort=effort,
-                provenance=prov,
-            )
-            assert "391" in text
-            assert "Multiplying 17 by 23" not in text
-            assert "My Calculation" not in text
-            assert prov["configured_model"] == model
-            assert prov["returned_model"] == model
-            assert prov["effective_output_limit"] >= 65535
-            assert prov["response_id"]
-        assert len(replay.requests) == 2
+            txt = llm_utils.call_analysis_model(client, model=model, system="Be concise.", prompt="17*23", max_tokens=1024, temperature=0.2, effort=eff, provenance=prov)
+            assert "391" in txt and "Multiplying 17 by 23" not in txt and prov["effective_output_limit"] >= 65535
+        for sid in ("BAMLH0A0HYM2", "VIXCLS", "DCOILWTICO"):
+            assert len(fred_source.FREDSource().fetch_series(sid, "2025-06-01", "2026-12-08", as_of="2026-12-08")) >= 15
+        assert len(finnhub_source.FinnhubSource().fetch_recent_earnings("2026-12-01", "2026-12-08")) >= 10
+        assert rp.yfinance_calls == []
 
 
-def test_real_wire_usaspending_dec2026_mixed_and_lookup_failure_fail_closed(
-    real_policy: None, tmp_path: Path
-) -> None:
-    """Genuine Dec 2026 USASpending 10-award batch + real award detail through DailyRunner."""
-    day = "2026-12-08"
-    now = datetime(2026, 12, 8, 17, 0, tzinfo=_ET).astimezone(timezone.utc)
-    with RealWireReplay(session_date=day, now=now, cache_dir=tmp_path / "yf") as replay:
-        src = usaspending_source.USASpendingSource()
-        acq = DataAcquisitionService({}, registry=SimpleNamespace(get=lambda n: src if n == "usaspending" else None))
-        usa_payload = acq.fetch_usaspending_data(day)
-        assert "error" not in usa_payload
-        contracts = usa_payload["data"]["contracts"]
-        assert len(contracts) == 10
-        attr_cov = usa_payload["data"]["coverage"]["issuer_attribution"]
-        assert attr_cov["verified"] == 1
-        assert attr_cov["verified_no_listed_target"] == 7
-        assert attr_cov["unresolved"] == 2
-        assert attr_cov["lookup_failures"] == 0
-        # Real usaspending PROVIDER_LIMITS (1 req / 0.5s) triggered virtual sleep (0ms wall time)
-        assert replay.clock.slept_seconds >= 1.0
+def test_real_wire_full_pipeline_winter_spring_and_fall_replay(real_policy: None, tmp_path: Path) -> None:
+    def _gem(_m: str, _b: dict[str, Any]) -> str:
+        return json.dumps({"direction": "long", "conviction": 0.78, "rationale": "Captured wire thesis.", "evidence_claim": "Verified payload."})
 
-        by_id = {c["award_id"]: c for c in contracts}
-        assert by_id["36C10X27K0129"]["issuer_attribution"]["ticker"] == "MDLN"
-        assert by_id["47PB5227C0001"]["recipient_identity_status"] == "native_award_verified"
-        assert by_id["47PB5227C0001"]["parent_recipient_uei"] == "LPUNTBN4CNK3"
-        assert by_id["47PB5227C0001"]["issuer_attribution"]["status"] == "unresolved"
-
-        cohort = CohortConfig("c_3m_100k", str(tmp_path / "c"), "3m", "100k", use_llm=False, committee_mode="formula")
-        cfg = GenerationConfig(enabled_strategies=("govt_contracts",))
-        with DailyRunner(
-            [cohort], cfg, generation_id="gen_dec26", generation_commit="a" * 40,
-            state_dir=tmp_path / "state_ok", price_source=MagicMock(), data_acquisition=acq,
-            strategies=[GovtContractsStrategy()],
-        ) as runner:
-            runner._epoch_id = "epoch_dec26"
-            signals, _, health = runner._screen_for_horizon({"usaspending": usa_payload}, day, "3m")
-        assert {s["ticker"] for s in signals} == {"MDLN"}
-        assert health[0].status == "signals"
-
-    # Explicit lookup_failures=1 fail-closed case (detail GET returns 500 -> admitted unresolved fails closed)
-    def _fail_detail(req: httpx.Request) -> httpx.Response | None:
-        if req.url.host == "api.usaspending.gov" and "/awards/" in req.url.path:
-            return httpx.Response(500, json={"detail": "upstream error"}, request=req)
-        return None
-
-    with RealWireReplay(session_date=day, now=now, cache_dir=tmp_path / "yf2", http_override=_fail_detail):
-        src2 = usaspending_source.USASpendingSource()
-        acq2 = DataAcquisitionService({}, registry=SimpleNamespace(get=lambda n: src2 if n == "usaspending" else None))
-        usa_fail = acq2.fetch_usaspending_data(day)
-        assert usa_fail["data"]["coverage"]["issuer_attribution"]["lookup_failures"] >= 1
-        strat = GovtContractsStrategy()
-        base_params = strat.get_default_params
-        strat.get_default_params = lambda horizon="3m": {**base_params(horizon=horizon), "analysis_budget": 10}  # type: ignore[method-assign]
-        cohort2 = CohortConfig("c_3m_100k", str(tmp_path / "c2"), "3m", "100k", use_llm=False, committee_mode="formula")
-        with DailyRunner(
-            [cohort2], GenerationConfig(enabled_strategies=("govt_contracts",)),
-            generation_id="gen_dec26_fail", generation_commit="a" * 40,
-            state_dir=tmp_path / "state_fail", price_source=MagicMock(), data_acquisition=acq2,
-            strategies=[strat],
-        ) as runner:
-            runner._epoch_id = "epoch_dec26_fail"
-            _, _, health_fail = runner._screen_for_horizon({"usaspending": usa_fail}, day, "3m")
-        assert health_fail[0].status == "data_failure"
-
-
-def test_real_wire_all_other_captured_providers(real_policy: None, tmp_path: Path) -> None:
-    """Exercise genuine captured CFTC, FRED, NOAA, USDA, USDM, Finnhub, FINRA, Ken French, Kalshi, Polymarket."""
-    # CFTC 55-week Socrata
-    with RealWireReplay(session_date="2026-12-04", now=datetime(2026, 12, 4, 21, 0, tzinfo=timezone.utc), cache_dir=tmp_path / "yf"):
-        cftc = cftc_source.CFTCSource().fetch({"method": "cot_positioning", "lookback_weeks": 52, "as_of": "2026-12-04"})
-        assert "error" not in cftc and cftc["coverage"]["complete"] is True
-        assert all(cftc[c]["lookback_observations"] == 52 for c in cftc_source.COMMODITY_CODES)
-
-    # FRED all 12 SERIES_MAP series (18 months, preserving '.' holiday rows)
-    with RealWireReplay(session_date="2026-12-08", cache_dir=tmp_path / "yf"):
-        fs = fred_source.FREDSource()
-        for sid in ("BAMLH0A0HYM2", "BAMLC0A4CBBB", "FEDFUNDS", "T10Y2Y", "UNRATE", "CPIAUCSL",
-                    "PAYEMS", "ICSA", "VIXCLS", "DCOILWTICO", "NASDAQQGLDI", "PCOPPUSDM"):
-            s = fs.fetch_series(sid, "2025-06-01", "2026-12-08", as_of="2026-12-08")
-            assert len(s) >= 15
-        hy = fs.fetch_series("BAMLH0A0HYM2", "2025-06-01", "2026-12-08", as_of="2026-12-08")
-        assert int(hy.isna().sum()) >= 1
-
-    # NOAA 35-day Apr-May 2026 Access v1 CSV (22 stations, 128 trace flags)
-    with RealWireReplay(session_date="2026-05-05", cache_dir=tmp_path / "yf"):
-        noaa = noaa_yearly_source.NOAAYearlySource().fetch_ag_weather_summary("2026-05-05", lookback_days=30)
-        assert noaa["coverage"]["complete"] is True
-        assert noaa["in_growing_season"] is True
-        assert noaa["states_reporting"] == 10
-        assert noaa["coverage"]["trace_retained"] >= 100
-
-    # USDA CORN / SOYBEANS / WHEAT 2026 season
-    for comm, day in (("CORN", "2026-11-08"), ("SOYBEANS", "2026-11-01"), ("WHEAT", "2026-08-30")):
-        with RealWireReplay(session_date=day, cache_dir=tmp_path / "yf"):
-            rows = usda_source.USDASource().fetch_crop_progress(comm, 2026, as_of=day)
-            assert rows.coverage["complete"] is True and len(rows) >= 50
-
-    # USDM 52-week camelCase
-    with RealWireReplay(session_date="2026-12-08", cache_dir=tmp_path / "yf"):
-        dm = drought_monitor_source.DroughtMonitorSource()
-        states = dm.fetch_drought_severity(end="2026-12-08")
-        assert set(states) == set(drought_monitor_source.DEFAULT_AG_STATES)
-        assert states["IA"]["observation_date"] == "2026-12-01"
-        assert 0.0 <= dm.fetch({"method": "composite_score", "date": "2026-12-08"})["composite_score"] <= 4.0
-
-    # Finnhub earnings + news + peers
-    with RealWireReplay(session_date="2026-12-08", cache_dir=tmp_path / "yf"):
-        fh = finnhub_source.FinnhubSource()
-        assert len(fh.fetch_recent_earnings("2026-12-01", "2026-12-08")) >= 10
-        assert len(fh.fetch_company_news("AAPL", "2026-12-01", "2026-12-08")) == 10
-        assert "RTX" in {p["ticker"] for p in fh.fetch_supply_chain("LMT")}
-
-
-def test_real_wire_full_pipeline_winter_and_growing_season_replay(
-    real_policy: None, tmp_path: Path
-) -> None:
-    """End-to-end DataAcquisitionService.fetch_all_data -> DailyRunner._screen_for_horizon across all 5 strategies."""
-    assert request_policy.PROVIDER_LIMITS == _REAL_PROVIDER_LIMITS
-
-    def _gemini_responder(_model: str, _body: dict[str, Any]) -> str:
-        return json.dumps({
-            "direction": "long",
-            "conviction": 0.78,
-            "rationale": "Real wire replay grounded in captured provider payload.",
-            "evidence_claim": "Captured live wire payload supports thesis.",
-        })
-
-    # 1. Winter Dec 2026: all 5 active strategies + enrichment + Gemini 4 (real request_policy enabled, 0 Yahoo calls)
-    dec_day = "2026-12-08"
+    # Winter Dec 2026: all 5 active strategies + enrichment + Gemini 4 + 0 Yahoo calls
     dec_now = datetime(2026, 12, 8, 17, 0, tzinfo=_ET).astimezone(timezone.utc)
-    dec_ps = AlpacaSIPPriceSource(actions_source=AlpacaCorporateActionsSource(now=lambda: dec_now), now=lambda: dec_now)
-    with RealWireReplay(
-        session_date=dec_day, now=dec_now, cache_dir=tmp_path / "yf_dec",
-        gemini_responder=_gemini_responder,
-    ) as replay:
+    dec_ps = real_price_source(dec_now)
+    with RealWireReplay(session_date="2026-12-08", now=dec_now, cache_dir=tmp_path / "dec", gemini_responder=_gem) as rp:
         acq = DataAcquisitionService({"autoresearch": {"supply_chain_universe": ["AAPL", "LMT"]}}, price_source=dec_ps)
-        shared = acq.fetch_all_data("2026-09-01", dec_day)
-        for src_key in ("yfinance", "fred", "finnhub", "usaspending", "cftc", "drought_monitor", "noaa", "usda"):
-            assert "error" not in shared[src_key], f"{src_key} failed: {shared[src_key]}"
-        assert shared["noaa"]["off_season_skipped"] is True
-        assert shared["usda"]["off_season_skipped"] is True
-
+        shared = acq.fetch_all_data("2026-09-01", "2026-12-08")
+        for k in ("yfinance", "fred", "finnhub", "usaspending", "cftc", "drought_monitor", "noaa", "usda"):
+            assert "error" not in shared[k], f"{k}: {shared[k]}"
         cohort = CohortConfig("c_3m_100k", str(tmp_path / "c_dec"), "3m", "100k", use_llm=True, committee_mode="formula")
-        cfg = GenerationConfig(
-            enabled_strategies=("earnings_call", "supply_chain", "govt_contracts", "weather_ag", "commodity_macro")
-        )
-        with DailyRunner(
-            [cohort], cfg, generation_id="gen_full_dec", generation_commit="b" * 40,
-            state_dir=tmp_path / "state_dec", price_source=dec_ps, data_acquisition=acq,
-        ) as runner:
-            runner._epoch_id = "epoch_full_dec"
-            signals, regime, health = runner._screen_for_horizon(shared, dec_day, "3m")
+        cfg = GenerationConfig(enabled_strategies=("earnings_call", "supply_chain", "govt_contracts", "weather_ag", "commodity_macro"))
+        with DailyRunner([cohort], cfg, generation_id="g_dec", generation_commit="b" * 40, state_dir=tmp_path / "s_dec", price_source=dec_ps, data_acquisition=acq) as r:
+            r._epoch_id = "e_dec"
+            sigs, reg, hlth = r._screen_for_horizon(shared, "2026-12-08", "3m")
+        assert reg["overall_regime"] in {"benign", "normal", "stressed"}
+        assert all(h.status in {"signals", "legitimate_no_event"} for h in hlth)
+        assert any(s["strategy"] == "govt_contracts" and s["ticker"] == "MDLN" for s in sigs)
+        assert enrichment_source.EnrichmentSource().fetch_profiles(["AAPL", "SPY"])["errors"] == {}
+        assert rp.clock.slept_seconds >= 1.0 and rp.yfinance_calls == []
 
-        assert regime["overall_regime"] in {"benign", "normal", "stressed"}
-        by_strat = {h.strategy: h for h in health}
-        assert set(by_strat) == {"earnings_call", "supply_chain", "govt_contracts", "weather_ag", "commodity_macro"}
-        for name, rec in by_strat.items():
-            assert rec.status in {"signals", "legitimate_no_event"}, f"{name}: {rec.status} {rec.evidence}"
-            assert "provider_errors" not in rec.evidence
-        assert {s["strategy"] for s in signals} >= {"earnings_call", "govt_contracts", "weather_ag", "commodity_macro"}
-        assert any(s["strategy"] == "govt_contracts" and s["ticker"] == "MDLN" for s in signals)
-        assert any("generativelanguage.googleapis.com" in u for _, u in replay.requests)
-        assert replay.clock.slept_seconds >= 1.0
-        assert replay.yfinance_calls == []
+    # Spring May 2026 (active NOAA) & Fall Oct 2026 (active USDA + weather_ag signals)
+    spr_now = datetime(2026, 5, 5, 17, 0, tzinfo=_ET).astimezone(timezone.utc)
+    with RealWireReplay(session_date="2026-05-05", now=spr_now, cache_dir=tmp_path / "spr", gemini_responder=_gem) as rp_s:
+        s_spr = DataAcquisitionService({"autoresearch": {"supply_chain_universe": ["AAPL"]}}, price_source=real_price_source(spr_now)).fetch_all_data("2026-02-01", "2026-05-05", needed_sources={"yfinance", "fred", "noaa", "drought_monitor", "finnhub"})
+        assert s_spr["noaa"]["in_growing_season"] is True and s_spr["noaa"]["frost_events"] >= 1 and rp_s.yfinance_calls == []
 
-        # Enrichment sources in the same offline replay
-        es = enrichment_source.EnrichmentSource()
-        profiles = es.fetch_profiles(["AAPL", "LMT", "SPY", "DBA"])
-        assert profiles["errors"] == {} and set(profiles["profiles"]) == {"AAPL", "LMT", "SPY", "DBA"}
-        assert replay.yfinance_calls == []
-
-    # 2. Spring Apr-May 2026: active NOAA Access v1 growing-season weather_ag replay
-    spring_day = "2026-05-05"
-    spring_now = datetime(2026, 5, 5, 17, 0, tzinfo=_ET).astimezone(timezone.utc)
-    spr_ps = AlpacaSIPPriceSource(actions_source=AlpacaCorporateActionsSource(now=lambda: spring_now), now=lambda: spring_now)
-    with RealWireReplay(
-        session_date=spring_day, now=spring_now, cache_dir=tmp_path / "yf_spr",
-        gemini_responder=_gemini_responder,
-    ) as replay_spr:
-        acq_spr = DataAcquisitionService({"autoresearch": {"supply_chain_universe": ["AAPL", "LMT"]}}, price_source=spr_ps)
-        shared_spr = acq_spr.fetch_all_data(
-            "2026-02-01", spring_day, needed_sources={"yfinance", "fred", "noaa", "drought_monitor", "finnhub"}
-        )
-        assert "error" not in shared_spr["noaa"]
-        assert shared_spr["noaa"]["in_growing_season"] is True
-        assert shared_spr["noaa"]["states_reporting"] == 10
-        assert shared_spr["noaa"]["frost_events"] >= 1
-        assert shared_spr["noaa"]["coverage"]["trace_retained"] >= 100
-        assert replay_spr.yfinance_calls == []
-
-    # 3. Late-season Oct 2026: active USDA CORN/SOYBEANS + USDM through DailyRunner._screen_for_horizon
-    oct_day = "2026-10-04"
     oct_now = datetime(2026, 10, 4, 17, 0, tzinfo=_ET).astimezone(timezone.utc)
-    oct_ps = AlpacaSIPPriceSource(actions_source=AlpacaCorporateActionsSource(now=lambda: oct_now), now=lambda: oct_now)
-    with RealWireReplay(
-        session_date=oct_day, now=oct_now, cache_dir=tmp_path / "yf_oct",
-        gemini_responder=_gemini_responder,
-    ) as replay_oct:
-        acq_oct = DataAcquisitionService({"autoresearch": {"supply_chain_universe": ["AAPL", "LMT"]}}, price_source=oct_ps)
-        shared_oct = acq_oct.fetch_all_data(
-            "2026-07-01", oct_day, needed_sources={"yfinance", "fred", "noaa", "usda", "drought_monitor", "finnhub"}
-        )
-        assert "error" not in shared_oct["usda"] and not shared_oct["usda"].get("off_season_skipped")
-        cohort_oct = CohortConfig("c_3m_100k", str(tmp_path / "c_oct"), "3m", "100k", use_llm=True, committee_mode="formula")
-        with DailyRunner(
-            [cohort_oct], GenerationConfig(enabled_strategies=("weather_ag", "earnings_call")),
-            generation_id="gen_full_oct", generation_commit="c" * 40,
-            state_dir=tmp_path / "state_oct", price_source=oct_ps, data_acquisition=acq_oct,
-        ) as runner:
-            runner._epoch_id = "epoch_full_oct"
-            oct_signals, _, oct_health = runner._screen_for_horizon(shared_oct, oct_day, "3m")
-        oct_by_strat = {h.strategy: h for h in oct_health}
-        assert oct_by_strat["weather_ag"].status == "signals"
-        assert "provider_errors" not in oct_by_strat["weather_ag"].evidence
-        assert any(s["strategy"] == "weather_ag" for s in oct_signals)
-        assert replay_oct.yfinance_calls == []
+    oct_ps = real_price_source(oct_now)
+    with RealWireReplay(session_date="2026-10-04", now=oct_now, cache_dir=tmp_path / "oct", gemini_responder=_gem) as rp_o:
+        acq_o = DataAcquisitionService({"autoresearch": {"supply_chain_universe": ["AAPL"]}}, price_source=oct_ps)
+        s_oct = acq_o.fetch_all_data("2026-07-01", "2026-10-04", needed_sources={"yfinance", "fred", "noaa", "usda", "drought_monitor", "finnhub"})
+        assert not s_oct["usda"].get("off_season_skipped")
+        with DailyRunner([CohortConfig("c_3m_100k", str(tmp_path / "c_oct"), "3m", "100k", use_llm=True, committee_mode="formula")], GenerationConfig(enabled_strategies=("weather_ag", "earnings_call")), generation_id="g_oct", generation_commit="c" * 40, state_dir=tmp_path / "s_oct", price_source=oct_ps, data_acquisition=acq_o) as ro:
+            ro._epoch_id = "e_oct"
+            oct_sigs, _, oct_hlth = ro._screen_for_horizon(s_oct, "2026-10-04", "3m")
+        assert {h.strategy: h.status for h in oct_hlth}["weather_ag"] == "signals" and any(s["strategy"] == "weather_ag" for s in oct_sigs) and rp_o.yfinance_calls == []

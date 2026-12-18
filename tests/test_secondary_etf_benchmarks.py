@@ -1,5 +1,7 @@
 """Fixed broad-ETF ledger & execution boundary tests."""
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+
+UTC = timezone.utc
 from decimal import Decimal
 
 import pytest

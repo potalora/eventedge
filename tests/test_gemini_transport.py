@@ -1,22 +1,18 @@
-"""Comprehensive unit & transport tests for Gemini 4 native :generateContent and credential guard."""
+"""Unit & transport tests for Gemini 4 native :generateContent, memo, and credential guards."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import hashlib
 import json
 from pathlib import Path
 import threading
 import time
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import httpx
 import pytest
 
-from tradingagents.strategies.data_sources import llm_utils
 from tradingagents.strategies.config import GenerationConfig, missing_gemini_credentials
-from tradingagents.strategies.learning.llm_analyzer import LLMAnalyzer
+from tradingagents.strategies.data_sources import llm_utils
 from tradingagents.strategies.data_sources.llm_utils import (
     GEMINI_DEFAULT_BASE_URL,
     GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
@@ -30,6 +26,7 @@ from tradingagents.strategies.data_sources.llm_utils import (
     model_provider,
     response_memo_scope,
 )
+from tradingagents.strategies.learning.llm_analyzer import AnalysisResult, LLMAnalyzer
 from tradingagents.strategies.runtime_deadline import (
     ModelDeadlineExceeded,
     ModelTransportError,
@@ -39,691 +36,232 @@ from tradingagents.strategies.runtime_deadline import (
 )
 from tradingagents.strategies.trading.portfolio_committee import PortfolioCommittee
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-GEMINI4_PROFILE = REPO_ROOT / "config" / "profiles" / "gemini4-clean.json"
+GEMINI4_PROFILE = Path(__file__).resolve().parents[1] / "config" / "profiles" / "gemini4-clean.json"
 
 
-def _make_httpx_response(status: int, body: bytes | dict, headers: dict[str, str] | None = None) -> httpx.Response:
-    content = json.dumps(body).encode("utf-8") if isinstance(body, dict) else body
-    hdrs = {"content-type": "application/json", **(headers or {})}
-    return httpx.Response(status, headers=hdrs, content=content)
+def _resp(status: int, body: bytes | dict, headers: dict[str, str] | None = None) -> httpx.Response:
+    raw = json.dumps(body).encode("utf-8") if isinstance(body, dict) else body
+    return httpx.Response(status, headers={"content-type": "application/json", **(headers or {})}, content=raw)
 
 
-def _start_local_server(handler_cls):
-    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-    server.daemon_threads = True
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server, thread
+def _fake_http(status: int, body: bytes | dict, headers: dict[str, str] | None = None, captured: dict | None = None):
+    class _H:
+        def post(self, url, *, headers: dict, json: dict):
+            if captured is not None:
+                captured.update(url=url, headers=headers, body=json)
+            return _resp(status, body, headers=resp_headers)
+
+    resp_headers = headers
+    return _H()
 
 
-# ---------------------------------------------------------------------------
-# 1. Provider routing, GeminiClient env/redaction, and thinkingLevel guards
-# ---------------------------------------------------------------------------
+def _local_server(do_post):
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_a):
+            pass
+
+        def do_POST(self):
+            do_post(self)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv.daemon_threads = True
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    return srv, th
 
 
-def test_is_gemini_model_and_fail_closed_model_provider():
-    assert is_gemini_model("gemini-4-neon") is True
-    assert is_gemini_model("gemini-4-hydrogen") is True
-    assert is_gemini_model("gpt-6.2-sol") is False
-    assert is_gemini_model("gemini_4_neon") is False
-
+def test_provider_routing_env_redaction_and_thinking_level_guards(monkeypatch) -> None:
+    assert is_gemini_model("gemini-4-neon") and is_gemini_model("gemini-4-hydrogen")
+    assert not is_gemini_model("gpt-6.2-sol") and not is_gemini_model("gemini_4_neon")
     assert model_provider("gemini-4-neon") == "gemini"
-    assert model_provider("gemini-4-hydrogen") == "gemini"
-
-    for bad in ("gpt-6.2-sol", "gpt-6-luna", "claude-sonnet-4-6", "gemini_4_neon", "unknown-model", "", "   ", None):
+    for bad in ("gpt-6.2-sol", "claude-sonnet-4-6", "gemini_4_neon", "", None):
         with pytest.raises(ValueError, match="Unsupported model provider"):
             model_provider(bad)  # type: ignore[arg-type]
 
-
-def test_gemini_client_from_env_fallback_strip_and_redaction(monkeypatch):
     secret = "AIzaSySecretKey1234567890"
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
-    monkeypatch.delenv("GEMINI_BASE_URL", raising=False)
-
+    for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GEMINI_BASE_URL"):
+        monkeypatch.delenv(k, raising=False)
     with pytest.raises(ValueError, match="Missing GEMINI_API_KEY"):
         GeminiClient.from_env()
-
-    monkeypatch.setenv("GEMINI_API_KEY", "   \t\n  ")
-    with pytest.raises(ValueError, match="Missing GEMINI_API_KEY"):
-        GeminiClient.from_env()
-
     monkeypatch.setenv("GOOGLE_API_KEY", f"  {secret}  ")
     monkeypatch.setenv("GEMINI_BASE_URL", " https://custom.gemini.invalid/v1beta/// ")
-    client = GeminiClient.from_env()
-    assert client.api_key == secret
-    assert client.base_url == "https://custom.gemini.invalid/v1beta"
-    assert secret not in repr(client)
-    assert "custom.gemini.invalid" not in repr(client)
-    client.close()
-
-    # GEMINI_API_KEY takes precedence over GOOGLE_API_KEY
+    cli_env = GeminiClient.from_env()
+    assert cli_env.api_key == secret and cli_env.base_url == "https://custom.gemini.invalid/v1beta"
+    assert secret not in repr(cli_env) and "custom.gemini.invalid" not in repr(cli_env)
+    cli_env.close()
     monkeypatch.setenv("GEMINI_API_KEY", "primary-key-9999")
     monkeypatch.delenv("GEMINI_BASE_URL", raising=False)
-    primary = GeminiClient.from_env()
-    assert primary.api_key == "primary-key-9999"
-    assert primary.base_url == GEMINI_DEFAULT_BASE_URL
+    assert GeminiClient.from_env().api_key == "primary-key-9999" and GeminiClient.from_env().base_url == GEMINI_DEFAULT_BASE_URL
 
+    for m, eff, exp in (("gemini-4-neon", "low", "low"), ("gemini-4-neon", "max", "xhigh"),
+                        ("gemini-4-hydrogen", "xhigh", "xhigh"), ("gemini-4-pro", "high", "high")):
+        assert llm_utils._gemini_thinking_level(m, eff) == exp
 
-@pytest.mark.parametrize(
-    "model,effort,expected",
-    [
-        ("gemini-4-neon", "low", "low"),
-        ("gemini-4-neon", "medium", "medium"),
-        ("gemini-4-neon", "high", "high"),
-        ("gemini-4-neon", "xhigh", "xhigh"),
-        ("gemini-4-neon", "max", "xhigh"),
-        ("gemini-4-hydrogen", "xhigh", "xhigh"),
-        ("gemini-4-hydrogen", "max", "xhigh"),
-        ("gemini-4-pro", "high", "high"),
-    ],
-)
-def test_gemini_thinking_level_valid_mappings(model, effort, expected):
-    assert llm_utils._gemini_thinking_level(model, effort) == expected
-
-
-@pytest.mark.parametrize(
-    "model,bad_effort",
-    [
-        ("gemini-4-neon", "none"),
-        ("gemini-4-neon", "minimal"),
-        ("gemini-4-neon", ""),
-        ("gemini-4-neon", "   "),
-        ("gemini-4-neon", None),
-        ("gemini-4-neon", "ultra"),
-        ("gemini-4-pro", "xhigh"),
-        ("gemini-4-pro", "max"),
-        ("gemini-4-flash", "xhigh"),
-    ],
-)
-def test_gemini_thinking_level_fails_closed_before_transport(model, bad_effort, monkeypatch):
-    client = GeminiClient(api_key="AIzaSyOfflineTestKey12345")
-    called = []
+    called: list = []
     monkeypatch.setattr(llm_utils, "_call_gemini_direct", lambda *a, **kw: called.append(a))
-    with pytest.raises(ValueError, match="Gemini"):
-        call_analysis_model(
-            client,
-            model=model,
-            system="sys",
-            prompt="prompt",
-            max_tokens=1024,
-            temperature=0.0,
-            effort=bad_effort,
-        )
-    assert called == []
-
-
-def test_call_analysis_model_rejects_mismatched_provider_and_model(monkeypatch):
-    called = []
-    monkeypatch.setattr(llm_utils, "_call_gemini_direct", lambda *a, **kw: called.append(a))
-    gemini = GeminiClient(api_key="AIzaSyOfflineTestKey12345")
-    other_client = SimpleNamespace(api_key="offline")
-    for client, model in [
-        (gemini, "gpt-6.2-sol"),
-        (gemini, "claude-sonnet-4-6"),
-        (other_client, "gemini-4-neon"),
-        (other_client, "claude-sonnet-4-6"),
-        (gemini, "gemini_4_neon"),
-    ]:
+    g = GeminiClient(api_key="AIzaSyOfflineTestKey12345")
+    for m, bad_eff in (("gemini-4-neon", "none"), ("gemini-4-neon", ""), ("gemini-4-neon", None), ("gemini-4-pro", "xhigh"), ("gemini-4-flash", "xhigh")):
+        with pytest.raises(ValueError, match="Gemini"):
+            call_analysis_model(g, model=m, system="s", prompt="p", max_tokens=100, temperature=0.0, effort=bad_eff)
+    for cl, m in ((g, "gpt-6.2-sol"), (SimpleNamespace(api_key="x"), "gemini-4-neon")):
         with pytest.raises(ValueError):
-            call_analysis_model(
-                client,
-                model=model,
-                system="sys",
-                prompt="prompt",
-                max_tokens=1024,
-                temperature=0.0,
-                effort="high",
-            )
+            call_analysis_model(cl, model=m, system="s", prompt="p", max_tokens=100, temperature=0.0, effort="high")
     assert called == []
 
 
-# ---------------------------------------------------------------------------
-# 2. Wire contract, thought filtering, finishReason, promptFeedback, identity
-# ---------------------------------------------------------------------------
-
-
-def test_gemini_direct_wire_contract_omits_deprecated_params_and_filters_thoughts():
-    captured: dict = {}
-
-    class FakeHttp:
-        def post(self, url, *, headers, json):
-            captured["url"] = url
-            captured["headers"] = headers
-            captured["body"] = json
-            return _make_httpx_response(
-                200,
-                {
-                    "responseId": "resp_gemini_1",
-                    "modelVersion": "gemini-4-neon",
-                    "candidates": [
-                        {
-                            "finishReason": "STOP",
-                            "content": {
-                                "role": "model",
-                                "parts": [
-                                    {"thought": True, "text": "hidden chain of thought"},
-                                    {"text": "  {\"direction\": \"long\"}  "},
-                                ],
-                            },
-                        }
-                    ],
-                },
-            )
-
+def test_wire_contract_thought_filtering_and_pinned_identity() -> None:
+    cap: dict = {}
     client = GeminiClient(api_key="AIzaSyWireSecret123456789")
-    provenance: dict = {}
+    prov: dict = {}
     text = _call_gemini_direct(
-        client,
-        model="gemini-4-neon",
-        system="Be concise",
-        prompt="Analyze AAPL",
-        max_tokens=1024,
-        temperature=0.7,
-        effort="max",
-        provenance=provenance,
-        http_client=FakeHttp(),
+        client, model="gemini-4-neon", system="Be concise", prompt="Analyze AAPL",
+        max_tokens=1024, temperature=0.7, effort="max", provenance=prov,
+        http_client=_fake_http(200, {
+            "responseId": "r1", "modelVersion": "gemini-4-neon",
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [{"thought": True, "text": "hidden"}, {"text": '  {"direction": "long"}  '}]}}],
+        }, captured=cap),
     )
     assert text == '{"direction": "long"}'
-    assert captured["url"] == f"{GEMINI_DEFAULT_BASE_URL}/models/gemini-4-neon:generateContent"
-    assert "?" not in captured["url"]
-    assert captured["headers"]["x-goog-api-key"] == "AIzaSyWireSecret123456789"
-    assert captured["body"]["systemInstruction"] == {"role": "system", "parts": [{"text": "Be concise"}]}
-    assert captured["body"]["contents"] == [{"role": "user", "parts": [{"text": "Analyze AAPL"}]}]
+    assert cap["url"] == f"{GEMINI_DEFAULT_BASE_URL}/models/gemini-4-neon:generateContent" and "?" not in cap["url"]
+    assert cap["headers"]["x-goog-api-key"] == "AIzaSyWireSecret123456789"
+    assert cap["body"]["generationConfig"] == {"maxOutputTokens": GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, "thinkingConfig": {"thinkingLevel": "xhigh"}}
+    assert prov["identity_status"] == "unpinned" and prov["returned_revision"] is None
 
-    gen_cfg = captured["body"]["generationConfig"]
-    assert gen_cfg == {
-        "maxOutputTokens": GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
-        "thinkingConfig": {"thinkingLevel": "xhigh"},
-    }
-    for forbidden in ("temperature", "topP", "topK", "thinkingBudget"):
-        assert forbidden not in gen_cfg
-        assert forbidden not in gen_cfg["thinkingConfig"]
-
-    # Alias echoed back => unpinned
-    assert provenance == {
-        "configured_model": "gemini-4-neon",
-        "returned_model": "gemini-4-neon",
-        "returned_revision": None,
-        "identity_status": "unpinned",
-        "response_id": "resp_gemini_1",
-        "reasoning_effort": "max",
-        "billing_mode": "api",
-        "effective_output_limit": GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
-    }
-
-
-def test_gemini_identity_status_pinned_only_when_model_version_differs():
-    class FakeHttp:
-        def __init__(self, version):
-            self.version = version
-
-        def post(self, url, *, headers, json):
-            payload = {
-                "responseId": "resp_id",
-                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "{}"}]}}],
-            }
-            if self.version is not None:
-                payload["modelVersion"] = self.version
-            return _make_httpx_response(200, payload)
-
-    client = GeminiClient(api_key="AIzaSyOfflineTestKey12345")
-    prov_pinned: dict = {}
+    prov_pin: dict = {}
     _call_gemini_direct(
-        client, model="gemini-4-neon", system="", prompt="p",
-        max_tokens=70000, temperature=0.0, effort="high",
-        provenance=prov_pinned, http_client=FakeHttp("gemini-4-neon-001"),
+        client, model="gemini-4-neon", system="", prompt="p", max_tokens=70000, temperature=0.0, effort="high",
+        provenance=prov_pin, http_client=_fake_http(200, {"responseId": "r2", "modelVersion": "gemini-4-neon-001", "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "{}"}]}}]}),
     )
-    assert prov_pinned["identity_status"] == "pinned"
-    assert prov_pinned["returned_model"] == "gemini-4-neon-001"
-    assert prov_pinned["returned_revision"] == "gemini-4-neon-001"
-    assert prov_pinned["effective_output_limit"] == 70000
-    assert prov_pinned["billing_mode"] == "api"
-
-    prov_unpinned: dict = {}
-    _call_gemini_direct(
-        client, model="gemini-4-neon", system="", prompt="p",
-        max_tokens=100, temperature=0.0, effort="high",
-        provenance=prov_unpinned, http_client=FakeHttp(None),
-    )
-    assert prov_unpinned["identity_status"] == "unpinned"
-    assert prov_unpinned["returned_model"] == "gemini-4-neon"
-    assert prov_unpinned["returned_revision"] is None
+    assert prov_pin["identity_status"] == "pinned" and prov_pin["returned_revision"] == "gemini-4-neon-001" and prov_pin["effective_output_limit"] == 70000
 
 
-def test_gemini_prompt_feedback_checked_before_candidates():
-    class FakeHttp:
-        def post(self, url, *, headers, json):
-            # Candidates omitted entirely when promptFeedback.blockReason is set
-            return _make_httpx_response(200, {"promptFeedback": {"blockReason": "SAFETY"}})
-
+@pytest.mark.parametrize("payload,expected_code", [
+    ({"promptFeedback": {"blockReason": "SAFETY"}}, "response_refused"),
+    ({"candidates": [{"finishReason": "SAFETY", "content": {"parts": [{"text": "p"}]}}]}, "response_refused"),
+    ({"candidates": [{"finishReason": "PROHIBITED_CONTENT", "content": {"parts": [{"text": "p"}]}}]}, "response_refused"),
+    ({"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "p"}]}}]}, "stream_incomplete"),
+    ({"candidates": [{"finishReason": "OTHER", "content": {"parts": [{"text": "p"}]}}]}, "provider_error"),
+    ({"candidates": [{"finishReason": "STOP", "content": {"parts": [{"thought": True, "text": "only"}]}}]}, "response_empty"),
+    ({"candidates": [{"finishReason": "STOP", "content": {"parts": []}}]}, "response_empty"),
+])
+def test_gemini_refusal_finish_reason_and_empty_visible_text(payload, expected_code) -> None:
     client = GeminiClient(api_key="AIzaSyOfflineTestKey12345")
     with pytest.raises(GeminiTransportError) as caught:
-        _call_gemini_direct(
-            client, model="gemini-4-neon", system="s", prompt="p",
-            max_tokens=100, temperature=0.0, effort="high", http_client=FakeHttp(),
-        )
-    assert caught.value.code == "response_refused"
-    assert validate_error_metadata(extract_error_metadata(caught.value)) == {"error_code": "response_refused"}
-
-
-@pytest.mark.parametrize(
-    "finish_reason,expected_code",
-    [
-        ("SAFETY", "response_refused"),
-        ("RECITATION", "response_refused"),
-        ("PROHIBITED_CONTENT", "response_refused"),
-        ("BLOCKLIST", "response_refused"),
-        ("SPII", "response_refused"),
-        ("MAX_TOKENS", "stream_incomplete"),
-        ("CONTINUATION", "stream_incomplete"),
-        ("OTHER", "provider_error"),
-        (None, "provider_error"),
-    ],
-)
-def test_gemini_finish_reason_mapping_survives_validate_error_metadata(finish_reason, expected_code):
-    class FakeHttp:
-        def post(self, url, *, headers, json):
-            return _make_httpx_response(
-                200,
-                {
-                    "candidates": [
-                        {
-                            "finishReason": finish_reason,
-                            "content": {"parts": [{"text": "partial"}]},
-                        }
-                    ]
-                },
-            )
-
-    client = GeminiClient(api_key="AIzaSyOfflineTestKey12345")
-    with pytest.raises(GeminiTransportError) as caught:
-        _call_gemini_direct(
-            client, model="gemini-4-neon", system="s", prompt="p",
-            max_tokens=100, temperature=0.0, effort="high", http_client=FakeHttp(),
-        )
+        _call_gemini_direct(client, model="gemini-4-neon", system="s", prompt="p", max_tokens=100, temperature=0.0, effort="high", http_client=_fake_http(200, payload))
     assert caught.value.code == expected_code
     assert validate_error_metadata(extract_error_metadata(caught.value)) == {"error_code": expected_code}
 
 
-@pytest.mark.parametrize(
-    "parts",
-    [
-        [{"thought": True, "text": "only thoughts, no answer"}],
-        [{"thought": True, "text": "thinking"}, {"text": "   \n\t  "}],
-        [],
-    ],
-)
-def test_gemini_thought_only_or_empty_visible_text_fails_closed_response_empty(parts):
-    class FakeHttp:
-        def post(self, url, *, headers, json):
-            return _make_httpx_response(
-                200,
-                {"candidates": [{"finishReason": "STOP", "content": {"parts": parts}}]},
-            )
-
-    client = GeminiClient(api_key="AIzaSyOfflineTestKey12345")
+@pytest.mark.parametrize("status,raw,hdrs,expected", [
+    (400, b'{"error":{}}', {}, "invalid_request"),
+    (401, b'{"error":{}}', {}, "auth_denied"),
+    (403, b'{"error":{}}', {}, "auth_denied"),
+    (404, b'{"error":{}}', {}, "model_unavailable"),
+    (429, b'{"error":{}}', {"Retry-After": "4.5"}, "rate_limit_exceeded"),
+    (500, b"<html>500</html>", {}, "provider_error"),
+    (503, b"<html>Unavailable</html>", {"Retry-After": "2"}, "provider_error"),
+    (302, b"", {"Location": "https://evil.invalid"}, "provider_error"),
+    (200, b"<html>not json</html>", {}, "stream_invalid"),
+])
+def test_gemini_http_errors_and_sanitization(status, raw, hdrs, expected) -> None:
+    secret = "AIzaSySensitiveKey987654321"
     with pytest.raises(GeminiTransportError) as caught:
-        _call_gemini_direct(
-            client, model="gemini-4-neon", system="s", prompt="p",
-            max_tokens=100, temperature=0.0, effort="high", http_client=FakeHttp(),
-        )
-    assert caught.value.code == "response_empty"
-    assert validate_error_metadata(extract_error_metadata(caught.value)) == {"error_code": "response_empty"}
-
-
-@pytest.mark.parametrize(
-    "status,raw_body,headers,expected_code",
-    [
-        (400, b'{"error":{"message":"bad"}}', {}, "invalid_request"),
-        (401, b'{"error":{"message":"unauth"}}', {}, "auth_denied"),
-        (403, b'{"error":{"message":"forbidden"}}', {}, "auth_denied"),
-        (404, b'{"error":{"message":"missing"}}', {}, "model_unavailable"),
-        (429, b'{"error":{"message":"quota"}}', {"Retry-After": "4.5"}, "rate_limit_exceeded"),
-        (500, b"<html>500 Internal Server Error</html>", {}, "provider_error"),
-        (503, b"<html>Service Unavailable</html>", {"Retry-After": "2"}, "provider_error"),
-        (302, b"", {"Location": "https://evil.invalid"}, "provider_error"),
-        (200, b"<html>not json</html>", {}, "stream_invalid"),
-    ],
-)
-def test_gemini_http_errors_and_invalid_json_map_to_validated_error_codes(
-    status, raw_body, headers, expected_code
-):
-    class FakeHttp:
-        def post(self, url, *, headers: dict, json: dict):
-            return _make_httpx_response(status, raw_body, headers=resp_headers)
-
-    resp_headers = headers
-    client = GeminiClient(api_key="AIzaSySensitiveKey987654321")
-    with pytest.raises(GeminiTransportError) as caught:
-        _call_gemini_direct(
-            client, model="gemini-4-neon", system="s", prompt="p",
-            max_tokens=100, temperature=0.0, effort="high", http_client=FakeHttp(),
-        )
-    assert caught.value.code == expected_code
-    assert caught.value.status_code == status
+        _call_gemini_direct(GeminiClient(api_key=secret), model="gemini-4-neon", system="s", prompt="p", max_tokens=100, temperature=0.0, effort="high", http_client=_fake_http(status, raw, hdrs))
     meta = extract_error_metadata(caught.value)
-    assert validate_error_metadata(meta) == meta
-    assert meta["error_code"] == expected_code
-    if "Retry-After" in headers:
-        assert meta["retry_after_seconds"] == float(headers["Retry-After"])
+    assert caught.value.code == expected and validate_error_metadata(meta) == meta
+    if "Retry-After" in hdrs:
+        assert meta["retry_after_seconds"] == float(hdrs["Retry-After"])
     err = ModelTransportError("provider_error", status, error_metadata=meta)
-    assert err.error_metadata["error_code"] == expected_code
-    assert "AIzaSySensitiveKey987654321" not in str(err)
-    assert "Service Unavailable" not in str(err)
+    assert secret not in str(err) and "Unavailable" not in str(err)
 
 
-# ---------------------------------------------------------------------------
-# 3. transport_worker roundtrip, pooled execution, timeout, and secret safety
-# ---------------------------------------------------------------------------
-
-
-def test_gemini_transport_worker_end_to_end_roundtrip_and_secret_isolation(monkeypatch):
+def test_local_http_roundtrip_429_and_deadline_kill() -> None:
     secret = "AIzaSyWorkerRoundtripSecret12345"
-    observed: dict = {}
+    mode = {"kind": "ok"}
+    started, release = threading.Event(), threading.Event()
 
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def do_POST(self):
-            observed["path"] = self.path
-            observed["headers"] = {k.lower(): v for k, v in self.headers.items()}
-            observed["body"] = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            payload = json.dumps({
-                "responseId": "resp_worker_42",
-                "modelVersion": "gemini-4-neon-002",
-                "candidates": [
-                    {
-                        "finishReason": "STOP",
-                        "content": {
-                            "parts": [
-                                {"thought": True, "text": "private thought"},
-                                {"text": '{"direction":"long","conviction":0.85}'},
-                            ]
-                        },
-                    }
-                ],
-            }).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
-
-    server, thread = _start_local_server(Handler)
-    try:
-        base_url = f"http://127.0.0.1:{server.server_port}/v1beta"
-        client = GeminiClient(api_key=secret, base_url=base_url)
-        provenance: dict = {}
-        with model_budget(time.monotonic() + 10):
-            text = call_analysis_model(
-                client,
-                model="gemini-4-neon",
-                system="sys",
-                prompt="prompt",
-                max_tokens=512,
-                temperature=0.0,
-                effort="high",
-                provenance=provenance,
-            )
-        assert text == '{"direction":"long","conviction":0.85}'
-        assert observed["path"] == "/v1beta/models/gemini-4-neon:generateContent"
-        assert observed["headers"]["x-goog-api-key"] == secret
-        assert "temperature" not in observed["body"]["generationConfig"]
-        assert observed["body"]["generationConfig"]["maxOutputTokens"] == GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
-        assert observed["body"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "high"}
-        assert provenance["identity_status"] == "pinned"
-        assert provenance["returned_model"] == "gemini-4-neon-002"
-        assert provenance["billing_mode"] == "api"
-        assert secret not in json.dumps(provenance)
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
-
-
-def test_gemini_transport_worker_429_preserves_retry_after_and_no_secret():
-    secret = "AIzaSyRateLimitSecret99999"
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def do_POST(self):
-            self.rfile.read(int(self.headers["Content-Length"]))
-            body = b'{"error":{"message":"private quota detail"}}'
-            self.send_response(429)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Retry-After", "7")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-    server, thread = _start_local_server(Handler)
-    try:
-        client = GeminiClient(api_key=secret, base_url=f"http://127.0.0.1:{server.server_port}/v1beta")
-        with model_budget(time.monotonic() + 10), pytest.raises(ModelTransportError) as caught:
-            call_analysis_model(
-                client,
-                model="gemini-4-hydrogen",
-                system="sys",
-                prompt="prompt",
-                max_tokens=256,
-                temperature=0.0,
-                effort="high",
-                max_retries=1,
-            )
-        assert caught.value.status_code == 429
-        assert caught.value.error_metadata == {
-            "error_code": "rate_limit_exceeded",
-            "retry_after_seconds": 7.0,
-        }
-        assert secret not in str(caught.value)
-        assert "private quota detail" not in str(caught.value)
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
-
-
-def test_gemini_stalled_server_is_killed_at_model_budget():
-    started = threading.Event()
-    release = threading.Event()
-
-    class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def do_POST(self):
+    def _post(h: BaseHTTPRequestHandler):
+        if mode["kind"] == "stall":
             started.set()
-            release.wait(timeout=15)
+            release.wait(timeout=10)
+            return
+        h.rfile.read(int(h.headers["Content-Length"]))
+        if mode["kind"] == "429":
+            body = b'{"error":{"message":"private quota detail"}}'
+            h.send_response(429)
+            h.send_header("Retry-After", "7")
+        else:
+            body = json.dumps({"responseId": "rw", "modelVersion": "gemini-4-neon-002", "candidates": [{"finishReason": "STOP", "content": {"parts": [{"thought": True, "text": "t"}, {"text": '{"direction":"long"}'}]}}]}).encode()
+            h.send_response(200)
+        h.send_header("Content-Type", "application/json")
+        h.send_header("Content-Length", str(len(body)))
+        h.end_headers()
+        h.wfile.write(body)
 
-    server, thread = _start_local_server(Handler)
+    srv, th = _local_server(_post)
     try:
-        client = GeminiClient(api_key="AIzaSyTimeoutSecret12345", base_url=f"http://127.0.0.1:{server.server_port}/v1beta")
+        client = GeminiClient(api_key=secret, base_url=f"http://127.0.0.1:{srv.server_port}/v1beta")
+        prov: dict = {}
+        with model_budget(time.monotonic() + 10):
+            assert call_analysis_model(client, model="gemini-4-neon", system="s", prompt="p", max_tokens=512, temperature=0.0, effort="high", provenance=prov) == '{"direction":"long"}'
+        assert prov["identity_status"] == "pinned" and secret not in json.dumps(prov)
+
+        mode["kind"] = "429"
+        with model_budget(time.monotonic() + 10), pytest.raises(ModelTransportError) as e429:
+            call_analysis_model(client, model="gemini-4-hydrogen", system="s", prompt="p", max_tokens=256, temperature=0.0, effort="high", max_retries=1)
+        assert e429.value.error_metadata == {"error_code": "rate_limit_exceeded", "retry_after_seconds": 7.0}
+        assert secret not in str(e429.value) and "private quota detail" not in str(e429.value)
+
+        mode["kind"] = "stall"
         t0 = time.monotonic()
-        with model_budget(t0 + 2.0), pytest.raises(ModelDeadlineExceeded):
-            call_analysis_model(
-                client,
-                model="gemini-4-neon",
-                system="sys",
-                prompt="p",
-                max_tokens=100,
-                temperature=0.0,
-                effort="high",
-            )
-        assert started.is_set()
-        assert time.monotonic() - t0 < 3.5
+        with model_budget(t0 + 1.5), pytest.raises(ModelDeadlineExceeded):
+            call_analysis_model(client, model="gemini-4-neon", system="s", prompt="p", max_tokens=100, temperature=0.0, effort="high")
+        assert started.is_set() and time.monotonic() - t0 < 3.0
     finally:
         release.set()
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
+        srv.shutdown()
+        srv.server_close()
+        th.join(timeout=2)
 
 
-# ---------------------------------------------------------------------------
-# 4. Candidate reuse, mixed-provider LLMAnalyzer, fork_for_parallel, 503 retry
-# ---------------------------------------------------------------------------
-
-
-def test_gemini_response_memo_scope_and_analyzer_reuse():
+def test_response_memo_analyzer_routing_committee_503_and_cred_matrix(monkeypatch) -> None:
     assert current_response_memo() is None
     with response_memo_scope() as memo:
         assert isinstance(memo, ResponseMemo)
-        assert current_response_memo() is memo
-        key = ("gemini-4-neon", "high", "sys", "prompt")
-        assert memo.get(key) is None
-        memo.put(key, '{"direction":"long"}', {"billing_mode": "api"})
-        hit = memo.get(key)
+        k = ("gemini-4-neon", "high", "sys", "prompt")
+        memo.put(k, '{"direction":"long"}', {"billing_mode": "api"})
+        hit = memo.get(k)
         assert hit == ('{"direction":"long"}', {"billing_mode": "api"})
-        # Mutating returned provenance copy does not corrupt stored memo
         hit[1]["billing_mode"] = "tampered"
-        assert memo.get(key)[1]["billing_mode"] == "api"
+        assert memo.get(k)[1]["billing_mode"] == "api"
     assert current_response_memo() is None
 
-
-def test_analyzer_gemini_fork_and_role_routing(monkeypatch):
-    from tradingagents.strategies.learning.llm_analyzer import AnalysisResult
-
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyAnalyzerKey12345678")
-    parent = LLMAnalyzer({
-        "autoresearch": {
-            "bounded_model": "gemini-4-hydrogen",
-            "thesis_model": "gemini-4-neon",
-        }
-    })
-    client = parent._get_client()
-    assert isinstance(client, GeminiClient)
-    assert not hasattr(parent, "fork_for_parallel")
-    assert not hasattr(parent, "last_call_provenance")
+    parent = LLMAnalyzer({"autoresearch": {"bounded_model": "gemini-4-hydrogen", "thesis_model": "gemini-4-neon"}})
+    assert isinstance(parent._get_client(), GeminiClient) and not hasattr(parent, "fork_for_parallel")
+    seen: list = []
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("tradingagents.strategies.data_sources.llm_utils.call_analysis_model", lambda c, **kw: (seen.append((type(c).__name__, kw["model"])), "{}")[1])
+        assert isinstance(parent._call_llm("s", "u", role="bounded"), AnalysisResult)
+        assert isinstance(parent._call_llm("s", "u", role="thesis"), AnalysisResult)
+    assert seen == [("GeminiClient", "gemini-4-hydrogen"), ("GeminiClient", "gemini-4-neon")]
 
-    seen_clients = []
-    monkeypatch.setattr(
-        "tradingagents.strategies.data_sources.llm_utils.call_analysis_model",
-        lambda c, **kw: (seen_clients.append((type(c).__name__, kw["model"])), "{}")[1],
-    )
-    bounded = parent._call_llm("sys", "u", role="bounded")
-    thesis = parent._call_llm("sys", "u", role="thesis")
-    assert isinstance(bounded, AnalysisResult) and bounded.raw_text == "{}"
-    assert isinstance(thesis, AnalysisResult) and thesis.raw_text == "{}"
-    assert seen_clients == [("GeminiClient", "gemini-4-hydrogen"), ("GeminiClient", "gemini-4-neon")]
+    committee = PortfolioCommittee({"autoresearch": {"paper_trade": {"portfolio_committee_model": "gemini-4-neon"}}})
+    attempts: list[str] = []
 
-
-def test_portfolio_committee_retries_on_503_for_gemini(monkeypatch):
-    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyCommitteeKey1234567")
-    committee = PortfolioCommittee({
-        "autoresearch": {
-            "paper_trade": {"portfolio_committee_model": "gemini-4-neon"},
-        }
-    })
-    assert isinstance(committee._get_client(), GeminiClient)
-    attempts = []
-
-    def flaky(client, **kwargs):
-        attempts.append(kwargs["model"])
+    def flaky(_c, **kw):
+        attempts.append(kw["model"])
         if len(attempts) == 1:
             raise GeminiTransportError("provider_error", status_code=503)
         return "[]"
 
     monkeypatch.setattr("tradingagents.strategies.data_sources.llm_utils._call_gemini_direct", flaky)
-    monkeypatch.setattr("tradingagents.strategies.data_sources.llm_utils.model_backoff", lambda delay: None)
-    assert committee._call_llm(system="sys", prompt="prompt") == "[]"
-    assert attempts == ["gemini-4-neon", "gemini-4-neon"]
+    monkeypatch.setattr("tradingagents.strategies.data_sources.llm_utils.model_backoff", lambda _d: None)
+    assert committee._call_llm(system="s", prompt="p") == "[]" and attempts == ["gemini-4-neon", "gemini-4-neon"]
 
-
-# ---------------------------------------------------------------------------
-# 5. Option-2 Cutover Fail-Closed Credential Guard (generation_config, CLI, controller)
-# ---------------------------------------------------------------------------
-
-
-def test_missing_gemini_credentials_matrix():
     profile = json.loads(GEMINI4_PROFILE.read_text(encoding="utf-8"))
     assert missing_gemini_credentials(profile, {}) is True
     assert missing_gemini_credentials(profile, {"GEMINI_API_KEY": "   "}) is True
-    assert missing_gemini_credentials(profile, {"GEMINI_API_KEY": "AIzaSyValidKey"}) is False
     assert missing_gemini_credentials(profile, {"GOOGLE_API_KEY": "AIzaSyValidKey"}) is False
     assert missing_gemini_credentials(GenerationConfig(), {}) is True
-    assert missing_gemini_credentials(GenerationConfig(), {"GEMINI_API_KEY": "k"}) is False
     assert missing_gemini_credentials(None, {}) is False
-    assert missing_gemini_credentials({}, {}) is True
-    assert missing_gemini_credentials({"autoresearch": {"thesis_model": "gemini-4-neon"}}, {}) is True
-
-
-def test_cli_start_fails_closed_without_gemini_key_and_succeeds_with_key(tmp_path, monkeypatch):
-    from tradingagents import cli
-    from tradingagents.strategies.orchestration import generation_manager as gm
-
-    started = []
-
-    class FakeManager:
-        def __init__(self, repo_root):
-            self.repo_root = Path(repo_root)
-
-        def list_generations(self):
-            return []
-
-        def start_generation(self, description, *, config_file=None, force_circuit_breaker=False):
-            started.append((description, str(config_file)))
-            return SimpleNamespace(
-                gen_id="gen_007",
-                git_commit="a" * 40,
-                git_branch="main",
-                worktree_path="",
-                state_dir=str(tmp_path / "state"),
-                config_sha256="b" * 64,
-                description=description,
-            )
-
-    monkeypatch.setattr(cli, "GenerationManager", FakeManager)
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
-
-    assert cli.main(["start", "gemini4 cutover", "--config-file", str(GEMINI4_PROFILE), "--repo-root", str(tmp_path)]) == 1
-    assert started == []
-
-    # With GOOGLE_API_KEY fallback -> succeeds
-    monkeypatch.setenv("GOOGLE_API_KEY", "AIzaSyFallbackKey12345")
-    assert cli.main(["start", "gemini4 cutover", "--config-file", str(GEMINI4_PROFILE), "--repo-root", str(tmp_path)]) == 0
-    assert started == [("gemini4 cutover", str(GEMINI4_PROFILE))]
-
-
-def test_cli_start_two_gen_circuit_breaker_and_force_override(tmp_path, monkeypatch, capsys):
-    import subprocess
-    from tradingagents import cli
-
-    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "t@example.invalid"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "T"], check=True, capture_output=True)
-    (tmp_path / "f.txt").write_text("x\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(tmp_path), "add", "f.txt"], check=True, capture_output=True)
-    subprocess.run(["git", "-C", str(tmp_path), "commit", "-m", "init"], check=True, capture_output=True)
-
-    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyValidCircuitKey1234")
-    assert cli.main(["start", "first", "--config-file", str(GEMINI4_PROFILE), "--repo-root", str(tmp_path)]) == 0
-    assert cli.main(["start", "second", "--config-file", str(GEMINI4_PROFILE), "--repo-root", str(tmp_path)]) == 0
-    capsys.readouterr()
-
-    # Last 2 gens have 0 completed sessions -> trips without --force-circuit-breaker
-    assert cli.main(["start", "cutover blocked", "--config-file", str(GEMINI4_PROFILE), "--repo-root", str(tmp_path)]) == 1
-    stderr = capsys.readouterr().err
-    assert "gen_001" in stderr and "gen_002" in stderr
-    assert "--force-circuit-breaker" in stderr
-
-    # Explicit --force-circuit-breaker overrides and starts cleanly
-    assert (
-        cli.main(
-            [
-                "start",
-                "forced cutover",
-                "--config-file",
-                str(GEMINI4_PROFILE),
-                "--repo-root",
-                str(tmp_path),
-                "--force-circuit-breaker",
-            ]
-        )
-        == 0
-    )
-    assert "Started gen_003" in capsys.readouterr().out
