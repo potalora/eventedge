@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import sqlite3
@@ -275,9 +276,19 @@ def test_frozen_gen014_28_table_db_and_legacy_config_run_status_and_report_reado
 
     db_sha_before = hashlib.sha256(db_path.read_bytes()).hexdigest()
     assert cli.main(["status", "--repo-root", str(repo), "--json"]) == 0
-    status_out = json.loads(capsys.readouterr().out)
+    raw_status = capsys.readouterr().out
+    status_out = json.loads(raw_status)
     assert status_out["generations"][0]["gen_id"] == "gen_014"
     assert status_out["generations"][0]["total_sessions"] == 1
+    assert status_out["generations"][0]["diagnostics"] == []
+
+    # Unmocked contract check: real cli.py status --json satisfies scripts/dress_rehearsal.py.
+    spec = importlib.util.spec_from_file_location("dress_rehearsal_contract", REPO_ROOT / "scripts" / "dress_rehearsal.py")
+    assert spec is not None and spec.loader is not None
+    dr_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dr_mod)
+    summary, errors = dr_mod._validate_status_json(raw_status)
+    assert errors == [] and summary is not None and summary["gen_id"] == "gen_014"
 
     out_dir = tmp_path / "reports"
     assert (
@@ -529,3 +540,102 @@ def test_execution_bridge_t1_trim_with_staged_cap_notional_and_policy_disabled_h
     assert "daily_loss_limit" in policy.size_order(long_rec, replace(base, daily_loss_limit_pct=0.03, session_realized_net=Decimal("-400")), Decimal("100"), max_qty=10).reason
     assert "max_drawdown" in policy.size_order(long_rec, replace(base, max_drawdown_pct=0.10, high_water_mark=Decimal("12000")), Decimal("100"), max_qty=10).reason
     assert "min_position_value" in policy.size_order(long_rec, base, Decimal("100"), max_qty=1).reason
+
+
+def _write_schema_version_db(db_path: Path, version: int) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("CREATE TABLE schema_metadata (metadata_key TEXT PRIMARY KEY, metadata_value TEXT NOT NULL)")
+        conn.execute("INSERT INTO schema_metadata (metadata_key, metadata_value) VALUES ('schema_version', ?)", (str(version),))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_cli_status_tolerates_retired_v2_archive_and_fails_closed_on_active_or_future_schema(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Retired pre-v3 archives do not crash `cli.py status`; active v2 or future/corrupt schemas still fail closed."""
+    repo = tmp_path / "mixed_repo"
+    commit = _init_git_repo(repo)
+    gen_dir = repo / "data" / "generations"
+    legacy_dir = gen_dir / "gen_007"
+    active_dir = gen_dir / "gen_014"
+    _write_schema_version_db(legacy_dir / GENERATION_DB_FILENAME, 2)
+    GenerationDB(active_dir / GENERATION_DB_FILENAME)
+
+    cfg_bytes = (json.dumps(DEFAULT_GENERATION_CONFIG.to_dict(), indent=2) + "\n").encode("utf-8")
+    cfg_sha = hashlib.sha256(cfg_bytes).hexdigest()
+    for d in (legacy_dir, active_dir):
+        (d / "generation-config.json").write_bytes(cfg_bytes)
+
+    manifest_path = gen_dir / "manifest.json"
+
+    def _write_manifest(legacy_status: str) -> None:
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "generations": [
+                        {
+                            "gen_id": "gen_007",
+                            "description": "retired v2 archive",
+                            "git_commit": commit,
+                            "git_branch": "main",
+                            "created_at": "2026-12-01T00:00:00+00:00",
+                            "state_dir": str(legacy_dir),
+                            "worktree_path": "",
+                            "status": legacy_status,
+                            "run_history": [],
+                            "config_file": str(legacy_dir / "generation-config.json"),
+                            "config_sha256": cfg_sha,
+                        },
+                        {
+                            "gen_id": "gen_014",
+                            "description": "active v3 generation",
+                            "git_commit": commit,
+                            "git_branch": "main",
+                            "created_at": "2026-12-17T00:00:00+00:00",
+                            "state_dir": str(active_dir),
+                            "worktree_path": "",
+                            "status": "active",
+                            "run_history": [],
+                            "config_file": str(active_dir / "generation-config.json"),
+                            "config_sha256": cfg_sha,
+                        },
+                    ]
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    _write_manifest("retired")
+    assert cli.main(["status", "--repo-root", str(repo), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)["generations"]
+    assert [g["gen_id"] for g in payload] == ["gen_007", "gen_014"]
+    assert payload[0]["legacy_schema_version"] == 2 and payload[0]["diagnostics"] == []
+    assert "legacy_schema_version" not in payload[1] and payload[1]["diagnostics"] == []
+
+    assert cli.main(["status", "--repo-root", str(repo)]) == 0
+    text_out = capsys.readouterr().out
+    assert "gen_007 [retired]" in text_out and "legacy_schema=v2" in text_out
+    assert "gen_014 [active]" in text_out
+
+    # Active generation with schema_version=2 must still fail closed.
+    _write_manifest("active")
+    assert cli.main(["status", "--repo-root", str(repo), "--json"]) == 1
+    assert "schema_version: 2" in capsys.readouterr().err
+
+    # Future, zero/negative, or corrupt DBs must fail closed even on a retired generation.
+    _write_manifest("retired")
+    for bad_ver in (99, 0):
+        (legacy_dir / GENERATION_DB_FILENAME).unlink()
+        _write_schema_version_db(legacy_dir / GENERATION_DB_FILENAME, bad_ver)
+        assert cli.main(["status", "--repo-root", str(repo), "--json"]) == 1
+        assert f"schema_version: {bad_ver}" in capsys.readouterr().err
+
+    (legacy_dir / GENERATION_DB_FILENAME).write_bytes(b"not-a-sqlite-database")
+    assert cli.main(["status", "--repo-root", str(repo), "--json"]) == 1
+    assert capsys.readouterr().err.strip() != ""
