@@ -137,7 +137,6 @@ class USDASource:
 
     def __init__(self, api_key: str | None = None) -> None:
         self._api_key = api_key or os.environ.get("USDA_NASS_API_KEY", "")
-        self._cache: dict[str, list[dict]] = {}
 
     def fetch(self, params: dict[str, Any]) -> dict[str, Any]:
         method = params.get("method", "crop_progress")
@@ -178,7 +177,7 @@ class USDASource:
             good_pct, fair_pct, poor_pct, very_poor_pct.
         """
         as_of = as_of or current_session_date()
-        vintage = require_current_vintage(as_of, vintage_as_of, today=current_session_date())
+        require_current_vintage(as_of, vintage_as_of, today=current_session_date())
         if not self._api_key:
             raise SourceFetchError("USDA access missing", reason_code="provider_error")
 
@@ -188,9 +187,6 @@ class USDASource:
             state.strip().upper()
             for state in (states or default_states).split(",") if state.strip()
         })
-        cache_key = f"{commodity.upper()}|{year}|{','.join(requested_states)}|{as_of}|{vintage}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
 
         params = {
             "key": self._api_key,
@@ -209,12 +205,24 @@ class USDASource:
             else nullcontext()
         )
         with budget_ctx:
+            body_chunks: list[bytes] = []
+
+            def _read_body(resp: Any) -> None:
+                body_chunks[:] = [
+                    read_bounded_response(resp, provider="usda", max_bytes=8 * 1024 * 1024)
+                ]
+
             response = provider_request(
                 "usda", "GET", BASE_URL, operation="crop_condition",
+                response_validator=_read_body,
                 params=params, timeout=15, stream=True,
             )
             try:
-                raw = read_bounded_response(response, provider="usda", max_bytes=8 * 1024 * 1024)
+                raw = (
+                    body_chunks[0]
+                    if body_chunks
+                    else read_bounded_response(response, provider="usda", max_bytes=8 * 1024 * 1024)
+                )
                 data = json.loads(raw)
                 if not isinstance(data, dict) or not isinstance(data.get("data"), list) or not all(isinstance(row, dict) for row in data["data"]):
                     raise ValueError("invalid crop schema")
@@ -349,11 +357,7 @@ class USDASource:
             # as a current comparison. They carry no numerical observations.
             raise SourceFetchError("USDA crop records invalid", reason_code="invalid_response",
                                    partial_data={"crop_progress": {commodity.upper(): weeks}, "coverage":{**coverage,"complete":False}})
-        self._cache[cache_key] = weeks
         return weeks
-
-    def clear_cache(self) -> None:
-        self._cache.clear()
 
     def _dispatch_crop_progress(self, params: dict[str, Any]) -> dict[str, Any]:
         commodity = params.get("commodity", "CORN")

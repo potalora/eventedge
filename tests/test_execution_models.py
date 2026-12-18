@@ -1,7 +1,7 @@
 from datetime import date, datetime, timezone
 from decimal import Decimal
 
-from tradingagents.strategies.execution.ids import stable_id
+from tradingagents.strategies.ids import stable_id
 from tradingagents.strategies.execution.models import (
     Fill,
     MarketBar,

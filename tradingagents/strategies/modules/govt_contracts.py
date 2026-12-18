@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date as calendar_date, datetime, timedelta
 import logging
 import math
@@ -20,17 +20,42 @@ from tradingagents.strategies.data_sources.fetch_errors import source_number
 from tradingagents.strategies.data_sources.sec_issuer_crosswalk import (
     canonical_legal_name as _canonical_legal_name,
 )
-from tradingagents.strategies.experiments._common import (
+from tradingagents.strategies._io import (
     classify_cap_tier as _common_classify_cap_tier,
     parse_utc_timestamp,
     require_finite_float,
 )
-from tradingagents.strategies.orchestration.trading_calendar import exchange_date
+from tradingagents.strategies.event_identity import canonical_event_key
+from tradingagents.strategies.trading_calendar import exchange_date
 
 from .base import Candidate
 from .admission import CandidatePopulation, admit_candidates
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ScopeExclusionSummary:
+    """Count of valid non-listed USASpending awards excluded at screen scope."""
+
+    verified_no_listed_target: int = 0
+    unverified_recipient_issuer: int = 0
+    lookup_failed: int = 0
+    award_ids: tuple[str, ...] = ()
+    conflicting_recipient_issuer: int = 0
+    lookup_skipped: int = 0
+    unknown_identity_status: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verified_no_listed_target": self.verified_no_listed_target,
+            "unverified_recipient_issuer": self.unverified_recipient_issuer,
+            "lookup_failed": self.lookup_failed,
+            "award_ids": list(self.award_ids),
+            "conflicting_recipient_issuer": self.conflicting_recipient_issuer,
+            "lookup_skipped": self.lookup_skipped,
+            "unknown_identity_status": self.unknown_identity_status,
+        }
 
 SCORING_MODE_LEGACY = "absolute_legacy"
 SCORING_MODE_CAP_NORMALIZED = "cap_normalized"
@@ -324,7 +349,7 @@ def apply_cap_normalization(
         )
         is not None
     ]
-    return admit_candidates(
+    population = admit_candidates(
         "govt_contracts",
         normalized,
         budget,
@@ -334,6 +359,11 @@ def apply_cap_normalization(
         blocked_tickers=blocked_tickers,
         excluded_tickers=excluded_tickers,
     )
+    if isinstance(candidates, CandidatePopulation) and "scope_exclusions" in candidates.admission_manifest:
+        population.admission_manifest["scope_exclusions"] = deepcopy(
+            candidates.admission_manifest["scope_exclusions"]
+        )
+    return population
 
 
 def load_govt_contracts_crosswalk(
@@ -431,6 +461,66 @@ def resolve_govt_contract_issuer(
     }
 
 
+def _resolve_min_award_amount(params: Mapping[str, Any]) -> tuple[str, bool, float]:
+    mode = SCORING_MODE_LEGACY if params.get("scoring_mode") is None else params["scoring_mode"]
+    if mode not in VALID_SCORING_MODES:
+        raise ValueError(f"Unsupported govt_contracts scoring_mode: {mode!r}")
+    is_cap = mode == SCORING_MODE_CAP_NORMALIZED
+    raw_min = params.get("min_award_amount")
+    default_min = CAP_NORM_DEFAULT_MIN_AWARD_AMOUNT if is_cap else LEGACY_MIN_AWARD_AMOUNT
+    return mode, is_cap, default_min if raw_min is None else _validate_threshold("min_award_amount", raw_min)
+
+
+def _contract_qualifies(
+    contract: Mapping[str, Any], date_str: str, *, award_days_back: int, min_award_amount: float
+) -> bool:
+    amount = contract.get("amount", 0) or 0
+    if not contract.get("award_id"):
+        return False
+    try:
+        recent = (calendar_date.fromisoformat(date_str) - timedelta(days=award_days_back)).isoformat()
+        raw_obs = contract.get("observed_at")
+        parse_utc_timestamp(raw_obs, field_name="observed_at")
+        return (
+            isinstance(raw_obs, str) and contract.get("award_scope") == "new_awards_only"
+            and contract.get("amount_basis") == "cumulative_award_obligations"
+            and bool(contract.get("award_key"))
+            and recent <= calendar_date.fromisoformat(contract.get("base_obligation_date", "")).isoformat() <= date_str
+            and not isinstance(amount, bool) and math.isfinite(amount) and float(amount) >= min_award_amount
+        )
+    except (ValueError, TypeError):
+        return False
+
+
+def extract_govt_contract_tickers(
+    contracts: Iterable[Mapping[str, Any]], date: str, params: Mapping[str, Any]
+) -> list[str]:
+    """Pure helper returning verified listed tickers needing market-cap prefetch (0 I/O)."""
+    _, _, min_amt = _resolve_min_award_amount(params)
+    days_back = int(params.get("award_days_back", 30))
+    crosswalk = _resolve_crosswalk(params.get("crosswalk_path"), params.get("crosswalk_sha256"))
+    prior = {str(k) for k in (params.get("prior_event_keys") or ()) if k}
+    blocked = {str(t).strip().upper() for t in (params.get("blocked_tickers") or ()) if str(t).strip()}
+    session_day = calendar_date.fromisoformat(date)
+    tickers: set[str] = set()
+    for c in contracts:
+        if not isinstance(c, Mapping) or not _contract_qualifies(c, date, award_days_back=days_back, min_award_amount=min_amt):
+            continue
+        attr = resolve_govt_contract_issuer(c, crosswalk=crosswalk)
+        tk = str(attr.get("ticker") or "").strip().upper()
+        if not attr.get("verified") or not tk or tk in blocked:
+            continue
+        if prior and canonical_event_key(
+            "govt_contracts",
+            tk,
+            {"source": "usaspending", "award_key": c["award_key"], "award_id": c.get("award_id", "")},
+            session_day,
+        ) in prior:
+            continue
+        tickers.add(tk)
+    return sorted(tickers)
+
+
 class GovtContractsStrategy:
     """Buy small/mid-cap stocks winning large federal contracts.
 
@@ -469,22 +559,7 @@ class GovtContractsStrategy:
 
         Requires a source-native USASpending award; no momentum substitute.
         """
-        scoring_mode = params.get("scoring_mode")
-        if scoring_mode is None:
-            scoring_mode = SCORING_MODE_LEGACY
-        if scoring_mode not in VALID_SCORING_MODES:
-            raise ValueError(f"Unsupported govt_contracts scoring_mode: {scoring_mode!r}")
-
-        is_cap_norm = scoring_mode == SCORING_MODE_CAP_NORMALIZED
-        default_min_amount = (
-            CAP_NORM_DEFAULT_MIN_AWARD_AMOUNT if is_cap_norm else LEGACY_MIN_AWARD_AMOUNT
-        )
-        raw_min_amount = params.get("min_award_amount")
-        min_award_amount = (
-            default_min_amount
-            if raw_min_amount is None
-            else _validate_threshold("min_award_amount", raw_min_amount)
-        )
+        _, is_cap_norm, min_award_amount = _resolve_min_award_amount(params)
         raw_min_ratio = params.get("min_award_to_mcap")
         min_award_to_mcap = (
             DEFAULT_MIN_AWARD_TO_MCAP
@@ -505,134 +580,145 @@ class GovtContractsStrategy:
         if is_cap_norm and market_caps is not None and not isinstance(market_caps, Mapping):
             raise ValueError("market_caps must be a mapping or None")
 
-        candidates = []
-
-        # Try USASpending contract data first
+        candidates: list[Candidate] = []
+        days_back = int(params.get("award_days_back", 30))
         usaspending = data.get("usaspending", {})
         contracts = usaspending.get("data", {}).get("contracts", [])
-
         crosswalk = _resolve_crosswalk(
             params.get("crosswalk_path"),
             params.get("crosswalk_sha256"),
         )
+        no_listed_count = 0
+        unverified_count = 0
+        lookup_failed_count = 0
+        conflicting_issuer_count = 0
+        lookup_skipped_count = 0
+        unknown_identity_count = 0
+        unreviewed_award_ids: set[str] = set()
 
-        if contracts:
-            for contract in contracts:
-                recipient = (
-                    contract.get("recipient_name", "")
-                    or contract.get("recipient", "")
-                    or ""
-                ).lower()
-                amount = contract.get("amount", 0) or 0
-                award_id = contract.get("award_id", "")
-                base_date = contract.get("base_obligation_date", "")
-                # Only the adapter's declared new-award contract supports this
-                # thesis. An old award modification is not a fresh contract win.
-                try:
-                    recent = (
-                        calendar_date.fromisoformat(date)
-                        - timedelta(days=params.get("award_days_back", 30))
-                    ).isoformat()
-                    raw_observed = contract.get("observed_at")
-                    parse_utc_timestamp(raw_observed, field_name="observed_at")
-                    valid = (
-                        isinstance(raw_observed, str)
-                        and contract.get("award_scope") == "new_awards_only"
-                        and contract.get("amount_basis") == "cumulative_award_obligations"
-                        and bool(contract.get("award_key"))
-                        and recent <= calendar_date.fromisoformat(base_date).isoformat() <= date
-                        and not isinstance(amount, bool) and math.isfinite(amount)
-                    )
-                except (ValueError, TypeError):
-                    valid = False
-                if not valid:
-                    continue
-
-                attribution = resolve_govt_contract_issuer(contract, crosswalk=crosswalk)
-                ticker = attribution.get("ticker", "")
-                if not award_id or amount < min_award_amount:
-                    continue
-
-                score = min(amount / 1_000_000_000, 1.0)  # Observed cumulative obligations on the new award.
-                candidate = Candidate(
-                    ticker=ticker,
-                    date=date,
-                    direction="long",
-                    score=score,
-                    raw_signal_score=score,
-                    journal_only=not attribution["verified"],
-                    metadata={
-                        "contractor": recipient,
-                        "contract_amount": amount,
-                        "source": "usaspending",
-                        "award_id": award_id,
-                        "award_key": contract["award_key"],
-                        "base_obligation_date": base_date,
-                        "amount_basis": contract["amount_basis"],
-                        "award_scope": contract["award_scope"],
-                        "observed_at": contract["observed_at"],
-                        "recipient_uei": contract.get("recipient_uei", ""),
-                        "recipient_id": contract.get("recipient_id", ""),
-                        "parent_recipient_uei": contract.get("parent_recipient_uei", ""),
-                        "parent_recipient_name": contract.get("parent_recipient_name", ""),
-                        "recipient_identity_status": contract.get(
-                            "recipient_identity_status", "missing_native_recipient"
-                        ),
-                        "recipient_identity_source": contract.get(
-                            "recipient_identity_source", ""
-                        ),
-                        "issuer_attribution": attribution,
-                        **(
-                            {"non_actionable_reason": attribution["reason"]}
-                            if not attribution["verified"]
-                            else {}
-                        ),
-                        "thesis": "Newly originated award; amount is cumulative obligations observed at acquisition, not initial obligation or incremental modification.",
-                    },
+        for contract in contracts or ():
+            if not _contract_qualifies(
+                contract, date, award_days_back=days_back, min_award_amount=min_award_amount
+            ):
+                continue
+            recipient = (
+                contract.get("recipient_name", "")
+                or contract.get("recipient", "")
+                or ""
+            ).lower()
+            amount = contract.get("amount", 0) or 0
+            award_id = str(contract.get("award_id", ""))
+            base_date = contract.get("base_obligation_date", "")
+            identity_status = str(
+                contract.get("recipient_identity_status", "missing_native_recipient")
+            )
+            attribution = resolve_govt_contract_issuer(contract, crosswalk=crosswalk)
+            if not attribution["verified"]:
+                reason = str(attribution.get("reason") or "")
+                clean_id = identity_status in {"native_award_verified", "search_recipient", "missing_native_recipient"}
+                # Systemic integrity/truncation/unknown-status faults are recorded in
+                # scope_exclusions before admit_candidates(budget=3) so budget eviction
+                # can never hide them, and also stay emitted as journal_only candidates.
+                is_systemic_fault = reason == "conflicting_recipient_issuer" or (
+                    not clean_id and identity_status != "lookup_failed"
                 )
-                if is_cap_norm:
-                    normalized = _normalize_cap_candidate(
-                        candidate,
-                        market_caps,
-                        min_award_amount=min_award_amount,
-                        min_award_to_mcap=min_award_to_mcap,
-                        full_score_ratio=full_score_ratio,
-                        fallback_metadata=contract,
-                    )
-                    if normalized is None:
-                        continue
-                    candidates.append(normalized)
+                if not is_systemic_fault:
+                    if identity_status == "lookup_failed":
+                        lookup_failed_count += 1
+                    elif reason == "verified_no_listed_target":
+                        no_listed_count += 1
+                    else:
+                        unverified_count += 1
+                        if award_id.strip():
+                            unreviewed_award_ids.add(award_id.strip())
+                    continue
+                if reason == "conflicting_recipient_issuer":
+                    conflicting_issuer_count += 1
+                elif identity_status == "lookup_skipped":
+                    lookup_skipped_count += 1
+                    attribution = {**attribution, "reason": identity_status}
                 else:
-                    candidates.append(candidate)
+                    unknown_identity_count += 1
+                    attribution = {**attribution, "reason": identity_status or "invalid_recipient_identity_status"}
+
+            ticker = attribution.get("ticker", "")
+            score = min(amount / 1_000_000_000, 1.0)
+            candidate = Candidate(
+                ticker=ticker,
+                date=date,
+                direction="long",
+                score=score,
+                raw_signal_score=score,
+                journal_only=not attribution["verified"],
+                metadata={
+                    "contractor": recipient,
+                    "contract_amount": amount,
+                    "source": "usaspending",
+                    "award_id": award_id,
+                    "award_key": contract["award_key"],
+                    "base_obligation_date": base_date,
+                    "amount_basis": contract["amount_basis"],
+                    "award_scope": contract["award_scope"],
+                    "observed_at": contract["observed_at"],
+                    "recipient_uei": contract.get("recipient_uei", ""),
+                    "recipient_id": contract.get("recipient_id", ""),
+                    "parent_recipient_uei": contract.get("parent_recipient_uei", ""),
+                    "parent_recipient_name": contract.get("parent_recipient_name", ""),
+                    "recipient_identity_status": identity_status,
+                    "recipient_identity_source": contract.get("recipient_identity_source", ""),
+                    "issuer_attribution": attribution,
+                    **(
+                        {"non_actionable_reason": attribution["reason"]}
+                        if not attribution["verified"]
+                        else {}
+                    ),
+                    "thesis": "Newly originated award; amount is cumulative obligations observed at acquisition, not initial obligation or incremental modification.",
+                },
+            )
+            if is_cap_norm:
+                normalized = _normalize_cap_candidate(
+                    candidate,
+                    market_caps,
+                    min_award_amount=min_award_amount,
+                    min_award_to_mcap=min_award_to_mcap,
+                    full_score_ratio=full_score_ratio,
+                    fallback_metadata=contract,
+                )
+                if normalized is None:
+                    continue
+                candidates.append(normalized)
+            else:
+                candidates.append(candidate)
 
         budget = params.get("analysis_budget", params.get("max_positions", 3))
         prior_event_keys = params.get("prior_event_keys")
         blocked_tickers = params.get("blocked_tickers")
         excluded_tickers = params.get("excluded_tickers")
-        if is_cap_norm:
-            return admit_candidates(
-                self.name,
-                candidates,
-                budget,
-                rank_key=_cap_norm_rank_key,
-                policy=_LEGACY_ADMISSION_POLICY,
-                prior_event_keys=prior_event_keys,
-                blocked_tickers=blocked_tickers,
-                excluded_tickers=excluded_tickers,
-            )
-
-        # Unknown issuers stay in discovery and may use remaining journal slots,
-        # but must not crowd verified issuers out of the bounded admission set.
+        scope_summary = ScopeExclusionSummary(
+            verified_no_listed_target=no_listed_count,
+            unverified_recipient_issuer=unverified_count,
+            lookup_failed=lookup_failed_count,
+            award_ids=tuple(sorted(unreviewed_award_ids)),
+            conflicting_recipient_issuer=conflicting_issuer_count,
+            lookup_skipped=lookup_skipped_count,
+            unknown_identity_status=unknown_identity_count,
+        )
+        rank_fn = (
+            _cap_norm_rank_key
+            if is_cap_norm
+            else (lambda candidate: (candidate.journal_only, -float(candidate.score), candidate.ticker))
+        )
         population = admit_candidates(
             self.name,
             candidates,
             budget,
-            rank_key=lambda candidate: (candidate.journal_only, -float(candidate.score), candidate.ticker),
+            rank_key=rank_fn,
             policy=_LEGACY_ADMISSION_POLICY,
             prior_event_keys=prior_event_keys,
             blocked_tickers=blocked_tickers,
             excluded_tickers=excluded_tickers,
         )
+        population.admission_manifest["scope_exclusions"] = scope_summary.to_dict()
         return population
 
     def check_exit(

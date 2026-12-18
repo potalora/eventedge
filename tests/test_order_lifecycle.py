@@ -114,7 +114,12 @@ def test_resting_stop_survives_missed_eligible_session_then_fills_and_replays_on
                 datetime(2026, 8, 3, 22, tzinfo=UTC),
             ),
         )
-        ledger.stage_intent(intent)
+        lot_id = str(
+            ledger.connection.execute(
+                "SELECT lot_id FROM lots WHERE cohort_id = 'cohort' AND ticker = 'AAPL' AND open_qty > 0"
+            ).fetchone()[0]
+        )
+        ledger.stage_exit_intent(intent, ((lot_id, 10),))
         assert ledger.pending_intents(SESSION) == [intent]
         next_session = SESSION + timedelta(days=1)
         assert ledger.pending_intents(next_session) == [intent]

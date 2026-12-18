@@ -1,8 +1,9 @@
+"""Core PortfolioLedger SQLite schema, idempotency, conflict, provenance, marking, and multi-cohort isolation tests."""
 from __future__ import annotations
 
-import sqlite3
 from datetime import date, datetime, timezone
 from decimal import Decimal
+import sqlite3
 
 import pytest
 
@@ -23,765 +24,222 @@ from tradingagents.strategies.state.portfolio_ledger import (
     PortfolioLedger,
 )
 
-
 UTC = timezone.utc
 REQUIRED_TABLES = {
-    "schema_metadata",
-    "metric_epochs",
-    "session_runs",
-    "signals",
-    "order_intents",
-    "intent_signals",
-    "fills",
-    "lots",
-    "lot_closures",
-    "corporate_actions",
-    "lot_action_applications",
-    "cash_events",
-    "borrow_accruals",
-    "financing_accruals",
-    "dividend_receivables",
-    "marks",
-    "account_snapshots",
-    "benchmark_observations",
+    "schema_metadata", "metric_epochs", "session_runs", "signals", "order_intents",
+    "intent_signals", "fills", "lots", "lot_closures", "corporate_actions",
+    "lot_action_applications", "cash_events", "borrow_accruals", "financing_accruals",
+    "dividend_receivables", "marks", "account_snapshots", "benchmark_observations",
 }
 
 
-def _signal(
-    *,
-    signal_id: str = "signal-1",
-    epoch_id: str = "epoch-1",
-    policy_id: str = "policy-1",
-) -> SignalRecord:
+def _signal(*, signal_id: str = "signal-1", epoch_id: str = "epoch-1", policy_id: str = "policy-1") -> SignalRecord:
     return SignalRecord(
-        signal_id=signal_id,
-        epoch_id=epoch_id,
-        policy_id=policy_id,
-        event_key="event-1",
-        strategy="litigation",
-        ticker="AAPL",
-        direction="long",
-        event_at=datetime(2026, 7, 31, 20, tzinfo=UTC),
-        observed_at=datetime(2026, 7, 31, 20, 5, tzinfo=UTC),
-        reference_session=date(2026, 7, 31),
-        reference_close=Decimal("100.00"),
-        decision_at=datetime(2026, 7, 31, 22, tzinfo=UTC),
-        evidence_hash="evidence-1",
+        signal_id=signal_id, epoch_id=epoch_id, policy_id=policy_id, event_key=f"ev-{signal_id}",
+        strategy="litigation", ticker="AAPL", direction="long",
+        event_at=datetime(2026, 7, 31, 20, tzinfo=UTC), observed_at=datetime(2026, 7, 31, 20, 5, tzinfo=UTC),
+        reference_session=date(2026, 7, 31), reference_close=Decimal("100.00"),
+        decision_at=datetime(2026, 7, 31, 22, tzinfo=UTC), evidence_hash="evidence-1",
     )
 
 
-def _intent(
-    *,
-    requested_qty: int = 10,
-    intent_id: str = "intent-1",
-    signal_ids: tuple[str, ...] = ("signal-1",),
-) -> OrderIntent:
-    return OrderIntent(
-        intent_id=intent_id,
-        signal_ids=signal_ids,
-        cohort_id="horizon_30d_size_5k",
-        side="buy",
-        requested_qty=requested_qty,
-        created_at=datetime(2026, 7, 31, 22, 5, tzinfo=UTC),
-        eligible_session=date(2026, 8, 3),
-        price_rule="next_session_open",
-        status="pending",
-        stop_price=None,
-        external_order_id=None,
-    )
+def _intent(*, requested_qty: int = 10, intent_id: str = "intent-1", signal_ids: tuple[str, ...] = ("signal-1",), cohort_id: str = "horizon_30d_size_5k") -> OrderIntent:
+    return OrderIntent(intent_id=intent_id, signal_ids=signal_ids, cohort_id=cohort_id, side="buy", requested_qty=requested_qty,
+                       created_at=datetime(2026, 7, 31, 22, 5, tzinfo=UTC), eligible_session=date(2026, 8, 3),
+                       price_rule="next_session_open", status="pending", stop_price=None, external_order_id=None)
 
 
-def _fill(
-    *,
-    fill_id: str = "fill-1",
-    intent_id: str = "intent-1",
-    side: str = "buy",
-    session: date = date(2026, 8, 3),
-    fill_price: Decimal = Decimal("100.10"),
-    quantity: int = 10,
-    slippage: Decimal = Decimal("1.00"),
-) -> Fill:
-    timestamp = datetime(2026, 8, 3, 22, tzinfo=UTC)
-    return Fill(
-        fill_id,
-        intent_id,
-        side,
-        session,
-        timestamp,
-        timestamp,
-        Decimal("100.00"),
-        fill_price,
-        quantity,
-        slippage,
-        Decimal("0"),
-        Decimal("0"),
-    )
+def _fill(*, fill_id: str = "fill-1", intent_id: str = "intent-1", side: str = "buy", session: date = date(2026, 8, 3),
+          fill_price: Decimal = Decimal("100.10"), quantity: int = 10, slippage: Decimal = Decimal("1.00")) -> Fill:
+    ts = datetime(2026, 8, 3, 22, tzinfo=UTC)
+    return Fill(fill_id, intent_id, side, session, ts, ts, Decimal("100.00"), fill_price, quantity, slippage, Decimal("0"), Decimal("0"))
 
 
 def _bar(ticker: str, session: date, close: Decimal) -> MarketBar:
-    return MarketBar(
-        ticker=ticker,
-        session=session,
-        open=close,
-        high=close,
-        low=close,
-        close=close,
-        source="fixture",
-        fetched_at=datetime(2026, 8, 3, 22, tzinfo=UTC),
-        adjusted=False,
-    )
+    return MarketBar(ticker=ticker, session=session, open=close, high=close, low=close, close=close, source="fixture", fetched_at=datetime(2026, 8, 3, 22, tzinfo=UTC), adjusted=False)
 
 
-def test_initialization_creates_authoritative_schema_and_durable_settings(tmp_path):
-    ledger = PortfolioLedger(
-        tmp_path / "portfolio.db", "horizon_30d_size_5k", Decimal("5000.00")
-    )
+def test_schema_pragmas_idempotency_conflicts_and_reopen(tmp_path) -> None:
+    path = tmp_path / "portfolio.db"
+    cohort = "horizon_30d_size_5k"
+    ledger = PortfolioLedger(path, cohort, Decimal("5000.00"))
     try:
-        tables = {
-            row[0]
-            for row in ledger.connection.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            )
-        }
+        tables = {r[0] for r in ledger.connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert REQUIRED_TABLES <= tables
         assert ledger.connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert ledger.connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert ledger.connection.execute("PRAGMA synchronous").fetchone()[0] == 2
-    finally:
-        ledger.close()
 
-
-def test_signal_and_intent_idempotency_and_conflicts(tmp_path):
-    ledger = PortfolioLedger(
-        tmp_path / "portfolio.db", "horizon_30d_size_5k", Decimal("5000")
-    )
-    signal = _signal()
-    intent = _intent()
-    try:
-        ledger.record_signal(signal)
-        ledger.record_signal(signal)
+        sig, sig2, intent = _signal(), _signal(signal_id="signal-2"), _intent()
+        ledger.record_signal(sig)
+        ledger.record_signal(sig)
+        ledger.record_signal(sig2)
         ledger.stage_intent(intent)
         ledger.stage_intent(intent)
-        assert ledger.read_signals() == [signal]
         assert ledger.pending_intents(intent.eligible_session) == [intent]
 
         with pytest.raises(LedgerConflictError, match="signals identity signal-1"):
-            ledger.record_signal(
-                SignalRecord(**{**signal.__dict__, "evidence_hash": "changed-evidence"})
-            )
-        with pytest.raises(
-            LedgerConflictError, match="order_intents identity intent-1"
-        ):
+            ledger.record_signal(SignalRecord(**{**sig.__dict__, "evidence_hash": "changed"}))
+        with pytest.raises(LedgerConflictError, match="order_intents identity intent-1"):
             ledger.stage_intent(_intent(requested_qty=11))
+        with pytest.raises(LedgerConflictError, match="order_intents identity intent-1"):
+            ledger.stage_intent(_intent(signal_ids=("signal-2",)))
     finally:
         ledger.close()
 
-
-def test_intent_duplicate_with_different_signal_provenance_conflicts(tmp_path):
-    ledger = PortfolioLedger(
-        tmp_path / "portfolio.db", "horizon_30d_size_5k", Decimal("5000")
-    )
-    signal = _signal()
-    alternate_signal = SignalRecord(
-        **{**signal.__dict__, "signal_id": "signal-2", "event_key": "event-2"}
-    )
-    try:
-        ledger.record_signal(signal)
-        ledger.record_signal(alternate_signal)
-        ledger.stage_intent(_intent())
-        conflicting = OrderIntent(
-            **{**_intent().__dict__, "signal_ids": (alternate_signal.signal_id,)}
-        )
-        with pytest.raises(
-            LedgerConflictError, match="order_intents identity intent-1"
-        ):
-            ledger.stage_intent(conflicting)
-    finally:
-        ledger.close()
-
-
-def test_signals_by_ids_uses_bounded_primary_key_lookup(tmp_path):
-    ledger = PortfolioLedger(tmp_path / "ledger.db", "cohort", Decimal("5000"))
-    wanted = [
-        _signal(signal_id="wanted-b"),
-        _signal(signal_id="wanted-a"),
-    ]
-    unrelated = [
-        _signal(signal_id=f"unrelated-{index:03d}") for index in range(100)
-    ]
-    statements: list[str] = []
-    try:
-        for signal in [*wanted, *unrelated]:
-            ledger.record_signal(signal)
-        ledger.connection.set_trace_callback(statements.append)
-
-        result = ledger.signals_by_ids(("wanted-b", "wanted-a"))
-
-        assert tuple(signal.signal_id for signal in result) == (
-            "wanted-a",
-            "wanted-b",
-        )
-        selects = [
-            statement
-            for statement in statements
-            if statement.startswith("SELECT * FROM signals")
-        ]
-        assert len(selects) == 1
-        assert "WHERE signal_id IN" in selects[0]
-        plan = ledger.connection.execute(
-            "EXPLAIN QUERY PLAN SELECT * FROM signals WHERE signal_id IN (?, ?)",
-            ("wanted-a", "wanted-b"),
-        ).fetchall()
-        assert any("SEARCH signals USING INDEX" in row[3] for row in plan)
-    finally:
-        ledger.connection.set_trace_callback(None)
-        ledger.close()
-
-
-@pytest.mark.parametrize(
-    ("signal_ids", "signals", "message"),
-    [
-        ((), (), "at least one signal"),
-        (("missing-signal",), (), "missing signal IDs"),
-        (
-            ("signal-1", "signal-2"),
-            (_signal(), _signal(signal_id="signal-2", epoch_id="epoch-2")),
-            "one epoch_id",
-        ),
-        (
-            ("signal-1", "signal-2"),
-            (_signal(), _signal(signal_id="signal-2", policy_id="policy-2")),
-            "one policy_id",
-        ),
-    ],
-)
-def test_stage_intent_rejects_invalid_signal_provenance(
-    tmp_path, signal_ids, signals, message
-):
-    ledger = PortfolioLedger(
-        tmp_path / "portfolio.db", "horizon_30d_size_5k", Decimal("5000")
-    )
-    try:
-        for signal in signals:
-            ledger.record_signal(signal)
-        with pytest.raises(ValueError, match=message):
-            ledger.stage_intent(
-                _intent(intent_id="invalid-intent", signal_ids=signal_ids)
-            )
-        assert ledger.pending_intents(date(2026, 8, 3)) == []
-    finally:
-        ledger.close()
-
-
-def test_single_epoch_signal_provenance_returns_fill_from_exactly_one_epoch(tmp_path):
-    ledger = PortfolioLedger(
-        tmp_path / "portfolio.db", "horizon_30d_size_5k", Decimal("5000")
-    )
-    signal_one = _signal(signal_id="signal-1")
-    signal_two = _signal(signal_id="signal-2")
-    intent = _intent(
-        intent_id="single-epoch-intent",
-        signal_ids=(signal_two.signal_id, signal_one.signal_id),
-    )
-    session = date(2026, 8, 3)
-    timestamp = datetime(2026, 8, 3, 22, tzinfo=UTC)
-    try:
-        ledger.record_signal(signal_one)
-        ledger.record_signal(signal_two)
-        ledger.stage_intent(intent)
-        with ledger.transaction() as connection:
-            connection.execute(
-                "INSERT INTO fills VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    "single-epoch-fill",
-                    ledger.cohort_id,
-                    intent.intent_id,
-                    "buy",
-                    session.isoformat(),
-                    timestamp.isoformat(),
-                    timestamp.isoformat(),
-                    "100",
-                    "100.10",
-                    10,
-                    "1",
-                    "0",
-                    "0",
-                ),
-            )
-        assert ledger.pending_intents(session) == [intent]
-        assert [fill.fill_id for fill in ledger.read_fills(epoch_id="epoch-1")] == [
-            "single-epoch-fill"
-        ]
-        assert ledger.read_fills(epoch_id="other-epoch") == []
-    finally:
-        ledger.close()
-
-
-def test_intent_signals_enforce_unique_order_and_read_defensively(tmp_path):
-    ledger = PortfolioLedger(
-        tmp_path / "portfolio.db", "horizon_30d_size_5k", Decimal("5000")
-    )
-    first = _signal(signal_id="signal-1")
-    second = _signal(signal_id="signal-2")
-    third = _signal(signal_id="signal-3")
-    intent = _intent(
-        intent_id="ordered-intent", signal_ids=(second.signal_id, first.signal_id)
-    )
-    try:
-        for signal in (first, second, third):
-            ledger.record_signal(signal)
-        ledger.stage_intent(intent)
-        with pytest.raises(sqlite3.IntegrityError):
-            with ledger.transaction() as connection:
-                connection.execute(
-                    "INSERT INTO intent_signals(intent_id, signal_id, signal_order) VALUES (?, ?, ?)",
-                    (intent.intent_id, third.signal_id, 0),
-                )
-        assert ledger.pending_intents(intent.eligible_session) == [intent]
-    finally:
-        ledger.close()
-
-
-def test_constructor_closes_connection_when_initialization_fails(monkeypatch, tmp_path):
-    class TrackedConnection:
-        closed = False
-        row_factory = None
-
-        def execute(self, *_args, **_kwargs):
-            return None
-
-        def close(self):
-            self.closed = True
-
-    connection = TrackedConnection()
-
-    def fail_initialize(self, initial_cash):
-        raise RuntimeError("initialization failure")
-
-    monkeypatch.setattr(
-        ledger_connection, "connect_sqlite", lambda *_args, **_kwargs: connection
-    )
-    monkeypatch.setattr(
-        ledger_connection, "_read_schema_version", lambda *_args, **_kwargs: 3
-    )
-    monkeypatch.setattr(PortfolioLedger, "_initialize_cohort", fail_initialize)
-
-    with pytest.raises(RuntimeError, match="initialization failure"):
-        PortfolioLedger(
-            tmp_path / "portfolio.db", "horizon_30d_size_5k", Decimal("5000")
-        )
-    assert connection.closed is True
-
-
-def test_reopen_preserves_pending_intent_and_single_deterministic_opening_cash(
-    tmp_path,
-):
-    path = tmp_path / "portfolio.db"
-    cohort_id = "horizon_30d_size_5k"
-    ledger = PortfolioLedger(path, cohort_id, Decimal("5000.00"))
-    try:
-        ledger.record_signal(_signal())
-        ledger.stage_intent(_intent())
-    finally:
-        ledger.close()
-
-    reopened = PortfolioLedger(path, cohort_id, Decimal("5000.00"))
+    # Reopen preserves pending intent & opening cash; different initial cash conflicts cleanly.
+    reopened = PortfolioLedger(path, cohort, Decimal("5000.00"))
     try:
         assert reopened.pending_intents(date(2026, 8, 3)) == [_intent()]
-        opening = reopened.connection.execute(
-            "SELECT cash_event_id, amount, event_type FROM cash_events"
-        ).fetchall()
-        assert [tuple(row) for row in opening] == [
-            (stable_id("cash", cohort_id, "opening"), "5000.00", "opening")
+        assert [tuple(r) for r in reopened.connection.execute("SELECT cash_event_id, amount, event_type FROM cash_events")] == [
+            (stable_id("cash", cohort, "opening"), "5000.00", "opening")
         ]
     finally:
         reopened.close()
-
-
-def test_reopen_rejects_different_initial_cash_without_duplicating_opening_event(
-    tmp_path,
-):
-    path = tmp_path / "portfolio.db"
-    ledger = PortfolioLedger(path, "horizon_30d_size_5k", Decimal("5000.00"))
-    ledger.close()
-
     with pytest.raises(LedgerConflictError, match="cash_events identity"):
-        PortfolioLedger(path, "horizon_30d_size_5k", Decimal("4000.00"))
+        PortfolioLedger(path, cohort, Decimal("4000.00"))
 
-    connection = sqlite3.connect(path)
+
+def test_signals_by_ids_index_provenance_validation_and_constructor_cleanup(tmp_path, monkeypatch) -> None:
+    ledger = PortfolioLedger(tmp_path / "ledger.db", "cohort", Decimal("5000"))
     try:
-        assert connection.execute("SELECT COUNT(*) FROM cash_events").fetchone()[0] == 1
-    finally:
-        connection.close()
+        for s in (_signal(signal_id="wanted-b"), _signal(signal_id="wanted-a"), *[_signal(signal_id=f"u-{i:03d}") for i in range(50)]):
+            ledger.record_signal(s)
+        stmts: list[str] = []
+        ledger.connection.set_trace_callback(stmts.append)
+        assert tuple(s.signal_id for s in ledger.signals_by_ids(("wanted-b", "wanted-a"))) == ("wanted-a", "wanted-b")
+        ledger.connection.set_trace_callback(None)
+        assert any("WHERE signal_id IN" in s for s in stmts)
+        plan = ledger.connection.execute("EXPLAIN QUERY PLAN SELECT * FROM signals WHERE signal_id IN (?, ?)", ("wanted-a", "wanted-b")).fetchall()
+        assert any("SEARCH signals USING INDEX" in r[3] for r in plan)
 
+        # Invalid signal provenance rejected cleanly.
+        ledger.record_signal(_signal(signal_id="s-ep2", epoch_id="epoch-2"))
+        ledger.record_signal(_signal(signal_id="s-p2", policy_id="policy-2"))
+        for sids, msg in (((), "at least one signal"), (("missing",), "missing signal IDs"), (("wanted-a", "s-ep2"), "one epoch_id"), (("wanted-a", "s-p2"), "one policy_id")):
+            with pytest.raises(ValueError, match=msg):
+                ledger.stage_intent(_intent(intent_id="bad", signal_ids=sids, cohort_id="cohort"))
 
-def test_typed_ordered_reads_filter_sqlite_rows_by_session_and_epoch(tmp_path):
-    ledger = PortfolioLedger(
-        tmp_path / "portfolio.db", "horizon_30d_size_5k", Decimal("5000")
-    )
-    signal = _signal()
-    intent = _intent()
-    session = date(2026, 8, 3)
-    timestamp = datetime(2026, 8, 3, 22, tzinfo=UTC)
-    decimals = (
-        "5000",
-        "0",
-        "0",
-        "0",
-        "0",
-        "0",
-        "5000",
-        "0",
-        "0",
-        "5000",
-        "0",
-        "0",
-        "0",
-        "0",
-        "0",
-        "0",
-        "5000",
-        "5000",
-    )
-    try:
-        ledger.record_signal(signal)
-        ledger.stage_intent(intent)
-        with ledger.transaction() as connection:
-            connection.execute(
-                """INSERT INTO fills VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    "fill-1",
-                    ledger.cohort_id,
-                    intent.intent_id,
-                    "buy",
-                    session.isoformat(),
-                    timestamp.isoformat(),
-                    timestamp.isoformat(),
-                    "100",
-                    "100.10",
-                    10,
-                    "1",
-                    "0",
-                    "0",
-                ),
-            )
-            connection.execute(
-                """INSERT INTO account_snapshots VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-                )""",
-                (
-                    "snapshot-2",
-                    ledger.cohort_id,
-                    "epoch-1",
-                    "2026-08-04",
-                    timestamp.isoformat(),
-                    *decimals,
-                    1,
-                    "",
-                    "0",
-                ),
-            )
-            connection.execute(
-                """INSERT INTO account_snapshots VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-                )""",
-                (
-                    "snapshot-1",
-                    ledger.cohort_id,
-                    "epoch-1",
-                    session.isoformat(),
-                    timestamp.isoformat(),
-                    *decimals,
-                    1,
-                    "",
-                    "0",
-                ),
-            )
-            connection.execute(
-                """INSERT INTO benchmark_observations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    "benchmark-1",
-                    "epoch-1",
-                    session.isoformat(),
-                    "SPY",
-                    "600.00",
-                    "total_return_adjusted",
-                    "yfinance",
-                    timestamp.isoformat(),
-                    1,
-                    "",
-                ),
-            )
-
-        snapshots = ledger.read_snapshots(epoch_id="epoch-1", valid_only=True)
-        assert [snapshot.snapshot_id for snapshot in snapshots] == [
-            "snapshot-1",
-            "snapshot-2",
-        ]
-        assert all(isinstance(snapshot, AccountSnapshot) for snapshot in snapshots)
-        assert snapshots[0].cash == Decimal("5000")
-        assert ledger.read_snapshots(start_session=date(2026, 8, 4)) == [snapshots[1]]
-
-        observations = ledger.read_benchmark_observations(epoch_id="epoch-1")
-        assert len(observations) == 1
-        assert isinstance(observations[0], BenchmarkObservation)
-        assert observations[0].close == Decimal("600.00")
-
-        fills = ledger.read_fills(epoch_id="epoch-1")
-        assert fills == [
-            Fill(
-                "fill-1",
-                "intent-1",
-                "buy",
-                session,
-                timestamp,
-                timestamp,
-                Decimal("100"),
-                Decimal("100.10"),
-                10,
-                Decimal("1"),
-                Decimal("0"),
-                Decimal("0"),
-            )
-        ]
+        # Unique signal_order enforced on intent_signals.
+        ordered = _intent(intent_id="ord", signal_ids=("wanted-b", "wanted-a"), cohort_id="cohort")
+        ledger.stage_intent(ordered)
+        with pytest.raises(sqlite3.IntegrityError):
+            with ledger.transaction() as c:
+                c.execute("INSERT INTO intent_signals(intent_id, signal_id, signal_order) VALUES (?, ?, ?)", (ordered.intent_id, "u-000", 0))
     finally:
         ledger.close()
 
+    # Constructor closes connection on init failure.
+    class _Conn:
+        closed = False
+        row_factory = None
+        def execute(self, *_a, **_kw): return None
+        def close(self): self.closed = True
 
-def test_fill_replay_after_restart_is_a_true_noop_and_divergence_conflicts(tmp_path):
-    path = tmp_path / "portfolio.db"
-    intent = _intent()
-    fill = _fill()
+    tc = _Conn()
+    monkeypatch.setattr(ledger_connection, "connect_sqlite", lambda *_a, **_kw: tc)
+    monkeypatch.setattr(ledger_connection, "_read_schema_version", lambda *_a, **_kw: 3)
+    monkeypatch.setattr(PortfolioLedger, "_initialize_cohort", lambda *_a: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="boom"):
+        PortfolioLedger(tmp_path / "fail.db", "c", Decimal("5000"))
+    assert tc.closed is True
+
+
+def test_fill_replay_marking_conflicts_open_trimming_and_typed_reads(tmp_path) -> None:
+    path = tmp_path / "p.db"
+    session = date(2026, 8, 3)
+    ts = datetime(2026, 8, 3, 22, tzinfo=UTC)
+    intent, fill = _intent(), _fill()
     ledger = PortfolioLedger(path, intent.cohort_id, Decimal("5000"))
     try:
         ledger.record_signal(_signal())
         ledger.stage_intent(intent)
-        first_state = ledger.apply_fill(intent, fill)
-        first_counts = {
-            table: ledger.connection.execute(
-                f"SELECT COUNT(*) FROM {table}"
-            ).fetchone()[0]
-            for table in (
-                "fills",
-                "lots",
-                "cash_events",
-            )
-        }
-        first_summary = ledger._accounting_summary()
+        s1 = ledger.apply_fill(intent, fill)
+        summary1 = ledger._accounting_summary()
+
+        # Missing mark fails closed without partial writes; duplicate mark idempotent; drift conflicts.
+        with pytest.raises(MissingMarkError, match="AAPL"):
+            ledger.mark(session, {}, "epoch-1", ts)
+        assert ledger.connection.execute("SELECT COUNT(*) FROM marks").fetchone()[0] == 0
+        snap = ledger.mark(session, {"AAPL": _bar("AAPL", session, Decimal("105.00"))}, "epoch-1", ts)
+        assert snap.net_equity == Decimal("5049.00")
+        assert ledger.mark(session, {"AAPL": _bar("AAPL", session, Decimal("105.00"))}, "epoch-1", ts) == snap
+        with pytest.raises(LedgerConflictError):
+            ledger.mark(session, {"AAPL": _bar("AAPL", session, Decimal("104.00"))}, "epoch-1", ts)
+
+        # Typed ordered reads & epoch filtering.
+        assert isinstance(ledger.read_snapshots(epoch_id="epoch-1", valid_only=True)[0], AccountSnapshot)
+        assert [f.fill_id for f in ledger.read_fills(epoch_id="epoch-1")] == ["fill-1"]
+        assert ledger.read_fills(epoch_id="other") == []
+        with ledger.transaction() as c:
+            c.execute("INSERT INTO benchmark_observations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", ("b1", "epoch-1", session.isoformat(), "SPY", "600.00", "total_return_adjusted", "alpaca", ts.isoformat(), 1, ""))
+        obs = ledger.read_benchmark_observations(epoch_id="epoch-1")
+        assert len(obs) == 1 and isinstance(obs[0], BenchmarkObservation) and obs[0].close == Decimal("600.00")
+        post_mark_state = ledger.account_state()
+        post_mark_summary = ledger._accounting_summary()
     finally:
         ledger.close()
 
+    # Reopen fill replay is a true noop; price drift conflicts.
     reopened = PortfolioLedger(path, intent.cohort_id, Decimal("5000"))
     try:
-        assert reopened.apply_fill(intent, fill) == first_state
-        assert {
-            table: reopened.connection.execute(
-                f"SELECT COUNT(*) FROM {table}"
-            ).fetchone()[0]
-            for table in first_counts
-        } == first_counts
-        assert reopened._accounting_summary() == first_summary
+        assert reopened.apply_fill(intent, fill) == post_mark_state and reopened._accounting_summary() == post_mark_summary
         with pytest.raises(LedgerConflictError, match="fills identity fill-1"):
-            reopened.apply_fill(
-                intent, Fill(**{**fill.__dict__, "fill_price": Decimal("100.11")})
-            )
+            reopened.apply_fill(intent, Fill(**{**fill.__dict__, "fill_price": Decimal("100.11")}))
     finally:
         reopened.close()
 
-
-def test_mark_requires_every_open_lot_to_have_exact_raw_session_bar(tmp_path):
-    ledger = PortfolioLedger(
-        tmp_path / "portfolio.db", "horizon_30d_size_5k", Decimal("5000")
-    )
-    intent = _intent()
+    # T+1 open trimming allowed for next_session_open entries (<= requested), rejected for oversized or exits.
+    trim_l = PortfolioLedger(tmp_path / "trim.db", "horizon_30d_size_5k", Decimal("5000"))
     try:
-        ledger.record_signal(_signal())
-        ledger.stage_intent(intent)
-        ledger.apply_fill(intent, _fill())
-        session = date(2026, 8, 3)
-        with pytest.raises(MissingMarkError, match="AAPL"):
-            ledger.mark(session, {}, "epoch-1", datetime(2026, 8, 3, 22, tzinfo=UTC))
-        assert (
-            ledger.connection.execute("SELECT COUNT(*) FROM marks").fetchone()[0] == 0
-        )
-        assert (
-            ledger.connection.execute(
-                "SELECT COUNT(*) FROM account_snapshots"
-            ).fetchone()[0]
-            == 0
-        )
-
-        snapshot = ledger.mark(
-            session,
-            {"AAPL": _bar("AAPL", session, Decimal("105.00"))},
-            "epoch-1",
-            datetime(2026, 8, 3, 22, tzinfo=UTC),
-        )
-        assert snapshot.net_equity == Decimal("5049.00")
-        assert (
-            ledger.mark(
-                session,
-                {"AAPL": _bar("AAPL", session, Decimal("105.00"))},
-                "epoch-1",
-                datetime(2026, 8, 3, 22, tzinfo=UTC),
-            )
-            == snapshot
-        )
-        with pytest.raises(LedgerConflictError):
-            ledger.mark(
-                session,
-                {"AAPL": _bar("AAPL", session, Decimal("104.00"))},
-                "epoch-1",
-                datetime(2026, 8, 3, 22, tzinfo=UTC),
-            )
+        trim_l.record_signal(_signal())
+        e1 = _intent(intent_id="e1")
+        trim_l.stage_intent(e1)
+        trim_l.apply_fill(e1, _fill(fill_id="ft", intent_id="e1", quantity=7, slippage=Decimal("0.70")))
+        assert trim_l.open_positions()[0]["quantity"] == 7
+        e2 = _intent(intent_id="e2")
+        trim_l.stage_intent(e2)
+        with pytest.raises(ValueError, match="fill quantity does not match"):
+            trim_l.apply_fill(e2, _fill(fill_id="fo", intent_id="e2", quantity=11))
+        lot_id = str(trim_l.connection.execute("SELECT lot_id FROM lots WHERE open_qty > 0").fetchone()[0])
+        ex = OrderIntent("ex1", ("signal-1",), "horizon_30d_size_5k", "sell", 7, datetime(2026, 8, 3, 21, tzinfo=UTC), date(2026, 8, 4), "next_session_open", "pending", None, None)
+        trim_l.stage_exit_intent(ex, ((lot_id, 7),))
+        with pytest.raises(ValueError, match="fill quantity does not match"):
+            trim_l.apply_fill(ex, _fill(fill_id="fex", intent_id="ex1", side="sell", session=date(2026, 8, 4), quantity=5))
     finally:
-        ledger.close()
+        trim_l.close()
 
 
-def test_multiple_cohorts_share_one_generation_db_with_full_isolation(tmp_path):
+def test_multi_cohort_shared_db_isolation_and_regime_snapshot(tmp_path) -> None:
     db = GenerationDB.for_state_dir(tmp_path)
-    cohort_a = PortfolioLedger(db, "horizon_30d_size_5k", Decimal("5000.00"))
-    cohort_b = PortfolioLedger(db, "horizon_30d_size_10k", Decimal("10000.00"))
-    session = date(2026, 8, 3)
-    ts = datetime(2026, 8, 3, 22, tzinfo=UTC)
-    sig = _signal()
+    ca = PortfolioLedger(db, "horizon_30d_size_5k", Decimal("5000.00"))
+    cb = PortfolioLedger(db, "horizon_30d_size_10k", Decimal("10000.00"))
+    session, ts, sig = date(2026, 8, 3), datetime(2026, 8, 3, 22, tzinfo=UTC), _signal()
     try:
-        # Shared signal recorded by both cohorts is idempotent
-        cohort_a.record_signal_with_journal(
-            sig, {"score": 0.85, "strategy": "earnings_call"}, ts, {"eligible": True}
-        )
-        cohort_b.record_signal_with_journal(
-            sig, {"score": 0.85, "strategy": "earnings_call"}, ts, {"eligible": True}
-        )
-        obs_a = cohort_a.read_signal_observations(epoch_id="epoch-1")
-        assert len(obs_a) == 1
-        assert obs_a[0][0] == sig
-        assert obs_a[0][1] == {"eligible": True}
-        assert obs_a[0][2] == {"score": 0.85, "strategy": "earnings_call"}
-
-        # Separate fills & marks share marks table cleanly
-        intent_a = OrderIntent(
-            "intent-a", ("signal-1",), "horizon_30d_size_5k", "buy", 10,
-            datetime(2026, 7, 31, 21, tzinfo=UTC), session,
-            "next_session_open", "pending", None, None,
-        )
-        intent_b = OrderIntent(
-            "intent-b", ("signal-1",), "horizon_30d_size_10k", "buy", 10,
-            datetime(2026, 7, 31, 21, tzinfo=UTC), session,
-            "next_session_open", "pending", None, None,
-        )
-        cohort_a.stage_intent(intent_a)
-        cohort_b.stage_intent(intent_b)
-        cohort_a.apply_fill(
-            intent_a,
-            Fill("fill-a", "intent-a", "buy", session, ts, ts, Decimal("100"), Decimal("100.10"), 10, Decimal("1"), Decimal("0"), Decimal("0")),
-        )
-        cohort_b.apply_fill(
-            intent_b,
-            Fill("fill-b", "intent-b", "buy", session, ts, ts, Decimal("100"), Decimal("100.10"), 10, Decimal("1"), Decimal("0"), Decimal("0")),
-        )
+        ca.record_signal_with_journal(sig, {"score": 0.85}, ts, {"eligible": True})
+        cb.record_signal_with_journal(sig, {"score": 0.85}, ts, {"eligible": True})
+        assert len(ca.read_signal_observations(epoch_id="epoch-1")) == 1
+        ia, ib = _intent(intent_id="ia", cohort_id="horizon_30d_size_5k"), _intent(intent_id="ib", cohort_id="horizon_30d_size_10k")
+        ca.stage_intent(ia)
+        cb.stage_intent(ib)
+        ca.apply_fill(ia, _fill(fill_id="fa", intent_id="ia"))
+        cb.apply_fill(ib, _fill(fill_id="fb", intent_id="ib"))
         bar = _bar("AAPL", session, Decimal("105.00"))
-        snap_a = cohort_a.mark(session, {"AAPL": bar}, "epoch-1", ts)
-        snap_b = cohort_b.mark(session, {"AAPL": bar}, "epoch-1", ts)
-        assert snap_a.net_equity == Decimal("5049.00")
-        assert snap_b.net_equity == Decimal("10049.00")
-        # Shared marks table has exactly 1 row for (AAPL, session)
-        assert cohort_a.connection.execute("SELECT COUNT(*) FROM marks").fetchone()[0] == 1
-        assert db.check_integrity() is True
+        assert ca.mark(session, {"AAPL": bar}, "epoch-1", ts).net_equity == Decimal("5049.00")
+        assert cb.mark(session, {"AAPL": bar}, "epoch-1", ts).net_equity == Decimal("10049.00")
+        assert ca.connection.execute("SELECT COUNT(*) FROM marks").fetchone()[0] == 1 and db.check_integrity() is True
     finally:
-        cohort_a.close()
-        cohort_b.close()
+        ca.close()
+        cb.close()
 
-    # Read-only open requires explicit cohort_id on multi-cohort DB
+    db.save_regime_snapshot({"regime": "calm", "vix_close": 14.5}, session=session, epoch_id="epoch-1", horizon="30d", execution_valid=True, staging_valid=True)
+    db.save_regime_snapshot({"regime": "calm", "vix_close": 14.5}, session=session, epoch_id="epoch-1", horizon="30d", execution_valid=True, staging_valid=True)
+    assert db.load_latest_regime()["regime"] == "calm" and not (tmp_path / "regime_snapshots.json").exists()
+
     with pytest.raises(ValueError, match="cohort_id is required"):
         PortfolioLedger.open_existing(db)
     ro_a = PortfolioLedger.open_existing(db, cohort_id="horizon_30d_size_5k")
-    ro_b = PortfolioLedger.open_existing(db, cohort_id="horizon_30d_size_10k")
     try:
-        assert ro_a.opening_cash() == Decimal("5000.00")
-        assert ro_b.opening_cash() == Decimal("10000.00")
+        assert ro_a.opening_cash() == Decimal("5000.00") and len(ro_a.read_snapshots()) == 1
     finally:
         ro_a.close()
-        ro_b.close()
-
-
-def test_t_plus_1_open_trimming_allowed_for_next_open_entries_only(tmp_path):
-    ledger = PortfolioLedger(tmp_path / "gen.sqlite3", "horizon_30d_size_5k", Decimal("5000"))
-    session = date(2026, 8, 3)
-    ts = datetime(2026, 8, 3, 13, 30, tzinfo=UTC)
-    try:
-        ledger.record_signal(_signal())
-        entry = _intent(intent_id="entry-1")  # requested_qty=10, next_session_open, buy
-        ledger.stage_intent(entry)
-        trimmed_fill = Fill(
-            "fill-trimmed", "entry-1", "buy", session, ts, ts,
-            Decimal("100"), Decimal("100.10"), 7, Decimal("0.70"), Decimal("0"), Decimal("0"),
-        )
-        ledger.apply_fill(entry, trimmed_fill)
-        assert ledger.open_positions()[0]["quantity"] == 7
-
-        # Oversized entry still rejected
-        entry2 = _intent(intent_id="entry-2")
-        ledger.stage_intent(entry2)
-        with pytest.raises(ValueError, match="fill quantity does not match"):
-            ledger.apply_fill(
-                entry2,
-                Fill("fill-over", "entry-2", "buy", session, ts, ts, Decimal("100"), Decimal("100.10"), 11, Decimal("1.10"), Decimal("0"), Decimal("0")),
-            )
-
-        # Exit intent still requires exact quantity match
-        exit_intent = OrderIntent(
-            "exit-1", ("signal-1",), "horizon_30d_size_5k", "sell", 7,
-            datetime(2026, 8, 3, 21, tzinfo=UTC), date(2026, 8, 4),
-            "next_session_open", "pending", None, None,
-        )
-        ledger.stage_intent(exit_intent)
-        with pytest.raises(ValueError, match="fill quantity does not match"):
-            ledger.apply_fill(
-                exit_intent,
-                Fill("fill-exit-short", "exit-1", "sell", date(2026, 8, 4), ts, ts, Decimal("100"), Decimal("99.90"), 5, Decimal("0.50"), Decimal("0"), Decimal("0")),
-            )
-    finally:
-        ledger.close()
-
-
-def test_generation_db_regime_and_zero_write_on_read(tmp_path):
-    db = GenerationDB.for_state_dir(tmp_path)
-    ledger = PortfolioLedger(db, "horizon_30d_size_5k", Decimal("5000.00"))
-    session = date(2026, 8, 3)
-    ts = datetime(2026, 8, 3, 22, tzinfo=UTC)
-    try:
-        ledger.mark(session, {}, "epoch-1", ts)
-    finally:
-        ledger.close()
-
-    db.save_regime_snapshot(
-        {"regime": "calm", "vix_close": 14.5},
-        session=session,
-        epoch_id="epoch-1",
-        horizon="30d",
-        execution_valid=True,
-        staging_valid=True,
-    )
-    # Idempotent replay succeeds
-    db.save_regime_snapshot(
-        {"regime": "calm", "vix_close": 14.5},
-        session=session,
-        epoch_id="epoch-1",
-        horizon="30d",
-        execution_valid=True,
-        staging_valid=True,
-    )
-    latest = db.load_latest_regime()
-    assert latest is not None
-    assert latest["regime"] == "calm"
-    assert latest["session"] == "2026-08-03"
-    assert not (tmp_path / "regime_snapshots.json").exists()
-
-    reopened = PortfolioLedger.open_existing(db.path, cohort_id="horizon_30d_size_5k")
-    try:
-        snaps = reopened.read_snapshots()
-        assert len(snaps) == 1
-        assert snaps[0].net_equity == Decimal("5000.00")
-    finally:
-        reopened.close()

@@ -15,14 +15,12 @@ on:
         default: "252"
         type: string
       layout:
-        description: "CLI gate layout (matrix | isolated | both)"
+        description: "CLI gate layout (matrix)"
         required: false
-        default: "both"
+        default: "matrix"
         type: choice
         options:
-          - both
           - matrix
-          - isolated
   schedule:
     # Weekly Sunday 05:00 UTC offline 1-year soak regression check (zero secrets)
     - cron: "0 5 * * 0"
@@ -37,7 +35,7 @@ jobs:
     env:
       EVENTEDGE_SOAK_SEED: ${{ inputs.seed || '2026' }}
       EVENTEDGE_SOAK_SESSIONS: ${{ inputs.sessions || '252' }}
-      SOAK_LAYOUT: ${{ inputs.layout || 'both' }}
+      SOAK_LAYOUT: ${{ inputs.layout || 'matrix' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -61,7 +59,7 @@ jobs:
             --sessions 16 \
             --seed "${EVENTEDGE_SOAK_SEED}" \
             --start-date 2026-05-01 \
-            --layout isolated \
+            --layout matrix \
             --use-llm \
             --json > /tmp/eventedge-long-haul-llm-soak.json
           rc=$?
@@ -72,7 +70,7 @@ jobs:
         run: |
           if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
             CLI_SESSIONS="12"
-            CLI_LAYOUT="isolated"
+            CLI_LAYOUT="matrix"
           else
             CLI_SESSIONS="${EVENTEDGE_SOAK_SESSIONS}"
             CLI_LAYOUT="${SOAK_LAYOUT}"

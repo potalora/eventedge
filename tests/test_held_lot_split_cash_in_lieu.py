@@ -22,7 +22,7 @@ from tradingagents.strategies.orchestration.operational_report import (
     check_session_invariants,
 )
 from tradingagents.strategies.orchestration.session_executor import SessionExecutor
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     session_close,
     session_open,
 )
@@ -559,26 +559,17 @@ def test_non_decimal_ref_price_and_adjusted_mark_fail_closed(tmp_path) -> None:
         ledger.close()
 
 
-def test_unallocated_exits_clamp_by_direction_pool_and_allocated_ownership(tmp_path) -> None:
-    ledger = PortfolioLedger(tmp_path / "unalloc.db", COHORT, Decimal("20000"))
+def test_stage_intent_rejects_sell_and_cover_without_lot_allocation(tmp_path) -> None:
+    ledger = PortfolioLedger(tmp_path / "reject_unalloc.db", COHORT, Decimal("20000"))
     try:
         _, s_long, _ = _open_lot(ledger, qty=10, price="100", direction="long", tag="l10")
-        _, s_sh1, _ = _open_lot(ledger, qty=1, price="100", direction="short", tag="s1")
-        _, _, _ = _open_lot(ledger, qty=1, price="100", direction="short", tag="s2")
+        _, s_sh1, _ = _open_lot(ledger, qty=2, price="100", direction="short", tag="s1")
         cov = OrderIntent("cov-unalloc", (s_sh1,), COHORT, "cover", 2, session_close(FRI), MON, "next_session_open", "pending", None, None)
-        ledger.stage_intent(cov)
+        with pytest.raises(ValueError, match="stage_exit_intent"):
+            ledger.stage_intent(cov)
         s_a = OrderIntent("sell-a", (s_long,), COHORT, "sell", 6, session_close(FRI), MON, "next_session_open", "pending", None, None)
-        s_b = OrderIntent("sell-b", (s_long,), COHORT, "sell", 6, session_close(FRI), MON, "next_session_open", "pending", None, None)
-        ledger.stage_intent(s_a)
-        ledger.stage_intent(s_b)
-        ledger.apply_corporate_actions(
-            MON, [_split("mix", "SMCP", MON, "0.5")], session_close(MON), split_reference_prices={"SMCP": Decimal("200")}
-        )
-        # Both short 1-share lots floor to 0 -> unallocated cover MUST cancel (not borrow long capacity!).
-        assert ledger.intent("cov-unalloc").status == "cancelled"
-        # Long 10 -> 5 shares: sell-a gets min(5, 3)=3, sell-b gets min(2, 3)=2 (never 3+3=6!).
-        assert ledger.intent("sell-a").requested_qty == 3
-        assert ledger.intent("sell-b").requested_qty == 2
+        with pytest.raises(ValueError, match="stage_exit_intent"):
+            ledger.stage_intent(s_a)
     finally:
         ledger.close()
 
@@ -642,16 +633,16 @@ def test_exit_replay_rejects_swapped_lots_cross_cohort_and_unallocated_cancelled
         with pytest.raises(LedgerConflictError):
             c1.stage_exit_intent(combo, ((l1, 3), (l2, 2)))
 
-        # Unallocated cancelled exit must NOT accept fake stage_exit_intent ownership replay.
+        # Allocated exit cancelled by zeroing split must NOT accept swapped-lot replay.
         l3, s3, _ = _open_lot(c1, ticker="UNAL", qty=1, price="100", tag="u1")
-        unalloc = OrderIntent("unalloc-exit", (s3,), COHORT, "sell", 1, session_close(FRI), MON, "next_session_open", "pending", None, None)
-        c1.stage_intent(unalloc)
+        alloc_zero = OrderIntent("alloc-zero-exit", (s3,), COHORT, "sell", 1, session_close(FRI), MON, "next_session_open", "pending", None, None)
+        c1.stage_exit_intent(alloc_zero, ((l3, 1),))
         c1.apply_corporate_actions(
             MON, [_split("sp-unal", "UNAL", MON, "0.5")], session_close(MON), split_reference_prices={"UNAL": Decimal("200")}
         )
-        assert c1.intent("unalloc-exit").status == "cancelled"
+        assert c1.intent("alloc-zero-exit").status == "cancelled"
         with pytest.raises(LedgerConflictError):
-            c1.stage_exit_intent(unalloc, ((l3, 1),))
+            c1.stage_exit_intent(alloc_zero, ((l2, 1),))
 
         # Tampering lot_action_applications detail JSON to {"kind":"other"} MUST fail invariant check.
         c1.mark(

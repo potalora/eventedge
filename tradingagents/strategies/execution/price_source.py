@@ -2,25 +2,30 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from functools import wraps
 import inspect
 import json
+import logging
 import os
 import time
 from types import MappingProxyType
-from typing import Callable, Protocol
+from typing import Any, Callable, Protocol
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-import yfinance as yf
 
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
-from tradingagents.strategies.data_sources.yfinance_source import normalize_tickers
+from tradingagents.strategies.data_sources.request_policy import (
+    current_provider_deadline,
+    provider_budget,
+    provider_request,
+    provider_timeout,
+    read_bounded_response,
+)
 from tradingagents.strategies.execution.alpaca_daily_bar import (
     ADJUSTMENT as SIP_ADJUSTMENT,
     FEED as SIP_FEED,
@@ -32,18 +37,22 @@ from tradingagents.strategies.execution.alpaca_daily_bar import (
     AlpacaBarFailure,
     AlpacaDailyBarResult,
     AlpacaHistoricalSIPSource,
+    CloseHistoryResult,
     LiquidityCheckResult,
     LiquidityMetrics,
+    _unique_json_fields,
 )
-from tradingagents.strategies.execution.ids import stable_id
+from tradingagents.strategies.ids import stable_id
 from tradingagents.strategies.execution.models import CorporateAction, MarketBar
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     exchange_date,
     is_session,
     next_session,
     previous_session,
     session_close,
 )
+
+logger = logging.getLogger(__name__)
 
 
 BOUNDED_TIMEOUT_SECONDS = 30
@@ -191,6 +200,8 @@ def resolve_governed_bars(
 class PriceSource(Protocol):
     """Inclusive daily market-data boundary for the authoritative ledger."""
 
+    readiness_delay: timedelta
+
     def get_daily_bars(
         self,
         tickers: list[str],
@@ -217,6 +228,16 @@ class PriceSource(Protocol):
         processed_at: datetime,
         max_age: timedelta,
     ) -> CandidateBarResolution: ...
+
+    def fetch_close_history(
+        self,
+        tickers: Sequence[str],
+        start: date,
+        end: date,
+        *,
+        adjustment: str = "split",
+        now: datetime | None = None,
+    ) -> CloseHistoryResult: ...
 
 
 def validate_required_bars(
@@ -297,11 +318,20 @@ def paired_adjusted_closes(
     closes: dict[tuple[str, date], AdjustedClose],
     symbols: tuple[str, ...],
     session: date,
+    *,
+    prior_sessions: Mapping[str, date] | None = None,
 ) -> dict[tuple[str, date], AdjustedClose]:
-    """Bind adjacent observations acquired together in one adjustment vintage."""
-    prior = previous_session(session)
+    """Bind observations acquired together in one adjustment vintage."""
+    default_prior = previous_session(session)
     pairs: dict[tuple[str, date], AdjustedClose] = {}
     for symbol in symbols:
+        prior = (
+            prior_sessions.get(symbol, default_prior)
+            if prior_sessions is not None
+            else default_prior
+        )
+        if prior >= session:
+            raise BarValidationError(f"invalid paired benchmark anchor {symbol}/{prior}/{session}")
         current = closes.get((symbol, session))
         previous = closes.get((symbol, prior))
         if current is None or previous is None:
@@ -332,9 +362,16 @@ def validate_benchmark_pairs(
     closes: dict[tuple[str, date], AdjustedClose],
     symbols: set[str],
     session: date,
+    *,
+    prior_sessions: Mapping[str, date] | None = None,
 ) -> None:
-    prior = previous_session(session)
+    default_prior = previous_session(session)
     for symbol in symbols:
+        prior = (
+            prior_sessions.get(symbol, default_prior)
+            if prior_sessions is not None
+            else default_prior
+        )
         current = closes[(symbol, session)]
         if (
             current.previous_session != prior
@@ -356,94 +393,419 @@ def _validate_range(
         raise ValueError("end_session_inclusive precedes start_session")
 
 
-class YahooActionsBenchmarksSource:
-    """Lean Yahoo Finance adapter for corporate actions and total-return benchmarks.
+def _positive_action_decimal(
+    value: object, ticker: str, session: date, field: str
+) -> Decimal:
+    if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
+        raise CorporateActionValidationError(f"invalid {ticker}/{session} {field}")
+    try:
+        dec = Decimal(str(value))
+    except (InvalidOperation, ValueError) as exc:
+        raise CorporateActionValidationError(
+            f"invalid {ticker}/{session} {field}"
+        ) from exc
+    if not dec.is_finite() or dec <= 0:
+        raise CorporateActionValidationError(f"invalid {ticker}/{session} {field}")
+    return dec
 
-    Covers ONLY ``get_corporate_actions``, ``enrich_dividend_payment_terms``,
-    and ``get_total_return_closes``. Raw daily execution bars are exclusively
-    served by ``AlpacaSIPPriceSource``.
+
+def _parse_iso_date_strict(value: object, field: str) -> date:
+    if not isinstance(value, str) or len(value) != 10:
+        raise CorporateActionValidationError(f"invalid {field}")
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise CorporateActionValidationError(f"invalid {field}") from exc
+
+
+class AlpacaCorporateActionsSource:
+    """Authenticated Alpaca corporate-actions v1 and SIP total-return benchmark source.
+
+    Covers ``get_corporate_actions``, ``enrich_dividend_payment_terms``, and
+    ``get_total_return_closes`` with zero ``yfinance`` dependency.
     """
 
-    _RAW_CACHE_LIMIT = 8
+    SOURCE = "alpaca-corporate-actions-v1"
+    BENCHMARK_SOURCE = "alpaca-sip-1d-all"
+    BASE_URL = "https://data.alpaca.markets/v1/corporate-actions"
+    MAX_PAGES = 32
+    MAX_BYTES = 8 * 1024 * 1024
+    MAX_SYMBOLS = 100
+    REQUEST_TIMEOUT = (5.0, 20.0)
 
     def __init__(
         self,
         now: Callable[[], datetime] | None = None,
         *,
+        sip_source: AlpacaHistoricalSIPSource | None = None,
+        get: Callable | None = None,
         payment_terms_fetcher: Callable[..., dict] | None = None,
     ) -> None:
         self._now = now or (lambda: datetime.now(timezone.utc))
+        self._sip_source = sip_source or AlpacaHistoricalSIPSource(get=get)
+        self._get = get
         self._payment_terms_fetcher = payment_terms_fetcher
-        self._raw_cache: OrderedDict[
-            tuple[tuple[str, ...], date, date, bool], tuple[pd.DataFrame, datetime]
-        ] = OrderedDict()
+
+    def _fetch_corporate_actions_pages(
+        self,
+        *,
+        symbols: Sequence[str],
+        types: str,
+        start: date,
+        end: date,
+        operation: str,
+        max_pages: int = MAX_PAGES,
+        custom_getter: Callable[..., dict] | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Paginate Alpaca /v1/corporate-actions fail-closed under provider_request."""
+        key = os.environ.get("ALPACA_API_KEY", "").strip()
+        secret = os.environ.get("ALPACA_SECRET_KEY", "").strip()
+        if not key or not secret:
+            raise CorporateActionValidationError(
+                "missing Alpaca credentials for corporate actions"
+            )
+        headers = {"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret}
+        expected_keys = ("cash_dividends", "forward_splits", "reverse_splits")
+        collected: dict[str, list[dict[str, Any]]] = {k: [] for k in expected_keys}
+        ordered = list(dict.fromkeys(symbols))
+
+        def _run_chunks() -> dict[str, list[dict[str, Any]]]:
+            for offset in range(0, len(ordered), self.MAX_SYMBOLS):
+                chunk = ordered[offset : offset + self.MAX_SYMBOLS]
+                base_params: dict[str, Any] = {
+                    "symbols": ",".join(chunk),
+                    "types": types,
+                    "start": start.isoformat(),
+                    "end": end.isoformat(),
+                    "limit": 1000,
+                    "sort": "asc",
+                }
+                token: str | None = None
+                seen_tokens: set[str] = set()
+                total_bytes = 0
+                for _ in range(max_pages):
+                    req_params = {
+                        **base_params,
+                        **({"page_token": token} if token is not None else {}),
+                    }
+                    if custom_getter is not None:
+                        try:
+                            payload = custom_getter(
+                                self.BASE_URL,
+                                params=req_params,
+                                headers=headers,
+                                timeout=5.0,
+                            )
+                        except Exception as exc:
+                            raise CorporateActionValidationError(
+                                f"Alpaca corporate actions fetch failed: {exc}"
+                            ) from exc
+                    else:
+                        response = None
+                        body_chunks: list[bytes] = []
+
+                        def _read_body(resp: object) -> None:
+                            body_chunks[:] = [
+                                read_bounded_response(
+                                    resp,
+                                    provider="alpaca",
+                                    max_bytes=self.MAX_BYTES - total_bytes,
+                                )
+                            ]
+
+                        try:
+                            response = provider_request(
+                                "alpaca",
+                                "GET",
+                                self.BASE_URL,
+                                operation=operation,
+                                transport=self._get,
+                                response_validator=_read_body,
+                                params=req_params,
+                                headers=headers,
+                                timeout=self.REQUEST_TIMEOUT,
+                                allow_redirects=False,
+                                stream=True,
+                            )
+                            provider_timeout("alpaca")
+                            if response.status_code != 200:
+                                raise CorporateActionValidationError(
+                                    f"Alpaca corporate actions HTTP {response.status_code}"
+                                )
+                            content = (
+                                body_chunks[0]
+                                if body_chunks
+                                else read_bounded_response(
+                                    response,
+                                    provider="alpaca",
+                                    max_bytes=self.MAX_BYTES - total_bytes,
+                                )
+                            )
+                            total_bytes += len(content)
+                            provider_timeout("alpaca")
+                            payload = json.loads(
+                                content,
+                                parse_float=Decimal,
+                                object_pairs_hook=_unique_json_fields,
+                            )
+                        except CorporateActionValidationError:
+                            raise
+                        except (
+                            SourceFetchError,
+                            ValueError,
+                            TypeError,
+                            KeyError,
+                            OSError,
+                            TimeoutError,
+                            ConnectionError,
+                            OverflowError,
+                            RecursionError,
+                        ) as exc:
+                            raise CorporateActionValidationError(
+                                f"Alpaca corporate actions fetch failed: {exc}"
+                            ) from exc
+                        finally:
+                            if response is not None:
+                                try:
+                                    response.close()
+                                except Exception:
+                                    pass
+                    if not isinstance(payload, dict) or not isinstance(
+                        payload.get("corporate_actions"), dict
+                    ):
+                        raise CorporateActionValidationError(
+                            "malformed Alpaca corporate actions envelope"
+                        )
+                    corp = payload["corporate_actions"]
+                    for plural in expected_keys:
+                        page_rows = corp.get(plural)
+                        if page_rows is None:
+                            continue
+                        if not isinstance(page_rows, list) or not all(
+                            isinstance(r, dict) for r in page_rows
+                        ):
+                            raise CorporateActionValidationError(
+                                f"malformed Alpaca corporate actions {plural}"
+                            )
+                        collected[plural].extend(page_rows)
+                    next_token = payload.get("next_page_token")
+                    if next_token is None or next_token == "":
+                        break
+                    if (
+                        not isinstance(next_token, str)
+                        or len(next_token) > 1024
+                        or next_token in seen_tokens
+                    ):
+                        raise CorporateActionValidationError(
+                            "invalid Alpaca corporate actions pagination token"
+                        )
+                    seen_tokens.add(next_token)
+                    token = next_token
+                else:
+                    raise CorporateActionValidationError(
+                        "Alpaca corporate actions pagination exhausted"
+                    )
+            return collected
+
+        if current_provider_deadline("alpaca") is None:
+            with provider_budget("alpaca", time.monotonic() + 120):
+                return _run_chunks()
+        return _run_chunks()
+
+    @staticmethod
+    def _has_unsupported_dividend_flags(row: Mapping[str, object]) -> bool:
+        return bool(
+            row.get("due_bill_redemption_date")
+            or row.get("due_bill_on_date")
+            or row.get("due_bill_off_date")
+            or row.get("sub_type")
+        )
+
+    @staticmethod
+    def _is_usd_currency(currency: object) -> bool:
+        if currency in (None, ""):
+            return True
+        return isinstance(currency, str) and currency.strip().upper() == "USD"
+
+    @staticmethod
+    def _parse_action_ex_date(
+        row: Mapping[str, object], session: date, field_label: str
+    ) -> date | None:
+        """Parse ``ex_date``; skip unrelated rows where ``ex_date is None`` and ``process_date != session``."""
+        raw_ex = row.get("ex_date")
+        if raw_ex is None or raw_ex == "":
+            raw_proc = row.get("process_date")
+            if raw_proc is None or (isinstance(raw_proc, str) and not raw_proc.strip()):
+                raise CorporateActionValidationError(
+                    f"invalid {field_label}: missing both ex_date and process_date"
+                )
+            proc_date = _parse_iso_date_strict(raw_proc, f"{field_label}.process_date")
+            if proc_date == session:
+                raise CorporateActionValidationError(
+                    f"invalid {field_label}: missing on process_date"
+                )
+            return None
+        return _parse_iso_date_strict(raw_ex, field_label)
 
     def get_corporate_actions(
         self, tickers: list[str], session: date
     ) -> list[CorporateAction]:
         """Return verified split and cash-dividend terms for exactly *session*."""
         _validate_range(tickers, session, session)
-        frame, fetched_at = self._raw_frame(tickers, session, session, adjusted=False)
+        requested = list(dict.fromkeys(str(t).strip().upper() for t in tickers))
+        requested_set = set(requested)
+        # Alpaca filters process_date (not ex_date); widen end by 366d so
+        # dividends with ex_date == session and later payable/process dates resolve.
+        buckets = self._fetch_corporate_actions_pages(
+            symbols=requested,
+            types="cash_dividend,forward_split,reverse_split",
+            start=session - timedelta(days=7),
+            end=session + timedelta(days=366),
+            operation="corporate_actions",
+        )
+        observed = self._fetched_at()
+        late_payment = _is_late_payment_observation(observed, session)
         actions: list[CorporateAction] = []
-        normalized = normalize_tickers(tickers)
-        row_pos = _session_row_position(frame, session)
-        _require_flat_frame_provenance(frame, normalized)
-        for original, yf_ticker in zip(tickers, normalized):
-            for field, action_type, target in (
-                ("Stock Splits", "split", "ratio"),
-                ("Dividends", "cash_dividend", "cash_per_share"),
-            ):
-                value = _frame_value_at(
-                    frame, field, yf_ticker, original, row_pos, session
+
+        # Aggregate same-(symbol, session) USD cash dividends (e.g. regular + special)
+        # into one CorporateAction summing rate so dual dividends never collide in P0.
+        div_groups: dict[str, list[tuple[Decimal, date | None, str | None, bool]]] = {}
+        div_seen_ids: dict[str, set[str]] = {}
+        for row in buckets["cash_dividends"]:
+            raw_symbol = row.get("symbol")
+            if not isinstance(raw_symbol, str) or not raw_symbol.strip():
+                raise CorporateActionValidationError("missing symbol in cash_dividend")
+            symbol = raw_symbol.strip().upper()
+            ex_date = self._parse_action_ex_date(row, session, "cash_dividend.ex_date")
+            if ex_date is None or ex_date != session:
+                continue
+            if symbol not in requested_set:
+                raise CorporateActionValidationError(
+                    f"unexpected cash_dividend symbol {symbol}/{session}"
                 )
-                action_value = _optional_action_decimal(value, original, session, field)
-                if action_value is None:
-                    continue
-                if action_value <= 0:
+            if not self._is_usd_currency(row.get("currency")):
+                raise CorporateActionValidationError(
+                    f"non-USD cash dividend unsupported for {symbol}/{session}"
+                )
+            cash_per_share = _positive_action_decimal(
+                row.get("rate"), symbol, session, "cash_dividend.rate"
+            )
+            raw_payable = row.get("payable_date")
+            raw_id = row.get("id")
+            parsed_payable: date | None = None
+            if isinstance(raw_payable, str) and len(raw_payable) == 10:
+                try:
+                    cand = date.fromisoformat(raw_payable)
+                except ValueError:
+                    cand = None
+                if cand is not None and cand >= session:
+                    parsed_payable = cand
+            clean_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
+            if clean_id is not None:
+                seen_ids = div_seen_ids.setdefault(symbol, set())
+                if clean_id in seen_ids:
                     raise CorporateActionValidationError(
-                        f"invalid {original}/{session} {field}"
+                        f"duplicate cash_dividend id {clean_id} for {symbol}/{session}"
                     )
-                ratio = action_value if target == "ratio" else None
-                cash_per_share = action_value if target == "cash_per_share" else None
+                seen_ids.add(clean_id)
+            unsupported = self._has_unsupported_dividend_flags(row)
+            div_groups.setdefault(symbol, []).append(
+                (cash_per_share, parsed_payable, clean_id, unsupported)
+            )
+
+        for symbol, group in div_groups.items():
+            total_rate = sum((rate for rate, _, _, _ in group), Decimal("0"))
+            payment_date: date | None = None
+            payment_source: str | None = None
+            payment_reference: str | None = None
+            payment_observed_at: datetime | None = None
+            if (
+                not late_payment
+                and all(
+                    payable is not None and row_id is not None and not unsupported
+                    for _, payable, row_id, unsupported in group
+                )
+            ):
+                unique_payables = {payable for _, payable, _, _ in group if payable is not None}
+                if unique_payables:
+                    payment_date = max(unique_payables)
+                    payment_source = self.SOURCE
+                    ids = [str(row_id) for _, _, row_id, _ in group]
+                    payment_reference = (
+                        ids[0] if len(ids) == 1 else "+".join(sorted(ids))
+                    )
+                    payment_observed_at = observed
+            actions.append(
+                CorporateAction(
+                    action_id=stable_id(
+                        "corporate_action",
+                        symbol,
+                        session,
+                        "cash_dividend",
+                        total_rate,
+                        self.SOURCE,
+                    ),
+                    ticker=symbol,
+                    session=session,
+                    action_type="cash_dividend",
+                    ratio=None,
+                    cash_per_share=total_rate,
+                    source=self.SOURCE,
+                    fetched_at=observed,
+                    verified=True,
+                    payment_date=payment_date,
+                    payment_source=payment_source,
+                    payment_reference=payment_reference,
+                    payment_observed_at=payment_observed_at,
+                )
+            )
+
+        for kind in ("forward_splits", "reverse_splits"):
+            for row in buckets[kind]:
+                raw_symbol = row.get("symbol")
+                if not isinstance(raw_symbol, str) or not raw_symbol.strip():
+                    raise CorporateActionValidationError(f"missing symbol in {kind}")
+                symbol = raw_symbol.strip().upper()
+                ex_date = self._parse_action_ex_date(row, session, f"{kind}.ex_date")
+                if ex_date is None or ex_date != session:
+                    continue
+                if symbol not in requested_set:
+                    raise CorporateActionValidationError(
+                        f"unexpected {kind} symbol {symbol}/{session}"
+                    )
+                new_rate = _positive_action_decimal(
+                    row.get("new_rate"), symbol, session, f"{kind}.new_rate"
+                )
+                old_rate = _positive_action_decimal(
+                    row.get("old_rate"), symbol, session, f"{kind}.old_rate"
+                )
+                split_ratio = new_rate / old_rate
+                if not split_ratio.is_finite() or split_ratio <= 0:
+                    raise CorporateActionValidationError(
+                        f"invalid {symbol}/{session} {kind} ratio"
+                    )
                 actions.append(
                     CorporateAction(
                         action_id=stable_id(
                             "corporate_action",
-                            original,
+                            symbol,
                             session,
-                            action_type,
-                            action_value,
-                            "yfinance",
+                            "split",
+                            split_ratio,
+                            self.SOURCE,
                         ),
-                        ticker=original,
+                        ticker=symbol,
                         session=session,
-                        action_type=action_type,
-                        ratio=ratio,
-                        cash_per_share=cash_per_share,
-                        source="yfinance",
-                        fetched_at=fetched_at,
+                        action_type="split",
+                        ratio=split_ratio,
+                        cash_per_share=None,
+                        source=self.SOURCE,
+                        fetched_at=observed,
                         verified=True,
                     )
                 )
-        return self.enrich_dividend_payment_terms(actions, session=session)
 
-    @staticmethod
-    def _payment_terms_get(url: str, **options) -> dict:
-        from tradingagents.strategies.http_client import stream_bounded_bytes
-
-        try:
-            status_code, _, body = stream_bounded_bytes(
-                url,
-                params=options.get("params"),
-                headers=options.get("headers"),
-                timeout=options["timeout"],
-                max_bytes=4 * 1024 * 1024,
-            )
-        except Exception:
-            return {}
-        if status_code != 200 or not body:
-            return {}
-        return json.loads(body)
+        return actions
 
     def enrich_dividend_payment_terms(
         self,
@@ -451,99 +813,94 @@ class YahooActionsBenchmarksSource:
         *,
         session: date | None = None,
     ) -> list[CorporateAction]:
-        """Enrich the payable date of an exact, unambiguous existing dividend.
+        """Enrich payable_date for prior unpaid dividend receivables via Alpaca v1.
 
-        Alpaca filters process_date, not ex_date. Include upcoming processing
-        dates, then join on ex_date and amount; actual observation time is kept.
-        The existing action owns the economic amount; this source only adds a
-        date. Missing optional currency is not asserted to be USD. An explicit
-        foreign denomination, ambiguity, or unsupported terms remains unknown.
+        Routed through ``provider_request("alpaca", ...)`` with bounded retries;
+        logs an explicit warning and returns un-enriched actions on exhaustion.
         """
         unknown = [
             a
             for a in actions
             if a.action_type == "cash_dividend" and a.payment_date is None
         ]
-        key = os.environ.get("ALPACA_API_KEY", "")
-        secret = os.environ.get("ALPACA_SECRET_KEY", "")
+        key = os.environ.get("ALPACA_API_KEY", "").strip()
+        secret = os.environ.get("ALPACA_SECRET_KEY", "").strip()
         if not unknown or not key or not secret:
             return list(actions)
-        observed = self._now()
+        observed = self._fetched_at()
         if session is not None and _is_late_payment_observation(observed, session):
             return list(actions)
-        params: dict[str, object] = {
-            "symbols": ",".join(sorted({a.ticker for a in unknown})),
-            "types": "cash_dividend",
-            "start": (min(a.session for a in unknown) - timedelta(days=366)).isoformat(),
-            "end": (observed.date() + timedelta(days=366)).isoformat(),
-            "limit": 1000,
-            "sort": "asc",
-        }
-        getter = self._payment_terms_fetcher or self._payment_terms_get
-        rows: list[object] = []
-        deadline = time.monotonic() + 15.0
         try:
-            # No retry; incomplete pagination never authorizes cash.
-            for _ in range(3):
-                payload = getter(
-                    "https://data.alpaca.markets/v1/corporate-actions",
-                    params=dict(params),
-                    headers={
-                        "APCA-API-KEY-ID": key,
-                        "APCA-API-SECRET-KEY": secret,
-                    },
-                    timeout=max(0.05, min(5.0, deadline - time.monotonic())),
-                )
-                if not isinstance(payload, dict) or not isinstance(
-                    payload.get("corporate_actions"), dict
-                ):
-                    return list(actions)
-                page = payload["corporate_actions"].get("cash_dividends", [])
-                if not isinstance(page, list):
-                    return list(actions)
-                rows.extend(page)
-                token = payload.get("next_page_token")
-                if not token:
-                    break
-                params["page_token"] = token
-            else:
-                return list(actions)
-        except (TimeoutError, OSError, RuntimeError, ValueError, KeyError, TypeError):
+            buckets = self._fetch_corporate_actions_pages(
+                symbols=sorted({a.ticker.strip().upper() for a in unknown}),
+                types="cash_dividend",
+                start=min(a.session for a in unknown) - timedelta(days=7),
+                end=observed.date() + timedelta(days=366),
+                operation="dividend_payment_terms",
+                max_pages=self.MAX_PAGES,
+                custom_getter=self._payment_terms_fetcher,
+            )
+        except CorporateActionValidationError as exc:
+            logger.warning(
+                "Alpaca dividend payment-terms enrichment failed for %s: %s",
+                sorted({a.ticker for a in unknown}),
+                exc,
+            )
             return list(actions)
-        observed = self._now()
+        rows = buckets["cash_dividends"]
+        observed = self._fetched_at()
         if session is not None and _is_late_payment_observation(observed, session):
             return list(actions)
+        grouped: dict[tuple[str, str], list[dict[str, object]]] = {}
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            sym = str(r.get("symbol") or "").strip().upper()
+            ex_s = str(r.get("ex_date") or "").strip()
+            if sym and ex_s:
+                grouped.setdefault((sym, ex_s), []).append(r)
+
         enriched: list[CorporateAction] = []
         for action in actions:
-            candidates = [
-                r
-                for r in rows
-                if isinstance(r, dict)
-                and r.get("symbol") == action.ticker
-                and r.get("ex_date") == action.session.isoformat()
-            ]
-            if action not in unknown or len(candidates) != 1:
+            candidates = grouped.get(
+                (action.ticker.strip().upper(), action.session.isoformat()), []
+            )
+            if action not in unknown or not candidates:
                 enriched.append(action)
                 continue
-            row = candidates[0]
             try:
-                payable = date.fromisoformat(row["payable_date"])
-                if (
-                    payable < action.session
-                    or Decimal(str(row["rate"])) != action.cash_per_share
-                    or row.get("currency") not in (None, "", "USD")
-                    or not row.get("id")
-                    or row.get("due_bill_on_date")
-                    or row.get("due_bill_off_date")
-                    or row.get("sub_type")
-                ):
-                    raise ValueError("unsupported or mismatched payment terms")
+                rates: list[Decimal] = []
+                payables: set[date] = set()
+                ids: list[str] = []
+                for row in candidates:
+                    raw_pay = row.get("payable_date")
+                    if not isinstance(raw_pay, str) or len(raw_pay) != 10:
+                        raise ValueError("missing payable_date")
+                    payable = date.fromisoformat(raw_pay)
+                    rate = Decimal(str(row["rate"]))
+                    raw_id = row.get("id")
+                    if (
+                        payable < action.session
+                        or not rate.is_finite()
+                        or rate <= 0
+                        or not self._is_usd_currency(row.get("currency"))
+                        or not isinstance(raw_id, str)
+                        or not raw_id.strip()
+                        or self._has_unsupported_dividend_flags(row)
+                    ):
+                        raise ValueError("unsupported or mismatched payment terms")
+                    rates.append(rate)
+                    payables.add(payable)
+                    ids.append(raw_id.strip())
+                if sum(rates, Decimal("0")) != action.cash_per_share or not payables:
+                    raise ValueError("aggregated rate or payable_date mismatch")
+                payment_ref = ids[0] if len(ids) == 1 else "+".join(sorted(ids))
                 enriched.append(
                     replace(
                         action,
-                        payment_date=payable,
-                        payment_source="alpaca-corporate-actions-v1",
-                        payment_reference=str(row["id"]),
+                        payment_date=max(payables),
+                        payment_source=self.SOURCE,
+                        payment_reference=payment_ref,
                         payment_observed_at=observed,
                     )
                 )
@@ -557,69 +914,52 @@ class YahooActionsBenchmarksSource:
         start_session: date,
         end_session_inclusive: date,
     ) -> dict[tuple[str, date], AdjustedClose]:
-        """Fetch adjusted close-only data reserved for benchmark observations."""
+        """Fetch same-vintage total-return closes via Alpaca SIP adjustment='all'."""
         _validate_range(symbols, start_session, end_session_inclusive)
-        frame = yf.download(
-            normalize_tickers(symbols),
-            start=start_session.isoformat(),
-            end=(end_session_inclusive + timedelta(days=1)).isoformat(),
-            auto_adjust=True,
-            actions=False,
-            progress=False,
-            timeout=BOUNDED_TIMEOUT_SECONDS,
-        )
         fetched_at = self._fetched_at()
+        history = self._sip_source.fetch_close_history(
+            symbols,
+            start_session,
+            end_session_inclusive,
+            adjustment="all",
+            now=fetched_at,
+        )
+        if history.provider_outage:
+            raise BarValidationError("Alpaca SIP benchmark history unavailable")
         closes: dict[tuple[str, date], AdjustedClose] = {}
-        normalized = normalize_tickers(symbols)
-        _require_flat_frame_provenance(frame, normalized)
-        for original, yf_ticker in zip(symbols, normalized):
-            for timestamp in frame.index:
-                session = _session_date(timestamp)
-                close = _decimal_positive_price(
-                    _frame_value(frame, "Close", yf_ticker, original, timestamp),
-                    original,
-                    session,
-                    "close",
+        for symbol in symbols:
+            frame = history.closes.get(symbol)
+            if not isinstance(frame, pd.DataFrame) or frame.empty or "Close" not in frame.columns:
+                continue
+            dec_map = frame.attrs.get("decimal_closes")
+            bar_fetched_at = frame.attrs.get("fetched_at") or fetched_at
+            for idx, raw_val in zip(frame.index, frame["Close"]):
+                sess = pd.Timestamp(idx).date()
+                if isinstance(dec_map, Mapping) and sess in dec_map:
+                    close = dec_map[sess]
+                else:
+                    try:
+                        close = Decimal(str(raw_val))
+                    except (InvalidOperation, ValueError) as exc:
+                        raise BarValidationError(
+                            f"invalid {symbol}/{sess} close"
+                        ) from exc
+                if not isinstance(close, Decimal) or not close.is_finite() or close <= 0:
+                    raise BarValidationError(f"invalid {symbol}/{sess} close")
+                closes[(symbol, sess)] = AdjustedClose(
+                    symbol, sess, close, self.BENCHMARK_SOURCE, bar_fetched_at
                 )
-                closes[(original, session)] = AdjustedClose(
-                    original, session, close, "yfinance-adjusted", fetched_at
-                )
-        validate_adjusted_closes(
-            closes, set(symbols), end_session_inclusive, self._fetched_at()
-        )
+        present = {sym for sym in symbols if (sym, end_session_inclusive) in closes}
+        if not present:
+            raise BarValidationError(
+                f"missing benchmark closes for {end_session_inclusive}"
+            )
+        validate_adjusted_closes(closes, present, end_session_inclusive, self._fetched_at())
         return closes
-
-    def _raw_frame(
-        self,
-        tickers: list[str],
-        start_session: date,
-        end_session_inclusive: date,
-        *,
-        adjusted: bool,
-    ) -> tuple[pd.DataFrame, datetime]:
-        key = (tuple(tickers), start_session, end_session_inclusive, adjusted)
-        cached = self._raw_cache.get(key)
-        if cached is not None:
-            self._raw_cache.move_to_end(key)
-            return cached
-        frame = yf.download(
-            normalize_tickers(tickers),
-            start=start_session.isoformat(),
-            end=(end_session_inclusive + timedelta(days=1)).isoformat(),
-            auto_adjust=adjusted,
-            actions=True,
-            progress=False,
-            timeout=BOUNDED_TIMEOUT_SECONDS,
-        )
-        cached = (frame, self._fetched_at())
-        self._raw_cache[key] = cached
-        if len(self._raw_cache) > self._RAW_CACHE_LIMIT:
-            self._raw_cache.popitem(last=False)
-        return cached
 
     def _fetched_at(self) -> datetime:
         fetched_at = self._now()
-        if fetched_at.tzinfo is None:
+        if fetched_at.tzinfo is None or fetched_at.utcoffset() is None:
             raise ValueError("now must return a timezone-aware datetime")
         return fetched_at.astimezone(timezone.utc)
 
@@ -656,38 +996,41 @@ def _sip_acquisition(method):
 
 
 class AlpacaSIPPriceSource:
-    """Exact raw SIP execution prices, with separately declared Yahoo inputs.
+    """Exact raw SIP execution prices, Alpaca corporate actions v1, and SIP history.
 
-    Yahoo supplies corporate actions and the established total-return-adjusted
-    benchmark series via ``YahooActionsBenchmarksSource``. Raw SIP closes are
-    never mislabeled as total returns. Research history/volatility/VIX remain
-    separate pipeline dependencies. Successful exact-session bars are reused
-    within this bounded source object; generation/session persistence remains
-    the executor's immutable input bundle.
+    Raw daily execution/marking bars remain strictly ``adjustment="raw"``.
+    Corporate actions use authenticated Alpaca ``/v1/corporate-actions``,
+    total-return benchmarks use Alpaca SIP ``adjustment="all"``, and Tier-2
+    close history uses Alpaca SIP ``adjustment="split"`` (zero ``yfinance``).
     """
 
     pricing_version = SIP_PRICING_VERSION
-    yahoo_dependencies = ("corporate_actions", "total_return_adjusted_benchmarks")
+    readiness_delay: timedelta = HISTORICAL_DELAY
+    yahoo_dependencies: tuple[str, ...] = ()
 
     def __init__(
         self,
         *,
         sip_source: AlpacaHistoricalSIPSource | None = None,
-        actions_source: YahooActionsBenchmarksSource | PriceSource | None = None,
-        research_source: YahooActionsBenchmarksSource | PriceSource | None = None,
+        actions_source: AlpacaCorporateActionsSource | PriceSource | None = None,
+        research_source: AlpacaCorporateActionsSource | PriceSource | None = None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self._sip_source = sip_source or AlpacaHistoricalSIPSource()
         self._now = now or (lambda: datetime.now(timezone.utc))
         delegate = actions_source if actions_source is not None else research_source
-        self._research_source = delegate or YahooActionsBenchmarksSource(now=self._now)
+        self._research_source = delegate or AlpacaCorporateActionsSource(
+            now=self._now,
+            sip_source=self._sip_source,
+            get=getattr(self._sip_source, "_get", None),
+        )
 
     @property
-    def _actions_source(self) -> YahooActionsBenchmarksSource | PriceSource:
+    def _actions_source(self) -> AlpacaCorporateActionsSource | PriceSource:
         return self._research_source
 
     @_actions_source.setter
-    def _actions_source(self, value: YahooActionsBenchmarksSource | PriceSource) -> None:
+    def _actions_source(self, value: AlpacaCorporateActionsSource | PriceSource) -> None:
         self._research_source = value
 
     def _fetch(
@@ -979,6 +1322,38 @@ class AlpacaSIPPriceSource:
         except (TimeoutError, ConnectionError, SourceFetchError):
             return LiquidityCheckResult(metrics={}, provider_outage=True)
 
+    @_sip_acquisition
+    def fetch_close_history(
+        self,
+        tickers: Sequence[str],
+        start: date,
+        end: date,
+        *,
+        adjustment: str = "split",
+        now: datetime | None = None,
+    ) -> CloseHistoryResult:
+        fetch_fn = getattr(self._sip_source, "fetch_close_history", None)
+        if not callable(fetch_fn):
+            return CloseHistoryResult(
+                closes={}, missing=tuple(tickers), provider_outage=True
+            )
+        acquired_at = now if now is not None else self._now()
+        if acquired_at.tzinfo is None or acquired_at.utcoffset() is None:
+            raise BarValidationError("now must return a timezone-aware datetime")
+        try:
+            result = fetch_fn(
+                tickers, start, end, adjustment=adjustment, now=acquired_at
+            )
+            if not isinstance(result, CloseHistoryResult):
+                return CloseHistoryResult(
+                    closes={}, missing=tuple(tickers), provider_outage=True
+                )
+            return result
+        except (TimeoutError, ConnectionError, SourceFetchError):
+            return CloseHistoryResult(
+                closes={}, missing=tuple(tickers), provider_outage=True
+            )
+
     def get_corporate_actions(
         self, tickers: list[str], session: date
     ) -> list[CorporateAction]:
@@ -1003,7 +1378,7 @@ class AlpacaSIPPriceSource:
         start_session: date,
         end_session_inclusive: date,
     ) -> dict[tuple[str, date], AdjustedClose]:
-        """Declared Yahoo adjusted series; raw SIP close is not a total return."""
+        """Same-vintage total-return benchmark closes via Alpaca SIP adjustment='all'."""
         return self._actions_source.get_total_return_closes(
             symbols, start_session, end_session_inclusive
         )
@@ -1024,137 +1399,3 @@ def build_price_source(config: Mapping[str, object] | object) -> PriceSource:
     if version == SIP_PRICING_VERSION:
         return AlpacaSIPPriceSource()
     raise ValueError("unsupported pricing_version")
-
-
-def _session_date(value: object) -> date:
-    return pd.Timestamp(value).date()
-
-
-def _session_row_position(frame: pd.DataFrame, session: date) -> int:
-    if not isinstance(frame, pd.DataFrame) or frame.empty:
-        raise CorporateActionValidationError(f"missing action evidence for {session}")
-    matches: list[int] = []
-    for pos, ts in enumerate(frame.index):
-        if pd.isna(ts):
-            raise CorporateActionValidationError(f"invalid action index for {session}")
-        try:
-            row_date = _session_date(ts)
-        except (TypeError, ValueError) as exc:
-            raise CorporateActionValidationError(
-                f"invalid action index for {session}"
-            ) from exc
-        if row_date == session:
-            matches.append(pos)
-    if not matches:
-        raise CorporateActionValidationError(f"missing action evidence for {session}")
-    if len(matches) > 1:
-        raise CorporateActionValidationError(
-            f"ambiguous duplicate action rows for {session}"
-        )
-    return matches[0]
-
-
-def _frame_value_at(
-    frame: pd.DataFrame,
-    field: str,
-    yf_ticker: str,
-    original_ticker: str,
-    row_pos: int,
-    session: date,
-) -> object:
-    if isinstance(frame.columns, pd.MultiIndex):
-        for ticker in (yf_ticker, original_ticker):
-            key = (field, ticker)
-            col_positions = [
-                pos for pos, col_key in enumerate(frame.columns) if col_key == key
-            ]
-            if len(col_positions) > 1:
-                raise CorporateActionValidationError(
-                    f"ambiguous duplicate action column {original_ticker}/{session} {field}"
-                )
-            if col_positions:
-                return frame.iloc[row_pos, col_positions[0]]
-        return None
-    col_positions = [
-        pos for pos, col_key in enumerate(frame.columns) if col_key == field
-    ]
-    if len(col_positions) > 1:
-        raise CorporateActionValidationError(
-            f"ambiguous duplicate action column {original_ticker}/{session} {field}"
-        )
-    if col_positions:
-        return frame.iloc[row_pos, col_positions[0]]
-    return None
-
-
-def _frame_value(
-    frame: pd.DataFrame,
-    field: str,
-    yf_ticker: str,
-    original_ticker: str,
-    index: object,
-) -> object:
-    if index not in frame.index:
-        return None
-    if isinstance(frame.columns, pd.MultiIndex):
-        for ticker in (yf_ticker, original_ticker):
-            key = (field, ticker)
-            if key in frame.columns:
-                return frame.loc[index, key]
-        return None
-    if field in frame.columns:
-        return frame.loc[index, field]
-    return None
-
-
-def _require_flat_frame_provenance(
-    frame: pd.DataFrame, normalized_tickers: list[str]
-) -> None:
-    if (
-        not isinstance(frame.columns, pd.MultiIndex)
-        and len(set(normalized_tickers)) != 1
-    ):
-        raise BarValidationError(
-            "ambiguous flat columns for multiple requested tickers"
-        )
-
-
-def _decimal_bar_value(
-    value: object, ticker: str, session: date, field: str
-) -> Decimal:
-    try:
-        decimal_value = Decimal(str(value))
-    except (InvalidOperation, ValueError) as exc:
-        raise BarValidationError(f"invalid {ticker}/{session} {field}") from exc
-    if not decimal_value.is_finite():
-        raise BarValidationError(f"invalid {ticker}/{session} {field}")
-    return decimal_value
-
-
-def _decimal_positive_price(
-    value: object, ticker: str, session: date, field: str
-) -> Decimal:
-    decimal_value = _decimal_bar_value(value, ticker, session, field)
-    if decimal_value <= 0:
-        raise BarValidationError(f"invalid {ticker}/{session} {field}")
-    return decimal_value
-
-
-def _optional_action_decimal(
-    value: object, ticker: str, session: date, field: str
-) -> Decimal | None:
-    if value is None or pd.isna(value):
-        raise CorporateActionValidationError(
-            f"missing action evidence {ticker}/{session} {field}"
-        )
-    try:
-        decimal_value = Decimal(str(value))
-    except (InvalidOperation, ValueError) as exc:
-        raise CorporateActionValidationError(
-            f"invalid {ticker}/{session} {field}"
-        ) from exc
-    if not decimal_value.is_finite() or decimal_value == 0:
-        if decimal_value == 0:
-            return None
-        raise CorporateActionValidationError(f"invalid {ticker}/{session} {field}")
-    return decimal_value

@@ -17,7 +17,7 @@ from tradingagents.strategies.execution.contracts import (
     POLICY_DOCUMENT_VERSION,
     PRICING_VERSION,
 )
-from tradingagents.strategies.metrics.store import MetricStore
+from tradingagents.strategies.state.generation_db import GenerationDB
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.metric_epoch_context import (
     build_epoch_context,
@@ -175,7 +175,7 @@ def test_session_executor_registers_and_reuses_metric_epoch(tmp_path) -> None:
         context = _context()
         first = executor.ensure_metric_epoch(context, date(2026, 8, 3))
         repeated = executor.ensure_metric_epoch(context, date(2026, 8, 4))
-        assert first == repeated == executor.metric_store.current_epoch()
+        assert first == repeated == executor.generation_db.current_epoch()
     finally:
         ledger.close()
 
@@ -190,8 +190,8 @@ def test_invalidated_session_replay_does_not_open_replacement_epoch(tmp_path) ->
         )
         repeated = executor.ensure_metric_epoch(context, date(2026, 8, 4))
         assert repeated == invalid
-        assert executor.metric_store.current_epoch() == invalid
-        assert executor.metric_store.load_epoch(opened.epoch_id) == invalid
+        assert executor.generation_db.current_epoch() == invalid
+        assert executor.generation_db.load_epoch(opened.epoch_id) == invalid
         with pytest.raises(ValueError, match="invalidated session context conflict"):
             executor.ensure_metric_epoch(
                 replace(context, config_hash="changed"), date(2026, 8, 4)
@@ -202,16 +202,17 @@ def test_invalidated_session_replay_does_not_open_replacement_epoch(tmp_path) ->
 
 def test_metric_store_is_shared_for_executor_epoch_manager(tmp_path) -> None:
     path = tmp_path / "metrics_v2.sqlite3"
-    store = MetricStore(path)
+    store = GenerationDB(path)
+    store.initialize()
     ledger = PortfolioLedger(tmp_path / "portfolio.db", "cohort", Decimal("5000"))
     try:
         executor = SessionExecutor(
             ledger,
             DEFAULT_GENERATION_CONFIG,
-            metric_store=store,
+            generation_db=store,
         )
         epoch = executor.ensure_metric_epoch(_context(), date(2026, 8, 3))
-        assert executor.metric_store is store
+        assert executor.generation_db is store
         assert store.current_epoch() == epoch
     finally:
         ledger.close()

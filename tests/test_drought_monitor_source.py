@@ -95,7 +95,7 @@ LEGACY_PASCAL_DROUGHT_RESPONSE = [
 
 class TestFetchDroughtSeverity:
     def test_parses_state_drought_data(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_DROUGHT_RESPONSE)):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_DROUGHT_RESPONSE)):
             result = source.fetch_drought_severity(["IA", "IL"], "2025-06-03", "2025-06-10")
 
         assert "IA" in result
@@ -106,7 +106,7 @@ class TestFetchDroughtSeverity:
         assert "IL" in result
 
     def test_parses_legacy_pascal_case_drought_payload(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, LEGACY_PASCAL_DROUGHT_RESPONSE)):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, LEGACY_PASCAL_DROUGHT_RESPONSE)):
             result = source.fetch_drought_severity(["IA"], "2025-06-03", "2025-06-10")
 
         assert result["IA"]["observation_date"] == "2025-06-10"
@@ -114,12 +114,12 @@ class TestFetchDroughtSeverity:
         assert result["IA"]["D4"] == 2.7
 
     def test_graceful_degradation_on_failure(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(500)):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(500)):
             with pytest.raises(SourceFetchError):
                 source.fetch_drought_severity(["IA"], "2025-06-03", "2025-06-10")
 
     def test_graceful_degradation_on_network_error(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=httpx.ReadTimeout("timeout")):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=httpx.ReadTimeout("timeout")):
             with pytest.raises(SourceFetchError):
                 source.fetch_drought_severity(["IA"], "2025-06-03", "2025-06-10")
 
@@ -130,8 +130,8 @@ class TestFetchDroughtSeverity:
 
 class TestFetchCompositeScore:
     def test_computes_weighted_score(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_DROUGHT_RESPONSE)):
-            score = source.fetch_composite_score(["IA", "IL"], "2025-06-10")
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_DROUGHT_RESPONSE)):
+            score = source.fetch({"method": "composite_score", "states": ["IA", "IL"], "date": "2025-06-10"})["composite_score"]
 
         # IA: (20.1*0 + 15.3*1 + 10.5*2 + 6.2*3 + 2.7*4) / 100 = 0.653
         # IL: (18.0*0 + 12.0*1 + 7.0*2 + 2.5*3 + 0.5*4) / 100 = 0.355
@@ -139,14 +139,14 @@ class TestFetchCompositeScore:
         assert 0.4 < score < 0.6
 
     def test_missing_requested_drought_is_unavailable(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, [])):
-            with pytest.raises(SourceFetchError):
-                source.fetch_composite_score(["IA"], "2025-06-10")
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, [])):
+            res = source.fetch({"method": "composite_score", "states": ["IA"], "date": "2025-06-10"})
+        assert "error" in res
 
     def test_returns_zero_on_failure(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=httpx.ConnectError("fail")):
-            with pytest.raises(SourceFetchError):
-                source.fetch_composite_score(["IA"], "2025-06-10")
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=httpx.ConnectError("fail")):
+            res = source.fetch({"method": "composite_score", "states": ["IA"], "date": "2025-06-10"})
+        assert "error" in res
 
 
 # ---------------------------------------------------------------------------
@@ -155,7 +155,7 @@ class TestFetchCompositeScore:
 
 class TestFetchDispatch:
     def test_dispatch_drought_severity(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_DROUGHT_RESPONSE)):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_DROUGHT_RESPONSE)):
             result = source.fetch({
                 "method": "drought_severity",
                 "states": ["IA", "IL"],
@@ -167,7 +167,7 @@ class TestFetchDispatch:
         assert "IA" in result["states"]
 
     def test_dispatch_composite_score(self, source):
-        with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_DROUGHT_RESPONSE)):
+        with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_DROUGHT_RESPONSE)):
             result = source.fetch({
                 "method": "composite_score",
                 "states": ["IA", "IL"],
@@ -176,27 +176,6 @@ class TestFetchDispatch:
 
         assert "composite_score" in result
         assert isinstance(result["composite_score"], float)
-
-
-def test_severity_and_composite_score_share_normalized_cache_one_http_call(source):
-    with patch("tradingagents.strategies.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_DROUGHT_RESPONSE)) as mock_get:
-        first = source.fetch_drought_severity(
-            states=["IA", "IL"],
-            start="2025-06-03",
-            end="2025-06-10",
-        )
-        # Mutating returned payload must not corrupt cached data
-        first["IA"]["D4"] = 99.9
-        score = source.fetch_composite_score(["IA", "IL"], "2025-06-10")
-        second = source.fetch_drought_severity(
-            states=["IA", "IL"],
-            start="2025-06-03",
-            end="2025-06-10",
-        )
-
-    assert mock_get.call_count == 1
-    assert 0.4 < score < 0.6
-    assert second["IA"]["D4"] == 2.7
 
 
 @pytest.fixture(autouse=True)

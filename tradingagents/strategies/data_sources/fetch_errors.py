@@ -124,8 +124,13 @@ def source_date(value: Any) -> bool:
     """Provider dates must carry a valid ISO calendar day."""
     if not source_text(value) or len(value) < 10:
         return False
+    text = value.strip()
     try:
-        date.fromisoformat(value) if len(value) == 10 else datetime.fromisoformat(value)
+        if len(text) == 10:
+            date.fromisoformat(text)
+        else:
+            norm = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+            datetime.fromisoformat(norm)
         return True
     except ValueError:
         return False

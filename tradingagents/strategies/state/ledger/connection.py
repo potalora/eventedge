@@ -2,7 +2,7 @@
 
 Wraps ``GenerationDB`` (WAL mode, ``PRAGMA busy_timeout=10000``,
 ``PRAGMA foreign_keys=ON``, ``PRAGMA synchronous=FULL``) via shared
-``orchestration._io.connect_sqlite`` and enforces ``contextlib.closing``.
+``strategies._io.connect_sqlite`` and enforces ``contextlib.closing``.
 """
 
 from __future__ import annotations
@@ -15,13 +15,13 @@ from pathlib import Path
 import sqlite3
 from typing import Iterator, Mapping, TypeVar
 
-from tradingagents.strategies.execution.ids import (
+from tradingagents.strategies._io import connect_sqlite
+from tradingagents.strategies.ids import (
     canonical_json as _canonical_json,
     canonical_json_value as _canonical_json_value,
     stable_id,
 )
-from tradingagents.strategies.orchestration._io import connect_sqlite
-from tradingagents.strategies.orchestration.trading_calendar import session_close
+from tradingagents.strategies.trading_calendar import session_close
 from tradingagents.strategies.state.generation_db import (
     DDL_STATEMENTS,
     DEFAULT_BUSY_TIMEOUT_MS,
@@ -116,7 +116,12 @@ def _date(value: str | date) -> date:
 
 
 def _datetime(value: str | datetime) -> datetime:
-    return value if isinstance(value, datetime) else datetime.fromisoformat(value)
+    if isinstance(value, datetime):
+        return value
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    return datetime.fromisoformat(text)
 
 
 def _encode(value: object) -> object:
@@ -296,18 +301,12 @@ class LedgerConnection:
                 ).fetchall()
                 if len(cohort_rows) == 1:
                     resolved_cohort = str(cohort_rows[0]["cohort_id"])
+                elif not cohort_rows:
+                    raise ValueError(f"not an initialized PortfolioLedger: {path}")
                 else:
-                    meta_row = conn.execute(
-                        "SELECT metadata_value FROM schema_metadata WHERE metadata_key = 'cohort_id'"
-                    ).fetchone()
-                    if meta_row is not None and len(cohort_rows) <= 1:
-                        resolved_cohort = str(meta_row["metadata_value"])
-                    elif not cohort_rows:
-                        raise ValueError(f"not an initialized PortfolioLedger: {path}")
-                    else:
-                        raise ValueError(
-                            f"cohort_id is required when opening multi-cohort database: {path}"
-                        )
+                    raise ValueError(
+                        f"cohort_id is required when opening multi-cohort database: {path}"
+                    )
             cash_row = conn.execute(
                 """SELECT amount FROM cash_events
                    WHERE cohort_id = ? AND event_type = 'opening'

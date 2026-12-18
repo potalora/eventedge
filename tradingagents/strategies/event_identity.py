@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, time, timezone
 from typing import Any
 
-from tradingagents.strategies.execution import stable_id
+from tradingagents.strategies.ids import stable_id
 
 
 ACTIVE_STRATEGY_NAMES = frozenset(
@@ -64,7 +64,7 @@ def earnings_calendar_observed_at(report_date: object, hour: object = None) -> d
     - ``"amc"`` / ``"dmh"`` / unknown: conservative XNYS session close on
       ``report_date`` (or 16:00 ET on non-sessions), never backdating release.
     """
-    from tradingagents.strategies.orchestration.trading_calendar import (
+    from tradingagents.strategies.trading_calendar import (
         _ET,
         is_session,
         session_close,

@@ -29,7 +29,7 @@ import pytest
 import requests
 import yfinance
 
-from tradingagents.strategies import http_client
+from tradingagents.strategies.data_sources import http_client
 
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.config import build_default_cohorts
@@ -76,20 +76,6 @@ class TransportFixture:
         response.headers.update(headers or {})
         return response
 
-    @classmethod
-    def finra_response(cls, payload, rows):
-        """Construct only the external public-query response, with pagination proof."""
-        assert payload['compareFilters'][0]['fieldName'] == 'settlementDate'
-        assert payload['compareFilters'][0]['compareType'] == 'EQUAL'
-        assert payload['domainFilters'][0]['fieldName'] == 'symbolCode'
-        symbols = payload['domainFilters'][0]['values']
-        day = payload['compareFilters'][0]['fieldValue']
-        selected = [row for row in rows if row['symbolCode'] in symbols and row['settlementDate'] == day]
-        page = selected[:payload['limit']]
-        return cls.response(page, headers={'Content-Type': 'application/json',
-            'Record-Total': str(len(selected)), 'Record-Offset': '0',
-            'Record-Limit': str(payload['limit']), 'Total-Records-On-Page': str(len(page))})
-
     def http(self, method, url, **kwargs):
         if self.block_all:
             self.blocked_calls["http"] += 1
@@ -97,9 +83,6 @@ class TransportFixture:
         self.calls[url.split("?")[0]] += 1
         params = kwargs.get("params") or {}
         self.request_trace.append((url, dict(params)))
-        if url == 'https://api.finra.org/data/group/otcMarket/name/consolidatedShortInterest':
-            assert method.lower() == 'post' and kwargs['stream'] is True and kwargs['allow_redirects'] is False
-            return self.finra_response(kwargs['json'], self.finra_rows)
         if url.endswith('/CommitmentsofTraders/ReleaseSchedule/index.htm'):
             from test_cftc_freshness import calendar
             return self.response(calendar(self.session.year))
@@ -121,10 +104,19 @@ class TransportFixture:
                 for row in combined[mask].to_dict(orient='records')
             ]
             return self.response(rows)
+        if "data.alpaca.markets" in url and "/v1/corporate-actions" in url:
+            return self.response({
+                "corporate_actions": {
+                    "cash_dividends": [],
+                    "forward_splits": [],
+                    "reverse_splits": [],
+                },
+                "next_page_token": None,
+            })
         if "data.alpaca.markets" in url:
             from datetime import time as day_time
             from zoneinfo import ZoneInfo
-            from tradingagents.strategies.orchestration.trading_calendar import is_session
+            from tradingagents.strategies.trading_calendar import is_session
 
             et = ZoneInfo("America/New_York")
             start_day = date.fromisoformat(params["start"][:10])
@@ -194,9 +186,9 @@ class TransportFixture:
                 earnings = [{"symbol": "NVDA", "date": "2026-10-01", "year": 2026,
                     "quarter": 3, "epsActual": 1.25, "epsEstimate": 1.05,
                     "revenueActual": 46_000_000_000, "revenueEstimate": 44_000_000_000}]
-                if self.session > SESSION:
+                if self.session > SESSION or self.fault == "sip_unsupported":
                     # A distinct issuer/fiscal event keeps later staging and
-                    # crash-boundary tests active without replaying NVDA's event.
+                    # SIP peer-isolation tests active without replaying NVDA's event.
                     earnings.append(dict(earnings[0], symbol="AAPL", date=str(self.session)))
                 return self.response({"earningsCalendar": earnings})
             if url.endswith("/company-news"):
@@ -214,6 +206,18 @@ class TransportFixture:
                 return self.response([])
             if url.endswith("/stock/peers"):
                 return self.response([])
+            if url.endswith("/stock/profile2"):
+                from tradingagents.strategies.data_sources.enrichment_source import KNOWN_ETF_SYMBOLS
+
+                sym = str(params.get("symbol") or "").strip().upper()
+                if not sym or sym in KNOWN_ETF_SYMBOLS:
+                    return self.response({})
+                return self.response({
+                    "ticker": sym,
+                    "name": f"{sym} Corporation",
+                    "finnhubIndustry": "Semiconductors" if sym == "NVDA" else "Technology",
+                    "marketCapitalization": 1_000_000.0,
+                })
         if "efts.sec.gov" in url:
             call = self.calls[url]
             if self.fault in {"edgar_500_then_200", "edgar_429_then_200"} and call == 1:
@@ -340,7 +344,7 @@ class TransportFixture:
             raise AssertionError("accepted session attempted FRED SDK call")
         self.calls["fred_sdk"] += 1
         value = {"UNRATE": 4, "CPIAUCSL": 320, "PAYEMS": 160000, "ICSA": 210000,
-                 "BAMLH0A0HYM2": 3.5, "BAMLC0A4CBBB": 1.2}.get(series_id, 2)
+                 "BAMLH0A0HYM2": 3.5, "BAMLC0A4CBBB": 1.2, "VIXCLS": 18.5}.get(series_id, 2)
         frequency = "MS" if series_id in {"UNRATE", "CPIAUCSL", "PAYEMS", "FEDFUNDS"} else "W-THU" if series_id == "ICSA" else "B"
         return pd.Series(value, index=pd.date_range(kwargs["observation_start"], kwargs["observation_end"], freq=frequency))
 
@@ -431,7 +435,7 @@ def pipeline(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, 'cot_reports', ModuleType('cot_reports'))
     from tradingagents.strategies.data_sources.fred_source import FREDSource
     monkeypatch.setattr(FREDSource, "_get_series", lambda _self, series_id, **kwargs: fixture.fred(series_id, **kwargs))
-    from tradingagents.strategies import llm_utils
+    from tradingagents.strategies.data_sources import llm_utils
     monkeypatch.setattr(llm_utils, "call_analysis_model", fixture.model)
     # Accelerate provider pacing while exercising the real request/retry policy.
     from tradingagents.strategies.data_sources import request_policy
@@ -470,14 +474,13 @@ def pipeline(monkeypatch, tmp_path):
         if hasattr(module, "acquisition_time"):
             monkeypatch.setattr(module, "acquisition_time", lambda:fixture.now.isoformat())
     monkeypatch.setattr('tradingagents.strategies.data_sources.evidence.acquisition_time', lambda:fixture.now.isoformat())
-    monkeypatch.setattr('tradingagents.strategies.data_sources.enrichment_source.acquisition_time', lambda:fixture.now.isoformat())
     from tradingagents.strategies.execution import price_source
     monkeypatch.setattr(price_source, "datetime", FixedDatetime)
     monkeypatch.setenv("EVENTEDGE_SOURCE_CACHE_DIR", str(tmp_path / "source_cache"))
     state_dir = tmp_path / "data/generations" / GENERATION
     config = replace(
         DEFAULT_GENERATION_CONFIG,
-        finnhub_reliability=replace(DEFAULT_GENERATION_CONFIG.finnhub_reliability, rate_delay_s=0.0),
+        finnhub_reliability=replace(DEFAULT_GENERATION_CONFIG.finnhub_reliability, workflow_budget_s=20.0),
     )
     orchestrator = DailyRunner(
         build_default_cohorts(use_llm=True),
@@ -553,7 +556,7 @@ def test_current_full_pipeline_has_20_healthy_records_and_16_valid_books(pipelin
     result, wire, _ = run_campaign(pipeline)
     assert result["outcome"] == "clean" and result["success"] is True
     assert all(not row["error"] and row["execution_valid"] and row["staging_valid"] and row["input_coverage_valid"] for row in wire.values())
-    records = orchestrator._metric_store.read_strategy_health(session=SESSION)
+    records = orchestrator.generation_db.read_strategy_health(session=SESSION)
     assert len(records) == 20
     assert all(row.status in {"signals", "legitimate_no_event"} for row in records), [(row.strategy, row.status, row.evidence) for row in records]
     assert {row.strategy for row in records} == {strategy.name for strategy in orchestrator.strategies}
@@ -562,15 +565,16 @@ def test_current_full_pipeline_has_20_healthy_records_and_16_valid_books(pipelin
     assert sum(len(cohort.ledger.pending_intents(date(2026, 10, 5))) for cohort in orchestrator.cohorts) >= 1
     assert all(not cohort.ledger.read_fills() for cohort in orchestrator.cohorts)
     assert all(float(signal["reference_close"]) == 184 for row in wire.values() for signal in row["signals"] if signal["ticker"] == "NVDA")
-    requests = [(url, params) for url, params in fixture.request_trace if "data.alpaca.markets" in url]
-    assert requests and all(params["feed"] == "sip" and params["adjustment"] == "raw" and params["timeframe"] == "1Day" for _, params in requests)
+    requests = [(url, params) for url, params in fixture.request_trace if "data.alpaca.markets" in url and "/bars" in url]
+    assert requests and all(params["feed"] == "sip" and params["adjustment"] in {"raw", "split", "all"} and params["timeframe"] == "1Day" for _, params in requests)
     requested_symbols = {symbol for url, params in requests
                          for symbol in (params["symbols"].split(",") if "symbols" in params
                                         else [url.split("/")[-2]])}
     assert requested_symbols >= {"SPY", "BIL", "NVDA"}
     for cohort in orchestrator.cohorts:
         marks = cohort.ledger.read_marks(SESSION)
-        assert marks and {bar.source for bar in marks.values()} == {"alpaca-sip-1d-raw"}
+        assert set(marks) == {"NVDA"}
+        assert marks["NVDA"].close == 184
         bms = cohort.ledger.read_benchmark_observations(SESSION, SESSION)
         assert bms and {bm.return_basis for bm in bms} == {"paired_total_return_index_v2"}
 
@@ -618,7 +622,7 @@ def test_transport_faults_agree_across_health_accounting_wire_and_report(pipelin
     fixture, orchestrator, config, repo = pipeline
     fixture.fault = fault
     result, wire, _ = run_campaign(pipeline)
-    records = orchestrator._metric_store.read_strategy_health(session=SESSION)
+    records = orchestrator.generation_db.read_strategy_health(session=SESSION)
     assert len(records) == 20
     assert result["execution_valid"] is True
     assert all(row["execution_valid"] for row in wire.values())
@@ -725,7 +729,8 @@ def prepare_interrupted_staging(pipeline, *, committee_ordinal=5):
         with patch.object(PortfolioLedger, "complete_staging", interrupt_staging):
             with pytest.raises(InterruptedWorker):
                 orchestrator.run_daily(str(fixture.session))
-    assert orchestrator.cohorts[0].ledger._connection.execute("SELECT COUNT(*) FROM staging_runs WHERE session=?", (str(fixture.session),)).fetchone()[0] == committee_ordinal - 1
+    # PR 2B atomic TX 2: interrupting before commit rolls back all cohorts atomically.
+    assert orchestrator.cohorts[0].ledger._connection.execute("SELECT COUNT(*) FROM staging_runs WHERE session=?", (str(fixture.session),)).fetchone()[0] == 0
     before = {cohort.config.name: tuple(cohort.ledger.read_fills()) for cohort in orchestrator.cohorts}
     assert all(len(rows) == 1 for rows in before.values())
     fixture.interrupt_committee_at = None

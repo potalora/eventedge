@@ -14,7 +14,6 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
-import inspect
 import logging
 import math
 import os
@@ -23,23 +22,29 @@ from typing import Any
 
 import pandas as pd
 
+from tradingagents.strategies._io import SECRET_ENV_ALLOWLIST, SOURCE_TAXONOMY
 from tradingagents.strategies.config import ConfigValidationError, USASpendingConfig
 from tradingagents.strategies.data_sources.fetch_errors import (
     SourceFetchError,
     source_fetch_error,
     source_number,
 )
+from tradingagents.strategies.data_sources.http_client import get_http_client, strip_url_query
 from tradingagents.strategies.data_sources.registry import (
     DataSourceRegistry,
     build_default_registry,
 )
-from tradingagents.strategies.data_sources.request_policy import provider_budget
-from tradingagents.strategies.http_client import get_http_client, strip_url_query
+from tradingagents.strategies.data_sources.request_policy import (
+    current_provider_deadline,
+    provider_budget,
+)
+from tradingagents.strategies.data_sources.usaspending_source import (
+    DEFAULT_MAX_DETAIL_LOOKUPS,
+)
 from tradingagents.strategies.modules.earnings_call import earnings_priority_key
 from tradingagents.strategies.modules.supply_chain import get_supply_chain_universe
-from tradingagents.strategies.modules.weather_ag import AG_TICKERS_FULL
-from tradingagents.strategies.orchestration._io import SOURCE_TAXONOMY
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.modules.weather_ag import AG_TICKERS_FULL, AG_TICKERS_WINTER
+from tradingagents.strategies.trading_calendar import (
     exchange_date,
     is_session,
     latest_completed_session,
@@ -56,6 +61,16 @@ YAHOO_RESEARCH_CORE_TICKERS: tuple[str, ...] = (
     "TLT",
 ) + tuple(AG_TICKERS_FULL.values())
 
+
+def _core_equity_tickers(end_date: str) -> list[str]:
+    """Return SPY/SHY/TLT plus seasonally eligible weather_ag tickers."""
+    month = date.fromisoformat(end_date).month
+    if 4 <= month <= 9:
+        return list(YAHOO_RESEARCH_CORE_TICKERS)
+    winter = tuple(v for k, v in AG_TICKERS_FULL.items() if k in AG_TICKERS_WINTER)
+    return ["SPY", "SHY", "TLT", *winter]
+
+
 # Canonical mapping from runtime data-source keys to _io.SOURCE_TAXONOMY names.
 _SOURCE_TAXONOMY_ALIASES: dict[str, str] = {
     "yfinance": "yfinance_research",
@@ -71,10 +86,9 @@ _SOURCE_TAXONOMY_ALIASES: dict[str, str] = {
     "openbb": "yfinance_profile",
     "enrichment": "yfinance_profile",
     "yfinance_profile": "yfinance_profile",
-    "finra_short_interest": "finra_short_interest",
-    "ken_french": "ken_french",
     "alpaca_sip": "alpaca_sip",
-    "yfinance_actions_benchmarks": "yfinance_actions_benchmarks",
+    "alpaca_corporate_actions": "alpaca_corporate_actions",
+    "yfinance_actions_benchmarks": "alpaca_corporate_actions",
 }
 
 # Active strategy -> required Tier-2 strategy sources.
@@ -171,34 +185,37 @@ def _resolve_supply_chain_universe(ar_config: Mapping[str, Any]) -> list[str]:
     return list(get_supply_chain_universe(dict(ar_config) if ar_config else None))
 
 
-def _extract_prices_by_ticker(
-    prices_df: pd.DataFrame, tickers: Sequence[str]
-) -> dict[str, pd.DataFrame]:
-    """Extract per-ticker OHLCV DataFrames from a single- or MultiIndex yfinance frame."""
-    prices: dict[str, pd.DataFrame] = {}
-    if prices_df.empty:
-        return prices
-    if isinstance(prices_df.columns, pd.MultiIndex):
-        for ticker in tickers:
-            try:
-                ticker_df = prices_df.xs(ticker, level=1, axis=1)
-                if not ticker_df.empty:
-                    prices[ticker] = ticker_df
-            except (KeyError, ValueError):
-                pass
-    elif len(tickers) == 1:
-        prices[tickers[0]] = prices_df
-    return prices
+def _resolve_usaspending_config(config: Any, ar_config: Mapping[str, Any]) -> USASpendingConfig:
+    raw = getattr(config, "usaspending", None)
+    if raw is None and "usaspending" in ar_config:
+        raw = ar_config["usaspending"]
+        if raw is None:
+            raise ConfigValidationError("usaspending must be a mapping")
+    if raw is None:
+        return USASpendingConfig()
+    if isinstance(raw, USASpendingConfig):
+        return raw
+    if isinstance(raw, Mapping):
+        return USASpendingConfig.from_dict(raw)
+    raise ConfigValidationError("usaspending must be a mapping or USASpendingConfig")
 
 
-def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return kwarg in params or any(
-        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
-    )
+def _latest_available_at(rows: Sequence[Any]) -> str | None:
+    times = [str(row["available_at"]) for row in rows if isinstance(row, Mapping) and row.get("available_at")]
+    return max(times) if times else None
+
+
+def _finalize_tier2_failures(
+    result: dict[str, Any],
+    failures: Sequence[str],
+    failure_details: Sequence[tuple[str, int | None, int]],
+    *,
+    has_partial: bool,
+) -> dict[str, Any]:
+    if failures:
+        result["error"] = "; ".join(failures)
+        result["_coverage"] = _tier2_aggregated_coverage(failure_details, has_partial=has_partial)
+    return result
 
 
 def _has_usable_close_history(frame: pd.DataFrame | None) -> bool:
@@ -366,17 +383,15 @@ def _extract_enabled_and_registry_cfg(config: Any) -> tuple[tuple[str, ...], Any
 
     if isinstance(config, GenerationConfig):
         return config.enabled_strategies, config
-    if isinstance(config, Mapping):
-        ar_cfg = dict(config.get("autoresearch", config))
-        enabled = tuple(ar_cfg.get("enabled_strategies") or STRATEGY_REQUIRED_SOURCES.keys())
-        return enabled, ar_cfg
     return tuple(STRATEGY_REQUIRED_SOURCES.keys()), {}
 
 
 def _required_tier2_sources(enabled_strategies: Sequence[str]) -> tuple[str, ...]:
-    required: set[str] = {"yfinance", "fred"}
+    required: set[str] = {"fred"}
     for strat in enabled_strategies:
-        required.update(STRATEGY_REQUIRED_SOURCES.get(str(strat), ()))
+        for src in STRATEGY_REQUIRED_SOURCES.get(str(strat), ()):
+            if src != "yfinance":
+                required.add(src)
     return tuple(sorted(required))
 
 
@@ -394,8 +409,6 @@ def _credential_status(config: Any, env: Mapping[str, str]) -> dict[str, bool]:
 
 def _sanitize_probe_error(text: Any) -> str:
     """Redact allowlisted secret values before stripping URL query strings and truncating."""
-    from tradingagents.cli import SECRET_ENV_ALLOWLIST
-
     cleaned = str(text or "")
     for key in SECRET_ENV_ALLOWLIST:
         if key == "GEMINI_BASE_URL":
@@ -479,7 +492,7 @@ def _probe_gemini_models(
 ) -> dict[str, dict[str, Any]]:
     """Run tiny 1-word read-only generateContent checks via ``_call_gemini_direct``."""
     from tradingagents.strategies.config import GenerationConfig
-    from tradingagents.strategies.llm_utils import (
+    from tradingagents.strategies.data_sources.llm_utils import (
         GEMINI_DEFAULT_BASE_URL,
         GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
         GeminiClient,
@@ -489,13 +502,6 @@ def _probe_gemini_models(
 
     if isinstance(config, GenerationConfig):
         raw_models = (config.thesis_model, config.portfolio_committee_model, config.bounded_model)
-    elif isinstance(config, Mapping):
-        ar = config.get("autoresearch", config)
-        raw_models = (
-            ar.get("thesis_model", "gemini-4-neon"),
-            ar.get("portfolio_committee_model", "gemini-4-neon"),
-            ar.get("bounded_model", "gemini-4-hydrogen"),
-        )
     else:
         raw_models = ("gemini-4-neon", "gemini-4-hydrogen")
     models = list(dict.fromkeys(str(m).strip() for m in raw_models if m))
@@ -583,11 +589,20 @@ def probe_live_sources(
     def _remaining() -> float:
         return max(0.0, overall_deadline - time.monotonic())
 
+    from tradingagents.strategies.execution.alpaca_daily_bar import (
+        HISTORICAL_DELAY,
+        AlpacaHistoricalSIPSource,
+    )
+    from tradingagents.strategies.execution.price_source import (
+        AlpacaCorporateActionsSource,
+        build_price_source,
+    )
+
     now_utc = datetime.now(timezone.utc)
     today_et = exchange_date(now_utc)
     if session is None:
         tier2_end = today_et
-        alpaca_session = latest_completed_session(now_utc - timedelta(minutes=15))
+        alpaca_session = latest_completed_session(now_utc - HISTORICAL_DELAY)
     else:
         parsed_session = (
             session
@@ -597,99 +612,39 @@ def probe_live_sources(
         tier2_end = parsed_session
         if (
             is_session(parsed_session)
-            and session_close(parsed_session) + timedelta(minutes=15) <= now_utc
+            and session_close(parsed_session) + HISTORICAL_DELAY <= now_utc
         ):
             alpaca_session = parsed_session
         else:
-            alpaca_session = latest_completed_session(now_utc - timedelta(minutes=15))
+            alpaca_session = latest_completed_session(now_utc - HISTORICAL_DELAY)
 
     session_str = tier2_end.isoformat()
     vintage_str = today_et.isoformat()
     credentials = _credential_status(config, os.environ)
     enabled_strategies, _ = _extract_enabled_and_registry_cfg(config)
     tier2_sources = _required_tier2_sources(enabled_strategies)
+    svc = DataAcquisitionService(config, price_source=build_price_source(config))
 
-    def _probe_alpaca_sip() -> dict[str, Any]:
+    def _run_probe(
+        label: str,
+        fn: Any,
+        cred_key: str | None = None,
+        extra: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         t0 = time.monotonic()
-        alpaca_extra = {"symbol": "SPY", "session": alpaca_session.isoformat()}
-        if not credentials["alpaca"]:
+        if cred_key and not credentials.get(cred_key):
             return _probe_fail(
                 "missing_credentials",
-                "Missing ALPACA_API_KEY or ALPACA_SECRET_KEY",
+                f"Missing credentials for {cred_key}",
                 elapsed_s=round(time.monotonic() - t0, 3),
-                extra=alpaca_extra,
+                extra=extra,
             )
-        if _remaining() <= 0.0:
-            return _probe_fail("timeout", "probe deadline exhausted", elapsed_s=0.0, extra=alpaca_extra)
-        try:
-            from tradingagents.strategies.execution.alpaca_daily_bar import (
-                AlpacaHistoricalSIPSource,
-            )
-
-            source = AlpacaHistoricalSIPSource()
-            with provider_budget("alpaca", overall_deadline, max_attempts=2):
-                res = source.fetch_daily_bar("SPY", alpaca_session)
-            elapsed = round(time.monotonic() - t0, 3)
-            if res.failure is None and res.bar is not None:
-                return {
-                    "ok": True,
-                    "status": "ok",
-                    "symbol": "SPY",
-                    "session": alpaca_session.isoformat(),
-                    "close": str(res.bar.close),
-                    "elapsed_s": elapsed,
-                }
-            reason = res.reason_code or (
-                res.failure.value if res.failure is not None else "provider_error"
-            )
-            return _probe_fail(
-                reason,
-                f"Alpaca SIP SPY bar probe failed ({reason})",
-                http_status=res.http_status,
-                elapsed_s=elapsed,
-                extra=alpaca_extra,
-            )
-        except Exception as exc:
-            safe = source_fetch_error("Alpaca SIP probe failed", exc)
-            return _probe_fail(
-                safe.reason_code,
-                safe,
-                http_status=safe.http_status,
-                elapsed_s=round(time.monotonic() - t0, 3),
-                extra=alpaca_extra,
-            )
-
-    def _probe_yfinance_actions_benchmarks() -> dict[str, Any]:
-        t0 = time.monotonic()
-        extra = {"symbol": "SPY", "session": alpaca_session.isoformat()}
         if _remaining() <= 0.0:
             return _probe_fail("timeout", "probe deadline exhausted", elapsed_s=0.0, extra=extra)
         try:
-            from tradingagents.strategies.execution.price_source import (
-                YahooActionsBenchmarksSource,
-            )
-
-            source = YahooActionsBenchmarksSource()
-            closes = source.get_total_return_closes(["SPY"], alpaca_session, alpaca_session)
-            elapsed = round(time.monotonic() - t0, 3)
-            obs = closes.get(("SPY", alpaca_session))
-            if obs is None:
-                return _probe_fail(
-                    "invalid_response",
-                    f"missing adjusted close SPY/{alpaca_session}",
-                    elapsed_s=elapsed,
-                    extra=extra,
-                )
-            return {
-                "ok": True,
-                "status": "ok",
-                "symbol": "SPY",
-                "session": alpaca_session.isoformat(),
-                "close": str(obs.close),
-                "elapsed_s": elapsed,
-            }
+            return fn(t0)
         except Exception as exc:
-            safe = source_fetch_error("Yahoo actions/benchmarks probe failed", exc)
+            safe = source_fetch_error(f"{label} probe failed", exc)
             return _probe_fail(
                 safe.reason_code,
                 safe,
@@ -698,96 +653,93 @@ def probe_live_sources(
                 extra=extra,
             )
 
-    svc = DataAcquisitionService(config)
-
     def _classify_tier2_dict(payload: Any, elapsed_s: float) -> dict[str, Any]:
         if not isinstance(payload, Mapping) or not payload:
             return _probe_fail("invalid_response", "empty or invalid source payload", elapsed_s=elapsed_s)
         cov = payload.get("_coverage") if isinstance(payload.get("_coverage"), Mapping) else {}
         if payload.get("off_season_skipped") is True and not payload.get("error"):
-            out: dict[str, Any] = {
+            return {
                 "ok": True,
                 "status": "off_season_skipped",
                 "elapsed_s": elapsed_s,
+                **({"reason": str(cov["reason"])} if cov.get("reason") else {}),
             }
-            if cov.get("reason"):
-                out["reason"] = str(cov["reason"])
-            return out
         if not is_source_available(payload):
             reason = str(cov.get("reason_code") or "provider_error")
             http_status = cov.get("http_status") if isinstance(cov.get("http_status"), int) else None
-            err_msg = payload.get("error") or f"source unavailable ({reason})"
-            return _probe_fail(reason, err_msg, http_status=http_status, elapsed_s=elapsed_s)
+            return _probe_fail(
+                reason,
+                payload.get("error") or f"source unavailable ({reason})",
+                http_status=http_status,
+                elapsed_s=elapsed_s,
+            )
         return {"ok": True, "status": "ok", "elapsed_s": elapsed_s}
 
+    alpaca_extra = {"symbol": "SPY", "session": alpaca_session.isoformat()}
+
+    def _probe_alpaca_sip(t0: float) -> dict[str, Any]:
+        with provider_budget("alpaca", overall_deadline, max_attempts=2):
+            res = AlpacaHistoricalSIPSource().fetch_daily_bar("SPY", alpaca_session)
+        elapsed = round(time.monotonic() - t0, 3)
+        if res.failure is None and res.bar is not None:
+            return {"ok": True, "status": "ok", **alpaca_extra, "close": str(res.bar.close), "elapsed_s": elapsed}
+        reason = res.reason_code or (res.failure.value if res.failure is not None else "provider_error")
+        return _probe_fail(reason, f"Alpaca SIP SPY bar probe failed ({reason})", http_status=res.http_status, elapsed_s=elapsed, extra=alpaca_extra)
+
+    def _probe_alpaca_corporate_actions(t0: float) -> dict[str, Any]:
+        with provider_budget("alpaca", overall_deadline, max_attempts=2):
+            actions = AlpacaCorporateActionsSource().get_corporate_actions(["SPY"], alpaca_session)
+        elapsed = round(time.monotonic() - t0, 3)
+        return {"ok": True, "status": "ok", **alpaca_extra, "actions": len(actions), "elapsed_s": elapsed}
+
+    def _probe_usaspending(src: Any, t0: float) -> dict[str, Any]:
+        usa_cfg = _resolve_usaspending_config(config, svc.ar_config)
+        contracts = src.get_recent_large_contracts(
+            min_amount=float(usa_cfg.min_fetch_amount or 50_000_000.0),
+            days_back=7,
+            as_of=session_str,
+            max_pages=1,
+            max_detail_lookups=0,
+            budget_seconds=max(0.05, _remaining()),
+        )
+        elapsed = round(time.monotonic() - t0, 3)
+        if not isinstance(contracts, list):
+            return _probe_fail("invalid_response", "invalid USASpending contracts response", elapsed_s=elapsed)
+        return {"ok": True, "status": "ok", "elapsed_s": elapsed}
+
+    def _probe_finnhub(src: Any, t0: float) -> dict[str, Any]:
+        date_from = (tier2_end - timedelta(days=7)).isoformat()
+        earnings = src.fetch_recent_earnings(date_from, session_str, deadline=overall_deadline)
+        elapsed = round(time.monotonic() - t0, 3)
+        if not isinstance(earnings, list):
+            return _probe_fail("invalid_response", "invalid Finnhub earnings response", elapsed_s=elapsed)
+        return {"ok": True, "status": "ok", "elapsed_s": elapsed}
+
+    tier2_probe_table: dict[str, Any] = {
+        "cftc": lambda _src, t0: _classify_tier2_dict(svc.fetch_cftc_data(session_str, vintage_as_of=vintage_str), round(time.monotonic() - t0, 3)),
+        "fred": lambda _src, t0: _classify_tier2_dict(svc.fetch_fred_data((tier2_end - timedelta(days=30)).isoformat(), session_str), round(time.monotonic() - t0, 3)),
+        "drought_monitor": lambda _src, t0: _classify_tier2_dict(svc.fetch_drought_data(session_str, vintage_as_of=vintage_str), round(time.monotonic() - t0, 3)),
+        "noaa": lambda _src, t0: _classify_tier2_dict(svc.fetch_noaa_data(session_str, vintage_as_of=vintage_str), round(time.monotonic() - t0, 3)),
+        "usda": lambda _src, t0: _classify_tier2_dict(svc.fetch_usda_data(session_str, vintage_as_of=vintage_str), round(time.monotonic() - t0, 3)),
+        "usaspending": _probe_usaspending,
+        "finnhub": _probe_finnhub,
+    }
+
     def _probe_tier2_source(name: str) -> dict[str, Any]:
-        t0 = time.monotonic()
-        try:
+        def _exec(t0: float) -> dict[str, Any]:
             src = svc.registry.get(name)
             if src is None:
                 return _probe_fail("unavailable", f"{name} source not registered", elapsed_s=round(time.monotonic() - t0, 3))
-            if name in ("finnhub", "fred", "usda") and not credentials[name]:
-                return _probe_fail("missing_credentials", f"Missing credentials for {name}", elapsed_s=round(time.monotonic() - t0, 3))
             if not src.is_available():
                 reason = "missing_credentials" if getattr(src, "requires_api_key", False) else "unavailable"
                 return _probe_fail(reason, f"{name} source unavailable", elapsed_s=round(time.monotonic() - t0, 3))
-            rem = _remaining()
-            if rem <= 0.0:
-                return _probe_fail("timeout", "probe deadline exhausted", elapsed_s=0.0)
-
-            dict_fetchers = {
-                "cftc": lambda: svc.fetch_cftc_data(session_str, vintage_as_of=vintage_str),
-                "fred": lambda: svc.fetch_fred_data((tier2_end - timedelta(days=30)).isoformat(), session_str),
-                "drought_monitor": lambda: svc.fetch_drought_data(session_str, vintage_as_of=vintage_str),
-                "noaa": lambda: svc.fetch_noaa_data(session_str, vintage_as_of=vintage_str),
-                "usda": lambda: svc.fetch_usda_data(session_str, vintage_as_of=vintage_str),
-            }
-            with provider_budget(name, overall_deadline, max_attempts=2):
-                if name in dict_fetchers:
-                    return _classify_tier2_dict(dict_fetchers[name](), round(time.monotonic() - t0, 3))
-                if name == "usaspending":
-                    raw_usa = (
-                        config.usaspending
-                        if hasattr(config, "usaspending")
-                        else (svc.ar_config.get("usaspending") if isinstance(svc.ar_config, Mapping) else None)
-                    )
-                    if isinstance(raw_usa, USASpendingConfig):
-                        min_amt = float(raw_usa.min_fetch_amount or 50_000_000.0)
-                    elif isinstance(raw_usa, Mapping):
-                        min_amt = float(USASpendingConfig.from_dict(raw_usa).min_fetch_amount or 50_000_000.0)
-                    else:
-                        min_amt = 50_000_000.0
-                    contracts = src.get_recent_large_contracts(
-                        min_amount=min_amt,
-                        days_back=7,
-                        as_of=session_str,
-                        max_pages=1,
-                        max_detail_lookups=0,
-                        budget_seconds=max(0.05, _remaining()),
-                    )
-                    elapsed = round(time.monotonic() - t0, 3)
-                    if not isinstance(contracts, list):
-                        return _probe_fail("invalid_response", "invalid USASpending contracts response", elapsed_s=elapsed)
-                    return {"ok": True, "status": "ok", "elapsed_s": elapsed}
-                if name == "finnhub":
-                    date_from = (tier2_end - timedelta(days=7)).isoformat()
-                    earnings = src.fetch_recent_earnings(date_from, session_str, deadline=overall_deadline)
-                    elapsed = round(time.monotonic() - t0, 3)
-                    if not isinstance(earnings, list):
-                        return _probe_fail("invalid_response", "invalid Finnhub earnings response", elapsed_s=elapsed)
-                    return {"ok": True, "status": "ok", "elapsed_s": elapsed}
-                if name == "yfinance":
-                    yf_start = (tier2_end - timedelta(days=14)).isoformat()
-                    yf_end = (tier2_end + timedelta(days=1)).isoformat()
-                    df = src.fetch_prices(["SPY"], yf_start, yf_end)
-                    elapsed = round(time.monotonic() - t0, 3)
-                    if not isinstance(df, pd.DataFrame) or df.empty:
-                        return _probe_fail("invalid_response", "empty yfinance price frame", elapsed_s=elapsed)
-                    return {"ok": True, "status": "ok", "elapsed_s": elapsed}
+            handler = tier2_probe_table.get(name)
+            if handler is None:
                 return _probe_fail("provider_error", f"unsupported Tier-2 probe source {name}", elapsed_s=round(time.monotonic() - t0, 3))
-        except Exception as exc:
-            safe = source_fetch_error(f"{name} probe failed", exc)
-            return _probe_fail(safe.reason_code, safe, http_status=safe.http_status, elapsed_s=round(time.monotonic() - t0, 3))
+            with provider_budget(name, overall_deadline, max_attempts=2):
+                return handler(src, t0)
+
+        return _run_probe(name, _exec, cred_key=name if name in ("finnhub", "fred", "usda") else None)
 
     def _gather_error(name: str, exc: Exception) -> dict[str, Any]:
         safe = source_fetch_error(f"{name} probe failed", exc)
@@ -795,8 +747,8 @@ def probe_live_sources(
 
     tier1 = _gather_with_timeout(
         {
-            "alpaca_sip": (_probe_alpaca_sip, ()),
-            "yfinance_actions_benchmarks": (_probe_yfinance_actions_benchmarks, ()),
+            "alpaca_sip": (_run_probe, ("Alpaca SIP", _probe_alpaca_sip, "alpaca", alpaca_extra)),
+            "alpaca_corporate_actions": (_run_probe, ("Alpaca corporate actions", _probe_alpaca_corporate_actions, "alpaca", alpaca_extra)),
         },
         _remaining(),
         _gather_error,
@@ -837,6 +789,7 @@ class DataAcquisitionService:
         config: Any = None,
         *,
         registry: DataSourceRegistry | None = None,
+        price_source: Any | None = None,
     ) -> None:
         self.config = config
         if isinstance(config, Mapping):
@@ -849,6 +802,7 @@ class DataAcquisitionService:
             self.ar_config = {}
             registry_cfg = {}
         self.registry: DataSourceRegistry = registry or build_default_registry(registry_cfg)
+        self._price_source = price_source
         self.price_cache: dict[str, pd.DataFrame] = {}
         self.last_source_status: dict[str, dict[str, Any]] = {}
 
@@ -929,8 +883,11 @@ class DataAcquisitionService:
                 )
 
         data: dict[str, Any] = {}
-        # Sequential yfinance batch first (shared regime + weather_ag core prices)
-        if "yfinance" in requested and ("yfinance" in available or "yfinance" in overrides):
+        # Core equity batch via Alpaca SIP (keeps legacy data["yfinance"]["prices"] payload key).
+        has_sip_history = callable(getattr(self._price_source, "fetch_close_history", None))
+        if "yfinance" in requested and (
+            has_sip_history or "yfinance" in overrides or "fetch_yfinance_data" in self.__dict__
+        ):
             data["yfinance"] = _acquire(
                 "yfinance", _fn("yfinance", self.fetch_yfinance_data), (start_date, end_date)
             )
@@ -938,52 +895,27 @@ class DataAcquisitionService:
                 self.price_cache.update(data["yfinance"].get("prices", {}))
 
         # Parallel Tier-2 strategy API sources
+        vintage_args: tuple[Any, ...] = (end_date, vintage) if vintage is not None else (end_date,)
+        api_specs: dict[str, tuple[Any, tuple[Any, ...], dict[str, Any]]] = {
+            "fred": (self.fetch_fred_data, (start_date, end_date), {}),
+            "usaspending": (self.fetch_usaspending_data, (end_date,), {}),
+            "noaa": (self.fetch_noaa_data, vintage_args, {}),
+            "usda": (self.fetch_usda_data, vintage_args, {}),
+            "drought_monitor": (self.fetch_drought_data, vintage_args, {}),
+            "cftc": (self.fetch_cftc_data, vintage_args, {}),
+        }
         api_tasks: dict[str, tuple[Any, tuple[Any, ...]]] = {}
         if "finnhub" in requested and ("finnhub" in available or "finnhub" in overrides):
             finnhub_fetcher = _fn("finnhub", self.fetch_finnhub_data)
-            finnhub_kwargs: dict[str, Any] = {}
-            if prior_earnings_event_keys is not None and _accepts_kwarg(
-                finnhub_fetcher, "prior_earnings_event_keys"
-            ):
-                finnhub_kwargs["prior_earnings_event_keys"] = prior_earnings_event_keys
-            api_tasks["finnhub"] = (
-                _acquire,
-                ("finnhub", finnhub_fetcher, (end_date,), finnhub_kwargs),
+            finnhub_kwargs = (
+                {"prior_earnings_event_keys": prior_earnings_event_keys}
+                if prior_earnings_event_keys is not None
+                else {}
             )
-        if "fred" in requested and ("fred" in available or "fred" in overrides):
-            api_tasks["fred"] = (
-                _acquire,
-                ("fred", _fn("fred", self.fetch_fred_data), (start_date, end_date)),
-            )
-        if "usaspending" in requested and ("usaspending" in available or "usaspending" in overrides):
-            api_tasks["usaspending"] = (
-                _acquire,
-                ("usaspending", _fn("usaspending", self.fetch_usaspending_data), (end_date,)),
-            )
-        if "noaa" in requested and ("noaa" in available or "noaa" in overrides):
-            noaa_args = (end_date, vintage) if vintage is not None else (end_date,)
-            api_tasks["noaa"] = (
-                _acquire,
-                ("noaa", _fn("noaa", self.fetch_noaa_data), noaa_args),
-            )
-        if "usda" in requested and ("usda" in available or "usda" in overrides):
-            usda_args = (end_date, vintage) if vintage is not None else (end_date,)
-            api_tasks["usda"] = (
-                _acquire,
-                ("usda", _fn("usda", self.fetch_usda_data), usda_args),
-            )
-        if "drought_monitor" in requested and ("drought_monitor" in available or "drought_monitor" in overrides):
-            drought_args = (end_date, vintage) if vintage is not None else (end_date,)
-            api_tasks["drought_monitor"] = (
-                _acquire,
-                ("drought_monitor", _fn("drought_monitor", self.fetch_drought_data), drought_args),
-            )
-        if "cftc" in requested and ("cftc" in available or "cftc" in overrides):
-            cftc_args = (end_date, vintage) if vintage is not None else (end_date,)
-            api_tasks["cftc"] = (
-                _acquire,
-                ("cftc", _fn("cftc", self.fetch_cftc_data), cftc_args),
-            )
+            api_tasks["finnhub"] = (_acquire, ("finnhub", finnhub_fetcher, (end_date,), finnhub_kwargs))
+        for src_name, (default_fn, call_args, call_kwargs) in api_specs.items():
+            if src_name in requested and (src_name in available or src_name in overrides):
+                api_tasks[src_name] = (_acquire, (src_name, _fn(src_name, default_fn), call_args, call_kwargs))
 
         remaining = max(0.0, effective_deadline - time.monotonic())
         if api_tasks:
@@ -993,6 +925,24 @@ class DataAcquisitionService:
 
             fetched = _gather_with_timeout(api_tasks, remaining, _err)
             data.update(fetched)
+
+        # Zero-Yahoo VIX (R6): hydrate VIX from authenticated FRED VIXCLS and isolate
+        # missingness under vix_error (never polluting data["yfinance"]["error"]).
+        yf_bucket = data.get("yfinance")
+        if isinstance(yf_bucket, dict) and "vix" not in yf_bucket:
+            fred_payload = data.get("fred")
+            vix_series = (
+                fred_payload.get("VIXCLS")
+                if isinstance(fred_payload, Mapping)
+                else None
+            )
+            if isinstance(vix_series, pd.Series) and not vix_series.dropna().empty:
+                valid_vix = vix_series.dropna()
+                yf_bucket["vix"] = pd.DataFrame(
+                    {"Close": valid_vix.astype(float)}, index=valid_vix.index
+                )
+            else:
+                yf_bucket["vix_error"] = "FRED VIXCLS unavailable"
 
         # Record Tier-2 circuit-breaker source health snapshot
         self.last_source_status = {}
@@ -1015,170 +965,70 @@ class DataAcquisitionService:
         data["_source_taxonomy_status"] = dict(self.last_source_status)
         return data
 
-    def fetch_missing_prices(
+    def _fetch_sip_close_history(
         self,
-        tickers: list[str],
+        tickers: Sequence[str],
         start_date: str,
         end_date: str,
-        *,
-        strict: bool = False,
-        canary_ticker: str | None = None,
-    ) -> dict[str, pd.DataFrame]:
-        """Fetch missing research prices; candidate validation opts into explicit failures.
-
-        Legacy research acquisition remains best-effort. Strict callers must classify
-        source failures themselves rather than interpreting an empty cache as absence.
-        When ``strict=True``, a single missing symbol returns an empty/unclassified
-        ``invalid_response``, and a distinct ``canary_ticker`` is supplied, perform
-        one live ``[target, canary_ticker]`` probe to distinguish a Day-1 zero-row
-        symbol from a mid-session Yahoo outage.
-        """
-        from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
-
-        missing = [t for t in tickers if t and t not in self.price_cache]
-        if not missing:
-            return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
-        source = self.registry.get("yfinance")
-        if not isinstance(source, YFinanceSource):
-            if strict:
-                raise SourceFetchError("Yahoo research source unavailable")
-            return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
-
-        empty_error: SourceFetchError | None = None
-        prices_df: pd.DataFrame = pd.DataFrame()
-        try:
-            prices_df = source.fetch_prices(missing, start_date, end_date)
-            if strict and (not isinstance(prices_df, pd.DataFrame) or prices_df.empty):
-                # An empty download can be a swallowed HTTP/provider failure;
-                # do not manufacture per-symbol evidence from request cardinality.
-                empty_error = SourceFetchError(
-                    "Yahoo research history unavailable", reason_code="invalid_response"
-                )
-        except SourceFetchError as exc:
-            if not strict:
-                logger.warning("Tier-2 missing-price fetch failed for %s: %s", missing, exc)
-                return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
-            if exc.reason_code == "invalid_response" and not exc.failed_operations:
-                empty_error = exc
-            else:
-                raise
-        except Exception as exc:
-            if strict:
-                raise
-            logger.warning("Tier-2 missing-price fetch failed for %s: %s", missing, exc)
-            return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
-
-        if empty_error is not None:
-            target = missing[0] if len(missing) == 1 else ""
-            canary = (
-                canary_ticker.strip()
-                if isinstance(canary_ticker, str) and canary_ticker.strip()
-                else ""
-            )
-            if target and canary and canary.upper() != target.upper():
-                try:
-                    probe_df = source.fetch_prices([target, canary], start_date, end_date)
-                except SourceFetchError as probe_exc:
-                    probe_failed = getattr(probe_exc, "failed_operations", None) or {}
-                    if (
-                        probe_exc.reason_code == "invalid_response"
-                        and probe_failed.get(target) == "invalid_response"
-                        and canary not in probe_failed
-                    ):
-                        raise SourceFetchError(
-                            "Yahoo symbol history incomplete",
-                            reason_code="invalid_response",
-                            failed_operations={target: "invalid_response"},
-                        ) from None
-                    raise empty_error from None
-                except Exception:
-                    raise empty_error from None
-                probe_prices = (
-                    _extract_prices_by_ticker(probe_df, [target, canary])
-                    if isinstance(probe_df, pd.DataFrame)
-                    else {}
-                )
-                canary_ok = _has_usable_close_history(probe_prices.get(canary))
-                target_ok = _has_usable_close_history(probe_prices.get(target))
-                if canary_ok and target_ok:
-                    self.price_cache[target] = probe_prices[target]
-                    return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
-                if canary_ok and not target_ok:
-                    raise SourceFetchError(
-                        "Yahoo symbol history incomplete",
-                        reason_code="invalid_response",
-                        failed_operations={target: "invalid_response"},
-                    ) from None
-            raise empty_error
-
-        self.price_cache.update(_extract_prices_by_ticker(prices_df, missing))
-        return {t: self.price_cache[t] for t in tickers if t in self.price_cache}
+    ) -> Any:
+        """Delegate split-adjusted close history to ``self._price_source`` under active deadline."""
+        price_source = getattr(self, "_price_source", None)
+        fetch_hist = getattr(price_source, "fetch_close_history", None)
+        if not callable(fetch_hist):
+            return None
+        start_d = date.fromisoformat(start_date)
+        end_d = date.fromisoformat(end_date)
+        outer_dl = current_provider_deadline("yfinance")
+        if outer_dl is not None and current_provider_deadline("alpaca") is None:
+            with provider_budget("alpaca", outer_dl):
+                return fetch_hist(tickers, start_d, end_d, adjustment="split")
+        return fetch_hist(tickers, start_d, end_d, adjustment="split")
 
     def fetch_yfinance_data(self, start_date: str, end_date: str) -> dict[str, Any]:
-        """Fetch Yahoo research prices for the 19 live core tickers + VIX."""
-        from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
-
-        source = self.registry.get("yfinance")
-        if not isinstance(source, YFinanceSource):
-            logger.warning("yfinance research source not available")
-            return {}
-
-        core_tickers = list(YAHOO_RESEARCH_CORE_TICKERS)
-        core_ticker_set = set(core_tickers)
-        result: dict[str, Any] = {}
-        failures: list[str] = []
-        failure_details: list[tuple[str, int | None, int]] = []
-
-        prices_outage = False
-        prices_failed_tickers: list[str] = []
-        logger.info("Fetching Yahoo research prices for %d live core tickers", len(core_tickers))
+        """Fetch split-adjusted core equity history via Alpaca SIP (zero Yahoo calls)."""
+        core_tickers = _core_equity_tickers(end_date)
+        logger.info("Fetching Alpaca SIP split-adjusted history for %d core tickers", len(core_tickers))
         try:
-            prices_df = source.fetch_prices(core_tickers, start_date, end_date)
+            history = self._fetch_sip_close_history(core_tickers, start_date, end_date)
         except Exception as exc:
-            error = source_fetch_error("Yahoo research history failed", exc)
-            failures.append(str(error))
-            failure_details.append((error.reason_code, error.http_status, error.attempts))
-            prices_df = error.partial_data.get("prices", pd.DataFrame())
-            failed_ops = getattr(error, "failed_operations", None) or {}
-            # SourceFetchError truncates failed_operations at 16 entries (islice(..., 16)).
-            # With 19 core tickers, hitting the 16-entry cap means additional tickers may
-            # also have failed, so fail closed as a full prices_outage.
-            if (
-                error.reason_code == "invalid_response"
-                and isinstance(failed_ops, Mapping)
-                and 0 < len(failed_ops) < 16
-                and set(failed_ops) < core_ticker_set
-                and all(reason == "invalid_response" for reason in failed_ops.values())
-            ):
-                prices_failed_tickers = sorted(str(tk) for tk in failed_ops)
-            else:
-                prices_outage = True
+            err = source_fetch_error("Alpaca SIP core history failed", exc)
+            return _tier2_error_payload(
+                err, extra={"prices": {}, "prices_outage": True}, has_partial=False
+            )
 
-        prices = _extract_prices_by_ticker(prices_df, core_tickers)
-        if not (set(prices) - set(prices_failed_tickers)):
-            prices_outage = True
+        if history is None or getattr(history, "provider_outage", False):
+            return {
+                "prices": {},
+                "prices_outage": True,
+                "error": "Alpaca SIP core equity history unavailable [provider_error]",
+                "_coverage": _tier2_error_coverage(
+                    status="unavailable", reason_code="provider_error"
+                ),
+            }
 
-        result["prices"] = prices
-        result["prices_outage"] = prices_outage
-        if prices_failed_tickers:
-            result["prices_failed_tickers"] = prices_failed_tickers
+        raw_closes = getattr(history, "closes", {}) or {}
+        prices = {
+            tk: raw_closes[tk]
+            for tk in core_tickers
+            if _has_usable_close_history(raw_closes.get(tk))
+        }
+        prices_failed_tickers = sorted(set(core_tickers) - set(prices))
+        prices_outage = not bool(prices)
         self.price_cache.update(prices)
 
-        try:
-            vix_df = source.fetch_vix(start_date, end_date)
-        except Exception as exc:
-            error = source_fetch_error("Yahoo VIX history failed", exc)
-            failures.append(str(error))
-            failure_details.append((error.reason_code, error.http_status, error.attempts))
-            vix_df = pd.DataFrame()
-        if not vix_df.empty:
-            result["vix"] = vix_df
-
-        if failures:
-            result["error"] = "; ".join(failures)
-            result["_coverage"] = _tier2_aggregated_coverage(
-                failure_details,
-                has_partial=bool(prices or "vix" in result),
+        result: dict[str, Any] = {
+            "prices": prices,
+            "prices_outage": prices_outage,
+        }
+        if prices_failed_tickers:
+            result["prices_failed_tickers"] = prices_failed_tickers
+            result["error"] = (
+                "Alpaca SIP core equity history incomplete "
+                f"({', '.join(prices_failed_tickers)}) [invalid_response]"
+            )
+            result["_coverage"] = _tier2_error_coverage(
+                status="partial" if prices else "unavailable",
+                reason_code="invalid_response",
             )
         return result
 
@@ -1258,7 +1108,7 @@ class DataAcquisitionService:
 
         ranked_earnings = sorted(valid_earnings, key=earnings_priority_key)
 
-        from tradingagents.strategies.orchestration.event_identity import (
+        from tradingagents.strategies.event_identity import (
             canonical_event_key,
             earnings_calendar_observed_at,
         )
@@ -1403,14 +1253,12 @@ class DataAcquisitionService:
         if chains:
             result["supply_chains"] = chains
 
-        if failures:
-            result["error"] = "; ".join(failures)
-            result["_coverage"] = _tier2_aggregated_coverage(
-                failure_details,
-                has_partial=any(
-                    key in result for key in ("transcripts", "disruption_news", "supply_chains")
-                ),
-            )
+        _finalize_tier2_failures(
+            result,
+            failures,
+            failure_details,
+            has_partial=any(key in result for key in ("transcripts", "disruption_news", "supply_chains")),
+        )
         result["coverage"] = {
             "contract": "finnhub-acquisition-v2",
             "status": "partial" if failures else "complete",
@@ -1454,15 +1302,12 @@ class DataAcquisitionService:
                 failures.append(f"FRED {label} [provider_error]")
                 failure_details.append(("provider_error", None, 0))
 
-        if failures:
-            result["error"] = "; ".join(failures)
-            result["_coverage"] = _tier2_aggregated_coverage(
-                failure_details,
-                has_partial=any(
-                    key not in {"error", "vintage", "_coverage"}
-                    for key in result
-                ),
-            )
+        _finalize_tier2_failures(
+            result,
+            failures,
+            failure_details,
+            has_partial=any(key not in {"error", "vintage", "_coverage"} for key in result),
+        )
         result["vintage"] = {
             "as_of": end_date,
             "realtime_start": end_date,
@@ -1480,26 +1325,17 @@ class DataAcquisitionService:
             return {}
         payload: dict[str, Any] = {}
         try:
-            raw_usa = getattr(self.config, "usaspending", None)
-            if raw_usa is None and "usaspending" in self.ar_config:
-                raw_usa = self.ar_config["usaspending"]
-                if raw_usa is None:
-                    raise ConfigValidationError("usaspending must be a mapping")
-            if raw_usa is None:
-                usa_cfg = USASpendingConfig()
-            elif isinstance(raw_usa, USASpendingConfig):
-                usa_cfg = raw_usa
-            elif isinstance(raw_usa, Mapping):
-                usa_cfg = USASpendingConfig.from_dict(raw_usa)
-            else:
-                raise ConfigValidationError("usaspending must be a mapping or USASpendingConfig")
+            usa_cfg = _resolve_usaspending_config(self.config, self.ar_config)
             assert usa_cfg.min_fetch_amount is not None
-            contracts = source.get_recent_large_contracts(
-                min_amount=float(usa_cfg.min_fetch_amount),
-                days_back=30,
-                as_of=trading_date,
-                max_pages=usa_cfg.max_pages,
-            )
+            usa_kwargs: dict[str, Any] = {
+                "min_amount": float(usa_cfg.min_fetch_amount),
+                "days_back": 30,
+                "as_of": trading_date,
+                "max_pages": usa_cfg.max_pages,
+            }
+            if usa_cfg.max_detail_lookups != DEFAULT_MAX_DETAIL_LOOKUPS:
+                usa_kwargs["max_detail_lookups"] = usa_cfg.max_detail_lookups
+            contracts = source.get_recent_large_contracts(**usa_kwargs)
             result = {"contracts": list(contracts)}
             if hasattr(contracts, "coverage"):
                 result["coverage"] = contracts.coverage
@@ -1507,17 +1343,41 @@ class DataAcquisitionService:
                 "data": result,
                 **({"coverage": contracts.coverage} if hasattr(contracts, "coverage") else {}),
             }
-            if (
-                hasattr(contracts, "coverage")
-                and contracts.coverage.get("issuer_attribution", {}).get("lookup_failures", 0) > 0
-            ):
-                payload["error"] = "USASpending recipient identity lookup failed"
-                payload["_coverage"] = _tier2_error_coverage(
-                    status="partial" if result["contracts"] else "unavailable",
-                    reason_code="provider_error",
-                    http_status=None,
-                    attempts=1,
-                )
+            if hasattr(contracts, "coverage") and isinstance(contracts.coverage, Mapping):
+                attr = contracts.coverage.get("issuer_attribution")
+                if isinstance(attr, Mapping):
+                    attempted = int(attr.get("detail_lookups_performed", 0))
+                    lookup_failures = int(attr.get("lookup_failures", 0))
+                    identity_mismatches = int(attr.get("identity_mismatches", 0))
+                    detail_lookups_skipped = int(attr.get("detail_lookups_skipped", 0))
+                    if (
+                        (
+                            lookup_failures > 0
+                            and (
+                                attempted <= 0
+                                or lookup_failures >= attempted
+                                or lookup_failures >= max(2, math.ceil(0.25 * attempted))
+                            )
+                        )
+                        or identity_mismatches > 0
+                        or detail_lookups_skipped > 0
+                    ):
+                        if identity_mismatches > 0:
+                            err_msg = "USASpending recipient identity mismatch detected"
+                            reason_code = "invalid_response"
+                        elif detail_lookups_skipped > 0:
+                            err_msg = "USASpending recipient identity detail lookup cap exceeded"
+                            reason_code = "provider_error"
+                        else:
+                            err_msg = "USASpending recipient identity lookup failed"
+                            reason_code = "provider_error"
+                        payload["error"] = err_msg
+                        payload["_coverage"] = _tier2_error_coverage(
+                            status="partial" if result["contracts"] else "unavailable",
+                            reason_code=reason_code,
+                            http_status=None,
+                            attempts=1,
+                        )
             return payload
         except Exception as exc:
             safe_error = source_fetch_error("USASpending contract fetch failed", exc)
@@ -1622,12 +1482,9 @@ class DataAcquisitionService:
                 )
                 failures.append(f"{commodity}: {err}")
                 failure_details.append((err.reason_code, err.http_status, err.attempts))
-        acq_times = [
-            str(row["available_at"])
-            for weeks in crop_progress.values()
-            for row in weeks
-            if isinstance(row, Mapping) and row.get("available_at")
-        ]
+        acquired = _latest_available_at(
+            [row for weeks in crop_progress.values() for row in weeks]
+        )
         result: dict[str, Any] = {
             "crop_progress": crop_progress,
             "coverage": {
@@ -1636,8 +1493,7 @@ class DataAcquisitionService:
                 "crops": crop_coverage,
             },
         }
-        if acq_times:
-            acquired = max(acq_times)
+        if acquired:
             result.update(available_at=acquired, acquired_at=acquired)
         if not active_commodities and not failures:
             result["off_season_skipped"] = True
@@ -1645,13 +1501,9 @@ class DataAcquisitionService:
                 "status": "ok",
                 "reason": "outside_declared_comparison_season",
             }
-        if failures:
-            result["error"] = "; ".join(failures)
-            result["_coverage"] = _tier2_aggregated_coverage(
-                failure_details,
-                has_partial=any(crop_progress.values()),
-            )
-        return result
+        return _finalize_tier2_failures(
+            result, failures, failure_details, has_partial=any(crop_progress.values())
+        )
 
     def fetch_drought_data(
         self, trading_date: str, vintage_as_of: str | None = None
@@ -1663,15 +1515,22 @@ class DataAcquisitionService:
         try:
             options = {"vintage_as_of": vintage_as_of} if vintage_as_of is not None else {}
             severity = source.fetch_drought_severity(end=trading_date, **options)
-            composite = source.fetch_composite_score(date=trading_date, **options)
-            result: dict[str, Any] = {"composite_score": composite, "states": severity}
-            acq_times = [
-                str(row["available_at"])
+            if not severity:
+                raise SourceFetchError("Drought Monitor observations unavailable", reason_code="invalid_response")
+            scores = [
+                (
+                    row.get("D1", 0) * 1
+                    + row.get("D2", 0) * 2
+                    + row.get("D3", 0) * 3
+                    + row.get("D4", 0) * 4
+                )
+                / 100.0
                 for row in severity.values()
-                if isinstance(row, Mapping) and row.get("available_at")
             ]
-            if acq_times:
-                acquired = max(acq_times)
+            composite = round(sum(scores) / len(scores), 3)
+            result: dict[str, Any] = {"composite_score": composite, "states": severity}
+            acquired = _latest_available_at(list(severity.values()))
+            if acquired:
                 result.update(available_at=acquired, acquired_at=acquired)
             return result
         except Exception as exc:
@@ -1699,21 +1558,35 @@ class DataAcquisitionService:
             err = source_fetch_error("CFTC COT acquisition failed", exc)
             return _tier2_error_payload(err)
         if isinstance(payload, dict) and payload.get("error") and "_coverage" not in payload:
+            valid_reasons = {
+                "invalid_response",
+                "http_error",
+                "timeout",
+                "transport_error",
+                "provider_error",
+            }
+            raw_reason = payload.get("reason_code")
             err_text = str(payload["error"])
-            reason = (
-                err_text
-                if err_text in {"invalid_response", "http_error", "timeout", "transport_error", "provider_error"}
-                else "provider_error"
-            )
+            if isinstance(raw_reason, str) and raw_reason in valid_reasons:
+                reason = raw_reason
+            elif err_text in valid_reasons:
+                reason = err_text
+            else:
+                reason = "provider_error"
+            raw_http = payload.get("http_status")
+            http_status = raw_http if type(raw_http) is int else None
+            raw_attempts = payload.get("attempts")
+            attempts = raw_attempts if type(raw_attempts) is int and raw_attempts >= 0 else 1
+            meta_keys = {"error", "_coverage", "reason_code", "http_status", "attempts"}
             payload = {
                 **payload,
                 "_coverage": _tier2_error_coverage(
                     status="partial"
-                    if any(key not in {"error", "_coverage"} for key in payload)
+                    if any(key not in meta_keys for key in payload)
                     else "unavailable",
                     reason_code=reason,
-                    http_status=None,
-                    attempts=1,
+                    http_status=http_status,
+                    attempts=attempts,
                 ),
             }
         return payload

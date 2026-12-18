@@ -92,7 +92,7 @@ class PortfolioLedger(
         immutable: bool = False,
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
     ) -> PortfolioLedger:
-        """Open an initialized v2 or v3 ledger in strict read-only mode (no writes)."""
+        """Open an initialized v3 ledger in strict read-only mode (no writes)."""
         db, path, resolved_cohort, conn = cls._open_readonly_connection(
             path_or_db,
             cohort_id=cohort_id,

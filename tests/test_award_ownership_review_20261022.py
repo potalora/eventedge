@@ -78,11 +78,10 @@ def test_native_private_and_unresolved_awards_remain_distinct_in_screening():
     by_uei = {c.metadata['recipient_uei']: c for c in population}
     assert by_uei['CZJKHV86FSB2'].ticker == 'OMC'
     assert by_uei['CZJKHV86FSB2'].journal_only is False
-    private, unknown = by_uei['SQLVDBFQ4SD8'], by_uei['T9G9DELGRKX5']
-    assert private.journal_only and private.ticker == ''
-    assert private.metadata['non_actionable_reason'] == 'verified_no_listed_target'
-    assert unknown.journal_only and unknown.ticker == ''
-    assert unknown.metadata['non_actionable_reason'] == 'unverified_recipient_issuer'
+    assert set(by_uei) == {'CZJKHV86FSB2'}
+    scope = population.admission_manifest['scope_exclusions']
+    assert scope['verified_no_listed_target'] == 1
+    assert scope['unverified_recipient_issuer'] == 1
 
 
 def test_recipient_name_alone_cannot_use_the_new_reviewed_crosswalk():

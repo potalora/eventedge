@@ -5,10 +5,19 @@ from datetime import date
 import hashlib
 import json
 import sqlite3
+from typing import Protocol
 
-from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
+from tradingagents.strategies.trading_calendar import XNYSCalendar
 from .models import METRIC_SCHEMA_VERSION, MetricEpoch
-from .store import MetricStore
+
+
+class EpochStoreProtocol(Protocol):
+    """Minimal storage interface required by ``EpochManager`` (0-SCC; no ``state/`` import)."""
+
+    def current_epoch(self, *, conn: sqlite3.Connection | None = None) -> MetricEpoch | None: ...
+    def save_epoch(self, epoch: MetricEpoch) -> None: ...
+    def close_epoch(self, epoch_id: str, end_session: date, reason: str, invalid: bool = False, *, conn: sqlite3.Connection | None = None) -> MetricEpoch: ...
+    def invalidate_epoch(self, epoch_id: str, end_session: date, reason: str, *, conn: sqlite3.Connection | None = None) -> MetricEpoch: ...
 
 
 @dataclass(frozen=True)
@@ -31,7 +40,7 @@ def _semantic_hash(context: EpochContext) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def _matches_context(epoch: MetricEpoch, context: EpochContext) -> bool:
+def matches_epoch_context(epoch: MetricEpoch, context: EpochContext) -> bool:
     return (
         epoch.generation_id == context.generation_id
         and epoch.generation_commit == context.generation_commit
@@ -47,7 +56,7 @@ def _matches_context(epoch: MetricEpoch, context: EpochContext) -> bool:
 class EpochManager:
     def __init__(
         self,
-        store: MetricStore,
+        store: EpochStoreProtocol,
         calendar: XNYSCalendar | None = None,
     ) -> None:
         self.store = store
@@ -72,7 +81,7 @@ class EpochManager:
             and current.status == "invalid"
             and current.end_session == session
         ):
-            if _matches_context(current, context):
+            if matches_epoch_context(current, context):
                 return current
             raise ValueError("invalidated session context conflict")
         if (
@@ -87,7 +96,7 @@ class EpochManager:
         if (
             current is not None
             and current.status == "open"
-            and _matches_context(current, context)
+            and matches_epoch_context(current, context)
         ):
             return current
         if current is not None and current.status == "open":
@@ -110,7 +119,13 @@ class EpochManager:
             end_session=None,
             status="open",
             boundary_reason=(
-                "initial" if current is None else "semantic_hash_changed"
+                "initial"
+                if current is None
+                else (
+                    "prior_epoch_invalid"
+                    if current.status == "invalid" and matches_epoch_context(current, context)
+                    else "semantic_hash_changed"
+                )
             ),
         )
         self.store.save_epoch(epoch)

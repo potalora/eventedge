@@ -244,7 +244,7 @@ class EarningsCallStrategy:
             if t.get("observed_at"):
                 metadata["observed_at"] = t["observed_at"]
             elif not metadata.get("published_at") and report_date:
-                from tradingagents.strategies.orchestration.event_identity import (
+                from tradingagents.strategies.event_identity import (
                     earnings_calendar_observed_at,
                 )
 

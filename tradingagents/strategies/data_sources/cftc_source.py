@@ -83,9 +83,16 @@ def _soql_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _parse_iso_dt(raw: str) -> datetime:
+    text = raw.strip()
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    return datetime.fromisoformat(text)
+
+
 def _report_freshness_scope(as_of: str, assessed_at: str) -> dict[str, Any]:
     """Derive expected COT Tuesday cutoff & freshness window without HTML scraping."""
-    assessed = datetime.fromisoformat(assessed_at)
+    assessed = _parse_iso_dt(assessed_at)
     eastern = ZoneInfo("America/New_York")
     if assessed.utcoffset() is None:
         raise SourceFetchError("CFTC acquisition clock invalid", reason_code="invalid_response")
@@ -128,6 +135,13 @@ def _fetch_open_data_rows(
         "$order": "report_date_as_yyyy_mm_dd ASC, market_and_exchange_names ASC",
         "$limit": str(MAX_ROWS),
     }
+    body_chunks: list[bytes] = []
+
+    def _read_body(resp: Any) -> None:
+        body_chunks[:] = [
+            read_bounded_response(resp, provider="cftc", max_bytes=MAX_RESPONSE_BYTES)
+        ]
+
     response = provider_request(
         "cftc",
         "GET",
@@ -135,10 +149,15 @@ def _fetch_open_data_rows(
         params=params,
         headers={"Accept": "application/json"},
         operation="cot_report",
+        response_validator=_read_body,
         stream=True,
     )
     try:
-        raw = read_bounded_response(response, provider="cftc", max_bytes=MAX_RESPONSE_BYTES)
+        raw = (
+            body_chunks[0]
+            if body_chunks
+            else read_bounded_response(response, provider="cftc", max_bytes=MAX_RESPONSE_BYTES)
+        )
         provider_timeout("cftc")
         payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
     except SourceFetchError:
@@ -183,7 +202,7 @@ class CFTCSource:
     requires_api_key: bool = False
 
     def __init__(self) -> None:
-        self._cache: dict[str, Any] = {}
+        pass
 
     def fetch(self, params: dict[str, Any]) -> dict[str, Any]:
         method = params.get("method", "cot_positioning")
@@ -197,7 +216,13 @@ class CFTCSource:
         try:
             return handler(params)
         except SourceFetchError as exc:
-            return {**exc.partial_data, "error": str(exc)}
+            return {
+                **exc.partial_data,
+                "error": str(exc),
+                "reason_code": exc.reason_code,
+                **({"http_status": exc.http_status} if exc.http_status is not None else {}),
+                **({"attempts": exc.attempts} if exc.attempts is not None else {}),
+            }
         except Exception:
             logger.error("CFTCSource.fetch(%s) failed", method)
             return {"error": f"{method} fetch failed"}
@@ -209,18 +234,15 @@ class CFTCSource:
         self, report_type: str = "disaggregated_futures", *, lookback_weeks: int = 52, as_of: str | None = None,
         vintage_as_of: str | None = None,
     ) -> pd.DataFrame:
-        """Fetch raw COT report. Cached per session (data is weekly)."""
+        """Fetch raw COT report."""
         if current_provider_deadline("cftc") is None:
             with provider_budget("cftc", time.monotonic() + 60):
                 return self._fetch_raw_report(report_type, lookback_weeks=lookback_weeks, as_of=as_of,
                                               vintage_as_of=vintage_as_of)
         as_of = as_of or current_session_date()
-        vintage = require_current_vintage(as_of, vintage_as_of, today=current_session_date())
+        require_current_vintage(as_of, vintage_as_of, today=current_session_date())
         if type(lookback_weeks) is not int or not 4 <= lookback_weeks <= 104:
             raise SourceFetchError("CFTC lookback invalid", reason_code="invalid_response")
-        cache_key = f"{report_type}|{lookback_weeks}|{as_of}|{vintage}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
 
         dataset_id = REPORT_DATASETS.get(report_type)
         if dataset_id is None:
@@ -274,7 +296,6 @@ class CFTCSource:
             )
 
         provider_timeout("cftc")
-        self._cache[cache_key] = df
         return df
 
     def _dispatch_cot_report(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -305,16 +326,19 @@ class CFTCSource:
             if not isinstance(df, pd.DataFrame):
                 raise
             failures["cot_report"] = exc.reason_code
-        acquired_at = df.attrs.get("acquired_at") or acquisition_time()
+        now_iso = acquisition_time()
+        acquired_at = df.attrs.get("acquired_at") or now_iso
         provider_timeout('cftc')
         # Validate freshness directly from the report observation dates.
-        coverage = _report_freshness_scope(params.get('as_of') or current_session_date(), acquisition_time())
+        coverage = _report_freshness_scope(params.get('as_of') or current_session_date(), now_iso)
         coverage['archive_acquired_at'] = acquired_at
         expected_date = coverage['expected_observation_date']
+        expected_tuesday = date.fromisoformat(expected_date)
+        max_report_date = expected_tuesday + timedelta(days=1)
+        max_report_date_iso = max_report_date.isoformat()
         cutoff_day = date.fromisoformat(coverage['cutoff_date'])
-        release_at = datetime.fromisoformat(coverage['expected_release_at'])
-        acquired_dt = datetime.fromisoformat(acquired_at)
-        date_col = 'As_of_Date_in_Form_YYYY-MM-DD' if 'As_of_Date_in_Form_YYYY-MM-DD' in df.columns else COL_DATE
+        release_at = _parse_iso_dt(coverage['expected_release_at'])
+        acquired_dt = _parse_iso_dt(acquired_at)
         for commodity in commodities:
             provider_timeout('cftc')
             code = COMMODITY_CODES.get(commodity)
@@ -329,8 +353,8 @@ class CFTCSource:
                 failures[commodity] = "invalid_response"
                 continue
 
-            commodity_df["date"] = pd.to_datetime(commodity_df[date_col])
-            commodity_df = commodity_df[commodity_df[date_col].astype(str).str[:10] <= expected_date]
+            commodity_df["date"] = pd.to_datetime(commodity_df[COL_DATE])
+            commodity_df = commodity_df[commodity_df[COL_DATE].astype(str).str[:10] <= max_report_date_iso]
             commodity_df = commodity_df.sort_values("date")
             commodity_df = commodity_df.tail(lookback_weeks)
             provider_timeout('cftc')
@@ -342,7 +366,7 @@ class CFTCSource:
             if (cutoff_day - latest_obs_date).days > MAX_COT_AGE_DAYS:
                 failures[commodity] = "invalid_response"
                 continue
-            if acquired_dt < release_at and latest_obs_date.isoformat() != expected_date:
+            if acquired_dt < release_at and latest_obs_date not in {expected_tuesday, max_report_date}:
                 failures[commodity] = "invalid_response"
                 continue
 
@@ -390,6 +414,3 @@ class CFTCSource:
             raise SourceFetchError("CFTC commodity coverage incomplete", reason_code="batch_failure",
                                    failed_operations=failures, partial_data=results)
         return results
-
-    def clear_cache(self) -> None:
-        self._cache.clear()

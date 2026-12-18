@@ -11,8 +11,8 @@ from typing import Any
 
 import httpx
 
-from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError, source_fetch_error
-from tradingagents.strategies.data_sources.request_policy import read_bounded_response
+from .fetch_errors import SourceFetchError, source_fetch_error
+from .request_policy import read_bounded_response
 
 # Prevent httpx/httpcore INFO logs from emitting query-string credentials (e.g. FRED ?api_key=...).
 logging.getLogger("httpx").setLevel(logging.WARNING)

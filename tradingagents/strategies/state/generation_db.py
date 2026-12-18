@@ -1,14 +1,14 @@
 """Unified single-SQLite-per-generation database schema (v3) and accessor.
 
 Stores all shared once-per-session tables and cohort-scoped tables in a single
-WAL-mode ``generation.sqlite3`` (28 tables + 1 read-only ``accounting_state``
-VIEW). Read-only mode remains backward-compatible with historical v2
-(``gen_001..gen_007``) generation databases.
+WAL-mode ``generation.sqlite3`` (29 tables + 1 read-only ``accounting_state``
+VIEW).
 """
 
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+from dataclasses import asdict, replace
 from datetime import date, datetime, timezone
 import hashlib
 import itertools
@@ -17,14 +17,24 @@ import logging
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 
-from tradingagents.strategies.execution.ids import sha256_canonical
-from tradingagents.strategies.orchestration._io import (
+from tradingagents.strategies._io import (
     connect_sqlite,
     open_sqlite,
     snapshot_sqlite,
 )
+from tradingagents.strategies.ids import sha256_canonical, stable_id
+from tradingagents.strategies.metrics.models import (
+    VALID_CANDIDATE_ISSUE_SEVERITIES,
+    VALID_CANDIDATE_REASON_CODES,
+    CandidateInputIssue,
+    CandidateIssueSeverity,
+    MetricEpoch,
+    StrategyHealthRecord,
+    parse_candidate_issue_payload,
+)
+from tradingagents.strategies.trading_calendar import XNYSCalendar
 
 logger = logging.getLogger(__name__)
 
@@ -32,8 +42,16 @@ logger = logging.getLogger(__name__)
 GENERATION_DB_FILENAME: str = "generation.sqlite3"
 SCHEMA_VERSION: int = 3
 SCHEMA_NAME: str = "eventedge_generation_db_v3"
-SUPPORTED_READONLY_SCHEMA_VERSIONS: frozenset[int] = frozenset({2, 3})
+SUPPORTED_READONLY_SCHEMA_VERSIONS: frozenset[int] = frozenset({3})
 DEFAULT_BUSY_TIMEOUT_MS: int = 10000
+
+
+class LegacyGenerationSchemaError(ValueError):
+    """Raised when opening a retired pre-v3 generation database (schema_version 1..v2)."""
+
+    def __init__(self, version: int) -> None:
+        self.version = version
+        super().__init__(f"unsupported generation database schema_version: {version}")
 
 SHARED_TABLES: frozenset[str] = frozenset(
     {
@@ -48,8 +66,11 @@ SHARED_TABLES: frozenset[str] = frozenset(
         "regime_snapshots",
         "outcomes",
         "candidate_input_issues",
+        "skipped_events",
     }
 )
+
+V3_OPTIONAL_READONLY_TABLES: frozenset[str] = frozenset({"skipped_events"})
 
 COHORT_TABLES: frozenset[str] = frozenset(
     {
@@ -77,42 +98,10 @@ V3_TABLES: frozenset[str] = SHARED_TABLES | COHORT_TABLES
 V3_VIEWS: frozenset[str] = frozenset({"accounting_state"})
 ALL_TABLES: frozenset[str] = V3_TABLES
 
-V2_TABLES: frozenset[str] = frozenset(
-    {
-        "schema_metadata",
-        "metric_epochs",
-        "signals",
-        "signal_candidate_contexts",
-        "marks",
-        "corporate_actions",
-        "dividend_events",
-        "benchmark_observations",
-        "strategy_health",
-        "regime_snapshots",
-        "outcomes",
-        "candidate_input_issues",
-        "accounting_state",
-        "session_runs",
-        "committee_decisions",
-        "order_intents",
-        "intent_signals",
-        "fills",
-        "lots",
-        "lot_closures",
-        "cash_events",
-        "borrow_accruals",
-        "financing_accruals",
-        "dividend_receivables",
-        "account_snapshots",
-        "staging_runs",
-        "policy_audit_records",
-    }
-)
-
-# Canonical v3 DDL: 11 shared tables + 17 cohort/ledger tables + 1 VIEW + indexes.
+# Canonical v3 DDL: 12 shared tables + 17 cohort/ledger tables + 1 VIEW + indexes.
 DDL_STATEMENTS: tuple[str, ...] = (
     # ------------------------------------------------------------------
-    # Shared tables (11) — written once per session across all cohorts
+    # Shared tables (12) — written once per session across all cohorts
     # ------------------------------------------------------------------
     """CREATE TABLE IF NOT EXISTS schema_metadata (
         metadata_key TEXT PRIMARY KEY,
@@ -224,6 +213,14 @@ DDL_STATEMENTS: tuple[str, ...] = (
         payload_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
         UNIQUE(epoch_id, session, dependency_kind, ticker)
+    )""",
+    """CREATE TABLE IF NOT EXISTS skipped_events (
+        epoch_id TEXT NOT NULL,
+        policy_id TEXT NOT NULL,
+        session TEXT NOT NULL,
+        event_key TEXT NOT NULL,
+        strategy TEXT NOT NULL,
+        PRIMARY KEY(epoch_id, policy_id, session, event_key, strategy)
     )""",
     # ------------------------------------------------------------------
     # Cohort-scoped & ledger-engine tables (17)
@@ -444,6 +441,8 @@ DDL_STATEMENTS: tuple[str, ...] = (
         ON outcomes(epoch_id, strategy, entry_session)""",
     """CREATE INDEX IF NOT EXISTS ix_candidate_input_issues_epoch_session
         ON candidate_input_issues(epoch_id, session)""",
+    """CREATE INDEX IF NOT EXISTS ix_skipped_events_epoch_policy
+        ON skipped_events(epoch_id, policy_id, session)""",
     # ------------------------------------------------------------------
     # Indexes — cohort-scoped tables
     # ------------------------------------------------------------------
@@ -504,7 +503,7 @@ def effective_immutable(path: Path, requested_immutable: bool) -> bool:
 class GenerationDB:
     """Unified single-SQLite-per-generation database handle.
 
-    Every connection is opened through ``orchestration._io`` with WAL mode,
+    Every connection is opened through ``strategies._io`` with WAL mode,
     ``PRAGMA busy_timeout=10000``, ``PRAGMA foreign_keys=ON``, and
     ``PRAGMA synchronous=FULL``.
     """
@@ -524,6 +523,7 @@ class GenerationDB:
         self.immutable = bool(immutable)
         self._shared_connection: sqlite3.Connection | None = None
         self._shared_conn_thread_id: int | None = None
+        self._calendar = XNYSCalendar()
         if self.readonly:
             if shared_connection:
                 raise ValueError("shared_connection=True requires readonly=False")
@@ -531,13 +531,14 @@ class GenerationDB:
                 raise FileNotFoundError(self.path)
             version = self.schema_version()
             if version not in SUPPORTED_READONLY_SCHEMA_VERSIONS:
+                if 1 <= version < min(SUPPORTED_READONLY_SCHEMA_VERSIONS):
+                    raise LegacyGenerationSchemaError(version)
                 raise ValueError(
                     f"unsupported generation database schema_version: {version}"
                 )
             present_tables = self.table_names()
             present_relations = present_tables | self.view_names()
-            expected_tables = V2_TABLES if version == 2 else V3_TABLES
-            missing = (expected_tables - {"accounting_state"}) - present_tables
+            missing = (V3_TABLES - V3_OPTIONAL_READONLY_TABLES) - present_tables
             if "accounting_state" not in present_relations:
                 missing = missing | {"accounting_state"}
             if missing:
@@ -611,7 +612,7 @@ class GenerationDB:
         busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
         immutable: bool = False,
     ) -> GenerationDB:
-        """Open an existing v2 or v3 generation database in strict read-only mode."""
+        """Open an existing v3 generation database in strict read-only mode."""
         return cls(
             path,
             readonly=True,
@@ -631,7 +632,11 @@ class GenerationDB:
         if self.readonly and not use_ro:
             raise PermissionError("GenerationDB was opened readonly")
         shared = self.shared_connection
-        if shared is not None and not self.readonly and not use_ro:
+        if (
+            shared is not None
+            and not self.readonly
+            and (not use_ro or shared.in_transaction)
+        ):
             yield shared
             return
         req_immutable = (
@@ -715,107 +720,11 @@ class GenerationDB:
                     "use open_readonly() for historical generations"
                 )
 
-    @staticmethod
-    def _signals_reference_close_notnull(conn: sqlite3.Connection) -> bool:
-        table_exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'signals'"
-        ).fetchone()
-        if table_exists is None:
-            return False
-        for col in conn.execute("PRAGMA table_info(signals)").fetchall():
-            if str(col["name"]) == "reference_close":
-                return int(col["notnull"]) == 1
-        return False
-
     def initialize(self) -> None:
-        """Idempotently create all 28 v3 tables, 1 view, indexes, and schema_metadata."""
+        """Idempotently create all 29 v3 tables, 1 view, indexes, and schema_metadata."""
         if self.readonly:
             raise PermissionError("cannot initialize readonly GenerationDB")
         created_at = _utc_now_iso()
-        with self.connect(readonly=False) as conn:
-            self._validate_writable_schema_version(conn)
-            if self._signals_reference_close_notnull(conn):
-                if conn.in_transaction:
-                    raise RuntimeError(
-                        "cannot migrate signals table inside an active transaction"
-                    )
-                conn.execute("PRAGMA foreign_keys = OFF")
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
-                    self._validate_writable_schema_version(conn)
-                    if self._signals_reference_close_notnull(conn):
-                        conn.execute("DROP TABLE IF EXISTS signals__migrated")
-                        conn.execute(
-                            """CREATE TABLE signals__migrated (
-                                signal_id TEXT PRIMARY KEY,
-                                epoch_id TEXT NOT NULL,
-                                policy_id TEXT NOT NULL,
-                                event_key TEXT NOT NULL,
-                                strategy TEXT NOT NULL,
-                                ticker TEXT NOT NULL,
-                                direction TEXT NOT NULL,
-                                event_at TEXT,
-                                observed_at TEXT NOT NULL,
-                                reference_session TEXT NOT NULL,
-                                reference_close TEXT,
-                                decision_at TEXT NOT NULL,
-                                evidence_hash TEXT NOT NULL
-                            )"""
-                        )
-                        conn.execute(
-                            """INSERT INTO signals__migrated (
-                                signal_id,
-                                epoch_id,
-                                policy_id,
-                                event_key,
-                                strategy,
-                                ticker,
-                                direction,
-                                event_at,
-                                observed_at,
-                                reference_session,
-                                reference_close,
-                                decision_at,
-                                evidence_hash
-                            )
-                            SELECT
-                                signal_id,
-                                epoch_id,
-                                policy_id,
-                                event_key,
-                                strategy,
-                                ticker,
-                                direction,
-                                event_at,
-                                observed_at,
-                                reference_session,
-                                reference_close,
-                                decision_at,
-                                evidence_hash
-                            FROM signals"""
-                        )
-                        conn.execute("DROP TABLE signals")
-                        conn.execute(
-                            "ALTER TABLE signals__migrated RENAME TO signals"
-                        )
-                        conn.execute(
-                            """CREATE INDEX IF NOT EXISTS ix_signals_session_strategy
-                                ON signals(reference_session, strategy, ticker)"""
-                        )
-                        conn.execute(
-                            """CREATE INDEX IF NOT EXISTS ix_signals_epoch_policy
-                                ON signals(epoch_id, policy_id, reference_session)"""
-                        )
-                        if conn.execute("PRAGMA foreign_key_check").fetchall():
-                            raise RuntimeError(
-                                "signals migration failed foreign_key_check"
-                            )
-                    conn.execute("COMMIT")
-                finally:
-                    if conn.in_transaction:
-                        conn.execute("ROLLBACK")
-                    conn.execute("PRAGMA foreign_keys = ON")
-
         with self.transaction(immediate=True) as conn:
             self._validate_writable_schema_version(conn)
             for statement in DDL_STATEMENTS:
@@ -1009,10 +918,294 @@ class GenerationDB:
             results.append(entry)
         return results
 
+    def load_regime_snapshot(self, session: date) -> dict[str, Any] | None:
+        """Read and SHA-256-verify the regime snapshot for one session (read-only)."""
+        with self.connect(readonly=True) as conn:
+            row = conn.execute(
+                """SELECT session, payload_json, payload_sha256, captured_at
+                   FROM regime_snapshots WHERE session = ?""",
+                (session.isoformat(),),
+            ).fetchone()
+        if row is None:
+            return None
+        actual_sha = hashlib.sha256(row["payload_json"].encode("utf-8")).hexdigest()
+        if actual_sha != row["payload_sha256"]:
+            raise ValueError(
+                f"regime_snapshots digest mismatch for session {row['session']!r}"
+            )
+        entry = dict(json.loads(row["payload_json"]))
+        entry.setdefault("session", row["session"])
+        entry.setdefault("timestamp", row["captured_at"])
+        return entry
+
     def load_latest_regime(self) -> dict[str, Any] | None:
         """Load the most recent regime snapshot without any disk writes."""
         history = self.load_regime_history()
         return history[-1] if history else None
+
+    # ------------------------------------------------------------------
+    # Metric Epochs, Strategy Health, Candidate Input Issues & Skipped Events
+    # ------------------------------------------------------------------
+
+    def _require_writable(self) -> None:
+        if self.readonly:
+            raise PermissionError("cannot write to readonly GenerationDB")
+
+    @staticmethod
+    def _record_json(record: object) -> str:
+        return json.dumps(
+            asdict(record),
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+
+    _ISSUE_SELECT_COLS = "issue_id, epoch_id, session, dependency_kind, ticker, payload_json, created_at"
+
+    @staticmethod
+    def _decode_epoch(payload: str) -> MetricEpoch:
+        data = json.loads(payload)
+        data["start_session"] = date.fromisoformat(data["start_session"])
+        if data["end_session"] is not None:
+            data["end_session"] = date.fromisoformat(data["end_session"])
+        return MetricEpoch(**data)
+
+    @staticmethod
+    def _decode_health(payload: str) -> StrategyHealthRecord:
+        data = json.loads(payload)
+        data["session"] = date.fromisoformat(data["session"])
+        return StrategyHealthRecord(**data)
+
+    @staticmethod
+    def _validate_limit(limit: int) -> None:
+        if type(limit) is not int or limit <= 0:
+            raise ValueError("limit must be positive")
+
+    @staticmethod
+    def _insert_immutable(
+        conn: sqlite3.Connection, table: str, id_col: str, rec_id: str,
+        payload: str, values: tuple[object, ...], insert_sql: str,
+    ) -> None:
+        row = conn.execute(f"SELECT payload_json FROM {table} WHERE {id_col} = ?", (rec_id,)).fetchone()
+        if row is None:
+            conn.execute(insert_sql, values)
+        elif row[0] != payload:
+            raise ValueError(f"immutable {id_col} {rec_id!r} has unequal payload")
+
+    def save_epoch(self, epoch: MetricEpoch) -> None:
+        self._require_writable()
+        payload = self._record_json(epoch)
+        with self.transaction(immediate=True) as conn:
+            existing = conn.execute("SELECT payload_json FROM metric_epochs WHERE epoch_id = ?", (epoch.epoch_id,)).fetchone()
+            if existing is not None:
+                if existing[0] != payload:
+                    raise ValueError(f"immutable epoch_id {epoch.epoch_id!r} has unequal payload")
+                return
+            if epoch.status != "open" or epoch.end_session is not None:
+                raise ValueError("new metric epoch must be open with no end session")
+            conn.execute(
+                "INSERT INTO metric_epochs (epoch_id, generation_id, schema_version, status, start_session, end_session, payload_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (epoch.epoch_id, epoch.generation_id, int(epoch.metric_schema_version), epoch.status, epoch.start_session.isoformat(), None, payload),
+            )
+
+    def load_epoch(self, epoch_id: str) -> MetricEpoch:
+        with self.connect(readonly=True) as conn:
+            row = conn.execute("SELECT payload_json FROM metric_epochs WHERE epoch_id = ?", (epoch_id,)).fetchone()
+        if row is None:
+            raise KeyError(epoch_id)
+        return self._decode_epoch(row[0])
+
+    def current_epoch(self, *, conn: sqlite3.Connection | None = None) -> MetricEpoch | None:
+        sql = "SELECT payload_json FROM metric_epochs ORDER BY start_session DESC, epoch_id DESC LIMIT 1"
+        if conn is not None:
+            row = conn.execute(sql).fetchone()
+        else:
+            with self.connect(readonly=True) as active_conn:
+                row = active_conn.execute(sql).fetchone()
+        return self._decode_epoch(row[0]) if row else None
+
+    def close_epoch(
+        self, epoch_id: str, end_session: date, reason: str, invalid: bool = False,
+        *, conn: sqlite3.Connection | None = None,
+    ) -> MetricEpoch:
+        self._require_writable()
+        if not self._calendar.is_session(end_session):
+            raise ValueError(f"{end_session} is not an XNYS session")
+        target = "invalid" if invalid else "closed"
+
+        def _apply(active: sqlite3.Connection) -> MetricEpoch:
+            row = active.execute("SELECT payload_json FROM metric_epochs WHERE epoch_id = ?", (epoch_id,)).fetchone()
+            if row is None:
+                raise KeyError(epoch_id)
+            current = self._decode_epoch(row[0])
+            updated = replace(current, end_session=end_session, status=target, boundary_reason=reason)
+            if current == updated:
+                return current
+            if current.status != "open":
+                raise ValueError(f"conflicting epoch closure for {epoch_id!r}")
+            if end_session < current.start_session:
+                raise ValueError("epoch end session cannot precede start session")
+            active.execute(
+                "UPDATE metric_epochs SET status = ?, end_session = ?, payload_json = ? WHERE epoch_id = ?",
+                (target, end_session.isoformat(), self._record_json(updated), epoch_id),
+            )
+            return updated
+
+        if conn is not None:
+            return _apply(conn)
+        with self.transaction(immediate=True) as tx_conn:
+            return _apply(tx_conn)
+
+    def invalidate_epoch(
+        self, epoch_id: str, end_session: date, reason: str, *, conn: sqlite3.Connection | None = None
+    ) -> MetricEpoch:
+        return self.close_epoch(epoch_id, end_session, reason, invalid=True, conn=conn)
+
+    def save_strategy_health(self, health: StrategyHealthRecord) -> None:
+        self._require_writable()
+        payload = self._record_json(health)
+        with self.transaction(immediate=True) as conn:
+            self._insert_immutable(
+                conn, "strategy_health", "health_id", health.health_id, payload,
+                (health.health_id, health.epoch_id, health.session.isoformat(), health.strategy, health.status, payload),
+                "INSERT INTO strategy_health (health_id, epoch_id, session, strategy, status, payload_json) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+
+    def read_strategy_health(
+        self, epoch_id: str | None = None, *, session: date | None = None, limit: int = 1_000
+    ) -> tuple[StrategyHealthRecord, ...]:
+        self._validate_limit(limit)
+        clauses, values = [], []
+        if epoch_id is not None:
+            clauses.append("epoch_id = ?")
+            values.append(epoch_id)
+        if session is not None:
+            clauses.append("session = ?")
+            values.append(session.isoformat())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(
+                f"SELECT payload_json FROM strategy_health {where} ORDER BY session, health_id LIMIT ?",
+                (*values, limit),
+            ).fetchall()
+        return tuple(self._decode_health(row[0]) for row in rows)
+
+    @staticmethod
+    def _decode_issue(row: Any) -> CandidateInputIssue:
+        issue_id, epoch_id, sess_str, dep_kind, ticker, payload_json, created_at = row
+        ok, rc, detail, sev, _ = parse_candidate_issue_payload(payload_json, str(dep_kind), allow_affected_cohorts=False)
+        if not ok:
+            raise ValueError("tampered candidate_input_issues payload")
+        return CandidateInputIssue(str(issue_id), str(epoch_id), date.fromisoformat(str(sess_str)), str(dep_kind), str(ticker), rc, str(created_at), detail, sev)
+
+    def record_candidate_input_issue(
+        self, *, epoch_id: str, session: date, dependency_kind: str, ticker: str,
+        reason_code: str, detail: str = "", created_at: str | None = None,
+        severity: CandidateIssueSeverity = "provider_outage",
+    ) -> CandidateInputIssue:
+        """Idempotently persist one skipped non-held candidate input issue."""
+        norm = str(ticker).strip().upper()
+        issue_id = stable_id("candidate_input_issue", epoch_id, session.isoformat(), dependency_kind, norm)
+        rec = CandidateInputIssue(issue_id, epoch_id, session, dependency_kind, norm, reason_code, created_at or _utc_now_iso(), detail[:256], severity)
+        self.save_candidate_input_issue(rec)
+        return rec
+
+    def save_candidate_input_issue(self, record: CandidateInputIssue) -> None:
+        self._require_writable()
+        if not isinstance(record.reason_code, str) or record.reason_code not in VALID_CANDIDATE_REASON_CODES:
+            raise ValueError(f"invalid candidate input issue reason_code: {record.reason_code!r}")
+        if not isinstance(record.severity, str) or record.severity not in VALID_CANDIDATE_ISSUE_SEVERITIES:
+            raise ValueError(f"invalid candidate input issue severity: {record.severity!r}")
+        payload = json.dumps({"reason_code": record.reason_code, "detail": record.detail, "severity": record.severity}, sort_keys=True, separators=(",", ":"))
+        with self.transaction(immediate=True) as conn:
+            existing = conn.execute(
+                f"SELECT {self._ISSUE_SELECT_COLS} FROM candidate_input_issues "
+                "WHERE issue_id = ? OR (epoch_id = ? AND session = ? AND dependency_kind = ? AND ticker = ?)",
+                (record.issue_id, record.epoch_id, record.session.isoformat(), record.dependency_kind, record.ticker),
+            ).fetchone()
+            if existing is not None:
+                prior = self._decode_issue(existing)
+                if prior.severity != record.severity:
+                    raise ValueError(
+                        f"conflicting candidate_input_issue severity for {record.dependency_kind}/{record.ticker} "
+                        f"on {record.session}: existing={prior.severity} new={record.severity}"
+                    )
+                return
+            conn.execute(
+                f"INSERT INTO candidate_input_issues ({self._ISSUE_SELECT_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (record.issue_id, record.epoch_id, record.session.isoformat(), record.dependency_kind, record.ticker, payload, record.created_at),
+            )
+
+    def load_candidate_input_issue(
+        self, *, epoch_id: str, session: date, dependency_kind: str, ticker: str
+    ) -> CandidateInputIssue | None:
+        with self.connect(readonly=True) as conn:
+            row = conn.execute(
+                f"SELECT {self._ISSUE_SELECT_COLS} FROM candidate_input_issues "
+                "WHERE epoch_id = ? AND session = ? AND dependency_kind = ? AND ticker = ?",
+                (epoch_id, session.isoformat(), dependency_kind, str(ticker).strip().upper()),
+            ).fetchone()
+        return self._decode_issue(row) if row is not None else None
+
+    def read_candidate_input_issues(
+        self, epoch_id: str, session: date | None = None, *, limit: int = 1_000
+    ) -> tuple[CandidateInputIssue, ...]:
+        self._validate_limit(limit)
+        where = "WHERE epoch_id = ?" + (" AND session = ?" if session is not None else "")
+        order = "ORDER BY dependency_kind, ticker" if session is not None else "ORDER BY session DESC, dependency_kind, ticker"
+        params = (epoch_id, session.isoformat(), limit) if session is not None else (epoch_id, limit)
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(f"SELECT {self._ISSUE_SELECT_COLS} FROM candidate_input_issues {where} {order} LIMIT ?", params).fetchall()
+        return tuple(self._decode_issue(r) for r in rows)
+
+    def read_session_candidate_input_issues(self, epoch_id: str, session: date) -> tuple[CandidateInputIssue, ...]:
+        return self.read_candidate_input_issues(epoch_id, session, limit=10_000)
+
+    def inspect_session_candidate_input_issues(self, epoch_id: str, session: date) -> tuple[bool, list[dict[str, Any]]]:
+        """Inspect persisted session issues fail-closed; returns ``(all_valid, raw_refs)``."""
+        all_valid, refs = True, []
+        with self.connect(readonly=True) as conn:
+            rows = conn.execute(
+                "SELECT issue_id, epoch_id, session, dependency_kind, ticker, payload_json "
+                "FROM candidate_input_issues WHERE epoch_id = ? AND session = ? ORDER BY dependency_kind, ticker",
+                (epoch_id, session.isoformat()),
+            ).fetchall()
+        for r_id, r_ep, r_sess, r_dep, r_tk, r_json in rows:
+            ok, r_code, _, r_sev, _ = parse_candidate_issue_payload(r_json, str(r_dep), allow_affected_cohorts=False)
+            all_valid = all_valid and ok
+            refs.append({"issue_id": str(r_id), "epoch_id": str(r_ep), "session": str(r_sess), "dependency_kind": str(r_dep), "reason_code": r_code, "severity": r_sev, "ticker": str(r_tk)})
+        return all_valid, refs
+
+    def save_skipped_events(
+        self, *, epoch_id: str, policy_id: str, session: date, events: Iterable[tuple[str, str]]
+    ) -> int:
+        """Persist isolated skipped ``(event_key, strategy)`` pairs idempotently."""
+        self._require_writable()
+        rows = sorted({(epoch_id, policy_id, session.isoformat(), str(ek).strip(), str(st).strip()) for ek, st in events if str(ek).strip() and str(st).strip()})
+        if not rows:
+            return 0
+        with self.transaction(immediate=True) as conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO skipped_events (epoch_id, policy_id, session, event_key, strategy) VALUES (?, ?, ?, ?, ?)",
+                rows,
+            )
+        return len(rows)
+
+    def read_skipped_events(
+        self, epoch_id: str, *, policy_id: str | None = None, before_session: date | None = None, session: date | None = None
+    ) -> frozenset[tuple[str, str]]:
+        """Read skipped ``(event_key, strategy)`` pairs (empty on pre-gen_015 28-table DBs)."""
+        with self.connect(readonly=True) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skipped_events'").fetchone() is None:
+                return frozenset()
+            clauses, vals = ["epoch_id = ?"], [epoch_id]
+            for col, val in (("policy_id = ?", policy_id), ("session < ?", before_session.isoformat() if before_session else None), ("session = ?", session.isoformat() if session else None)):
+                if val is not None:
+                    clauses.append(col)
+                    vals.append(val)
+            rows = conn.execute("SELECT event_key, strategy FROM skipped_events WHERE " + " AND ".join(clauses), vals).fetchall()
+        return frozenset((str(r["event_key"]), str(r["strategy"])) for r in rows)
 
 
 __all__ = [
@@ -1022,11 +1215,12 @@ __all__ = [
     "SUPPORTED_READONLY_SCHEMA_VERSIONS",
     "DEFAULT_BUSY_TIMEOUT_MS",
     "SHARED_TABLES",
+    "V3_OPTIONAL_READONLY_TABLES",
     "COHORT_TABLES",
-    "V2_TABLES",
     "V3_TABLES",
     "V3_VIEWS",
     "ALL_TABLES",
     "DDL_STATEMENTS",
     "GenerationDB",
+    "LegacyGenerationSchemaError",
 ]
