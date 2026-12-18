@@ -54,7 +54,7 @@ def test_fred_mixed_invalid_series_preserves_partial_through_batch(monkeypatch, 
     with pytest.raises(SourceFetchError) as exc:
         source.fetch_multi_series(['UNRATE'], '2026-10-01', '2026-10-06')
     assert exc.value.partial_data['UNRATE'].tolist() == [4.0]
-    assert not source._cache
+    assert not hasattr(source, '_cache')
 
 
 def test_fred_ordinary_interior_missing_value_remains_explicit(monkeypatch):

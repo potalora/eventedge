@@ -46,8 +46,11 @@ LEGACY_READONLY_CONFIG_KEYS: frozenset[str] = frozenset(
         "cohort_layout",
         "isolated_horizon",
         "rate_delay_s",
+        "max_position_risk_contribution_pct",
     }
 )
+_LEGACY_FINNHUB_KEYS: frozenset[str] = frozenset({"rate_delay_s"})
+_LEGACY_POLICY_KEYS: frozenset[str] = frozenset({"max_position_risk_contribution_pct"})
 MAX_CONFIG_BYTES: int = 64 * 1024
 FROZEN_CONFIG_NAME = "generation-config.json"
 
@@ -94,7 +97,6 @@ class PortfolioSizeProfile:
     # Portfolio-policy limits
     max_strategy_exposure_pct: float = 1.0
     max_event_cluster_exposure_pct: float = 1.0
-    max_position_risk_contribution_pct: float = 1.0
 
 
 SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
@@ -108,7 +110,6 @@ SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
         cash_reserve_pct=0.10,
         max_strategy_exposure_pct=0.50,
         max_event_cluster_exposure_pct=0.25,
-        max_position_risk_contribution_pct=0.40,
         commodity_eligible=True,
         max_commodity_allocation_pct=0.15,
         commodity_instruments=("GLD", "SLV", "PDBC", "COPX", "XLE"),
@@ -123,7 +124,6 @@ SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
         cash_reserve_pct=0.10,
         max_strategy_exposure_pct=0.40,
         max_event_cluster_exposure_pct=0.20,
-        max_position_risk_contribution_pct=0.35,
         commodity_eligible=True,
         max_commodity_allocation_pct=0.10,
         commodity_instruments=("GLD", "SLV", "PDBC", "COPX", "XLE"),
@@ -138,7 +138,6 @@ SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
         cash_reserve_pct=0.15,
         max_strategy_exposure_pct=0.25,
         max_event_cluster_exposure_pct=0.15,
-        max_position_risk_contribution_pct=0.30,
         short_eligible=True,
         max_short_exposure_pct=0.15,
         max_single_short_pct=0.05,
@@ -158,7 +157,6 @@ SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
         cash_reserve_pct=0.15,
         max_strategy_exposure_pct=0.20,
         max_event_cluster_exposure_pct=0.10,
-        max_position_risk_contribution_pct=0.25,
         short_eligible=True,
         max_short_exposure_pct=0.20,
         max_single_short_pct=0.05,
@@ -366,6 +364,9 @@ def _validate_section(obj: Any, section: str, rules: Mapping[str, tuple]) -> Non
         elif kind == "bool":
             if type(val) is not bool:
                 raise ConfigValidationError(f"{fq} must be bool, got {type(val).__name__}")
+        elif kind == "opt_bool":
+            if val is not None and type(val) is not bool:
+                raise ConfigValidationError(f"{fq} must be bool or null, got {type(val).__name__}")
         elif kind == "int":
             _check_num(val, fq, is_int=True, lo=rule[1], hi=rule[2])
         elif kind == "float":
@@ -393,6 +394,8 @@ def _from_mapping(
     *,
     sub_types: Mapping[str, type] = (),
     ignore_keys: frozenset[str] = frozenset(),
+    legacy_sub_types: frozenset[str] = frozenset(),
+    allow_legacy_keys: bool = False,
 ) -> Any:
     if not isinstance(data, Mapping):
         raise ConfigValidationError(f"{section} must be a mapping")
@@ -405,7 +408,12 @@ def _from_mapping(
         if key in kwargs and not isinstance(kwargs[key], sub_cls):
             if not isinstance(kwargs[key], Mapping):
                 raise ConfigValidationError(f"{key} must be a mapping")
-            kwargs[key] = sub_cls.from_dict(kwargs[key])
+            if key in legacy_sub_types:
+                kwargs[key] = sub_cls.from_dict(
+                    kwargs[key], allow_legacy_keys=allow_legacy_keys
+                )
+            else:
+                kwargs[key] = sub_cls.from_dict(kwargs[key])
     return cls(**kwargs)
 
 
@@ -494,8 +502,11 @@ class PortfolioPolicyConfig:
         )
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> PortfolioPolicyConfig:
-        return _from_mapping(cls, data, "portfolio_policy")
+    def from_dict(
+        cls, data: Mapping[str, Any], *, allow_legacy_keys: bool = False
+    ) -> PortfolioPolicyConfig:
+        ignore = _LEGACY_POLICY_KEYS if allow_legacy_keys else frozenset()
+        return _from_mapping(cls, data, "portfolio_policy", ignore_keys=ignore)
 
     def to_dict(self) -> dict[str, Any]:
         return _to_plain(self)
@@ -556,7 +567,7 @@ class RiskGateSettings:
     max_drawdown_pct: float = 0.15
     per_strategy_max: int = 3
     global_stop_loss_pct: float = 0.08
-    long_only: bool = True
+    long_only: bool | None = None
 
     def __post_init__(self) -> None:
         _validate_section(
@@ -570,7 +581,7 @@ class RiskGateSettings:
                 "max_drawdown_pct": ("float", 0.0, 1.0, True),
                 "per_strategy_max": ("int", 1, 50),
                 "global_stop_loss_pct": ("float", 0.0, 1.0, True),
-                "long_only": ("bool",),
+                "long_only": ("opt_bool",),
             },
         )
 
@@ -617,7 +628,6 @@ class FinnhubEndpointConfig:
 
 @dataclass(frozen=True)
 class FinnhubReliabilityConfig:
-    rate_delay_s: float = 1.1
     workflow_budget_s: float = 240.0
     earnings_calendar: FinnhubEndpointConfig = field(
         default_factory=lambda: FinnhubEndpointConfig(read_timeout_s=30.0)
@@ -632,7 +642,6 @@ class FinnhubReliabilityConfig:
             self,
             "finnhub_reliability",
             {
-                "rate_delay_s": ("float", 0.0, 10.0),
                 "workflow_budget_s": ("float", 10.0, 270.0),
                 "earnings_calendar": ("sub", FinnhubEndpointConfig),
                 "company_peers": ("sub", FinnhubEndpointConfig),
@@ -641,7 +650,10 @@ class FinnhubReliabilityConfig:
         )
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> FinnhubReliabilityConfig:
+    def from_dict(
+        cls, data: Mapping[str, Any], *, allow_legacy_keys: bool = False
+    ) -> FinnhubReliabilityConfig:
+        ignore = _LEGACY_FINNHUB_KEYS if allow_legacy_keys else frozenset()
         return _from_mapping(
             cls,
             data,
@@ -651,6 +663,7 @@ class FinnhubReliabilityConfig:
                 "company_peers": FinnhubEndpointConfig,
                 "company_news": FinnhubEndpointConfig,
             },
+            ignore_keys=ignore,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -803,6 +816,8 @@ class GenerationConfig:
                 "usaspending": USASpendingConfig,
             },
             ignore_keys=ignore,
+            legacy_sub_types=frozenset({"finnhub_reliability", "portfolio_policy"}),
+            allow_legacy_keys=allow_legacy_keys,
         )
 
     def with_policy_id(self, policy_id: str) -> GenerationConfig:
@@ -819,6 +834,9 @@ class GenerationConfig:
 
     def for_size_profile(self, profile: PortfolioSizeProfile) -> GenerationConfig:
         """Return a typed config specialized to one cohort's size profile."""
+        effective_long_only = (
+            True if self.risk_gate.long_only is True else (not profile.short_eligible)
+        )
         return replace(
             self,
             total_capital=profile.total_capital,
@@ -827,7 +845,7 @@ class GenerationConfig:
                 max_positions=profile.max_positions,
                 max_position_pct=profile.max_position_pct,
                 min_position_value=profile.min_position_value,
-                long_only=self.risk_gate.long_only or (not profile.short_eligible),
+                long_only=effective_long_only,
             ),
         )
 
@@ -918,24 +936,14 @@ def missing_gemini_credentials(
 
 def configure_strategies(
     strategies: Sequence[Any],
-    config: GenerationConfig | Mapping[str, Any],
+    config: GenerationConfig,
 ) -> list[Any]:
     """Filter strategies to those enabled by ``GenerationConfig``."""
-    if isinstance(config, GenerationConfig):
-        allowed: set[str] | None = set(config.enabled_strategies)
-    else:
-        enabled = config.get("enabled_strategies")
-        allowed = (
-            {str(s) for s in enabled}
-            if isinstance(enabled, (list, tuple, set, frozenset)) and enabled
-            else None
-        )
+    allowed = set(config.enabled_strategies)
     return [
         s
         for s in strategies
-        if allowed is None
-        or getattr(s, "name", None) in allowed
-        or getattr(s, "name", None) is None
+        if getattr(s, "name", None) in allowed or getattr(s, "name", None) is None
     ]
 
 

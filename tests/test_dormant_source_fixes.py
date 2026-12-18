@@ -143,7 +143,7 @@ def test_fred_explicit_trailing_bond_holiday_dot_succeeds_and_preserves_missingn
     assert pd.isna(series.iloc[-1])
     assert series.attrs["observation_records"][-1]["value"] is None
     assert _latest_value(series) == pytest.approx(3.45)
-    assert src._cache  # Healthy holiday placeholder series is cached
+    assert not hasattr(src, "_cache")
 
 
 def test_fred_credit_spreads_batch_survives_columbus_day_trailing_dot(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -187,7 +187,7 @@ def test_fred_all_dots_or_malformed_values_still_fail_closed(
     with pytest.raises(SourceFetchError) as exc:
         src.fetch_series("BAMLH0A0HYM2", "2027-10-08", "2027-10-11", as_of="2027-10-11")
     assert exc.value.reason_code == "invalid_response"
-    assert not src._cache
+    assert not hasattr(src, "_cache")
 
 
 def test_fred_unverified_trailing_nan_without_dot_record_still_fails_closed(
@@ -201,7 +201,7 @@ def test_fred_unverified_trailing_nan_without_dot_record_still_fails_closed(
         src.fetch_series("UNRATE", "2026-10-01", "2026-10-06")
     assert exc.value.reason_code == "invalid_response"
     assert exc.value.partial_data["UNRATE"].tolist() == [4.0]
-    assert not src._cache
+    assert not hasattr(src, "_cache")
 
 
 def test_fred_trailing_dot_cap_allows_five_and_rejects_six(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -220,13 +220,12 @@ def test_fred_trailing_dot_cap_allows_five_and_rejects_six(monkeypatch: pytest.M
     assert _latest_value(ok) == pytest.approx(3.45)
 
     # 6 consecutive trailing '.' rows fail closed (stale / discontinued series)
-    src.clear_cache()
     monkeypatch.setattr(http_client, "httpx_request", lambda *_a, **_kw: httpx.Response(200, json=_payload(6)))
     with pytest.raises(SourceFetchError) as exc:
         src.fetch_series("BAMLH0A0HYM2", "2027-10-08", "2027-10-16", as_of="2027-10-16")
     assert exc.value.reason_code == "invalid_response"
     assert exc.value.partial_data["BAMLH0A0HYM2"].tolist() == [3.45]
-    assert not src._cache
+    assert not hasattr(src, "_cache")
 
 
 # ---------------------------------------------------------------------------
@@ -380,7 +379,6 @@ def test_usda_dispatch_defaults_other_crops_and_respects_explicit_year(monkeypat
     assert seen[-1] == ("WHEAT", "2026")
 
     # Empty-string year falls back to condition_scope reporting_year (2027 for Nov WHEAT)
-    src.clear_cache()
     empty_year_res = src.fetch({"method": "crop_progress", "commodity": "CORN", "year": "", "as_of": "2026-11-20"})
     assert "error" not in empty_year_res
     assert seen[-1] == ("CORN", "2026")

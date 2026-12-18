@@ -177,7 +177,6 @@ class FinnhubSource:
         http_base_url: str = _FINNHUB_API_BASE_URL,
     ) -> None:
         self._api_key = api_key or os.environ.get("FINNHUB_API_KEY", "")
-        self._cache: dict[str, Any] = {}
         reliability = (
             reliability_config if isinstance(reliability_config, Mapping) else {}
         )
@@ -344,10 +343,6 @@ class FinnhubSource:
         deadline: float | None = None,
     ) -> list[dict]:
         """Fetch earnings calendar — which companies just reported."""
-        cache_key = f"earnings_cal|{date_from}|{date_to}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
-
         try:
             result = self._request_json(
                 "/calendar/earnings",
@@ -387,7 +382,6 @@ class FinnhubSource:
                     reason_code="invalid_response",
                     partial_data={"earnings": reported},
                 )
-            self._cache[cache_key] = reported
             logger.info(
                 "Finnhub fetch complete strategy=earnings_call endpoint=earnings_calendar "
                 "candidate_count=%d qualifying_count=%d",
@@ -436,10 +430,6 @@ class FinnhubSource:
         deadline: float | None = None,
     ) -> list[dict]:
         """Fetch company news articles."""
-        cache_key = f"news|{symbol}|{date_from}|{date_to}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
-
         try:
             news = self._request_json(
                 "/company-news",
@@ -477,7 +467,6 @@ class FinnhubSource:
                     reason_code="invalid_response",
                     partial_data={"news": result},
                 )
-            self._cache[cache_key] = result
             return result
         except Exception as exc:  # noqa: BLE001 - graceful source degradation boundary
             logger.error(
@@ -496,10 +485,6 @@ class FinnhubSource:
         deadline: float | None = None,
     ) -> list[dict]:
         """Fetch supply chain relationships (peers/suppliers/customers)."""
-        cache_key = f"supply|{symbol}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
-
         try:
             peers = self._request_json(
                 "/stock/peers",
@@ -512,7 +497,6 @@ class FinnhubSource:
             if not isinstance(peers, list) or not all(source_text(item) for item in peers):
                 raise SourceFetchError("Finnhub peers response invalid", reason_code="invalid_response")
             result = [{"ticker": p, "relationship": "peer"} for p in (peers or [])]
-            self._cache[cache_key] = result
             logger.info(
                 "Finnhub fetch complete strategy=supply_chain endpoint=company_peers "
                 "symbol=%s candidate_count=%d qualifying_count=%d",
@@ -581,9 +565,6 @@ class FinnhubSource:
                 partial_data=chains,
             )
         return chains
-
-    def clear_cache(self) -> None:
-        self._cache.clear()
 
     def _dispatch_transcripts(self, params: dict[str, Any]) -> dict[str, Any]:
         date_from = params.get("date_from", "")

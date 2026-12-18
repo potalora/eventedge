@@ -533,7 +533,25 @@ def _intent(
         None,
         None,
     )
-    ledger.stage_intent(intent)
+    if side in {"sell", "cover"}:
+        direction = "long" if side == "sell" else "short"
+        rows = ledger.connection.execute(
+            """SELECT lot_id, open_qty FROM lots
+               WHERE cohort_id = ? AND ticker = ? AND direction = ? AND open_qty > 0
+               ORDER BY opened_session, lot_id""",
+            (ledger.cohort_id, ticker, direction),
+        ).fetchall()
+        rem, allocs = qty, []
+        for lid, oq in rows:
+            if rem <= 0:
+                break
+            take = min(rem, int(oq))
+            if take > 0:
+                allocs.append((str(lid), take))
+                rem -= take
+        ledger.stage_exit_intent(intent, tuple(allocs))
+    else:
+        ledger.stage_intent(intent)
     return intent
 
 
@@ -2449,8 +2467,8 @@ def test_zero_share_candidate_is_audited_without_aborting_other_staging(
             row["ticker"]: row
             for row in ledger.committee_decision(FRIDAY, "epoch", "foundation-30d")["policy_decisions"]
         }
-        assert decisions["AAPL"]["decision"] in {"accepted", "trimmed"}
-        assert decisions["MSFT"]["decision"] == "accepted"
+        assert decisions["AAPL"]["decision"] == "rejected"
+        assert decisions["MSFT"]["decision"] == ("rejected" if all_zero else "accepted")
         assert ledger.staging_completed(FRIDAY, "epoch", "foundation-30d")
         replay = engine.screen_and_stage(**call)
         assert replay["replayed"] is True

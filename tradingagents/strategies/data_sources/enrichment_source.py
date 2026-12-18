@@ -103,7 +103,6 @@ class EnrichmentSource:
 
     def __init__(self, api_key: str | None = None) -> None:
         self._api_key = api_key
-        self._cache: dict[str, Any] = {}
 
     def _resolve_api_key(self) -> str:
         if self._api_key is not None and str(self._api_key).strip():
@@ -112,9 +111,6 @@ class EnrichmentSource:
 
     def is_available(self) -> bool:
         return True
-
-    def clear_cache(self) -> None:
-        self._cache.clear()
 
     def fetch(self, params: dict[str, Any]) -> dict[str, Any]:
         method = params.get("method", "")
@@ -135,9 +131,6 @@ class EnrichmentSource:
         symbol = ticker.strip().upper()
         if symbol in KNOWN_ETF_SYMBOLS:
             return _etf_profile(symbol)
-        ckey = f"equity_profile|{symbol}"
-        if ckey in self._cache:
-            return self._cache[ckey]
         api_key = self._resolve_api_key()
         if not api_key:
             raise SourceFetchError("Finnhub API key unavailable", reason_code="provider_error")
@@ -176,7 +169,6 @@ class EnrichmentSource:
             budget_dl = min(default_dl, enrichment_dl) if enrichment_dl is not None else default_dl
             with provider_budget("finnhub", budget_dl):
                 result = _request()
-        self._cache[ckey] = result
         return result
 
     def fetch_profiles(self, tickers: list[str]) -> dict[str, dict]:

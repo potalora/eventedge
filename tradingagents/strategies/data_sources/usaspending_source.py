@@ -120,7 +120,7 @@ class USASpendingSource:
     requires_api_key: bool = False
 
     def __init__(self) -> None:
-        self._cache: dict[str, Any] = {}
+        pass
 
     # ------------------------------------------------------------------
     # Protocol methods
@@ -529,15 +529,12 @@ class USASpendingSource:
         max_pages = _validate_max_pages(max_pages)
         max_detail_lookups = _validate_max_detail_lookups(max_detail_lookups)
         budget_seconds = _validate_budget_seconds(budget_seconds)
-        cache_key = f"recent_large|{min_amount}|{days_back}|{as_of}|{max_pages}|{max_detail_lookups}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
 
         ref_date = datetime.strptime(as_of, "%Y-%m-%d") if as_of else datetime.fromisoformat(current_session_date())
         date_from = (ref_date - timedelta(days=days_back)).strftime("%Y-%m-%d")
         date_to = ref_date.strftime("%Y-%m-%d")
 
-        results = self.search_contracts(
+        return self.search_contracts(
             date_from=date_from,
             date_to=date_to,
             min_amount=min_amount,
@@ -545,29 +542,6 @@ class USASpendingSource:
             max_detail_lookups=max_detail_lookups,
             budget_seconds=budget_seconds,
         )
-        cov = getattr(results, "coverage", None)
-        attr_cov = cov.get("issuer_attribution") if isinstance(cov, dict) else None
-        lookup_failures = (
-            int(attr_cov.get("lookup_failures", 0))
-            if isinstance(attr_cov, dict)
-            else sum(row.get("recipient_identity_status") == "lookup_failed" for row in results)
-        )
-        identity_mismatches = (
-            int(attr_cov.get("identity_mismatches", 0))
-            if isinstance(attr_cov, dict)
-            else sum(row.get("recipient_identity_status") == "identity_mismatch" for row in results)
-        )
-        if lookup_failures == 0 and identity_mismatches == 0:
-            self._cache[cache_key] = results
-        return results
-
-    # ------------------------------------------------------------------
-    # Cache management
-    # ------------------------------------------------------------------
-
-    def clear_cache(self) -> None:
-        """Clear all cached data."""
-        self._cache.clear()
 
     # ------------------------------------------------------------------
     # Internal dispatch helpers

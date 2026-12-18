@@ -363,10 +363,7 @@ def test_execution_context_excludes_self_prices_due_at_open_and_keeps_future_res
 
 
 def test_post_exit_fill_revalidation_uses_exact_staged_volatility(tmp_path) -> None:
-    profile = replace(
-        _profile(max_positions=6),
-        max_position_risk_contribution_pct=0.25,
-    )
+    profile = _profile(max_positions=6)
     ledger = _ledger(tmp_path)
     try:
         config = _config(tmp_path, profile)
@@ -403,10 +400,7 @@ def test_post_exit_fill_revalidation_uses_exact_staged_volatility(tmp_path) -> N
 def test_sequential_intent_rebuild_preserves_current_pending_and_self_volatility(
     tmp_path,
 ) -> None:
-    profile = replace(
-        _profile(max_positions=6),
-        max_position_risk_contribution_pct=0.25,
-    )
+    profile = _profile(max_positions=6)
     ledger = _ledger(tmp_path)
     try:
         executor = SessionExecutor(
@@ -453,10 +447,7 @@ def test_sequential_intent_rebuild_preserves_current_pending_and_self_volatility
 
 
 def test_fill_fails_closed_for_tampered_staging_volatility(tmp_path) -> None:
-    profile = replace(
-        _profile(max_positions=6),
-        max_position_risk_contribution_pct=0.25,
-    )
+    profile = _profile(max_positions=6)
     ledger = _ledger(tmp_path)
     try:
         executor = SessionExecutor(

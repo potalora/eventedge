@@ -608,26 +608,22 @@ def test_probe_live_respects_enabled_strategies_and_mapping_usaspending_and_shar
 
     monkeypatch.setattr(USASpendingSource, "get_recent_large_contracts", _recording_usa)
 
+    from tradingagents.strategies.config import GenerationConfig, USASpendingConfig
+
     # 1. Subset enabled_strategies only probes cftc, fred (plus both Tier-1 Alpaca sources)
     #    and never calls yfinance.download (Zero-Yahoo R6).
-    subset_cfg = {
-        "autoresearch": {
-            "enabled_strategies": ["commodity_macro"],
-        }
-    }
+    subset_cfg = GenerationConfig(enabled_strategies=("commodity_macro",))
     res_subset = probe_live_sources(subset_cfg, winter_date, timeout_s=5.0)
     assert res_subset["ok"] is True
     assert set(res_subset["tier2"]) == {"cftc", "fred"}
     assert set(res_subset["tier1"]) == {"alpaca_sip", "alpaca_corporate_actions"}
     assert seen_yf_ranges == []
 
-    # 2. Mapping config passes usaspending.min_fetch_amount cleanly
-    usa_cfg = {
-        "autoresearch": {
-            "enabled_strategies": ["govt_contracts"],
-            "usaspending": {"min_fetch_amount": 12_345_678.0},
-        }
-    }
+    # 2. Typed GenerationConfig passes usaspending.min_fetch_amount cleanly
+    usa_cfg = GenerationConfig(
+        enabled_strategies=("govt_contracts",),
+        usaspending=USASpendingConfig(min_fetch_amount=12_345_678.0),
+    )
     res_usa = probe_live_sources(usa_cfg, winter_date, timeout_s=5.0)
     assert res_usa["ok"] is True
     assert set(res_usa["tier2"]) == {"fred", "usaspending"}

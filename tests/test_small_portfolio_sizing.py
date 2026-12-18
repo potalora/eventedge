@@ -959,15 +959,14 @@ class TestStagingFloorConsistencyAndSiblingSurvival:
             assert skips["HIGHP"]["min_position_value"] == pytest.approx(50.0)
             assert "zero_share" in skips["HIGHP"]["reason"]
 
-            # committee_decisions.policy_decisions remains intact (unmutated) for all 3 candidates.
+            # Sub-floor / zero-share rejections reclaim slots inside committee_decisions.policy_decisions.
             frozen = book.ledger.committee_decision(FRIDAY, runner._epoch_id, book.policy_id)
             assert frozen is not None
             decision_by_ticker = {row["ticker"]: row for row in frozen["policy_decisions"]}
             assert set(decision_by_ticker) == {"SUBF", "HIGHP", "CBRL"}
-            assert all(
-                decision_by_ticker[tk]["decision"] in {"accepted", "trimmed"}
-                for tk in ("SUBF", "HIGHP", "CBRL")
-            )
+            assert decision_by_ticker["SUBF"]["decision"] == "rejected"
+            assert decision_by_ticker["HIGHP"]["decision"] == "rejected"
+            assert decision_by_ticker["CBRL"]["decision"] in {"accepted", "trimmed"}
 
             # Sibling CBRL executes cleanly at T+1 open with zero rejections.
             mon_bars = {
@@ -986,3 +985,53 @@ class TestStagingFloorConsistencyAndSiblingSurvival:
             assert fills[0].quantity == 4
         finally:
             runner.close()
+
+    def test_subfloor_top_candidate_does_not_consume_max_positions_slot(self) -> None:
+        from dataclasses import replace
+
+        from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+        from tradingagents.strategies.trading.portfolio_committee import TradeRecommendation
+        from tradingagents.strategies.trading.portfolio_policy import (
+            PortfolioPolicy,
+            PortfolioPolicyConfig,
+            PortfolioRiskContext,
+        )
+
+        profile = SIZE_PROFILES["5k"]
+        cfg = replace(
+            PortfolioPolicyConfig.from_size_profile(profile, DEFAULT_GENERATION_CONFIG.portfolio_policy),
+            max_positions=1,
+        )
+        ctx = PortfolioRiskContext(
+            portfolio_value=5_000.0,
+            cash=5_000.0,
+            positions=(),
+            pending_positions=(),
+            sectors={"HIGHP": "Technology", "CBRL": "Consumer"},
+            annualized_volatility={"HIGHP": 0.25, "CBRL": 0.25},
+            earnings_dates={},
+            short_interest={},
+            borrow_available={},
+            margin_used=0.0,
+            consumed_event_keys=frozenset(),
+            config=cfg,
+            net_equity=Decimal("5000"),
+            buying_power=Decimal("5000"),
+            min_position_value=Decimal("50"),
+        )
+        recs = [
+            TradeRecommendation("HIGHP", "long", 0.10, 0.95, "top-price", ["earnings_call"]),
+            TradeRecommendation("CBRL", "long", 0.10, 0.80, "affordable", ["earnings_call"]),
+        ]
+        policy = PortfolioPolicy()
+        accepted, decisions = policy.evaluate(
+            recs,
+            ctx,
+            reference_prices={"HIGHP": Decimal("600"), "CBRL": Decimal("50")},
+        )
+        assert [r.ticker for r in accepted] == ["CBRL"]
+        by_tk = {d.ticker: d for d in decisions}
+        assert by_tk["HIGHP"].decision == "rejected"
+        assert "zero_share_truncation" in by_tk["HIGHP"].reason
+        assert by_tk["CBRL"].decision == "accepted"
+        assert [row["ticker"] for row in policy.last_sizing_skips] == ["HIGHP"]

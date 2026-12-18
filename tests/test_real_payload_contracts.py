@@ -542,10 +542,10 @@ def test_drought_monitor_categorical_and_cumulative_rejection(
     assert set(states) == set(drought_monitor_source.DEFAULT_AG_STATES)
     assert states["IA"]["observation_date"] == "2026-12-01"
     assert states["IA"]["statistics_type"] == "categorical"
-    score = src.fetch_composite_score(date="2026-12-05")
+    score = src.fetch({"method": "composite_score", "date": "2026-12-05"})["composite_score"]
     assert 0.0 < score < 4.0
 
-    src.clear_cache()
+    assert not hasattr(src, "_cache")
     _install_httpx_mock(
         monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=payload["cumulative_invalid"])
     )
@@ -604,7 +604,7 @@ def test_usda_nass_active_corn_vs_december_off_season(monkeypatch: pytest.Monkey
     assert len(calls) == 1
 
     # Suppressed "(D)" cell rejects instead of manufacturing decline
-    src.clear_cache()
+    assert not hasattr(src, "_cache")
     _install_httpx_mock(
         monkeypatch, lambda *_a, **_kw: httpx.Response(200, json=payload["suppressed_edge"])
     )
@@ -929,7 +929,7 @@ def test_real_wire_all_other_captured_providers(real_policy: None, tmp_path: Pat
         states = dm.fetch_drought_severity(end="2026-12-08")
         assert set(states) == set(drought_monitor_source.DEFAULT_AG_STATES)
         assert states["IA"]["observation_date"] == "2026-12-01"
-        assert 0.0 <= dm.fetch_composite_score(date="2026-12-08") <= 4.0
+        assert 0.0 <= dm.fetch({"method": "composite_score", "date": "2026-12-08"})["composite_score"] <= 4.0
 
     # Finnhub earnings + news + peers
     with RealWireReplay(session_date="2026-12-08", cache_dir=tmp_path / "yf"):

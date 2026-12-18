@@ -183,7 +183,7 @@ class CFTCSource:
     requires_api_key: bool = False
 
     def __init__(self) -> None:
-        self._cache: dict[str, Any] = {}
+        pass
 
     def fetch(self, params: dict[str, Any]) -> dict[str, Any]:
         method = params.get("method", "cot_positioning")
@@ -209,18 +209,15 @@ class CFTCSource:
         self, report_type: str = "disaggregated_futures", *, lookback_weeks: int = 52, as_of: str | None = None,
         vintage_as_of: str | None = None,
     ) -> pd.DataFrame:
-        """Fetch raw COT report. Cached per session (data is weekly)."""
+        """Fetch raw COT report."""
         if current_provider_deadline("cftc") is None:
             with provider_budget("cftc", time.monotonic() + 60):
                 return self._fetch_raw_report(report_type, lookback_weeks=lookback_weeks, as_of=as_of,
                                               vintage_as_of=vintage_as_of)
         as_of = as_of or current_session_date()
-        vintage = require_current_vintage(as_of, vintage_as_of, today=current_session_date())
+        require_current_vintage(as_of, vintage_as_of, today=current_session_date())
         if type(lookback_weeks) is not int or not 4 <= lookback_weeks <= 104:
             raise SourceFetchError("CFTC lookback invalid", reason_code="invalid_response")
-        cache_key = f"{report_type}|{lookback_weeks}|{as_of}|{vintage}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
 
         dataset_id = REPORT_DATASETS.get(report_type)
         if dataset_id is None:
@@ -274,7 +271,6 @@ class CFTCSource:
             )
 
         provider_timeout("cftc")
-        self._cache[cache_key] = df
         return df
 
     def _dispatch_cot_report(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -392,6 +388,3 @@ class CFTCSource:
             raise SourceFetchError("CFTC commodity coverage incomplete", reason_code="batch_failure",
                                    failed_operations=failures, partial_data=results)
         return results
-
-    def clear_cache(self) -> None:
-        self._cache.clear()

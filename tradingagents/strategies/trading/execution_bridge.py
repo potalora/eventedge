@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 import logging
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -10,7 +11,6 @@ from typing import Any, Mapping
 
 from tradingagents.strategies.execution import (
     AccountState,
-    Fill,
     FillResult,
     MarketBar,
     OrderIntent,
@@ -20,11 +20,6 @@ from tradingagents.strategies.execution import (
 from tradingagents.strategies.execution.cost_model import PaperCostModel
 from tradingagents.strategies.execution.price_source import validate_required_bars
 from tradingagents.strategies.execution.stop_execution import stop_reference
-from tradingagents.strategies.trading_calendar import (
-    next_session,
-    session_close,
-    session_open,
-)
 from tradingagents.strategies.state.ledger.book import (
     IntentMeta,
     resolve_split_adjusted_reference_close,
@@ -33,28 +28,17 @@ from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
 from tradingagents.strategies.trading.portfolio_committee import TradeRecommendation
 from tradingagents.strategies.trading.portfolio_policy import (
     PortfolioPolicy,
+    PortfolioPolicyConfig,
     PortfolioRiskContext,
 )
-from tradingagents.strategies.trading.risk_gate import (
-    PendingRiskEntry,
-    RiskGate,
-    RiskGateConfig,
+from tradingagents.strategies.trading_calendar import (
+    next_session,
+    session_close,
+    session_open,
 )
 
 
 logger = logging.getLogger(__name__)
-
-
-def _is_trimmable_rejection(reason: str) -> bool:
-    """Return True only for size/exposure cap rejections, never hard risk gates."""
-    if reason.startswith("buying_power:"):
-        return True
-    if reason.startswith("portfolio_policy:"):
-        policy_reason = reason[len("portfolio_policy:") :]
-        if policy_reason in {"missing_context", "nonpositive_weight"}:
-            return False
-        return not PortfolioPolicy.is_hard_rejection(policy_reason)
-    return False
 
 
 class ZeroShareIntentError(ValueError):
@@ -63,6 +47,16 @@ class ZeroShareIntentError(ValueError):
 
 class SubFloorIntentError(ZeroShareIntentError):
     """A whole-share allocation falls below the configured min_position_value floor."""
+
+
+def _trade_strategies(trade: Mapping[str, Any]) -> tuple[str, ...]:
+    raw = trade.get("strategies")
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        vals = tuple(str(s) for s in raw if str(s))
+        if vals:
+            return vals
+    single = str(trade.get("strategy", "") or "")
+    return (single,) if single else ()
 
 
 class ExecutionBridge:
@@ -78,36 +72,34 @@ class ExecutionBridge:
         if isinstance(config, Mapping):
             mode = config.get("execution", {}).get("mode", "paper")
             ar = config.get("autoresearch", config)
-            raw_borrow = (ar.get("short_selling", {}) if isinstance(ar, Mapping) else {}).get(
-                "borrow_cost_reject_above", "0.05"
-            )
-            self._reentry_cooldown_days = int(
-                (ar.get("risk_discipline", {}) if isinstance(ar, Mapping) else {}).get(
-                    "reentry_cooldown_days", 0
-                )
-            )
-            self._max_open_chase_pct = float(
-                (ar.get("portfolio_policy", {}) if isinstance(ar, Mapping) else {}).get(
-                    "max_open_chase_pct", 0.05
-                )
-            )
-            raw_bar_max_age = (
-                ar.get("paper_ledger", {}) if isinstance(ar, Mapping) else {}
-            )
-            raw_bar_max_age = (
-                raw_bar_max_age.get("bar_max_age_hours", 24)
-                if isinstance(raw_bar_max_age, Mapping)
-                else 24
-            )
+            ar_map = ar if isinstance(ar, Mapping) else {}
+            short_cfg = ar_map.get("short_selling", {}) if isinstance(ar_map.get("short_selling"), Mapping) else {}
+            rd_cfg = ar_map.get("risk_discipline", {}) if isinstance(ar_map.get("risk_discipline"), Mapping) else {}
+            pp_cfg = ar_map.get("portfolio_policy", {}) if isinstance(ar_map.get("portfolio_policy"), Mapping) else {}
+            pl_cfg = ar_map.get("paper_ledger", {}) if isinstance(ar_map.get("paper_ledger"), Mapping) else {}
+            rg_cfg = ar_map.get("risk_gate", {}) if isinstance(ar_map.get("risk_gate"), Mapping) else {}
+            raw_borrow = short_cfg.get("borrow_cost_reject_above", "0.05")
+            self._reentry_cooldown_days = int(rd_cfg.get("reentry_cooldown_days", 0))
+            self._max_open_chase_pct = float(pp_cfg.get("max_open_chase_pct", 0.05))
+            raw_bar_max_age = pl_cfg.get("bar_max_age_hours", 24)
+            self._min_position_value = Decimal(str(rg_cfg.get("min_position_value", 100.0)))
+            self._per_strategy_max = int(rg_cfg.get("per_strategy_max", 3))
+            self._daily_loss_limit_pct = float(rg_cfg.get("daily_loss_limit_pct", 0.03))
+            self._max_drawdown_pct = float(rg_cfg.get("max_drawdown_pct", 0.15))
+            raw_long_only = rg_cfg.get("long_only", None)
         else:
             mode = getattr(config, "execution_mode", "paper")
             raw_borrow = config.short_selling.borrow_cost_reject_above
-            self._reentry_cooldown_days = int(
-                config.risk_discipline.reentry_cooldown_days
-            )
+            self._reentry_cooldown_days = int(config.risk_discipline.reentry_cooldown_days)
             self._max_open_chase_pct = float(config.portfolio_policy.max_open_chase_pct)
             paper_ledger_obj = getattr(config, "paper_ledger", None)
             raw_bar_max_age = getattr(paper_ledger_obj, "bar_max_age_hours", 24)
+            rg = config.risk_gate
+            self._min_position_value = Decimal(str(rg.min_position_value))
+            self._per_strategy_max = int(rg.per_strategy_max)
+            self._daily_loss_limit_pct = float(rg.daily_loss_limit_pct)
+            self._max_drawdown_pct = float(rg.max_drawdown_pct)
+            raw_long_only = rg.long_only
 
         if mode != "paper":
             raise ValueError("EventEdge cohort execution must remain paper-only")
@@ -123,9 +115,8 @@ class ExecutionBridge:
         if not bar_max_age_dec.is_finite() or bar_max_age_hours <= 0:
             raise ValueError("invalid bar_max_age_hours")
         self._bar_max_age = timedelta(hours=bar_max_age_hours)
+        self._force_long_only = raw_long_only is True
         self.ledger = ledger
-        self.risk_gate = RiskGate(RiskGateConfig.from_config(config), ledger=ledger)
-        self._min_position_value = Decimal(str(self.risk_gate.config.min_position_value))
         self.last_open_trim: dict[str, Any] | None = None
         try:
             self._borrow_reject_above = Decimal(str(raw_borrow))
@@ -346,33 +337,29 @@ class ExecutionBridge:
         if risk_context.get("intraday"):
             effective_at = session_close(opening_bar.session)
         self.last_open_trim = None
-        fill = cost_model.fill(
-            intent, reference_price, effective_at, processing_at
-        )
         trimmed_at_open = False
         direction = "short" if intent.side == "short" else "long"
+
         if intent.side in {"buy", "short"}:
             borrow_rate = risk_context.get("borrow_rate")
-            due_entries = [
-                pending
-                for pending in self.ledger.pending_intents(opening_bar.session)
-                if pending.side in {"buy", "short"}
-            ]
-            prior_entries = []
-            for pending in due_entries:
-                if pending.intent_id == intent.intent_id:
-                    break
-                prior_entries.append(pending)
             opening_prices = risk_context.get("opening_prices", {})
             if not isinstance(opening_prices, dict):
                 raise ValueError("risk_context opening_prices must be a mapping")
             short_margin_deposit = max(
                 cost_model.margin_requirement - Decimal("1"), Decimal("0")
             )
-            pending_risk_entries: list[PendingRiskEntry] = []
-            for pending in prior_entries:
+            pending_bp_used = Decimal("0")
+            prior_strategy_counts: defaultdict[str, int] = defaultdict(int)
+            for trade in risk_context.get("open_trades") or ():
+                for strat in set(_trade_strategies(trade)):
+                    prior_strategy_counts[strat] += 1
+            for pending in self.ledger.pending_intents(opening_bar.session):
+                if pending.side not in {"buy", "short"}:
+                    continue
+                if pending.intent_id == intent.intent_id:
+                    break
                 pending_signals = self.ledger.signals_for_intent(pending.intent_id)
-                pending_tickers = {signal.ticker for signal in pending_signals}
+                pending_tickers = {s.ticker for s in pending_signals}
                 if len(pending_tickers) != 1:
                     raise ValueError("pending intent has ambiguous ticker provenance")
                 pending_ticker = next(iter(pending_tickers))
@@ -385,71 +372,28 @@ class ExecutionBridge:
                     raise ValueError(
                         f"invalid opening price for pending {pending_ticker}"
                     )
-                pending_value = pending.requested_qty * pending_price
-                pending_risk_entries.append(
-                    PendingRiskEntry(
-                        pending_ticker,
-                        tuple(sorted({signal.strategy for signal in pending_signals})),
-                        float(pending_value),
-                        float(pending_value * short_margin_deposit)
-                        if pending.side == "short"
-                        else 0.0,
-                    )
+                pending_value = Decimal(pending.requested_qty) * pending_price
+                pending_bp_used += (
+                    pending_value * short_margin_deposit
+                    if pending.side == "short" and short_margin_deposit > 0
+                    else pending_value
                 )
+                for strat in {s.strategy for s in pending_signals}:
+                    prior_strategy_counts[strat] += 1
 
-            opening_equity = self.ledger.opening_equity(
-                opening_bar.session, opening_prices
-            )
-            self.risk_gate.set_cooling_tickers(
-                self.ledger.cooling_tickers(
-                    opening_bar.session, self._reentry_cooldown_days
-                )
-            )
-            base_policy_context: PortfolioRiskContext | None = risk_context.get(
-                "portfolio_context"
-            )
-            base_recommendation: TradeRecommendation | None = risk_context.get(
-                "recommendation"
-            )
-            strategies_tuple = tuple(sorted({signal.strategy for signal in signals}))
-            session_realized = float(
-                self.ledger.session_realized_net(opening_bar.session)
-            )
-            pending_entries_tuple = tuple(pending_risk_entries)
-            pending_bp_used = sum(
-                (
-                    Decimal(
-                        str(
-                            entry.margin_required
-                            if entry.margin_required > 0
-                            else entry.position_value
-                        )
-                    )
-                    for entry in pending_entries_tuple
-                ),
-                Decimal("0"),
-            )
-
-            max_open_chase_pct = (
-                float(base_policy_context.config.max_open_chase_pct)
-                if base_policy_context is not None
-                else self._max_open_chase_pct
-            )
             if any(signal.reference_close is None for signal in signals):
                 raise ValueError("traded signals require non-null reference_close")
+            intent_meta = self.ledger.intent_meta(intent.intent_id)
             signal_ref_close = resolve_split_adjusted_reference_close(
                 signals[0].reference_close,
-                self.ledger.intent_meta(intent.intent_id),
+                intent_meta,
             )
             if signal_ref_close > 0:
-                if intent.side == "buy":
-                    adverse_chase_pct = float(
-                        (reference_price - signal_ref_close) / signal_ref_close
-                    )
-                else:
-                    adverse_chase_pct = float(
-                        (signal_ref_close - reference_price) / signal_ref_close
-                    )
+                adverse_chase_pct = float(
+                    (reference_price - signal_ref_close) / signal_ref_close
+                    if intent.side == "buy"
+                    else (signal_ref_close - reference_price) / signal_ref_close
+                )
                 abs_gap_pct = float(
                     abs(reference_price - signal_ref_close) / signal_ref_close
                 )
@@ -457,255 +401,151 @@ class ExecutionBridge:
                 adverse_chase_pct = 0.0
                 abs_gap_pct = 0.0
 
-            if (
-                intent.price_rule == "next_session_open"
-                and adverse_chase_pct > max_open_chase_pct + 1e-9
-            ):
-                return self._reject(
-                    intent,
-                    processing_at,
-                    f"max_open_chase_pct: overnight gap {adverse_chase_pct:.2%} > {max_open_chase_pct:.2%}",
+            raw_stage_cap = intent_meta.get("staged_cap_notional")
+            staged_cap_notional = (
+                Decimal(str(raw_stage_cap)) if raw_stage_cap is not None else None
+            )
+            base_rec: TradeRecommendation | None = risk_context.get("recommendation")
+            if base_rec is None:
+                default_strats = tuple(sorted({s.strategy for s in signals}))
+                strat_tags = tuple(
+                    str(v) for v in (intent_meta.get("strategy_tags") or default_strats)
+                )
+                base_rec = TradeRecommendation(
+                    ticker=opening_bar.ticker,
+                    direction=direction,
+                    position_size_pct=0.0,
+                    confidence=0.0,
+                    rationale="intent_execution",
+                    contributing_strategies=list(strat_tags),
+                    event_key=str(intent_meta.get("event_key") or signals[0].event_key),
+                    source_event_keys=tuple(
+                        str(v) for v in (intent_meta.get("source_event_keys") or ())
+                    ),
+                    strategy_tags=strat_tags,
+                    risk_tags=tuple(str(v) for v in (intent_meta.get("risk_tags") or ())),
+                    journal_only=False,
                 )
 
-            def _evaluate_qty(
-                candidate_fill: Fill,
-            ) -> tuple[
-                bool,
-                str,
-                AccountState,
-                PortfolioRiskContext | None,
-                TradeRecommendation | None,
-            ]:
-                costs = (
-                    candidate_fill.slippage
-                    + candidate_fill.commission
-                    + candidate_fill.other_fees
+            opening_equity = self.ledger.opening_equity(
+                opening_bar.session, opening_prices
+            )
+            session_realized_net = self.ledger.session_realized_net(opening_bar.session)
+            cooling = frozenset(
+                self.ledger.cooling_tickers(
+                    opening_bar.session, self._reentry_cooldown_days
                 )
-                pos_value = reference_price * candidate_fill.quantity
-                acct = replace(
-                    marked_account,
-                    cash=marked_account.cash - costs,
-                    buying_power=marked_account.buying_power - costs,
-                    net_equity=marked_account.net_equity - costs,
+            )
+            base_ctx: PortfolioRiskContext | None = risk_context.get("portfolio_context")
+            if base_ctx is not None:
+                sizing_ctx = replace(
+                    base_ctx,
+                    config=replace(
+                        base_ctx.config,
+                        margin_requirement=float(cost_model.margin_requirement),
+                    ),
+                    policy_enabled=True,
+                    net_equity=marked_account.net_equity,
+                    buying_power=marked_account.buying_power,
+                    cash_decimal=marked_account.cash,
+                    margin_used_decimal=marked_account.margin_used,
+                    per_strategy_max=self._per_strategy_max,
+                    min_position_value=self._min_position_value,
+                    daily_loss_limit_pct=self._daily_loss_limit_pct,
+                    daily_loss_equity=opening_equity,
+                    session_realized_net=session_realized_net,
+                    max_drawdown_pct=self._max_drawdown_pct,
+                    high_water_mark=marked_account.high_water_mark,
+                    cooling_tickers=cooling,
+                    pending_bp_used=pending_bp_used,
                 )
-                if acct.buying_power < 0 or acct.net_equity <= 0:
-                    return (
-                        False,
-                        "collateral_deficiency: insufficient costed buying power",
-                        acct,
-                        base_policy_context,
-                        base_recommendation,
-                    )
-                scaled_ctx = base_policy_context
-                scaled_rec = base_recommendation
-                if scaled_ctx is not None:
-                    equity_scale = scaled_ctx.portfolio_value / float(acct.net_equity)
-                    scaled_ctx = replace(
-                        scaled_ctx,
-                        cash=float(acct.cash),
-                        portfolio_value=float(acct.net_equity),
-                        positions=tuple(
-                            replace(position, weight=position.weight * equity_scale)
-                            for position in scaled_ctx.positions
-                        ),
-                        pending_positions=tuple(
-                            replace(position, weight=position.weight * equity_scale)
-                            for position in scaled_ctx.pending_positions
-                        ),
-                    )
-                    if scaled_rec is not None:
-                        scaled_rec = replace(
-                            scaled_rec,
-                            position_size_pct=float(pos_value / acct.net_equity),
-                        )
-                ok, fail_reason = self.risk_gate.check(
-                    opening_bar.ticker,
-                    direction,
-                    float(pos_value),
-                    strategies_tuple,
-                    risk_context.get("open_trades"),
-                    authoritative_account=acct,
-                    daily_loss_equity=float(opening_equity),
-                    session_realized_net=session_realized,
-                    pending_entries=pending_entries_tuple,
-                    proposed_margin=(
-                        float(pos_value * short_margin_deposit)
-                        if intent.side == "short"
+            else:
+                minimal_cfg = PortfolioPolicyConfig(
+                    profile_name="disabled",
+                    version="disabled",
+                    max_positions=0,
+                    max_position_pct=1.0,
+                    max_sector_exposure_pct=1.0,
+                    max_strategy_exposure_pct=1.0,
+                    max_event_cluster_exposure_pct=1.0,
+                    short_eligible=not self._force_long_only,
+                    max_short_exposure_pct=1.0,
+                    max_single_short_pct=1.0,
+                    max_correlated_shorts=0,
+                    cash_reserve_pct=0.0,
+                    margin_cash_buffer_pct=0.0,
+                    volatility_lookback_sessions=60,
+                    annualized_volatility_floor=0.15,
+                    max_open_chase_pct=self._max_open_chase_pct,
+                    margin_requirement=float(cost_model.margin_requirement),
+                )
+                sizing_ctx = PortfolioRiskContext(
+                    portfolio_value=(
+                        float(marked_account.net_equity)
+                        if marked_account.net_equity.is_finite()
+                        and marked_account.net_equity > 0
+                        else 1.0
+                    ),
+                    cash=(
+                        float(marked_account.cash)
+                        if marked_account.cash.is_finite()
                         else 0.0
                     ),
-                    recommendation=scaled_rec,
-                    portfolio_context=scaled_ctx,
+                    positions=(),
+                    pending_positions=(),
+                    sectors={},
+                    annualized_volatility={},
+                    earnings_dates={},
+                    short_interest={},
+                    borrow_available={},
+                    margin_used=(
+                        float(marked_account.margin_used)
+                        if marked_account.margin_used.is_finite()
+                        else 0.0
+                    ),
+                    consumed_event_keys=frozenset(),
+                    config=minimal_cfg,
+                    require_borrow=False,
+                    policy_enabled=False,
+                    net_equity=marked_account.net_equity,
+                    buying_power=marked_account.buying_power,
+                    cash_decimal=marked_account.cash,
+                    margin_used_decimal=marked_account.margin_used,
+                    per_strategy_max=self._per_strategy_max,
+                    min_position_value=self._min_position_value,
+                    daily_loss_limit_pct=self._daily_loss_limit_pct,
+                    daily_loss_equity=opening_equity,
+                    session_realized_net=session_realized_net,
+                    max_drawdown_pct=self._max_drawdown_pct,
+                    high_water_mark=marked_account.high_water_mark,
+                    cooling_tickers=cooling,
+                    pending_bp_used=pending_bp_used,
                 )
-                return ok, fail_reason, acct, scaled_ctx, scaled_rec
 
-            policy = PortfolioPolicy()
-
-            def _max_allowed_notional(
-                acct: AccountState,
-                pol_ctx: PortfolioRiskContext | None,
-                pol_rec: TradeRecommendation | None,
-            ) -> tuple[Decimal, bool]:
-                remaining_bp = acct.buying_power - pending_bp_used
-                if intent.side == "short" and short_margin_deposit > 0:
-                    bp_notional_bound = remaining_bp / short_margin_deposit
-                else:
-                    bp_notional_bound = remaining_bp
-                bounds: list[Decimal] = [bp_notional_bound]
-                is_hard = False
-                if pol_ctx is not None and pol_rec is not None:
-                    allowed_w, is_hard = policy.max_allowed_weight(pol_rec, pol_ctx)
-                    bounds.append(allowed_w * acct.net_equity)
-                return max(Decimal("0"), min(bounds)), is_hard
-
-            passed, reason, risk_account, policy_context, recommendation = _evaluate_qty(
-                fill
+            decision = PortfolioPolicy().size_order(
+                base_rec,
+                sizing_ctx,
+                reference_price,
+                cost_fn=cost_model.estimate_entry_cost,
+                max_qty=intent.requested_qty,
+                staged_notional=(
+                    signal_ref_close * intent.requested_qty
+                    if intent.price_rule == "next_session_open" and signal_ref_close > 0
+                    else None
+                ),
+                adverse_gap_pct=(
+                    adverse_chase_pct
+                    if intent.price_rule == "next_session_open"
+                    else None
+                ),
+                abs_gap_pct=(
+                    abs_gap_pct if intent.price_rule == "next_session_open" else None
+                ),
+                staged_cap_notional=staged_cap_notional,
+                prior_strategy_counts=prior_strategy_counts,
             )
-
-            unit_exec_price = (
-                fill.fill_price
-                if intent.side == "buy"
-                else reference_price + abs(fill.fill_price - reference_price)
-            )
-            max_notional_risk, hard_rejected = _max_allowed_notional(
-                risk_account, policy_context, recommendation
-            )
-            max_notional_at_marked, _ = _max_allowed_notional(
-                marked_account, base_policy_context, base_recommendation
-            )
-            staging_cap_notional = max_notional_at_marked
-            staging_equity: Decimal | None = None
-            ref_session = signals[0].reference_session
-            snap_row = self.ledger.connection.execute(
-                """SELECT net_equity FROM account_snapshots
-                   WHERE cohort_id = ? AND session = ? AND valid = 1
-                   LIMIT 1""",
-                (self.ledger.cohort_id, ref_session.isoformat()),
-            ).fetchone()
-            if snap_row is not None:
-                staging_equity = Decimal(str(snap_row["net_equity"]))
-            else:
-                has_open_split = self.ledger.connection.execute(
-                    """SELECT 1 FROM corporate_actions
-                       WHERE session = ? AND action_type = 'split'
-                       LIMIT 1""",
-                    (opening_bar.session.isoformat(),),
-                ).fetchone()
-                if has_open_split is None:
-                    staging_equity = self.ledger.account_state(
-                        None,
-                        max_mark_session=opening_bar.session,
-                        include_max_mark_session=False,
-                    ).net_equity
-            if (
-                staging_equity is not None
-                and staging_equity > marked_account.net_equity
-                and marked_account.net_equity > 0
-            ):
-                staging_acct = replace(marked_account, net_equity=staging_equity)
-                staging_ctx = base_policy_context
-                if staging_ctx is not None:
-                    eq_scale = float(marked_account.net_equity) / float(staging_equity)
-                    staging_ctx = replace(
-                        staging_ctx,
-                        portfolio_value=float(staging_equity),
-                        positions=tuple(
-                            replace(position, weight=position.weight * eq_scale)
-                            for position in staging_ctx.positions
-                        ),
-                        pending_positions=tuple(
-                            replace(position, weight=position.weight * eq_scale)
-                            for position in staging_ctx.pending_positions
-                        ),
-                    )
-                max_notional_at_staging, _ = _max_allowed_notional(
-                    staging_acct, staging_ctx, base_recommendation
-                )
-                staging_cap_notional = max(
-                    max_notional_at_marked, max_notional_at_staging
-                )
-            buy_costed_breach = (
-                passed
-                and intent.side == "buy"
-                and intent.price_rule == "next_session_open"
-                and fill.fill_price * intent.requested_qty > max_notional_risk
-            )
-
-            if (
-                not hard_rejected
-                and ((not passed and _is_trimmable_rejection(reason)) or buy_costed_breach)
-            ):
-                staged_notional = signal_ref_close * intent.requested_qty
-                pushed_over_at_open = (
-                    intent.price_rule == "next_session_open"
-                    and signal_ref_close > 0
-                    and staged_notional <= staging_cap_notional + Decimal("1e-6")
-                    and unit_exec_price * intent.requested_qty
-                    > max_notional_risk - Decimal("1e-6")
-                )
-                if pushed_over_at_open:
-                    if abs_gap_pct > max_open_chase_pct + 1e-9:
-                        return self._reject(
-                            intent,
-                            processing_at,
-                            f"max_open_chase_pct: overnight gap {abs_gap_pct:.2%} > {max_open_chase_pct:.2%}",
-                        )
-                    fill_qty = min(
-                        intent.requested_qty - 1,
-                        int(max_notional_risk // unit_exec_price),
-                    )
-                    if fill_qty < 1:
-                        return self._reject(
-                            intent,
-                            processing_at,
-                            reason if not passed else "max_position_pct: trimmed below 1 share",
-                        )
-                    trimmed_fill = cost_model.fill(
-                        intent,
-                        reference_price,
-                        effective_at,
-                        processing_at,
-                        quantity=fill_qty,
-                    )
-                    trim_ok, trim_reason, _, _, _ = _evaluate_qty(trimmed_fill)
-                    if (
-                        not trim_ok
-                        and _is_trimmable_rejection(trim_reason)
-                        and fill_qty > 1
-                    ):
-                        fill_qty -= 1
-                        trimmed_fill = cost_model.fill(
-                            intent,
-                            reference_price,
-                            effective_at,
-                            processing_at,
-                            quantity=fill_qty,
-                        )
-                        trim_ok, trim_reason, _, _, _ = _evaluate_qty(trimmed_fill)
-                    if not trim_ok:
-                        return self._reject(intent, processing_at, trim_reason)
-                    fill = trimmed_fill
-                    passed = True
-                    trimmed_at_open = True
-                    self.last_open_trim = {
-                        "intent_id": intent.intent_id,
-                        "ticker": opening_bar.ticker,
-                        "requested_qty": intent.requested_qty,
-                        "filled_qty": fill.quantity,
-                        "trimmed_at_open": True,
-                        "overnight_gap_pct": abs_gap_pct,
-                        "original_reason": reason or "costed_notional_cap",
-                    }
-                    logger.info(
-                        "Trimmed T+1 open entry %s %s: requested=%d filled=%d gap=%.2f%%",
-                        opening_bar.ticker,
-                        intent.side,
-                        intent.requested_qty,
-                        fill.quantity,
-                        abs_gap_pct * 100.0,
-                    )
-
-            if not passed:
-                return self._reject(intent, processing_at, reason)
+            if decision.approved_qty <= 0:
+                return self._reject(intent, processing_at, decision.reason)
             if intent.side == "short":
                 try:
                     cost_model.validate_new_short_borrow_rate(
@@ -713,8 +553,39 @@ class ExecutionBridge:
                     )
                 except (TypeError, ValueError) as error:
                     return self._reject(intent, processing_at, str(error))
+            if decision.trimmed_at_open:
+                fill = cost_model.fill(
+                    intent,
+                    reference_price,
+                    effective_at,
+                    processing_at,
+                    quantity=decision.approved_qty,
+                )
+                trimmed_at_open = True
+                self.last_open_trim = {
+                    "intent_id": intent.intent_id,
+                    "ticker": opening_bar.ticker,
+                    "requested_qty": intent.requested_qty,
+                    "filled_qty": fill.quantity,
+                    "trimmed_at_open": True,
+                    "overnight_gap_pct": abs_gap_pct,
+                    "original_reason": decision.reason or "costed_notional_cap",
+                }
+                logger.info(
+                    "Trimmed T+1 open entry %s %s: requested=%d filled=%d gap=%.2f%%",
+                    opening_bar.ticker,
+                    intent.side,
+                    intent.requested_qty,
+                    fill.quantity,
+                    abs_gap_pct * 100.0,
+                )
+            else:
+                fill = cost_model.fill(
+                    intent, reference_price, effective_at, processing_at
+                )
         else:
             borrow_rate = None
+            fill = cost_model.fill(intent, reference_price, effective_at, processing_at)
 
         self.ledger.apply_fill(intent, fill, borrow_rate=borrow_rate)
         persisted = [

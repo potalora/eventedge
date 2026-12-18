@@ -54,7 +54,6 @@ from tradingagents.strategies.trading.portfolio_policy import (
     PortfolioPolicyConfig,
     PortfolioRiskContext,
 )
-from tradingagents.strategies.trading.risk_gate import RiskGate, RiskGateConfig
 
 UTC = timezone.utc
 FRIDAY = date(2026, 7, 31)
@@ -624,8 +623,7 @@ def test_t1_open_trim_on_moderate_gap_and_slippage_vs_reject_on_excessive_chase(
     try:
         bridge = ExecutionBridge(config, ledger=ledger)
         assert not hasattr(bridge, "broker")  # PaperBroker / adapter removed!
-        assert not hasattr(bridge.risk_gate, "compute_position_size")
-        assert not hasattr(bridge.risk_gate, "enforce_stop_losses")
+        assert not hasattr(bridge, "risk_gate")  # risk_gate.py retired into PortfolioPolicy.size_order
 
         sig = SignalRecord(
             "sig-trim",
@@ -890,7 +888,7 @@ def test_policy_validate_rejects_excessive_overnight_gap():
     )
 
 
-def test_unified_policy_and_risk_gate_do_not_duplicate_portfolio_checks():
+def test_unified_portfolio_policy_size_order_enforces_hard_gates_without_duplicate_gate():
     cfg = PortfolioPolicyConfig.from_size_profile(
         SIZE_PROFILES["50k"], DEFAULT_GENERATION_CONFIG.portfolio_policy
     )
@@ -907,49 +905,17 @@ def test_unified_policy_and_risk_gate_do_not_duplicate_portfolio_checks():
         margin_used=0.0,
         consumed_event_keys=frozenset(),
         config=cfg,
-    )
-    # RiskGate has stricter legacy max_position_pct=0.05, while PortfolioPolicy allows 0.10.
-    # PortfolioPolicy is the single authority for max_position_pct.
-    gate = RiskGate(
-        RiskGateConfig(
-            total_capital=50_000.0,
-            max_positions=1,
-            max_position_pct=0.05,
-            min_position_value=100.0,
-            long_only=True,
-        )
-    )
-    acct = AccountState(
-        cohort_id="50k",
-        cash=Decimal("50000"),
-        long_market_value=Decimal("0"),
-        short_liability=Decimal("0"),
-        margin_used=Decimal("0"),
-        buying_power=Decimal("50000"),
         net_equity=Decimal("50000"),
-        high_water_mark=Decimal("50000"),
+        buying_power=Decimal("50000"),
+        min_position_value=Decimal("100"),
     )
     rec = TradeRecommendation("MSFT", "long", 0.08, 0.8, "beat", ["earnings_call"])
-    passed, reason = gate.check(
-        "MSFT",
-        "long",
-        4_000.0,
-        ("earnings_call",),
-        authoritative_account=acct,
-        recommendation=rec,
-        portfolio_context=ctx,
-    )
-    assert passed is True and reason == ""
+    # PortfolioPolicy.size_order is the single authority for max_position_pct (0.10 on 50k = $5,000 -> 50 @ $100).
+    res = PortfolioPolicy().size_order(rec, ctx, Decimal("100"))
+    assert res.approved_qty > 0 and res.hard_rejected is False
 
-    # Hard risk gate (cooldown) still enforced!
-    gate.set_cooling_tickers({"MSFT"})
-    passed_cd, reason_cd = gate.check(
-        "MSFT",
-        "long",
-        4_000.0,
-        ("earnings_call",),
-        authoritative_account=acct,
-        recommendation=rec,
-        portfolio_context=ctx,
+    # Hard risk gate (cooldown) still enforced in size_order!
+    res_cd = PortfolioPolicy().size_order(
+        rec, replace(ctx, cooling_tickers=frozenset({"MSFT"})), Decimal("100")
     )
-    assert passed_cd is False and "cooldown" in reason_cd
+    assert res_cd.approved_qty == 0 and res_cd.hard_rejected is True and "cooldown" in res_cd.reason

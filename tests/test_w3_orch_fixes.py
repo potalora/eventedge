@@ -78,11 +78,6 @@ from tradingagents.strategies.trading.portfolio_policy import (
     PortfolioRiskContext,
     build_portfolio_risk_context,
 )
-from tradingagents.strategies.trading.risk_gate import (
-    PendingRiskEntry,
-    RiskGate,
-    RiskGateConfig,
-)
 
 UTC = timezone.utc
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -514,41 +509,45 @@ def test_short_margin_cash_buffer_accounts_for_pending_longs_and_net_reg_t_depos
 
 
 def test_risk_gate_uses_proposed_margin_and_pending_margin_required() -> None:
-    gate = RiskGate(RiskGateConfig(total_capital=10_000.0, min_position_value=100.0, long_only=False))
-    acct = AccountState(
-        "cohort",
-        cash=Decimal("2000"),
-        long_market_value=Decimal("8000"),
-        short_liability=Decimal("0"),
-        margin_used=Decimal("0"),
-        buying_power=Decimal("2000"),
+    cfg = replace(
+        PortfolioPolicyConfig.from_size_profile(
+            SIZE_PROFILES["10k"], DEFAULT_GENERATION_CONFIG.portfolio_policy
+        ),
+        short_eligible=True,
+    )
+    rec = TradeRecommendation("MSFT", "short", 0.30, 0.8, "beat", ["earnings_call"])
+    ctx = PortfolioRiskContext(
+        portfolio_value=10_000.0,
+        cash=2_000.0,
+        positions=(),
+        pending_positions=(),
+        sectors={"MSFT": "Technology"},
+        annualized_volatility={"MSFT": 0.20},
+        earnings_dates={},
+        short_interest={},
+        borrow_available={"MSFT": True},
+        margin_used=0.0,
+        consumed_event_keys=frozenset(),
+        config=cfg,
+        policy_enabled=False,
         net_equity=Decimal("10000"),
+        buying_power=Decimal("2000"),
+        cash_decimal=Decimal("2000"),
+        margin_used_decimal=Decimal("0"),
         high_water_mark=Decimal("10000"),
+        min_position_value=Decimal("100"),
     )
-    # Short of $3,000 notional only requires $1,500 net Reg-T margin deposit -> fits in $2,000 BP!
-    ok, reason = gate.check(
-        "MSFT",
-        "short",
-        3000.0,
-        "earnings_call",
-        authoritative_account=acct,
-        proposed_margin=1500.0,
-    )
-    assert (ok, reason) == (True, "")
+    # Short of $3,000 notional (30 @ $100) only requires $1,500 net Reg-T margin deposit -> fits in $2,000 BP!
+    res = PortfolioPolicy().size_order(rec, ctx, Decimal("100"), max_qty=30)
+    assert res.approved_qty == 30 and res.hard_rejected is False
 
-    # Adding a pending short with $800 margin_required leaves $1,200 BP < $1,500 proposed_margin -> rejected!
-    ok2, reason2 = gate.check(
-        "MSFT",
-        "short",
-        3000.0,
-        "earnings_call",
-        authoritative_account=acct,
-        pending_entries=(PendingRiskEntry("AAPL", ("supply_chain",), 1600.0, 800.0),),
-        proposed_margin=1500.0,
+    # Adding pending BP used of $800 leaves $1,200 BP < $1,500 required deposit -> rejected!
+    res2 = PortfolioPolicy().size_order(
+        rec, replace(ctx, pending_bp_used=Decimal("800")), Decimal("100"), max_qty=30
     )
-    assert ok2 is False
-    assert "buying_power" in reason2
-    assert "$1500" in reason2 and "$1200" in reason2
+    assert res2.approved_qty == 0
+    assert "buying_power" in res2.reason
+    assert "$1500" in res2.reason and "$1200" in res2.reason
 
 
 # ---------------------------------------------------------------------------
@@ -609,7 +608,14 @@ def test_t1_open_trim_succeeds_when_existing_holding_dips_overnight(tmp_path: Pa
         )
         ledger.record_signal(msft_sig)
         msft_rec = TradeRecommendation("MSFT", "long", 0.20, 0.85, "sc", ["supply_chain"])
-        msft_intent = bridge.stage_intent(msft_rec, (msft_sig,), ledger.account_state(), msft_sig.decision_at, MONDAY)
+        msft_intent = bridge.stage_intent(
+            msft_rec,
+            (msft_sig,),
+            ledger.account_state(),
+            msft_sig.decision_at,
+            MONDAY,
+            meta={"staged_cap_notional": "1000"},
+        )
         assert msft_intent.requested_qty == 10
 
         # Monday open: AAPL dips 1% overnight to $99 -> net_equity drops $5,000 -> $4,990 (cap $998).

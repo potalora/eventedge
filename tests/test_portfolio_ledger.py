@@ -735,7 +735,12 @@ def test_t_plus_1_open_trimming_allowed_for_next_open_entries_only(tmp_path):
             datetime(2026, 8, 3, 21, tzinfo=UTC), date(2026, 8, 4),
             "next_session_open", "pending", None, None,
         )
-        ledger.stage_intent(exit_intent)
+        lot_id = str(
+            ledger.connection.execute(
+                "SELECT lot_id FROM lots WHERE cohort_id = 'horizon_30d_size_5k' AND ticker = 'AAPL' AND open_qty > 0"
+            ).fetchone()[0]
+        )
+        ledger.stage_exit_intent(exit_intent, ((lot_id, 7),))
         with pytest.raises(ValueError, match="fill quantity does not match"):
             ledger.apply_fill(
                 exit_intent,

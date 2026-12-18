@@ -137,7 +137,6 @@ class TestRiskGateCashReserve:
             max_sector_exposure_pct=1.0,
             max_strategy_exposure_pct=1.0,
             max_event_cluster_exposure_pct=1.0,
-            max_position_risk_contribution_pct=1.0,
         )
         ctx = PortfolioRiskContext(
             portfolio_value=portfolio_value,

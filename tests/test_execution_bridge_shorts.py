@@ -495,7 +495,13 @@ def test_resting_stop_survives_eligible_day_and_fills_on_later_raw_bar(tmp_path)
             Decimal("95"),
             None,
         )
-        ledger.stage_intent(stop)
+        stop_lot_id = str(
+            ledger.connection.execute(
+                "SELECT lot_id FROM lots WHERE cohort_id = ? AND ticker = 'AAPL' AND open_qty > 0",
+                (ledger.cohort_id,),
+            ).fetchone()[0]
+        )
+        ledger.stage_exit_intent(stop, ((stop_lot_id, entry.requested_qty),))
         not_triggered = bridge.execute_due_intent(
             stop,
             _bar(open_="100", low="96", high="103"),
@@ -625,7 +631,6 @@ def test_execution_rejects_future_or_stale_bar_against_independent_processing_cu
 
 def test_prior_pending_entry_reserves_current_opening_buying_power(tmp_path):
     bridge, ledger = _bridge(tmp_path)
-    bridge.risk_gate.config.max_position_pct = 1.0
     current_signal = _signal()
     prior_signal = _signal(
         signal_id="prior-signal", strategy="supply_chain", ticker="MSFT"
@@ -777,7 +782,6 @@ def test_restart_rejects_second_short_from_authoritative_margin(tmp_path):
             max_sector_exposure_pct=1.0,
             max_strategy_exposure_pct=1.0,
             max_event_cluster_exposure_pct=1.0,
-            max_position_risk_contribution_pct=1.0,
             short_eligible=True,
             max_short_exposure_pct=0.25,
             max_single_short_pct=0.20,
@@ -867,7 +871,6 @@ def test_prior_pending_entries_participate_in_portfolio_constraints(
             max_sector_exposure_pct=1.0,
             max_strategy_exposure_pct=1.0,
             max_event_cluster_exposure_pct=1.0,
-            max_position_risk_contribution_pct=1.0,
             short_eligible=True,
             max_short_exposure_pct=0.50,
             max_single_short_pct=0.20,
@@ -957,7 +960,6 @@ def test_prior_pending_short_margin_participates_in_margin_limit(tmp_path):
             max_sector_exposure_pct=1.0,
             max_strategy_exposure_pct=1.0,
             max_event_cluster_exposure_pct=1.0,
-            max_position_risk_contribution_pct=1.0,
             short_eligible=True,
             max_short_exposure_pct=0.25,
             max_single_short_pct=0.20,

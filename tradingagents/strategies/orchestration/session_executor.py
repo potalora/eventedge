@@ -48,6 +48,9 @@ from tradingagents.strategies.state.generation_db import (
     GENERATION_DB_FILENAME,
     GenerationDB,
 )
+from tradingagents.strategies.state.ledger.corporate_actions import (
+    validate_corporate_actions_structural,
+)
 from tradingagents.strategies.state.portfolio_ledger import (
     LedgerConflictError,
     PortfolioLedger,
@@ -58,7 +61,6 @@ from tradingagents.strategies.trading.portfolio_policy import (
     PortfolioRiskContext,
     build_portfolio_risk_context,
 )
-from tradingagents.strategies.trading.portfolio_committee import TradeRecommendation
 
 logger = logging.getLogger(__name__)
 
@@ -199,7 +201,7 @@ class SessionExecutor:
                 if isinstance(risk_gate_cfg, Mapping)
                 else None
             )
-            force_long_only = True if raw_long_only is None else bool(raw_long_only)
+            force_long_only = raw_long_only is True
             state_dir_raw = ar_cfg.get("state_dir") if isinstance(ar_cfg, Mapping) else None
         else:
             mode = getattr(config, "execution_mode", "paper")
@@ -208,7 +210,7 @@ class SessionExecutor:
             short_cfg = config.short_selling.to_dict()
             risk_gate_obj = getattr(config, "risk_gate", None)
             raw_long_only = getattr(risk_gate_obj, "long_only", None)
-            force_long_only = True if raw_long_only is None else bool(raw_long_only)
+            force_long_only = raw_long_only is True
             state_dir_raw = None
 
         if mode != "paper":
@@ -976,7 +978,6 @@ class SessionExecutor:
                 )
                 if intraday == gap:
                     continue
-            recommendation = None
             intent_context = portfolio_context
             if self.policy_enabled and intent.side in {"buy", "short"}:
                 if portfolio_context is None and annualized_volatility_evidence is None:
@@ -984,11 +985,6 @@ class SessionExecutor:
                         f"missing execution policy context for {intent.intent_id}"
                     )
                 meta = self.ledger.intent_meta(intent.intent_id)
-                default_strategies = tuple(sorted({s.strategy for s in signals}))
-                strategy_tags = tuple(
-                    str(v) for v in (meta.get("strategy_tags") or default_strategies)
-                )
-                direction = "short" if intent.side == "short" else "long"
                 intent_context = self._current_intent_policy_context(
                     session,
                     intent.intent_id,
@@ -1005,24 +1001,6 @@ class SessionExecutor:
                         **dict(intent_context.borrow_available),
                         ticker: borrow_rates.get(ticker) is not None,
                     },
-                )
-                proposed_value = float(
-                    Decimal(intent.requested_qty) * bars[ticker].open
-                )
-                recommendation = TradeRecommendation(
-                    ticker=ticker,
-                    direction=direction,
-                    position_size_pct=(proposed_value / intent_context.portfolio_value),
-                    confidence=0.0,
-                    rationale="rehydrated intent metadata",
-                    contributing_strategies=list(strategy_tags),
-                    event_key=str(meta.get("event_key") or signals[0].event_key),
-                    source_event_keys=tuple(
-                        str(v) for v in (meta.get("source_event_keys") or ())
-                    ),
-                    strategy_tags=strategy_tags,
-                    risk_tags=tuple(str(v) for v in (meta.get("risk_tags") or ())),
-                    journal_only=False,
                 )
             bridge.execute_due_intent(
                 intent,
@@ -1047,7 +1025,6 @@ class SessionExecutor:
                         }
                         for position in self.ledger.open_exit_positions()
                     ],
-                    "recommendation": recommendation,
                     "portfolio_context": intent_context,
                 },
                 self.cost_model,
@@ -1154,13 +1131,11 @@ class SessionExecutor:
         actions = tuple(
             action for action in bundle.actions if action.ticker in set(required)
         )
-        self._validate_actions(
-            actions,
-            required,
-            session,
-            validation_at,
-            max_age,
+        action_errors = validate_corporate_actions_structural(
+            session, actions, validation_at, allowed_tickers=required, max_age=max_age
         )
+        if action_errors:
+            raise CorporateActionBatchError(actions, action_errors)
         for day, tickers in requirements.items():
             if not set(tickers).issubset(bundle.action_coverage.get(day, ())):
                 raise CorporateActionValidationError(
@@ -1172,7 +1147,11 @@ class SessionExecutor:
                     "inventory action coverage scope mismatch"
                 )
             historical = tuple(a for a in bundle.continuity_actions if a.session == day)
-            self._validate_actions(historical, tickers, day, validation_at, max_age)
+            hist_errors = validate_corporate_actions_structural(
+                day, historical, validation_at, allowed_tickers=tickers, max_age=max_age
+            )
+            if hist_errors:
+                raise CorporateActionBatchError(historical, hist_errors)
         if any(a.session not in bundle.action_coverage for a in bundle.continuity_actions):
             raise CorporateActionValidationError("uncovered inventory corporate action")
         actions += tuple(a for a in bundle.continuity_actions if a.ticker in requirements.get(a.session, ()))
@@ -1258,64 +1237,6 @@ class SessionExecutor:
             seen[action.action_id] = action
             if action.ticker not in allowed or action.session != session:
                 errors.append(f"corporate action scope mismatch {action.action_id}")
-        if errors:
-            raise CorporateActionBatchError(actions, tuple(sorted(set(errors))))
-
-    @staticmethod
-    def _validate_actions(
-        actions: tuple[CorporateAction, ...],
-        tickers: tuple[str, ...],
-        session: date,
-        processed_at: datetime,
-        max_age: timedelta,
-    ) -> None:
-        seen: dict[str, CorporateAction] = {}
-        errors: list[str] = []
-        session_valid = is_session(session)
-        for action in actions:
-            if not session_valid:
-                errors.append(f"non-session corporate action {action.action_id}")
-            if action.action_id in seen and seen[action.action_id] != action:
-                errors.append(f"conflicting corporate action {action.action_id}")
-            seen[action.action_id] = action
-            if action.ticker not in tickers or action.session != session:
-                errors.append(f"corporate action scope mismatch {action.action_id}")
-            if not action.source.strip():
-                errors.append(f"missing source corporate action {action.action_id}")
-            if not action.verified:
-                errors.append(f"unverified corporate action {action.action_id}")
-            if (
-                action.fetched_at.tzinfo is None
-                or action.fetched_at.utcoffset() is None
-            ):
-                errors.append(f"naive corporate action {action.action_id}")
-            else:
-                if action.fetched_at > processed_at:
-                    errors.append(f"future corporate action {action.action_id}")
-                if session_valid and action.fetched_at < session_close(session):
-                    errors.append(f"pre-close corporate action {action.action_id}")
-                if processed_at - action.fetched_at > max_age:
-                    errors.append(f"stale corporate action {action.action_id}")
-            if action.action_type == "split":
-                if (
-                    action.ratio is None
-                    or not action.ratio.is_finite()
-                    or action.ratio <= 0
-                    or action.cash_per_share is not None
-                ):
-                    errors.append(f"invalid split {action.action_id}")
-            elif action.action_type == "cash_dividend":
-                if (
-                    action.cash_per_share is None
-                    or not action.cash_per_share.is_finite()
-                    or action.cash_per_share < 0
-                    or action.ratio is not None
-                ):
-                    errors.append(f"invalid dividend {action.action_id}")
-            else:
-                errors.append(f"unsupported corporate action {action.action_id}")
-            if action.payment_date is not None and (action.action_type != "cash_dividend" or action.payment_date < action.session):
-                errors.append(f"invalid dividend payment date {action.action_id}")
         if errors:
             raise CorporateActionBatchError(actions, tuple(sorted(set(errors))))
 

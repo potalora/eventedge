@@ -423,6 +423,18 @@ class LedgerBookMixin:
         *,
         meta: IntentMeta | Mapping[str, object] | None = None,
     ) -> None:
+        if intent.side in {"sell", "cover"}:
+            raise ValueError(
+                "exit intents must be staged via stage_exit_intent with explicit lot allocations"
+            )
+        self._stage_intent_row(intent, meta=meta)
+
+    def _stage_intent_row(
+        self,
+        intent: OrderIntent,
+        *,
+        meta: IntentMeta | Mapping[str, object] | None = None,
+    ) -> None:
         if intent.cohort_id != self.cohort_id:
             raise ValueError("intent cohort_id does not match ledger cohort_id")
         meta_json = _canonical_json(dict(meta)) if meta else "{}"
@@ -504,10 +516,10 @@ class LedgerBookMixin:
     def intent_meta(self, intent_id: str) -> IntentMeta:
         """Return compact policy metadata persisted on an order intent."""
         row = self._connection.execute(
-            "SELECT * FROM order_intents WHERE intent_id = ? AND cohort_id = ?",
+            "SELECT meta_json FROM order_intents WHERE intent_id = ? AND cohort_id = ?",
             (intent_id, self.cohort_id),
         ).fetchone()
-        if row is None or "meta_json" not in row.keys():
+        if row is None:
             return {}
         return _decode_intent_meta(row["meta_json"])
 
@@ -562,7 +574,7 @@ class LedgerBookMixin:
                 ).fetchone()
                 if occupied is not None and occupied["intent_id"] != intent.intent_id:
                     raise ValueError(f"lot {lot_id} already has a pending exit")
-            self.stage_intent(intent, meta=meta)
+            self._stage_intent_row(intent, meta=meta)
             for lot_id, quantity in lot_quantities:
                 existing = self._connection.execute(
                     """SELECT quantity FROM exit_intent_lots
@@ -837,11 +849,7 @@ class LedgerBookMixin:
                 raise LedgerConflictError(
                     f"pending intent {intent.intent_id} has invalid reference_close"
                 )
-            meta = (
-                _decode_intent_meta(row["meta_json"])
-                if "meta_json" in row.keys()
-                else {}
-            )
+            meta = _decode_intent_meta(row["meta_json"])
             try:
                 ref_close = resolve_split_adjusted_reference_close(ref_close, meta)
             except ValueError as error:
@@ -1661,36 +1669,22 @@ class LedgerBookMixin:
             (intent.intent_id,),
         ).fetchall()
         allocations: list[tuple[sqlite3.Row, int]] = []
-        if ownership:
-            if sum(int(row["quantity"]) for row in ownership) != fill.quantity:
-                raise ValueError("exit fill does not match owned lot quantity")
-            for allocation in ownership:
-                lot = self._connection.execute(
-                    """SELECT * FROM lots WHERE lot_id = ? AND cohort_id = ?
-                       AND ticker = ? AND direction = ?""",
-                    (allocation["lot_id"], self.cohort_id, ticker, direction),
-                ).fetchone()
-                close_qty = int(allocation["quantity"])
-                if lot is None or int(lot["open_qty"]) < close_qty:
-                    raise ValueError(
-                        f"exit fill has insufficient owned lot {allocation['lot_id']}"
-                    )
-                allocations.append((lot, close_qty))
-        else:
-            lots = self._connection.execute(
-                """SELECT * FROM lots WHERE cohort_id = ? AND ticker = ? AND direction = ?
-                   AND open_qty > 0 ORDER BY opened_session, lot_id""",
-                (self.cohort_id, ticker, direction),
-            ).fetchall()
-            if sum(int(lot["open_qty"]) for lot in lots) < fill.quantity:
-                raise ValueError("close fill has insufficient matching open lots")
-            remaining = fill.quantity
-            for lot in lots:
-                if remaining == 0:
-                    break
-                close_qty = min(remaining, int(lot["open_qty"]))
-                allocations.append((lot, close_qty))
-                remaining -= close_qty
+        if not ownership:
+            raise ValueError(f"exit intent {intent.intent_id} lacks lot allocation")
+        if sum(int(row["quantity"]) for row in ownership) != fill.quantity:
+            raise ValueError("exit fill does not match owned lot quantity")
+        for allocation in ownership:
+            lot = self._connection.execute(
+                """SELECT * FROM lots WHERE lot_id = ? AND cohort_id = ?
+                   AND ticker = ? AND direction = ?""",
+                (allocation["lot_id"], self.cohort_id, ticker, direction),
+            ).fetchone()
+            close_qty = int(allocation["quantity"])
+            if lot is None or int(lot["open_qty"]) < close_qty:
+                raise ValueError(
+                    f"exit fill has insufficient owned lot {allocation['lot_id']}"
+                )
+            allocations.append((lot, close_qty))
         realized_total = Decimal("0")
         for lot, close_qty in allocations:
             lot_open_qty = int(lot["open_qty"])
@@ -1962,11 +1956,7 @@ class LedgerBookMixin:
             if row["price_rule"] == "resting_stop":
                 cooling.add(self._ticker_for_intent(str(row["intent_id"])))
                 continue
-            meta = (
-                _decode_intent_meta(row["meta_json"])
-                if "meta_json" in row.keys()
-                else {}
-            )
+            meta = _decode_intent_meta(row["meta_json"])
             exit_reason = meta.get("exit_reason")
             if (
                 isinstance(exit_reason, str)
@@ -2648,18 +2638,13 @@ class LedgerBookMixin:
             *values,
             bool(row["valid"]),
             row["invalid_reason"],
-            _decimal(row["dividend_receivable"])
-            if "dividend_receivable" in row.keys()
-            else Decimal(0),
+            _decimal(row["dividend_receivable"]),
         )
 
     def _benchmark_from_row(self, row: sqlite3.Row) -> BenchmarkObservation:
-        cohort_id = (
-            row["cohort_id"] if "cohort_id" in row.keys() else self.cohort_id
-        )
         return BenchmarkObservation(
             row["observation_id"],
-            cohort_id,
+            self.cohort_id,
             row["epoch_id"],
             _date(row["session"]),
             row["symbol"],

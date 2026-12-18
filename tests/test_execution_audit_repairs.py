@@ -28,12 +28,33 @@ def cfg(**risk):
             'paper_ledger': {'pricing_version': 'raw-alpaca-sip-v1', 'slippage_bps': '10', 'benchmark_symbols': ['SPY', 'BIL']},
         },
     }
+def _alloc_lots(l, t, side, qty):
+    direction = 'long' if side == 'sell' else 'short'
+    rows = l.connection.execute(
+        'SELECT lot_id, open_qty FROM lots WHERE cohort_id = ? AND ticker = ? AND direction = ? AND open_qty > 0 ORDER BY opened_session, lot_id',
+        (l.cohort_id, t, direction),
+    ).fetchall()
+    rem, out = qty, []
+    for lid, oq in rows:
+        if rem <= 0:
+            break
+        take = min(rem, int(oq))
+        if take > 0:
+            out.append((str(lid), take))
+            rem -= take
+    return tuple(out)
+
+
 def intent(l,key,t='AAPL',side='buy',qty=10,ref=FRI,due=MON,stop=None):
     stamp=session_close(ref)
     sig=SignalRecord('s-'+key,'epoch','policy','e-'+key,'strategy',t,'short' if side in ('short','cover') else 'long',stamp,stamp,ref,D('100'),stamp,key)
     l.record_signal(sig)
     o=OrderIntent('i-'+key,(sig.signal_id,),l.cohort_id,side,qty,stamp,due,'resting_stop' if stop else 'next_session_open','pending',D(stop) if stop else None,None)
-    l.stage_intent(o); return o
+    if side in ('sell', 'cover'):
+        l.stage_exit_intent(o, _alloc_lots(l, t, side, qty))
+    else:
+        l.stage_intent(o)
+    return o
 
 def seed(l,t='AAPL',qty=10,side='buy',mark=True):
     o=intent(l,'seed-'+t,t,side,qty,THU,FRI)
@@ -215,7 +236,8 @@ def test_default_shared_policy_uses_net_loss_and_coherent_split_open(tmp_path,sp
         actions=(CorporateAction('split','AAPL',MON,'split',D(2),None,'fixture',at(MON),True),); price='50'
     else:
         new=fixture._stage_entry(l,ex,'MSFT',MON,2,suffix='new')
-        l.stage_intent(OrderIntent('exit',held.signal_ids,l.cohort_id,'sell',5,session_close(FRI),MON,'next_session_open','pending',None,None))
+        exit_ord = OrderIntent('exit',held.signal_ids,l.cohort_id,'sell',5,session_close(FRI),MON,'next_session_open','pending',None,None)
+        l.stage_exit_intent(exit_ord, _alloc_lots(l, 'AAPL', 'sell', 5))
         actions=();price='60'
     r=ex.execute_open_and_mark(MON,'epoch',bundle({'AAPL':bar('AAPL',p=price),'MSFT':bar('MSFT')},actions,ex.benchmark_symbols),{},at(MON))
     assert ex.policy_enabled and r.valid and l.intent(new.intent_id).status=='rejected'

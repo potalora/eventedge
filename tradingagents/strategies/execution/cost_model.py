@@ -103,6 +103,40 @@ class PaperCostModel:
     ) -> Decimal:
         return validate_new_short_borrow_rate(annual_rate, borrow_cost_reject_above)
 
+    def _fill_price_and_slippage(
+        self, reference_price: Decimal, qty: int, side: str
+    ) -> tuple[Decimal, Decimal]:
+        if (
+            not isinstance(reference_price, Decimal)
+            or not reference_price.is_finite()
+            or reference_price <= 0
+        ):
+            raise ValueError("reference_price must be a positive finite Decimal")
+        if type(qty) is not int or qty <= 0:
+            raise ValueError("quantity must be a positive int")
+        if side in {"buy", "cover"}:
+            direction = Decimal("1")
+        elif side in {"sell", "short"}:
+            direction = Decimal("-1")
+        else:  # pragma: no cover - OrderIntent's type is the public boundary.
+            raise ValueError(f"unsupported order side {side}")
+        fill_price = reference_price * (
+            Decimal("1") + direction * self.slippage_bps / Decimal("10000")
+        )
+        slippage = quantize_cash(abs(fill_price - reference_price) * qty)
+        return fill_price, slippage
+
+    def estimate_entry_cost(
+        self, qty: int, reference_price: Decimal, side: str
+    ) -> Decimal:
+        """Return exact quantized total entry cost (slippage + commission + fees)."""
+        _, slippage = self._fill_price_and_slippage(reference_price, qty, side)
+        return (
+            slippage
+            + quantize_cash(self.commission_per_fill)
+            + quantize_cash(self.other_fee_per_fill)
+        )
+
     def fill(
         self,
         intent: OrderIntent,
@@ -112,26 +146,11 @@ class PaperCostModel:
         *,
         quantity: int | None = None,
     ) -> Fill:
-        if (
-            not isinstance(reference_price, Decimal)
-            or not reference_price.is_finite()
-            or reference_price <= 0
-        ):
-            raise ValueError("reference_price must be a positive finite Decimal")
         fill_qty = intent.requested_qty if quantity is None else quantity
         if type(fill_qty) is not int or fill_qty <= 0 or fill_qty > intent.requested_qty:
             raise ValueError("fill quantity must be a positive int <= intent.requested_qty")
-        if intent.side in {"buy", "cover"}:
-            direction = Decimal("1")
-        elif intent.side in {"sell", "short"}:
-            direction = Decimal("-1")
-        else:  # pragma: no cover - OrderIntent's type is the public boundary.
-            raise ValueError(f"unsupported order side {intent.side}")
-        fill_price = reference_price * (
-            Decimal("1") + direction * self.slippage_bps / Decimal("10000")
-        )
-        slippage = quantize_cash(
-            abs(fill_price - reference_price) * fill_qty
+        fill_price, slippage = self._fill_price_and_slippage(
+            reference_price, fill_qty, intent.side
         )
         if effective_at.tzinfo is None or effective_at.utcoffset() is None:
             raise ValueError("effective_at must be timezone-aware")

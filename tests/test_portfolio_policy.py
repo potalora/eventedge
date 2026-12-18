@@ -59,10 +59,10 @@ def test_candidate_and_recommendation_preserve_policy_attribution() -> None:
 
 def test_size_profile_policy_limits_match_approved_table() -> None:
     expected = {
-        "5k": (0.50, 0.25, 0.40),
-        "10k": (0.40, 0.20, 0.35),
-        "50k": (0.25, 0.15, 0.30),
-        "100k": (0.20, 0.10, 0.25),
+        "5k": (0.50, 0.25),
+        "10k": (0.40, 0.20),
+        "50k": (0.25, 0.15),
+        "100k": (0.20, 0.10),
     }
 
     for size, limits in expected.items():
@@ -70,8 +70,8 @@ def test_size_profile_policy_limits_match_approved_table() -> None:
         assert (
             profile.max_strategy_exposure_pct,
             profile.max_event_cluster_exposure_pct,
-            profile.max_position_risk_contribution_pct,
         ) == limits
+        assert not hasattr(profile, "max_position_risk_contribution_pct")
 
 
 def test_policy_config_is_versioned_and_has_no_legacy_options_flag() -> None:
@@ -243,9 +243,7 @@ def test_policy_config_factory_uses_every_profile_limit(size: str) -> None:
     assert config.max_sector_exposure_pct == profile.sector_concentration_cap
     assert config.max_strategy_exposure_pct == profile.max_strategy_exposure_pct
     assert config.max_event_cluster_exposure_pct == profile.max_event_cluster_exposure_pct
-    assert config.max_position_risk_contribution_pct == (
-        profile.max_position_risk_contribution_pct
-    )
+    assert not hasattr(config, "max_position_risk_contribution_pct")
     assert config.max_correlated_shorts == profile.max_correlated_shorts
     assert config.short_eligible is profile.short_eligible
     assert config.max_open_chase_pct == pytest.approx(settings.max_open_chase_pct)

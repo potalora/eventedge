@@ -296,18 +296,12 @@ class LedgerConnection:
                 ).fetchall()
                 if len(cohort_rows) == 1:
                     resolved_cohort = str(cohort_rows[0]["cohort_id"])
+                elif not cohort_rows:
+                    raise ValueError(f"not an initialized PortfolioLedger: {path}")
                 else:
-                    meta_row = conn.execute(
-                        "SELECT metadata_value FROM schema_metadata WHERE metadata_key = 'cohort_id'"
-                    ).fetchone()
-                    if meta_row is not None and len(cohort_rows) <= 1:
-                        resolved_cohort = str(meta_row["metadata_value"])
-                    elif not cohort_rows:
-                        raise ValueError(f"not an initialized PortfolioLedger: {path}")
-                    else:
-                        raise ValueError(
-                            f"cohort_id is required when opening multi-cohort database: {path}"
-                        )
+                    raise ValueError(
+                        f"cohort_id is required when opening multi-cohort database: {path}"
+                    )
             cash_row = conn.execute(
                 """SELECT amount FROM cash_events
                    WHERE cohort_id = ? AND event_type = 'opening'

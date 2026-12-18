@@ -95,10 +95,34 @@ def bar(ticker: str, close: str) -> MarketBar:
     )
 
 
+def _alloc_lots(ledger: PortfolioLedger, order: OrderIntent) -> tuple[tuple[str, int], ...]:
+    ticker = ledger.signals_by_ids(order.signal_ids)[0].ticker
+    direction = "long" if order.side == "sell" else "short"
+    rows = ledger.connection.execute(
+        """SELECT lot_id, open_qty FROM lots
+           WHERE cohort_id = ? AND ticker = ? AND direction = ? AND open_qty > 0
+           ORDER BY opened_session, lot_id""",
+        (ledger.cohort_id, ticker, direction),
+    ).fetchall()
+    remaining = order.requested_qty
+    allocs: list[tuple[str, int]] = []
+    for lot_id, open_qty in rows:
+        if remaining <= 0:
+            break
+        take = min(remaining, int(open_qty))
+        if take > 0:
+            allocs.append((str(lot_id), take))
+            remaining -= take
+    return tuple(allocs)
+
+
 def stage(ledger: PortfolioLedger, order: OrderIntent, *signals: SignalRecord) -> None:
     for item in signals:
         ledger.record_signal(item)
-    ledger.stage_intent(order)
+    if order.side in {"sell", "cover"}:
+        ledger.stage_exit_intent(order, _alloc_lots(ledger, order))
+    else:
+        ledger.stage_intent(order)
 
 
 def test_long_buy_sell_closes_lot_with_explicit_costs_and_realized_pnl(tmp_path):
@@ -242,12 +266,20 @@ def test_close_side_without_matching_lot_fails_closed(tmp_path, side, open_side)
             opening, fill("open-fill", "open", open_side, "100"), **fill_kwargs
         )
         closing = intent("close", side)
-        stage(ledger, closing, signal("close-signal"))
-        with pytest.raises(ValueError, match="matching open lots"):
-            ledger.apply_fill(closing, fill("close-fill", "close", side, "100"))
+        ledger.record_signal(signal("close-signal"))
+        open_lot_id = str(
+            ledger.connection.execute(
+                "SELECT lot_id FROM lots WHERE cohort_id = ? AND open_qty > 0 LIMIT 1",
+                (ledger.cohort_id,),
+            ).fetchone()[0]
+        )
+        with pytest.raises(ValueError, match="stage_exit_intent"):
+            ledger.stage_intent(closing)
+        with pytest.raises(ValueError, match="exit side does not match lot"):
+            ledger.stage_exit_intent(closing, ((open_lot_id, closing.requested_qty),))
         assert (
             ledger.connection.execute(
-                "SELECT COUNT(*) FROM fills WHERE fill_id = 'close-fill'"
+                "SELECT COUNT(*) FROM order_intents WHERE intent_id = 'close'"
             ).fetchone()[0]
             == 0
         )

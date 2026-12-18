@@ -137,7 +137,6 @@ class USDASource:
 
     def __init__(self, api_key: str | None = None) -> None:
         self._api_key = api_key or os.environ.get("USDA_NASS_API_KEY", "")
-        self._cache: dict[str, list[dict]] = {}
 
     def fetch(self, params: dict[str, Any]) -> dict[str, Any]:
         method = params.get("method", "crop_progress")
@@ -178,7 +177,7 @@ class USDASource:
             good_pct, fair_pct, poor_pct, very_poor_pct.
         """
         as_of = as_of or current_session_date()
-        vintage = require_current_vintage(as_of, vintage_as_of, today=current_session_date())
+        require_current_vintage(as_of, vintage_as_of, today=current_session_date())
         if not self._api_key:
             raise SourceFetchError("USDA access missing", reason_code="provider_error")
 
@@ -188,9 +187,6 @@ class USDASource:
             state.strip().upper()
             for state in (states or default_states).split(",") if state.strip()
         })
-        cache_key = f"{commodity.upper()}|{year}|{','.join(requested_states)}|{as_of}|{vintage}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
 
         params = {
             "key": self._api_key,
@@ -349,11 +345,7 @@ class USDASource:
             # as a current comparison. They carry no numerical observations.
             raise SourceFetchError("USDA crop records invalid", reason_code="invalid_response",
                                    partial_data={"crop_progress": {commodity.upper(): weeks}, "coverage":{**coverage,"complete":False}})
-        self._cache[cache_key] = weeks
         return weeks
-
-    def clear_cache(self) -> None:
-        self._cache.clear()
 
     def _dispatch_crop_progress(self, params: dict[str, Any]) -> dict[str, Any]:
         commodity = params.get("commodity", "CORN")

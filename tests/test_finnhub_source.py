@@ -69,7 +69,6 @@ class _FakeClient(httpx.Client):
 
 def _reliability_config(**overrides) -> dict:
     config = {
-        "rate_delay_s": 0.0,
         "workflow_budget_s": 20.0,
         "earnings_calendar": {
             "connect_timeout_s": 2.0,
@@ -160,7 +159,7 @@ def test_fetch_company_news_recovers_after_transient_429():
     assert len(client.calls) == 2
 
 
-def test_news_observation_clock_is_real_acquisition_and_survives_cache():
+def test_news_observation_clock_is_real_acquisition():
     from datetime import datetime, timezone
     client = _FakeClient([[{'headline': 'Observed news', 'summary': 'Complete summary',
                             'datetime': 1, 'url': 'https://example.test/story'}]])
@@ -171,7 +170,7 @@ def test_news_observation_clock_is_real_acquisition_and_survives_cache():
     observed = datetime.fromisoformat(first[0]['observed_at'])
     assert before <= observed <= after
     assert first[0]['observed_at'] != first[0]['published_at']
-    assert src.fetch_company_news('AAPL', '2026-05-01', '2026-05-08') == first
+    assert not hasattr(src, '_cache')
     assert len(client.calls) == 1
 
 
@@ -589,8 +588,7 @@ def test_earnings_optional_estimate_keeps_valid_real_events_and_cache(present, e
 
     assert result == rows
     assert result[1]["epsActual"] == -0.09
-    # The fake has no second response: re-reading must use the success cache.
-    assert source.fetch_recent_earnings("2026-10-08", "2026-10-15") == rows
+    assert not hasattr(source, "_cache")
 
 
 @pytest.mark.parametrize("estimate", [
@@ -616,4 +614,4 @@ def test_earnings_invalid_estimate_rejects_uncached_and_retains_real_siblings(es
 
     assert caught.value.reason_code == "invalid_response"
     assert caught.value.partial_data["earnings"] == [rows[0], rows[2]]
-    assert not source._cache
+    assert not hasattr(source, "_cache")

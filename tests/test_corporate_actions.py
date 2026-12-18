@@ -99,6 +99,16 @@ def _action(
     )
 
 
+def _first_open_lot(ledger: PortfolioLedger, qty: int) -> tuple[tuple[str, int], ...]:
+    lot_id = str(
+        ledger.connection.execute(
+            "SELECT lot_id FROM lots WHERE cohort_id = ? AND ticker = 'AAPL' AND open_qty > 0 ORDER BY lot_id LIMIT 1",
+            (ledger.cohort_id,),
+        ).fetchone()[0]
+    )
+    return ((lot_id, qty),)
+
+
 def _opened_long(ledger: PortfolioLedger) -> tuple[OrderIntent, OrderIntent]:
     entry = _intent("entry", "entry-signal", "buy")
     exit_ = _intent("exit", "exit-signal", "sell", stop="95")
@@ -106,7 +116,7 @@ def _opened_long(ledger: PortfolioLedger) -> tuple[OrderIntent, OrderIntent]:
     ledger.record_signal(_signal("exit-signal"))
     ledger.stage_intent(entry)
     ledger.apply_fill(entry, _fill(entry))
-    ledger.stage_intent(exit_)
+    ledger.stage_exit_intent(exit_, _first_open_lot(ledger, exit_.requested_qty))
     return entry, exit_
 
 
@@ -136,7 +146,7 @@ def test_split_adjusts_lot_and_resting_exit_without_changing_total_basis_and_rep
             )
             == []
         )
-        ledger.stage_intent(exit_)
+        ledger.stage_exit_intent(exit_, _first_open_lot(ledger, exit_.requested_qty))
         assert ledger.pending_intents(SESSION)[0].requested_qty == 20
         assert (
             ledger.connection.execute(
@@ -333,7 +343,7 @@ def test_same_timestamp_split_chain_replays_in_persisted_causal_order_across_res
         ledger.close()
     reopened = PortfolioLedger(path, COHORT, Decimal("5000"))
     try:
-        reopened.stage_intent(exit_)
+        reopened.stage_exit_intent(exit_, _first_open_lot(reopened, exit_.requested_qty))
         assert reopened.pending_intents(SESSION)[0].requested_qty == 60
         assert [
             row[0]

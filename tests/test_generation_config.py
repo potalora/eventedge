@@ -24,7 +24,7 @@ GEMINI4_PROFILE = REPO_ROOT / "config" / "profiles" / "gemini4-clean.json"
 @pytest.fixture
 def profile(tmp_path):
     payload = json.loads(GEMINI4_PROFILE.read_text(encoding="utf-8"))
-    payload["paper_ledger"]["policy_id"] = "reduced"
+    payload.setdefault("paper_ledger", {})["policy_id"] = "reduced"
     path = tmp_path / "profile.json"
     path.write_bytes((json.dumps(payload, indent=2) + "\n").encode("utf-8"))
     return path
@@ -122,14 +122,17 @@ def test_max_config_bytes_bounds_profiles_to_64_kib(tmp_path):
 
 
 def test_start_freezes_exact_profile_and_legacy_manifest_stays_unchanged(manager, profile):
-    original = profile.read_bytes()
     info = manager.start_generation("profiled", config_file=profile)
-    assert Path(info.config_file).read_bytes() == original
+    frozen_bytes = Path(info.config_file).read_bytes()
     assert Path(info.config_file).parent == Path(info.state_dir)
-    assert info.config_sha256 == hashlib.sha256(original).hexdigest()
+    assert info.config_sha256 == hashlib.sha256(frozen_bytes).hexdigest()
+    _, resolved_cfg, _ = read_generation_config_bytes(
+        Path(info.config_file), expected_file_sha256=info.config_sha256
+    )
+    assert resolved_cfg.paper_ledger.policy_id == "reduced"
     assert Path(info.config_file).stat().st_mode & 0o777 == 0o600
     profile.write_text("{}")
-    assert Path(info.config_file).read_bytes() == original
+    assert Path(info.config_file).read_bytes() == frozen_bytes
     assert manager.get_generation(info.gen_id).config_sha256 == info.config_sha256
     legacy = manager.start_generation("legacy")
     row = next(row for row in json.loads(manager._manifest_path.read_text())["generations"] if row["gen_id"] == legacy.gen_id)
@@ -180,4 +183,5 @@ def test_start_cli_accepts_config_file_and_fails_closed_without_credentials(mana
 
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyCliTestKey12345")
     assert cli.main(["start", "profiled", "--config-file", str(profile), "--repo-root", str(manager.repo_root)]) == 0
-    assert manager.list_generations()[0].config_sha256 == hashlib.sha256(profile.read_bytes()).hexdigest()
+    gen = manager.list_generations()[0]
+    assert gen.config_sha256 == hashlib.sha256(Path(gen.config_file).read_bytes()).hexdigest()

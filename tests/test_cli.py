@@ -199,7 +199,7 @@ def test_start_requires_gemini_key_and_loads_gemini4_profile(tmp_path: Path, cap
     gen = mgr.get_generation("gen_001")
     assert gen is not None
     assert gen.git_commit == commit
-    assert gen.config_sha256 == hashlib.sha256(GEMINI4_PROFILE.read_bytes()).hexdigest()
+    assert gen.config_sha256 == hashlib.sha256(Path(gen.config_file).read_bytes()).hexdigest()
     assert (Path(gen.state_dir) / GENERATION_DB_FILENAME).is_file()
 
 

@@ -114,7 +114,7 @@ class TestSearchContractsNormalization:
         with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _api_response([row])):
             with pytest.raises(SourceFetchError, match="invalid_response"):
                 source.search_contracts()
-        assert not source._cache
+        assert not hasattr(source, "_cache")
 
     def test_recent_large_contracts_normalized(self, source):
         with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _api_response([API_ROW])):

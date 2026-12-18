@@ -328,8 +328,11 @@ class TestT2LongOnlyEnforcement:
         assert short_ok_cfg.for_size_profile(SIZE_PROFILES["100k"]).risk_gate.long_only is False
 
         _, profile_cfg, _ = read_generation_config_bytes(GEMINI4_PROFILE)
-        assert profile_cfg.risk_gate.long_only is True
-        assert profile_cfg.for_size_profile(SIZE_PROFILES["100k"]).risk_gate.long_only is True
+        assert profile_cfg.risk_gate.long_only is None
+        assert profile_cfg.for_size_profile(SIZE_PROFILES["5k"]).risk_gate.long_only is True
+        assert profile_cfg.for_size_profile(SIZE_PROFILES["10k"]).risk_gate.long_only is True
+        assert profile_cfg.for_size_profile(SIZE_PROFILES["50k"]).risk_gate.long_only is False
+        assert profile_cfg.for_size_profile(SIZE_PROFILES["100k"]).risk_gate.long_only is False
 
     def test_policy_from_size_profile_threads_force_long_only_without_breaking_direct_callers(
         self,
@@ -378,7 +381,7 @@ class TestT2LongOnlyEnforcement:
             assert ex_map.portfolio_policy_config is not None
             assert ex_map.portfolio_policy_config.short_eligible is False
 
-            # Omitted risk_gate in dict config must match typed RiskGateSettings(long_only=True)
+            # Omitted risk_gate in dict config follows SIZE_PROFILES (50k/100k short_eligible=True)
             for size_key in ("50k", "100k"):
                 sp = SIZE_PROFILES[size_key]
                 ex_omitted = SessionExecutor(
@@ -387,7 +390,7 @@ class TestT2LongOnlyEnforcement:
                     size_profile=sp,
                 )
                 assert ex_omitted.portfolio_policy_config is not None
-                assert ex_omitted.portfolio_policy_config.short_eligible is False
+                assert ex_omitted.portfolio_policy_config.short_eligible is True
 
             ex_dict_short = SessionExecutor(
                 ledger,
@@ -1277,13 +1280,13 @@ class TestUSASpendingConfigWiring:
             assert calls == []
 
 
-def test_session_executor_long_only_none_fails_closed() -> None:
+def test_session_executor_long_only_none_follows_size_profile() -> None:
     ledger = MagicMock()
     policy = GenerationConfig().portfolio_policy.to_dict()
     for cfg, expected_short_eligible in (
-        ({"risk_gate": {"long_only": None}, "portfolio_policy": policy}, False),
-        ({"risk_gate": {}, "portfolio_policy": policy}, False),
-        ({"risk_gate": None, "portfolio_policy": policy}, False),
+        ({"risk_gate": {"long_only": None}, "portfolio_policy": policy}, True),
+        ({"risk_gate": {}, "portfolio_policy": policy}, True),
+        ({"risk_gate": None, "portfolio_policy": policy}, True),
         ({"risk_gate": {"long_only": False}, "portfolio_policy": policy}, True),
         ({"risk_gate": {"long_only": True}, "portfolio_policy": policy}, False),
         (
@@ -1294,12 +1297,16 @@ def test_session_executor_long_only_none_fails_closed() -> None:
                 short_selling=SimpleNamespace(to_dict=lambda: {}),
                 risk_gate=SimpleNamespace(long_only=None),
             ),
-            False,
+            True,
         ),
     ):
         executor = SessionExecutor(ledger, cfg, size_profile=SIZE_PROFILES["100k"])
         assert executor.portfolio_policy_config is not None
         assert executor.portfolio_policy_config.short_eligible is expected_short_eligible
+    for size_key in ("5k", "10k"):
+        ex_small = SessionExecutor(ledger, {"risk_gate": {"long_only": None}, "portfolio_policy": policy}, size_profile=SIZE_PROFILES[size_key])
+        assert ex_small.portfolio_policy_config is not None
+        assert ex_small.portfolio_policy_config.short_eligible is False
 
 
 def test_readme_documents_live_source_count_and_active_cli() -> None:

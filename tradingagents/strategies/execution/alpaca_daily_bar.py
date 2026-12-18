@@ -186,11 +186,101 @@ def _unique_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
+class _AlpacaHTTPStatusError(Exception):
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"HTTP {status_code}")
+        self.status_code = status_code
+
+
 class AlpacaHistoricalSIPSource:
     """Validated historical observations; credentials come from env."""
 
     def __init__(self, *, get: Callable | None = None) -> None:
         self._get = get or partial(httpx_request, "GET")
+
+    def _paginate_stock_bars(
+        self,
+        symbols: Sequence[str],
+        params: Mapping[str, object],
+        *,
+        key: str,
+        secret: str,
+        operation: str,
+        row_limit: int,
+        max_per_symbol: int | None = None,
+    ) -> tuple[dict[str, list[object]], set[str]]:
+        """Collect all paginated SIP bar rows for one symbol batch."""
+        rows: dict[str, list[object]] = {symbol: [] for symbol in symbols}
+        invalid_symbols: set[str] = set()
+        seen_tokens: set[str] = set()
+        token: str | None = None
+        total_bytes = total_rows = 0
+
+        for _ in range(MAX_BATCH_PAGES):
+            response = None
+            try:
+                response = provider_request(
+                    "alpaca",
+                    "GET",
+                    "https://data.alpaca.markets/v2/stocks/bars",
+                    operation=operation,
+                    transport=self._get,
+                    params={**params, **({"page_token": token} if token is not None else {})},
+                    headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret},
+                    timeout=REQUEST_TIMEOUT,
+                    allow_redirects=False,
+                    stream=True,
+                )
+                provider_timeout("alpaca")
+                if response.status_code != 200:
+                    raise _AlpacaHTTPStatusError(response.status_code)
+                content = read_bounded_response(
+                    response, provider="alpaca", max_bytes=MAX_BATCH_BYTES - total_bytes,
+                )
+                total_bytes += len(content)
+                provider_timeout("alpaca")
+                payload = json.loads(
+                    content, parse_float=Decimal, object_pairs_hook=_unique_json_fields
+                )
+                provider_timeout("alpaca")
+                if (
+                    not isinstance(payload, dict)
+                    or not isinstance(payload.get("bars"), dict)
+                    or "next_page_token" not in payload
+                    or any(symbol not in rows for symbol in payload["bars"])
+                ):
+                    raise ValueError("invalid batch envelope")
+                next_token = payload["next_page_token"]
+                if next_token is not None and (
+                    not isinstance(next_token, str)
+                    or not next_token
+                    or len(next_token) > 1024
+                    or next_token in seen_tokens
+                ):
+                    raise ValueError("invalid pagination")
+                for symbol, page_rows in payload["bars"].items():
+                    if not isinstance(page_rows, list):
+                        invalid_symbols.add(symbol)
+                        continue
+                    total_rows += len(page_rows)
+                    if total_rows > row_limit:
+                        raise ValueError("batch row limit")
+                    if max_per_symbol is not None:
+                        keep = max(0, max_per_symbol - len(rows[symbol]))
+                        rows[symbol].extend(page_rows[:keep])
+                    else:
+                        rows[symbol].extend(page_rows)
+                if next_token is None:
+                    return rows, invalid_symbols
+                seen_tokens.add(next_token)
+                token = next_token
+            finally:
+                if response is not None:
+                    try:
+                        response.close()
+                    except Exception:
+                        pass
+        raise ValueError("pagination page limit exceeded")
 
     def fetch_daily_bars(
         self, tickers: list[str], session: date, *, now: datetime | None = None,
@@ -243,82 +333,27 @@ class AlpacaHistoricalSIPSource:
             "timeframe": TIMEFRAME, "start": start.isoformat(), "end": end.isoformat(),
             "asof": "-", "currency": "USD", "sort": "asc", "limit": 201,
         }
-        rows = {symbol: [] for symbol in symbols}
-        invalid_symbols = set()
-        seen_tokens = set()
-        token = None
-        total_bytes = total_rows = 0
-
-        for _ in range(MAX_BATCH_PAGES):
-            response = None
-            try:
-                response = provider_request(
-                    "alpaca", "GET", "https://data.alpaca.markets/v2/stocks/bars",
-                    operation="raw_daily_bars", transport=self._get,
-                    params={**params, **({"page_token": token} if token is not None else {})},
-                    headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret},
-                    timeout=REQUEST_TIMEOUT, allow_redirects=False, stream=True,
-                )
-                provider_timeout("alpaca")
-                if response.status_code != 200:
-                    return fail_all(
-                        AlpacaBarFailure.HTTP_ERROR,
-                        "http_error",
-                        http_status=response.status_code,
-                        attempts=1,
-                    )
-                content = read_bounded_response(
-                    response, provider="alpaca", max_bytes=MAX_BATCH_BYTES - total_bytes,
-                )
-                total_bytes += len(content)
-                provider_timeout("alpaca")
-                payload = json.loads(content, parse_float=Decimal, object_pairs_hook=_unique_json_fields)
-                provider_timeout("alpaca")
-                if (
-                    not isinstance(payload, dict) or not isinstance(payload.get("bars"), dict)
-                    or "next_page_token" not in payload
-                    or any(symbol not in rows for symbol in payload["bars"])
-                ):
-                    raise ValueError("invalid batch envelope")
-                next_token = payload["next_page_token"]
-                if next_token is not None and (
-                    not isinstance(next_token, str) or not next_token or len(next_token) > 1024
-                    or next_token in seen_tokens
-                ):
-                    raise ValueError("invalid pagination")
-                for symbol, page_rows in payload["bars"].items():
-                    if not isinstance(page_rows, list):
-                        invalid_symbols.add(symbol)
-                        continue
-                    total_rows += len(page_rows)
-                    if total_rows > MAX_BATCH_ROWS:
-                        raise ValueError("batch row limit")
-                    # More than one row is already a per-symbol failure. Keep
-                    # only enough rows to prove that fact, not full vendor data.
-                    rows[symbol].extend(page_rows[:max(0, 2 - len(rows[symbol]))])
-                if next_token is None:
-                    break
-                seen_tokens.add(next_token)
-                token = next_token
-            except SourceFetchError as error:
-                if error.reason_code == "invalid_response":
-                    return fail_all(AlpacaBarFailure.INVALID_RESPONSE, "invalid_response")
-                return fail_all(
-                    AlpacaBarFailure.HTTP_ERROR if error.http_status is not None else AlpacaBarFailure.TRANSPORT_ERROR,
-                    error.reason_code, http_status=error.http_status, attempts=error.attempts,
-                )
-            except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        try:
+            rows, invalid_symbols = self._paginate_stock_bars(
+                symbols, params, key=key, secret=secret,
+                operation="raw_daily_bars", row_limit=MAX_BATCH_ROWS, max_per_symbol=2,
+            )
+        except _AlpacaHTTPStatusError as error:
+            return fail_all(
+                AlpacaBarFailure.HTTP_ERROR, "http_error",
+                http_status=error.status_code, attempts=1,
+            )
+        except SourceFetchError as error:
+            if error.reason_code == "invalid_response":
                 return fail_all(AlpacaBarFailure.INVALID_RESPONSE, "invalid_response")
-            except Exception:
-                return fail_all(AlpacaBarFailure.TRANSPORT_ERROR, "transport_error")
-            finally:
-                if response is not None:
-                    try:
-                        response.close()
-                    except Exception:
-                        pass  # Cleanup cannot replace validated data or leak provider text.
-        else:
+            return fail_all(
+                AlpacaBarFailure.HTTP_ERROR if error.http_status is not None else AlpacaBarFailure.TRANSPORT_ERROR,
+                error.reason_code, http_status=error.http_status, attempts=error.attempts,
+            )
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
             return fail_all(AlpacaBarFailure.INVALID_RESPONSE, "invalid_response")
+        except Exception:
+            return fail_all(AlpacaBarFailure.TRANSPORT_ERROR, "transport_error")
 
         try:
             provider_timeout("alpaca")
@@ -461,87 +496,14 @@ class AlpacaHistoricalSIPSource:
                 "sort": "asc",
                 "limit": MAX_BATCH_ROWS,
             }
-            rows: dict[str, list[object]] = {symbol: [] for symbol in chunk}
-            invalid_symbols: set[str] = set()
-            seen_tokens: set[str] = set()
-            token: str | None = None
-            total_bytes = 0
-            total_rows = 0
             row_limit = max(MAX_BATCH_ROWS, len(chunk) * lookback_sessions * 2)
-
-            for _ in range(MAX_BATCH_PAGES):
-                response = None
-                try:
-                    response = provider_request(
-                        "alpaca",
-                        "GET",
-                        "https://data.alpaca.markets/v2/stocks/bars",
-                        operation="liquidity_bars",
-                        transport=self._get,
-                        params={
-                            **params,
-                            **({"page_token": token} if token is not None else {}),
-                        },
-                        headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret},
-                        timeout=REQUEST_TIMEOUT,
-                        allow_redirects=False,
-                        stream=True,
-                    )
-                    provider_timeout("alpaca")
-                    if response.status_code != 200:
-                        return LiquidityCheckResult(metrics={}, provider_outage=True)
-                    content = read_bounded_response(
-                        response,
-                        provider="alpaca",
-                        max_bytes=MAX_BATCH_BYTES - total_bytes,
-                    )
-                    total_bytes += len(content)
-                    provider_timeout("alpaca")
-                    payload = json.loads(
-                        content, parse_float=Decimal, object_pairs_hook=_unique_json_fields
-                    )
-                    provider_timeout("alpaca")
-                    if (
-                        not isinstance(payload, dict)
-                        or not isinstance(payload.get("bars"), dict)
-                        or "next_page_token" not in payload
-                        or any(symbol not in rows for symbol in payload["bars"])
-                    ):
-                        raise ValueError("invalid batch envelope")
-                    next_token = payload["next_page_token"]
-                    if next_token is not None and (
-                        not isinstance(next_token, str)
-                        or not next_token
-                        or len(next_token) > 1024
-                        or next_token in seen_tokens
-                    ):
-                        raise ValueError("invalid pagination")
-                    for symbol, page_rows in payload["bars"].items():
-                        if not isinstance(page_rows, list):
-                            invalid_symbols.add(symbol)
-                            continue
-                        total_rows += len(page_rows)
-                        if total_rows > row_limit:
-                            raise ValueError("batch row limit")
-                        rows[symbol].extend(page_rows)
-                    if next_token is None:
-                        break
-                    seen_tokens.add(next_token)
-                    token = next_token
-                except Exception:
-                    return LiquidityCheckResult(metrics={}, provider_outage=True)
-                finally:
-                    if response is not None:
-                        try:
-                            response.close()
-                        except Exception:
-                            pass
-            else:
-                return LiquidityCheckResult(metrics={}, provider_outage=True)
-
             try:
+                rows, invalid_symbols = self._paginate_stock_bars(
+                    chunk, params, key=key, secret=secret,
+                    operation="liquidity_bars", row_limit=row_limit,
+                )
                 provider_timeout("alpaca")
-            except SourceFetchError:
+            except Exception:
                 return LiquidityCheckResult(metrics={}, provider_outage=True)
 
             for symbol in chunk:
@@ -714,95 +676,14 @@ class AlpacaHistoricalSIPSource:
                 "sort": "asc",
                 "limit": MAX_BATCH_ROWS,
             }
-            rows: dict[str, list[object]] = {symbol: [] for symbol in chunk}
-            invalid_symbols: set[str] = set()
-            seen_tokens: set[str] = set()
-            token: str | None = None
-            total_bytes = 0
-            total_rows = 0
             row_limit = max(MAX_BATCH_ROWS, len(chunk) * span_days * 2)
-
-            for _ in range(MAX_BATCH_PAGES):
-                response = None
-                try:
-                    response = provider_request(
-                        "alpaca",
-                        "GET",
-                        "https://data.alpaca.markets/v2/stocks/bars",
-                        operation="close_history",
-                        transport=self._get,
-                        params={
-                            **params,
-                            **({"page_token": token} if token is not None else {}),
-                        },
-                        headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret},
-                        timeout=REQUEST_TIMEOUT,
-                        allow_redirects=False,
-                        stream=True,
-                    )
-                    provider_timeout("alpaca")
-                    if response.status_code != 200:
-                        return CloseHistoryResult(
-                            closes={}, missing=tuple(requested), provider_outage=True
-                        )
-                    content = read_bounded_response(
-                        response,
-                        provider="alpaca",
-                        max_bytes=MAX_BATCH_BYTES - total_bytes,
-                    )
-                    total_bytes += len(content)
-                    provider_timeout("alpaca")
-                    payload = json.loads(
-                        content,
-                        parse_float=Decimal,
-                        object_pairs_hook=_unique_json_fields,
-                    )
-                    provider_timeout("alpaca")
-                    if (
-                        not isinstance(payload, dict)
-                        or not isinstance(payload.get("bars"), dict)
-                        or "next_page_token" not in payload
-                        or any(symbol not in rows for symbol in payload["bars"])
-                    ):
-                        raise ValueError("invalid batch envelope")
-                    next_token = payload["next_page_token"]
-                    if next_token is not None and (
-                        not isinstance(next_token, str)
-                        or not next_token
-                        or len(next_token) > 1024
-                        or next_token in seen_tokens
-                    ):
-                        raise ValueError("invalid pagination")
-                    for symbol, page_rows in payload["bars"].items():
-                        if not isinstance(page_rows, list):
-                            invalid_symbols.add(symbol)
-                            continue
-                        total_rows += len(page_rows)
-                        if total_rows > row_limit:
-                            raise ValueError("batch row limit")
-                        rows[symbol].extend(page_rows)
-                    if next_token is None:
-                        break
-                    seen_tokens.add(next_token)
-                    token = next_token
-                except Exception:
-                    return CloseHistoryResult(
-                        closes={}, missing=tuple(requested), provider_outage=True
-                    )
-                finally:
-                    if response is not None:
-                        try:
-                            response.close()
-                        except Exception:
-                            pass
-            else:
-                return CloseHistoryResult(
-                    closes={}, missing=tuple(requested), provider_outage=True
-                )
-
             try:
+                rows, invalid_symbols = self._paginate_stock_bars(
+                    chunk, params, key=key, secret=secret,
+                    operation="close_history", row_limit=row_limit,
+                )
                 provider_timeout("alpaca")
-            except SourceFetchError:
+            except Exception:
                 return CloseHistoryResult(
                     closes={}, missing=tuple(requested), provider_outage=True
                 )

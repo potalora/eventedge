@@ -1235,18 +1235,12 @@ def test_get_recent_large_contracts_does_not_cache_lookup_failures(monkeypatch):
         r1 = source.get_recent_large_contracts(as_of=SESSION_DATE, budget_seconds=1.0)
         assert r1[0]["recipient_identity_status"] == "lookup_failed"
         assert r1.coverage["issuer_attribution"]["lookup_failures"] == 1
-        assert source._cache == {}
+        assert not hasattr(source, "_cache")
 
         r2 = source.get_recent_large_contracts(as_of=SESSION_DATE, budget_seconds=120.0)
         assert r2[0]["recipient_identity_status"] == "native_award_verified"
         assert r2[0]["parent_recipient_uei"] == "C47BNA8GM833"
         assert r2.coverage["issuer_attribution"]["lookup_failures"] == 0
-        assert call_count == {"post": 2, "get": 2}
-        assert len(source._cache) == 1
-
-        # Clean result IS now cached on third call.
-        r3 = source.get_recent_large_contracts(as_of=SESSION_DATE, budget_seconds=120.0)
-        assert r3[0]["recipient_identity_status"] == "native_award_verified"
         assert call_count == {"post": 2, "get": 2}
 
 

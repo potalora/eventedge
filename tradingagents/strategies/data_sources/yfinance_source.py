@@ -203,13 +203,6 @@ class YFinanceSource:
             raise source_fetch_error("Yahoo VIX history failed", exc) from None
 
     # ------------------------------------------------------------------
-    # Cache management
-    # ------------------------------------------------------------------
-
-    def clear_cache(self) -> None:
-        """No-op; per-session caching lives solely in SessionDataStore."""
-
-    # ------------------------------------------------------------------
     # Internal dispatch helpers
     # ------------------------------------------------------------------
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -206,9 +207,14 @@ class GenerationManager:
         frozen_config: Path | None = None
         file_sha: str | None = None
         if profile is not None:
-            raw_bytes, _, file_sha = profile
+            _, cfg, _ = profile
+            frozen_text = (
+                json.dumps(cfg.to_dict(), indent=2, sort_keys=True, allow_nan=False)
+                + "\n"
+            )
+            file_sha = hashlib.sha256(frozen_text.encode("utf-8")).hexdigest()
             frozen_config = state_dir / FROZEN_CONFIG_NAME
-            atomic_write_text(frozen_config, raw_bytes.decode("utf-8"))
+            atomic_write_text(frozen_config, frozen_text)
 
         GenerationDB(state_dir / GENERATION_DB_FILENAME)
         info = GenerationInfo(

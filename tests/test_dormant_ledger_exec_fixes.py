@@ -42,6 +42,9 @@ from tradingagents.strategies.execution.price_source import (
     BarValidationError,
     CorporateActionValidationError,
 )
+from tradingagents.strategies.state.ledger.corporate_actions import (
+    validate_corporate_actions_structural,
+)
 from tradingagents.strategies.orchestration.session_executor import (
     CorporateActionBatchError,
     SessionExecutor,
@@ -625,7 +628,6 @@ def test_bug3_t1_open_execution_separates_equity_from_unknown_etf_and_caps_same_
         sector_concentration_cap=0.25,
         max_strategy_exposure_pct=1.0,
         max_event_cluster_exposure_pct=1.0,
-        max_position_risk_contribution_pct=1.0,
         max_short_exposure_pct=0.50,
         max_single_short_pct=0.25,
         max_correlated_shorts=1,
@@ -907,7 +909,6 @@ def test_bug5_t1_open_trim_uses_split_adjusted_reference_close(tmp_path: Path) -
         sector_concentration_cap=1.0,
         max_strategy_exposure_pct=1.0,
         max_event_cluster_exposure_pct=1.0,
-        max_position_risk_contribution_pct=1.0,
         cash_reserve_pct=0.0,
     )
     ledger = PortfolioLedger(tmp_path / "split_trim.db", COHORT, Decimal("10000"))
@@ -1162,10 +1163,15 @@ def test_bug12_non_xnys_corporate_action_appends_error_instead_of_value_error(
     finally:
         ledger.close()
 
-    with pytest.raises(CorporateActionBatchError, match="non-session corporate action"):
-        SessionExecutor._validate_actions(
-            (bad_action,), ("AAPL",), non_session, processed, timedelta(hours=24)
-        )
+    ca_errors = validate_corporate_actions_structural(
+        non_session,
+        (bad_action,),
+        processed,
+        allowed_tickers=("AAPL",),
+        max_age=timedelta(hours=24),
+        check_dividend_terms=True,
+    )
+    assert any("non-session corporate action" in err for err in ca_errors)
 
 
 # ---------------------------------------------------------------------------

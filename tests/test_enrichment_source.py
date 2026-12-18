@@ -52,8 +52,8 @@ def test_fetch_profile_via_direct_finnhub_equity_and_etf(monkeypatch):
     aapl = src.fetch_profile("AAPL")
     assert aapl["sector"] == "Consumer Electronics"
     assert aapl["market_cap"] == 3_000_000_000_000.0
-    assert src.fetch_profile("AAPL") == aapl
-    assert calls == ["AAPL"]  # Cached!
+    assert calls == ["AAPL"]
+    assert not hasattr(src, "_cache")
 
     spy = src.fetch_profile("SPY")
     assert spy["asset_type"] == "ETF"
@@ -74,7 +74,7 @@ def test_fetch_profile_rejects_missing_or_mismatched_metadata(monkeypatch):
     src = mod.EnrichmentSource()
     with pytest.raises(SourceFetchError, match="invalid_response"):
         src.fetch_profile("AAPL")
-    assert not src._cache
+    assert not hasattr(src, "_cache")
     batch = src.fetch_profiles(["AAPL"])
     assert not batch["profiles"]
     assert batch["errors"]["AAPL"]["reason_code"] == "invalid_response"

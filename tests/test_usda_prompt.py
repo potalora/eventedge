@@ -31,7 +31,7 @@ def test_source_invalid_latest_prompt_does_not_impute_zero_or_old_decline(latest
             source.fetch_crop_progress("CORN", 2026, "IA")
     assert failure.value.reason_code == "invalid_response"
     rows = failure.value.partial_data["crop_progress"]["CORN"]
-    assert source._cache == {}
+    assert not hasattr(source, "_cache")
     latest_row = next(row for row in rows if row["week_ending"] == "2026-09-20")
     assert latest_row["condition_valid"] is False
     assert "good_pct" not in latest_row and "excellent_pct" not in latest_row

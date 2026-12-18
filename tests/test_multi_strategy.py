@@ -108,7 +108,6 @@ class TestDataSourceRegistry:
         )
 
         reliability = {
-            "rate_delay_s": 0.25,
             "workflow_budget_s": 12.0,
         }
         registry = build_default_registry(

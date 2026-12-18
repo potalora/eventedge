@@ -22,7 +22,9 @@ class TestCohortEligibilityWiring:
             assert policy_cfg.short_eligible is True
             assert policy_cfg.max_short_exposure_pct == profile.max_short_exposure_pct
             assert policy_cfg.margin_cash_buffer_pct == profile.margin_cash_buffer_pct
-            assert bridge.risk_gate.config.max_position_pct == profile.max_position_pct
+            assert not hasattr(bridge, "risk_gate")
+            assert bridge._force_long_only is False
+            assert bridge._max_open_chase_pct == cfg.portfolio_policy.max_open_chase_pct
         finally:
             ledger.close()
 

@@ -380,10 +380,6 @@ def _extract_enabled_and_registry_cfg(config: Any) -> tuple[tuple[str, ...], Any
 
     if isinstance(config, GenerationConfig):
         return config.enabled_strategies, config
-    if isinstance(config, Mapping):
-        ar_cfg = dict(config.get("autoresearch", config))
-        enabled = tuple(ar_cfg.get("enabled_strategies") or STRATEGY_REQUIRED_SOURCES.keys())
-        return enabled, ar_cfg
     return tuple(STRATEGY_REQUIRED_SOURCES.keys()), {}
 
 
@@ -503,13 +499,6 @@ def _probe_gemini_models(
 
     if isinstance(config, GenerationConfig):
         raw_models = (config.thesis_model, config.portfolio_committee_model, config.bounded_model)
-    elif isinstance(config, Mapping):
-        ar = config.get("autoresearch", config)
-        raw_models = (
-            ar.get("thesis_model", "gemini-4-neon"),
-            ar.get("portfolio_committee_model", "gemini-4-neon"),
-            ar.get("bounded_model", "gemini-4-hydrogen"),
-        )
     else:
         raw_models = ("gemini-4-neon", "gemini-4-hydrogen")
     models = list(dict.fromkeys(str(m).strip() for m in raw_models if m))
@@ -1513,7 +1502,19 @@ class DataAcquisitionService:
         try:
             options = {"vintage_as_of": vintage_as_of} if vintage_as_of is not None else {}
             severity = source.fetch_drought_severity(end=trading_date, **options)
-            composite = source.fetch_composite_score(date=trading_date, **options)
+            if not severity:
+                raise SourceFetchError("Drought Monitor observations unavailable", reason_code="invalid_response")
+            scores = [
+                (
+                    row.get("D1", 0) * 1
+                    + row.get("D2", 0) * 2
+                    + row.get("D3", 0) * 3
+                    + row.get("D4", 0) * 4
+                )
+                / 100.0
+                for row in severity.values()
+            ]
+            composite = round(sum(scores) / len(scores), 3)
             result: dict[str, Any] = {"composite_score": composite, "states": severity}
             acquired = _latest_available_at(list(severity.values()))
             if acquired:

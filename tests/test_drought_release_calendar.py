@@ -45,7 +45,7 @@ def test_last_published_tuesday_is_current_on_wednesday(weekly_source, method):
         assert {row['observation_date'] for row in result.values()} == {'2026-10-06'}
         assert {row['available_at'] for row in result.values()} == {'2026-10-14T22:03:00+00:00'}
     elif method == 'composite':
-        assert weekly_source.fetch_composite_score(date='2026-10-14') == 0.0
+        assert weekly_source.fetch({'method': 'composite_score', 'date': '2026-10-14'})['composite_score'] == 0.0
     else:
         owner = DataAcquisitionService({}, registry=SimpleNamespace(get=lambda _: weekly_source))
         result = owner.fetch_drought_data('2026-10-14', vintage_as_of='2026-10-14')

@@ -480,7 +480,7 @@ def pipeline(monkeypatch, tmp_path):
     state_dir = tmp_path / "data/generations" / GENERATION
     config = replace(
         DEFAULT_GENERATION_CONFIG,
-        finnhub_reliability=replace(DEFAULT_GENERATION_CONFIG.finnhub_reliability, rate_delay_s=0.0),
+        finnhub_reliability=replace(DEFAULT_GENERATION_CONFIG.finnhub_reliability, workflow_budget_s=20.0),
     )
     orchestrator = DailyRunner(
         build_default_cohorts(use_llm=True),

@@ -121,13 +121,18 @@ class TestFetchCropProgress:
         assert call_kwargs[1]["params"]["commodity_desc"] == "CORN"
         assert call_kwargs[1]["params"]["key"] == "test-key-123"
 
-    def test_caches_by_commodity_year(self, source):
+    def test_fetches_by_commodity_year_without_in_memory_cache(self, source):
         with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_NASS_RESPONSE)) as mock_get:
             result1 = source.fetch_crop_progress("CORN", 2025)
             result2 = source.fetch_crop_progress("CORN", 2025)
 
-        assert mock_get.call_count == 1
-        assert result1 == result2
+        assert mock_get.call_count == 2
+        strip_ts = lambda rows: [
+            {k: v for k, v in r.items() if k not in {"acquired_at", "available_at"}}
+            for r in rows
+        ]
+        assert strip_ts(result1) == strip_ts(result2)
+        assert not hasattr(source, "_cache")
 
     def test_different_commodity_not_cached(self, source):
         with patch("tradingagents.strategies.data_sources.http_client.httpx_request", side_effect=lambda *a, **kw: _resp(200, MOCK_NASS_RESPONSE)) as mock_get:

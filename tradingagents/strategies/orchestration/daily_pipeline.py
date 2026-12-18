@@ -146,7 +146,7 @@ def _book_policy_config(book: CohortBook) -> PortfolioPolicyConfig:
         book.size_profile,
         book.cohort_config.portfolio_policy,
         margin_requirement=float(book.executor.cost_model.margin_requirement),
-        force_long_only=True if raw is None else bool(raw),
+        force_long_only=raw is True,
     )
 
 
@@ -1629,6 +1629,18 @@ class DailyRunner:
 
         policy_id = book.policy_id
         p_cfg = _book_policy_config(book)
+        min_pos_val = Decimal(str(book.cohort_config.risk_gate.min_position_value))
+        short_dep = max(book.executor.cost_model.margin_requirement - Decimal("1"), Decimal("0"))
+        pending_proj = book.ledger.policy_pending_entry_projection()
+        existing_pending_bp = sum(
+            (
+                abs(Decimal(str(r["marked_value"]))) * short_dep
+                if str(r.get("direction")) == "short" and short_dep > 0
+                else abs(Decimal(str(r["marked_value"])))
+                for r in pending_proj
+            ),
+            Decimal("0"),
+        )
         sectors = {
             str(s.get("ticker", "")).strip().upper(): str(profiles.get(str(s.get("ticker", "")).strip().upper(), {}).get("sector", "Unknown"))
             for s in shared_signals if s.get("ticker")
@@ -1636,11 +1648,17 @@ class DailyRunner:
         risk_ctx = build_portfolio_risk_context(
             portfolio_value=float(snap.net_equity), cash=float(snap.cash),
             current_positions=book.ledger.policy_open_lot_projection(session),
-            pending_positions=book.ledger.policy_pending_entry_projection(),
+            pending_positions=pending_proj,
             price_cache=None, annualized_volatility_evidence=vol_evidence,
             earnings_dates={}, short_interest={}, borrow_available={},
             margin_used=float(snap.margin_used), consumed_event_keys=book.ledger.consumed_event_keys(),
             config=p_cfg, sectors=sectors, require_borrow=False,
+            net_equity=acct.net_equity,
+            buying_power=acct.buying_power,
+            cash_decimal=acct.cash,
+            margin_used_decimal=acct.margin_used,
+            min_position_value=min_pos_val,
+            pending_bp_used=existing_pending_bp,
         )
         cand_tks = {str(s.get("ticker", "")).strip().upper() for s in shared_signals if str(s.get("ticker", "")).strip()}
         if missing_vol := sorted(cand_tks - set(risk_ctx.annualized_volatility)):
@@ -1657,6 +1675,10 @@ class DailyRunner:
                 timely.append((views[0], rec))
 
         comm_sigs = [s for s, _ in timely]
+        ref_prices: dict[str, Decimal] = {}
+        for _, rr in timely:
+            if rr.reference_close is not None and rr.ticker not in ref_prices:
+                ref_prices[rr.ticker] = rr.reference_close
         incomplete = model_sample_incomplete([*shared_signals, *non_actionable_signals]) or model_coverage.get("complete") is False
         phase_cov: dict[str, Any] = {"complete": not incomplete, **({"reason": "model_deadline_exhausted"} if incomplete else {})}
 
@@ -1665,7 +1687,18 @@ class DailyRunner:
             comm = PortfolioCommittee(book.cohort_config, enabled=bool(book.config.use_llm and book.config.committee_mode == "committee"))
             raw_recs = [deepcopy(r) for r in horizon_recs if r.direction != "short" or short_ok]
             elig_recs = comm._finalize_recommendations(raw_recs, comm_sigs) if comm_sigs and raw_recs else []
-            recs, p_decs = PortfolioPolicy().evaluate(elig_recs, risk_ctx)
+            policy = PortfolioPolicy()
+            recs, p_decs = policy.evaluate(
+                elig_recs,
+                risk_ctx,
+                reference_prices=ref_prices,
+                cost_fn=book.executor.cost_model.estimate_entry_cost,
+            )
+            policy_skips = list(policy.last_sizing_skips)
+            staged_cap_notionals = {
+                tk: str(sd.max_allowed_notional)
+                for tk, sd in policy.last_sizing_decisions.items()
+            }
             dstat = dict(horizon_status)
             dstat.setdefault("model_coverage", phase_cov)
             dstat.setdefault("shared_horizon_synthesis", True)
@@ -1678,11 +1711,19 @@ class DailyRunner:
                 rr.signal_id for vs, rr in timely for rec in recs
                 if rr.ticker == rec.ticker and str(vs.get("direction", "")) == rec.direction and rr.strategy in rec.contributing_strategies
             })
-            frozen = {"status": dstat, "recommendations": [asdict(r) for r in recs], "policy_decisions": [asdict(d) for d in p_decs]}
+            frozen = {
+                "status": dstat,
+                "recommendations": [asdict(r) for r in recs],
+                "policy_decisions": [asdict(d) for d in p_decs],
+                "staging_sizing_skips": policy_skips,
+                "staged_cap_notionals": staged_cap_notionals,
+            }
             book.ledger.record_committee_decision(session, epoch_id, policy_id, frozen)
         else:
             recs = [TradeRecommendation(**{k: v for k, v in row.items() if k not in {"vehicle", "option_spec"}}) for row in frozen["recommendations"]]
             dstat = frozen["status"]
+            policy_skips = list(frozen.get("staging_sizing_skips", ()))
+            staged_cap_notionals = dict(frozen.get("staged_cap_notionals", {}))
 
         bridge = ExecutionBridge(book.cohort_config, ledger=book.ledger)
         rec_specs: list[tuple[TradeRecommendation, tuple[SignalRecord, ...]]] = []
@@ -1701,7 +1742,7 @@ class DailyRunner:
             book, session, cutoff, elig, reference_bars, shared_data, book.config.horizon, exit_reasons=exit_reasons
         )
         staged_ids: list[str] = []
-        skips: list[dict[str, Any]] = []
+        skips: list[dict[str, Any]] = list(policy_skips)
 
         def _persist() -> None:
             for c in cancels:
@@ -1715,11 +1756,13 @@ class DailyRunner:
                 if rec.ticker in held or book.ledger.pending_exit_intents(rec.ticker):
                     continue
                 cvol = risk_ctx.annualized_volatility.get(rec.ticker.strip().upper())
+                stage_cap = staged_cap_notionals.get(rec.ticker)
                 meta = {
                     "sector": str(risk_ctx.sectors.get(rec.ticker, "Unknown")),
                     "event_key": rec.event_key, "source_event_keys": list(rec.source_event_keys),
                     "strategy_tags": list(rec.strategy_tags), "risk_tags": list(rec.risk_tags),
                     **({"candidate_annualized_volatility": float(cvol)} if cvol is not None else {}),
+                    **({"staged_cap_notional": stage_cap} if stage_cap is not None else {}),
                 }
                 try:
                     intent = bridge.stage_intent(rec, contribs, book.ledger.account_state(max_mark_session=session), cutoff, elig, meta=meta)
@@ -1729,7 +1772,7 @@ class DailyRunner:
                     skips.append({
                         "ticker": rec.ticker, "direction": rec.direction, "reason": f"{kind}: {err}",
                         "reference_close": float(contribs[0].reference_close) if contribs[0].reference_close is not None else 0.0,
-                        "min_position_value": float(bridge.risk_gate.config.min_position_value),
+                        "min_position_value": float(min_pos_val),
                     })
 
         executed, _ = book.ledger.complete_staging(session, epoch_id, policy_id, cutoff, _persist)
