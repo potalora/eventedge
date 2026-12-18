@@ -36,6 +36,7 @@ PROVIDER_LIMITS = {
     "cftc": ((2, 1.0),),
     "usda": ((2, 1.0),),
     "drought_monitor": ((2, 1.0),),
+    "ibkr_borrow": ((2, 1.0),),
 }
 _RETRY_STATUS = {429, 500, 502, 503, 504}
 _LOCK = threading.Lock()

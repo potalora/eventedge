@@ -16,7 +16,7 @@
   "risk_gate": {
     "daily_loss_limit_pct": 0.03,
     "global_stop_loss_pct": 0.08,
-    "long_only": true,
+    "long_only": false,
     "max_drawdown_pct": 0.15,
     "per_strategy_max": 3
   },

@@ -16,6 +16,7 @@ from tests.long_haul import (
     DEFAULT_START_DATE,
     FaultSchedule,
     SyntheticMarket,
+    VirtualBorrowSource,
     VirtualClock,
     VirtualDataAcquisition,
     VirtualPriceSource,
@@ -95,6 +96,7 @@ def _setup_single_runner(
     cohorts = build_cohorts_for_config(gen_cfg, state_dir=state_dir, use_llm=False)[:2]
     sched = faults or FaultSchedule()
     price_source = VirtualPriceSource(syn_market, clock, sched)
+    borrow_source = VirtualBorrowSource(syn_market, clock)
     data_acq = VirtualDataAcquisition(
         gen_cfg, syn_market, clock, sched, use_llm=False, price_source=price_source
     )
@@ -106,6 +108,7 @@ def _setup_single_runner(
         state_dir=state_dir,
         price_source=price_source,
         data_acquisition=data_acq,
+        borrow_source=borrow_source,
     )
     return syn_market, clock, price_source, data_acq, runner, state_dir / GENERATION_DB_FILENAME
 

@@ -17,6 +17,8 @@ from tests.conftest import deny_live_sockets
 from tradingagents import cli
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.config import (
+    GenerationConfig,
+    RiskGateSettings,
     SIZE_PROFILES,
     read_generation_config_bytes,
 )
@@ -304,47 +306,59 @@ def test_frozen_gen014_28_table_db_and_legacy_config_run_status_and_report_reado
 def test_sparse_gemini4_profile_long_only_follows_size_profiles_and_manager_freezes_resolved(
     tmp_path: Path,
 ) -> None:
-    """Sparse gemini4-clean.json defaults fail-closed long_only=True; explicit False/None unlocks 50k/100k."""
-    raw = json.loads(GEMINI4_PROFILE.read_text(encoding="utf-8"))
-    assert "paper_ledger" not in raw
-    assert "rate_delay_s" not in json.dumps(raw)
-    assert raw["risk_gate"]["long_only"] is True
-
-    _, cfg, _ = read_generation_config_bytes(GEMINI4_PROFILE, allow_legacy_keys=False)
-    assert cfg.risk_gate.long_only is True
+    """Live gemini4-clean.json sets long_only=False (5k/10k long-only, 50k/100k short-eligible); Python default stays fail-closed True."""
+    assert RiskGateSettings().long_only is True
+    assert GenerationConfig().risk_gate.long_only is True
     for sz in ("5k", "10k", "50k", "100k"):
         sp = SIZE_PROFILES[sz]
-        c_live = cfg.for_size_profile(sp)
-        assert c_live.risk_gate.long_only is True
+        c_def = DEFAULT_GENERATION_CONFIG.for_size_profile(sp)
+        assert c_def.risk_gate.long_only is True
         assert (
             PortfolioPolicyConfig.from_size_profile(
-                sp, c_live.portfolio_policy, force_long_only=bool(c_live.risk_gate.long_only)
+                sp, c_def.portfolio_policy, force_long_only=bool(c_def.risk_gate.long_only)
             ).short_eligible
             is False
         )
 
-    for unlocked_flag in (False, None):
-        unlocked = replace(cfg, risk_gate=replace(cfg.risk_gate, long_only=unlocked_flag))
-        for small in ("5k", "10k"):
-            sp = SIZE_PROFILES[small]
-            c_small = unlocked.for_size_profile(sp)
-            assert c_small.risk_gate.long_only is True
-            assert (
-                PortfolioPolicyConfig.from_size_profile(
-                    sp, c_small.portfolio_policy, force_long_only=bool(c_small.risk_gate.long_only)
-                ).short_eligible
-                is False
-            )
-        for large in ("50k", "100k"):
-            sp = SIZE_PROFILES[large]
-            c_large = unlocked.for_size_profile(sp)
-            assert c_large.risk_gate.long_only is False
-            assert (
-                PortfolioPolicyConfig.from_size_profile(
-                    sp, c_large.portfolio_policy, force_long_only=bool(c_large.risk_gate.long_only)
-                ).short_eligible
-                is True
-            )
+    raw = json.loads(GEMINI4_PROFILE.read_text(encoding="utf-8"))
+    assert "paper_ledger" not in raw
+    assert "rate_delay_s" not in json.dumps(raw)
+    assert raw["risk_gate"]["long_only"] is False
+
+    _, cfg, _ = read_generation_config_bytes(GEMINI4_PROFILE, allow_legacy_keys=False)
+    assert cfg.risk_gate.long_only is False
+    for small in ("5k", "10k"):
+        sp = SIZE_PROFILES[small]
+        c_small = cfg.for_size_profile(sp)
+        assert c_small.risk_gate.long_only is True
+        assert (
+            PortfolioPolicyConfig.from_size_profile(
+                sp, c_small.portfolio_policy, force_long_only=bool(c_small.risk_gate.long_only)
+            ).short_eligible
+            is False
+        )
+    for large in ("50k", "100k"):
+        sp = SIZE_PROFILES[large]
+        c_large = cfg.for_size_profile(sp)
+        assert c_large.risk_gate.long_only is False
+        assert (
+            PortfolioPolicyConfig.from_size_profile(
+                sp, c_large.portfolio_policy, force_long_only=bool(c_large.risk_gate.long_only)
+            ).short_eligible
+            is True
+        )
+
+    locked = replace(cfg, risk_gate=replace(cfg.risk_gate, long_only=True))
+    for sz in ("5k", "10k", "50k", "100k"):
+        sp = SIZE_PROFILES[sz]
+        c_locked = locked.for_size_profile(sp)
+        assert c_locked.risk_gate.long_only is True
+        assert (
+            PortfolioPolicyConfig.from_size_profile(
+                sp, c_locked.portfolio_policy, force_long_only=bool(c_locked.risk_gate.long_only)
+            ).short_eligible
+            is False
+        )
 
     repo = tmp_path / "repo"
     _init_git_repo(repo)
@@ -355,7 +369,7 @@ def test_sparse_gemini4_profile_long_only_follows_size_profiles_and_manager_free
     assert info.config_sha256 == hashlib.sha256(frozen_bytes).hexdigest()
     frozen_json = json.loads(frozen_bytes.decode("utf-8"))
     assert {"paper_ledger", "portfolio_policy", "risk_gate", "short_selling"}.issubset(frozen_json.keys())
-    assert frozen_json["risk_gate"]["long_only"] is True
+    assert frozen_json["risk_gate"]["long_only"] is False
 
 
 def test_retired_gen001_to_gen007_legacy_config_keys_allowed_readonly_and_rejected_strict() -> None:

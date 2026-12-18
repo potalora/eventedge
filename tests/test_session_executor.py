@@ -231,6 +231,8 @@ class _StageAdapter:
         runner.generation_db = self.ledger.db
         runner._active_strategy_names = frozenset(s.name for s in runner.strategies)
         runner._disabled_strategies = {}
+        runner._session_borrow_cache = None
+        runner._borrow_source = None
         return runner, book
 
     def _build_exit_specs(self, session, cutoff, eligible_session, reference_bars, data, horizon):
@@ -238,6 +240,8 @@ class _StageAdapter:
         return runner._build_exit_specs(book, session, cutoff, eligible_session, reference_bars, data, horizon)
 
     def screen_and_stage(self, trading_date, data, shared_signals, shared_regime, enrichment, size_profile, marked_account, *, annualized_volatility_evidence=_UNSET_VOLATILITY, model_coverage=None):
+        from tests.helpers.pipeline_harness import offline_borrow_source
+
         session = date.fromisoformat(trading_date)
         runner, book = self._runner_and_book(size_profile=size_profile, marked_account=marked_account)
         if annualized_volatility_evidence is _UNSET_VOLATILITY:
@@ -260,6 +264,11 @@ class _StageAdapter:
             h_status = dict(committee.last_decision_status or {"status": "selected" if h_recs else "no_candidates", "model_coverage": dict(coverage), "shared_horizon_synthesis": True})
         else:
             h_recs, h_status = [], {"status": "replayed"}
+        borrow_snap = (
+            offline_borrow_source(session_close(session)).fetch_snapshot(now=session_close(session))
+            if existing is None and any(r.direction == "short" for r in h_recs)
+            else None
+        )
         prior_any_m, prior_timely_m = book.ledger.read_prior_evaluated_events(marked_account.epoch_id, session)
         with book.ledger.transaction():
             records, raw_timely, late_ids = runner._persist_policy_signals_in_tx(
@@ -269,7 +278,7 @@ class _StageAdapter:
             return runner._stage_cohort_in_tx(
                 book, session, marked_account.epoch_id, session_close(session), next_session(session),
                 list(shared_signals), [], dict(shared_regime), dict(data), ref_bars, vol_evidence or {}, {},
-                dict(enrichment), list(h_recs), h_status, coverage, records, raw_timely, late_ids,
+                dict(enrichment), list(h_recs), h_status, coverage, records, raw_timely, late_ids, borrow_snap,
             )
 
 

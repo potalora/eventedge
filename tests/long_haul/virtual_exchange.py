@@ -24,6 +24,7 @@ import statistics
 import time
 from typing import Any
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import httpx
 import pandas as pd
@@ -32,6 +33,11 @@ from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.config import CohortConfig, GenerationConfig, build_cohorts_for_config
 from tradingagents.strategies.data_sources.award_identity import resolve_award_issuer
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+from tradingagents.strategies.data_sources.ibkr_borrow_source import (
+    BorrowSnapshot,
+    IBKRBorrowSource,
+    parse_ibkr_shortstock_usa,
+)
 from tradingagents.strategies.data_sources.registry import DataSourceRegistry
 from tradingagents.strategies.data_sources.request_policy import fetch_strict_json
 from tradingagents.strategies.data_sources.usaspending_source import (
@@ -602,6 +608,24 @@ class SyntheticMarket:
                         "observed_at": obs_ts,
                     }
                 )
+            week_num = idx // 5
+            extreme_silver_short = (vix_by_session[day] >= 15.0 and week_num % 2 == 1)
+            if extreme_silver_short and idx % 5 == 2:
+                # Deterministic two-strategy short convergence (earnings_call + commodity_macro)
+                # on SLV clearing _short_passes_gate even under use_llm=False for $50k/$100k books.
+                earnings_cal.append(
+                    {
+                        "symbol": "SLV",
+                        "year": day.year * 10 + 800 + week_num,
+                        "quarter": qtr,
+                        "date": day.isoformat(),
+                        "hour": "bmo",
+                        "epsActual": 1.65,
+                        "epsEstimate": 2.00,
+                        "revenueActual": 15_000_000_000,
+                        "observed_at": obs_ts,
+                    }
+                )
             if rvsp_signal_idx is not None and idx == rvsp_signal_idx:
                 earnings_cal.append(
                     {
@@ -735,7 +759,6 @@ class SyntheticMarket:
                 day, contracts, detail_lookups_performed=detail_lookups_performed
             )
 
-            week_num = idx // 5
             extreme_long = (week_num % 2 == 0)
             cftc_by_session[day] = {
                 "gold": {
@@ -743,6 +766,14 @@ class SyntheticMarket:
                     "direction_signal": "long" if extreme_long else "neutral",
                     "net_position": -120_000 if extreme_long else 25_000,
                     "report_id": f"COT-GOLD-{seed}-W{week_num:03d}",
+                    "window_end": prev_day.isoformat(),
+                    "available_at": obs_ts,
+                },
+                "silver": {
+                    "percentile": 0.94 if extreme_silver_short else 0.50,
+                    "direction_signal": "short" if extreme_silver_short else "neutral",
+                    "net_position": 85_000 if extreme_silver_short else 5_000,
+                    "report_id": f"COT-SILVER-{seed}-W{week_num:03d}",
                     "window_end": prev_day.isoformat(),
                     "available_at": obs_ts,
                 },
@@ -1257,6 +1288,71 @@ class _VirtualStubSource:
         return {}
 
 
+_VIRTUAL_BORROW_HTB: dict[str, tuple[str, str, str]] = {
+    # Hard-to-borrow (>5%/yr) tickers exercising pre-staging borrow_unavailable rejection
+    # while leaving long entries on the same tickers completely unaffected.
+    "HVOL": ("-7.8700", "12.0000", "50000"),
+    "LMT": ("-4.3700", "8.5000", "250000"),
+}
+_VIRTUAL_BORROW_ET = ZoneInfo("America/New_York")
+
+
+class VirtualBorrowSource(IBKRBorrowSource):
+    """Deterministic offline IBKR borrow source backed by real ``parse_ibkr_shortstock_usa``."""
+
+    def __init__(
+        self,
+        market: SyntheticMarket,
+        clock: VirtualClock,
+        faults: FaultSchedule | None = None,
+        *,
+        overrides: Mapping[str, tuple[str, str, str]] | None = None,
+    ) -> None:
+        super().__init__()
+        self._market = market
+        self._clock = clock
+        self._faults = faults or FaultSchedule()
+        self._session_idx_map = {d: i for i, d in enumerate(market.sessions)}
+        self._current_session: date | None = None
+        self._overrides = dict(overrides or {})
+        self.fetch_count = 0
+        self.outage_count = 0
+
+    def set_current_session(self, session: date) -> None:
+        self._current_session = session
+
+    def _render_wire_payload(self, instant: datetime) -> str:
+        et_now = instant.astimezone(_VIRTUAL_BORROW_ET)
+        tickers = sorted(set(_TICKER_META) | set(self._market.price_frames) | set(self._overrides))
+        rows: list[str] = []
+        for idx, tk in enumerate(tickers, start=1):
+            if tk in self._overrides:
+                rebate_pct, fee_pct, avail = self._overrides[tk]
+            elif tk in _VIRTUAL_BORROW_HTB:
+                rebate_pct, fee_pct, avail = _VIRTUAL_BORROW_HTB[tk]
+            else:
+                rebate_pct, fee_pct, avail = ("3.8300", "0.3000", ">10000000")
+            rows.append(
+                f"{tk}|USD|{tk} CORP|{100000 + idx}|XXXXXXX{idx:05d}|{rebate_pct}|{fee_pct}|{avail}|BBG000V{idx:05d}|"
+            )
+        header = "#SYM|CUR|NAME|CON|ISIN|REBATERATE|FEERATE|AVAILABLE|FIGI|"
+        return "\n".join([f"#BOF|{et_now:%Y.%m.%d}|{et_now:%H:%M:%S}", header, *rows, f"#EOF|{len(rows)}"]) + "\n"
+
+    def fetch_snapshot(self, now: datetime | None = None) -> BorrowSnapshot:
+        self.fetch_count += 1
+        if self._current_session is not None:
+            idx = self._session_idx_map.get(self._current_session)
+            if idx is not None and self._faults.has_kind(idx, "ibkr_borrow_outage"):
+                self.outage_count += 1
+                raise SourceFetchError(
+                    "Simulated IBKR borrow FTP outage",
+                    reason_code="transport_error",
+                )
+        instant = now if now is not None else self._clock.utc_now()
+        raw_text = self._render_wire_payload(instant)
+        return parse_ibkr_shortstock_usa(raw_text, fetched_at=instant, max_age=self._max_age)
+
+
 class VirtualDataAcquisition(DataAcquisitionService):
     """Zero-network ``DataAcquisitionService`` backed by ``SyntheticMarket`` + ``FaultSchedule``."""
 
@@ -1632,6 +1728,10 @@ class SoakReport:
     fills_by_size_tier: dict[str, int] = field(default_factory=dict)
     min_value_rejections_by_size_tier: dict[str, int] = field(default_factory=dict)
     entry_terminal_by_size_tier: dict[str, int] = field(default_factory=dict)
+    short_fills: int = 0
+    borrow_accruals: int = 0
+    flagged_borrow_accruals: int = 0
+    short_fills_by_size_tier: dict[str, int] = field(default_factory=dict)
 
     @property
     def ok(self) -> bool:
@@ -1646,8 +1746,7 @@ def build_soak_generation_config(layout: str = "matrix", *, long_only: bool | No
     if layout != "matrix":
         raise ValueError(f"Unsupported soak layout {layout!r}; only 'matrix' is active")
     raw = DEFAULT_GENERATION_CONFIG.to_dict()
-    if long_only is not None:
-        raw["risk_gate"]["long_only"] = bool(long_only)
+    raw["risk_gate"]["long_only"] = False if long_only is None else bool(long_only)
     raw["candidate_analysis_workers"] = 4
     return GenerationConfig.from_dict(raw)
 
@@ -1676,6 +1775,7 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
     expected_cohort_names = tuple(c.name for c in cohort_configs)
 
     price_source = VirtualPriceSource(syn_market, clock, schedule)
+    borrow_source = VirtualBorrowSource(syn_market, clock, schedule)
     data_acq = VirtualDataAcquisition(
         gen_config, syn_market, clock, schedule, use_llm=cfg.use_llm, price_source=price_source
     )
@@ -1690,6 +1790,7 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
         return DailyRunner(
             cohort_configs, gen_config, generation_id=gen_info.gen_id, generation_commit=gen_info.git_commit,
             state_dir=state_dir, price_source=price_source, data_acquisition=data_acq,
+            borrow_source=borrow_source,
         )
 
     session_durations_ms: list[float] = []
@@ -1715,6 +1816,9 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
                     reopens_count += 1
 
                 price_source.set_current_session(day)
+                borrow_source.set_current_session(day)
+                if schedule.has_kind(idx, "ibkr_borrow_outage"):
+                    data_acq.injected_faults.append({"session": day_str, "kind": "ibkr_borrow_outage", "target": "ibkr_borrow"})
                 if schedule.has_kind(idx, "post_midnight_catchup"):
                     clock.set(datetime(day.year, day.month, day.day, 6, 0, tzinfo=UTC) + timedelta(days=1))
                     data_acq.injected_faults.append({"session": day_str, "kind": "post_midnight_catchup", "target": "clock"})
@@ -1870,6 +1974,11 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
             violations.append(InvariantViolation(syn_market.sessions[-1].isoformat(), "*", "sqlite_quick_check", f"final quick_check={quick_check!r}"))
         total_signals = int(conn.execute("SELECT COUNT(*) FROM signals").fetchone()[0])
         total_fills = int(conn.execute("SELECT COUNT(*) FROM fills").fetchone()[0])
+        short_fills = int(conn.execute("SELECT COUNT(*) FROM fills WHERE side = 'short'").fetchone()[0])
+        borrow_accruals = int(conn.execute("SELECT COUNT(*) FROM borrow_accruals").fetchone()[0])
+        flagged_borrow_accruals = int(
+            conn.execute("SELECT COUNT(*) FROM borrow_accruals WHERE flagged = 1").fetchone()[0]
+        )
         stop_fills = int(conn.execute("SELECT COUNT(*) FROM fills f JOIN order_intents i ON i.intent_id = f.intent_id WHERE i.price_rule = 'resting_stop'").fetchone()[0])
         open_chase_rejections = int(conn.execute("SELECT COUNT(*) FROM order_intents WHERE status = 'rejected' AND terminal_reason LIKE 'max_open_chase_pct%'").fetchone()[0])
         dividends_accrued = int(conn.execute("SELECT COUNT(*) FROM dividend_receivables").fetchone()[0])
@@ -1889,11 +1998,16 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
         fills_by_size_tier: dict[str, int] = {t: 0 for t in matrix_tiers}
         min_value_rejections_by_size_tier: dict[str, int] = {t: 0 for t in matrix_tiers}
         entry_terminal_by_size_tier: dict[str, int] = {t: 0 for t in matrix_tiers}
+        short_fills_by_size_tier: dict[str, int] = {t: 0 for t in matrix_tiers}
         if matrix_tiers:
             for cohort_id, cnt in conn.execute("SELECT cohort_id, COUNT(*) FROM fills GROUP BY cohort_id"):
                 tier = _parse_matrix_size_tier(str(cohort_id))
                 if tier is not None:
                     fills_by_size_tier[tier] = fills_by_size_tier.get(tier, 0) + int(cnt)
+            for cohort_id, cnt in conn.execute("SELECT cohort_id, COUNT(*) FROM fills WHERE side = 'short' GROUP BY cohort_id"):
+                tier = _parse_matrix_size_tier(str(cohort_id))
+                if tier is not None:
+                    short_fills_by_size_tier[tier] = short_fills_by_size_tier.get(tier, 0) + int(cnt)
             for cohort_id, cnt in conn.execute(
                 """SELECT cohort_id, COUNT(*) FROM order_intents
                    WHERE status = 'rejected' AND terminal_reason LIKE 'min_position_value:%'
@@ -1943,4 +2057,8 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
         fills_by_size_tier=fills_by_size_tier,
         min_value_rejections_by_size_tier=min_value_rejections_by_size_tier,
         entry_terminal_by_size_tier=entry_terminal_by_size_tier,
+        short_fills=short_fills,
+        borrow_accruals=borrow_accruals,
+        flagged_borrow_accruals=flagged_borrow_accruals,
+        short_fills_by_size_tier=short_fills_by_size_tier,
     )

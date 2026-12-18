@@ -1674,3 +1674,72 @@ def test_one_third_reverse_split_partially_closed_lot_exact_fraction_invariants(
         assert violations == [], f"Unexpected 1/3 reverse split violations: {violations}"
     finally:
         ledger.close()
+
+
+def test_quiet_anomaly_borrow_fallback_rate_applied(tmp_path: Path) -> None:
+    """M4: flagged=1 borrow_accruals emits non-blocking borrow_fallback_rate_applied; flagged=0 stays silent."""
+    sess, s_next = "2026-08-03", "2026-08-04"
+    repo, db_path = _seed_db(tmp_path, [sess, s_next])
+    c0 = COHORTS[0]
+    with sqlite3.connect(db_path) as conn:
+        _add_mark(conn, "DE", sess, "200")
+        _add_mark(conn, "DE", s_next, "200")
+        _, _, _, lot_s = _add_entry(
+            conn, cohort=c0, session=sess, idx="c0-de-s", ticker="DE",
+            direction="short", event_key="ev-short-de", original_qty=2, open_qty=2, price="200",
+        )
+        _link_exit(
+            conn, cohort=c0, lot_id=lot_s, intent_id="ex:c0-de-s", qty=2,
+            side="cover", price_rule="resting_stop", stop_price="230",
+            created_at=f"{sess}T20:00:00+00:00", eligible_session=s_next,
+        )
+        # Short proceeds (+400) minus borrow costs: session 1 borrow=0.04, session 2 borrow=3.25.
+        # Real book.accrue_borrow() writes lot_id=NULL and cash_events.detail="borrow {ticker} {accrual_id}".
+        _insert(conn, "cash_events", cash_event_id="ce:de-short", cohort_id=c0, session=sess, event_type="fill", amount="400.00", effective_at=sess, detail="short")
+        _insert(conn, "cash_events", cash_event_id="ce:ba-ok", cohort_id=c0, session=sess, event_type="borrow", amount="-0.04", effective_at=sess, detail="borrow DE ba-ok")
+        _insert(conn, "cash_events", cash_event_id="ce:ba-fb", cohort_id=c0, session=s_next, event_type="borrow", amount="-3.25", effective_at=s_next, detail="borrow DE ba-fb")
+        # Session 1: normal IBKR borrow rate (flagged=0, lot_id=NULL) -> zero borrow_fallback_rate_applied anomalies.
+        _insert(
+            conn, "borrow_accruals", accrual_id="ba-ok", cohort_id=c0, lot_id=None,
+            session=sess, amount="0.04", annual_rate="0.0035", flagged=0,
+        )
+        # Session 2: IBKR FTP outage fallback rate (flagged=1, lot_id=NULL) -> resolves ticker DE via cash_events!
+        _insert(
+            conn, "borrow_accruals", accrual_id="ba-fb", cohort_id=c0, lot_id=None,
+            session=s_next, amount="3.25", annual_rate="0.30", flagged=1,
+        )
+        conn.execute(
+            """UPDATE account_snapshots
+               SET cash='10399.96', short_liability='400.00', borrow_cost='0.04',
+                   gross_equity='10000.00', net_equity='9999.96', high_water_mark='10000.00'
+               WHERE cohort_id=? AND session=?""",
+            (c0, sess),
+        )
+        conn.execute(
+            """UPDATE account_snapshots
+               SET cash='10396.71', short_liability='400.00', borrow_cost='3.29',
+                   gross_equity='10000.00', net_equity='9996.71', high_water_mark='10000.00'
+               WHERE cohort_id=? AND session=?""",
+            (c0, s_next),
+        )
+
+    rep_ok = build_operational_report(repo, GEN_ID, sess, expected_cohorts=COHORTS)
+    assert rep_ok["outcome"] == "clean"
+    assert not any(a["code"] == "borrow_fallback_rate_applied" for a in rep_ok["quiet_anomalies"])
+
+    rep_fb = build_operational_report(repo, GEN_ID, s_next, expected_cohorts=COHORTS)
+    assert rep_fb["outcome"] == "clean"
+    assert rep_fb["invariant_violations"] == []
+    fb_anomalies = [a for a in rep_fb["quiet_anomalies"] if a["code"] == "borrow_fallback_rate_applied"]
+    assert fb_anomalies == [
+        {
+            "code": "borrow_fallback_rate_applied",
+            "session": s_next,
+            "flagged_accruals": 1,
+            "cohorts": [c0],
+            "tickers": ["DE"],
+            "annual_rates": ["0.30"],
+        }
+    ]
+    assert all(not (k.endswith("_at") or k == "timestamp") for a in rep_fb["quiet_anomalies"] for k in a)
+    assert "borrow_fallback_rate_applied" in render_operational_report(rep_fb)
