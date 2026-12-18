@@ -574,9 +574,6 @@ class ExecutionBridge:
                     if intent.price_rule == "next_session_open"
                     else None
                 ),
-                abs_gap_pct=(
-                    abs_gap_pct if intent.price_rule == "next_session_open" else None
-                ),
                 staged_cap_notional=staged_cap_notional,
                 prior_strategy_counts=prior_strategy_counts,
             )

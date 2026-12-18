@@ -1558,21 +1558,35 @@ class DataAcquisitionService:
             err = source_fetch_error("CFTC COT acquisition failed", exc)
             return _tier2_error_payload(err)
         if isinstance(payload, dict) and payload.get("error") and "_coverage" not in payload:
+            valid_reasons = {
+                "invalid_response",
+                "http_error",
+                "timeout",
+                "transport_error",
+                "provider_error",
+            }
+            raw_reason = payload.get("reason_code")
             err_text = str(payload["error"])
-            reason = (
-                err_text
-                if err_text in {"invalid_response", "http_error", "timeout", "transport_error", "provider_error"}
-                else "provider_error"
-            )
+            if isinstance(raw_reason, str) and raw_reason in valid_reasons:
+                reason = raw_reason
+            elif err_text in valid_reasons:
+                reason = err_text
+            else:
+                reason = "provider_error"
+            raw_http = payload.get("http_status")
+            http_status = raw_http if type(raw_http) is int else None
+            raw_attempts = payload.get("attempts")
+            attempts = raw_attempts if type(raw_attempts) is int and raw_attempts >= 0 else 1
+            meta_keys = {"error", "_coverage", "reason_code", "http_status", "attempts"}
             payload = {
                 **payload,
                 "_coverage": _tier2_error_coverage(
                     status="partial"
-                    if any(key not in {"error", "_coverage"} for key in payload)
+                    if any(key not in meta_keys for key in payload)
                     else "unavailable",
                     reason_code=reason,
-                    http_status=None,
-                    attempts=1,
+                    http_status=http_status,
+                    attempts=attempts,
                 ),
             }
         return payload

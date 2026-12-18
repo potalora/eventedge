@@ -779,3 +779,94 @@ def test_st_b4_tx1_ticker_quarantine_abort_invalidates_cancels_due_and_fails_rep
             assert rep["outcome"] == "failed"
     finally:
         runner.close()
+
+
+def test_r3_m5_and_r3_m6_full_transient_outage_no_signals_and_future_dated_profile_fails_closed(tmp_path: Path) -> None:
+    """R3-M5: full transient enrichment outage emits 0 signals (stays retryable D+1); R3-M6: future-dated profile on-time fails closed."""
+    from datetime import timedelta
+    import time
+    from tradingagents.strategies.config import CohortConfig, GenerationConfig, USASpendingConfig
+    from tradingagents.strategies.data_sources.registry import DataSourceRegistry
+    from tradingagents.strategies.modules.govt_contracts import load_govt_contracts_crosswalk
+    from tradingagents.strategies.orchestration import staging_core as _sc
+    from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
+    from tradingagents.strategies.trading_calendar import next_session, session_close
+
+    session = date(2026, 8, 10)
+    next_s = next_session(session)
+    uei, meta = next(iter(load_govt_contracts_crosswalk()["verified_uei_issuers"].items()))
+    tk = meta["ticker"]
+    contracts = [
+        {
+            "award_id": "AWD-R3M56", "award_key": "k-r3m56", "amount": 60_000_000.0,
+            "base_obligation_date": session.isoformat(), "observed_at": f"{session.isoformat()}T14:00:00Z",
+            "award_scope": "new_awards_only", "amount_basis": "cumulative_award_obligations",
+            "recipient_name": meta["issuer_name"], "recipient_uei": uei, "recipient_identity_status": "native_award_verified",
+        }
+    ]
+
+    # R3-M5: 100% transient enrichment outage -> strategy_health data_failure, ZERO signals emitted to non_actionable!
+    pop = GovtContractsStrategy().screen(
+        {"usaspending": {"data": {"contracts": contracts}}, "market_caps": {}},
+        session.isoformat(),
+        {"scoring_mode": "cap_normalized", "analysis_budget": 3},
+    )
+    cont = _sc.classify_tier2_containment(
+        strategy_name="govt_contracts",
+        candidates=pop,
+        session=session,
+        base_provider_errors={},
+        admission_manifest=pop.admission_manifest,
+        govt_profile_errors={tk: {"status": "unavailable", "reason_code": "timeout"}},
+    )
+    assert cont.actionable == () and cont.non_actionable == ()
+    assert cont.blocking_provider_errors == {"yfinance_profile": "unavailable"}
+    assert "missing_market_cap" in cont.non_actionable_reasons
+    assert cont.isolated_faults == ()
+
+    # R3-M6: explicit future-dated profile fetched ON-TIME (obs_date == session) still fails closed as non_causal_market_cap!
+    on_time_now = session_close(session) + timedelta(minutes=20)
+    cfg = GenerationConfig(
+        enabled_strategies=("govt_contracts",),
+        usaspending=USASpendingConfig(scoring_mode="cap_normalized", min_award_amount=10_000_000.0),
+    )
+
+    class _FutureDatedProfileEnr:
+        name = "enrichment"
+        def is_available(self) -> bool:
+            return True
+        def fetch_profiles(self, tickers):
+            return {
+                "profiles": {
+                    t: {"market_cap": 500_000_000.0, "sector": "Industrials", "as_of_date": next_s.isoformat()}
+                    for t in tickers
+                }
+            }
+
+    reg = DataSourceRegistry()
+    reg.register(_FutureDatedProfileEnr())
+    runner = DailyRunner(
+        [CohortConfig("horizon_3m_size_100k", str(tmp_path / "r3m6"), "3m", "100k", use_llm=False)],
+        cfg,
+        generation_id="gen_r3m6",
+        generation_commit="b" * 40,
+        state_dir=tmp_path,
+        data_acquisition=DataAcquisitionService(cfg, registry=reg),
+        strategies=[GovtContractsStrategy()],
+    )
+    try:
+        runner._epoch_id = "ep-r3m6"
+        shared = {"usaspending": {"data": {"contracts": contracts}}}
+        _, errs = runner._prefetch_govt_market_caps(
+            session.isoformat(), session, on_time_now, shared, (), time.monotonic() + 60.0
+        )
+        assert errs == {tk: {"status": "non_causal", "reason_code": "non_causal_market_cap"}}
+        iso: list[Any] = []
+        sigs, _, health = runner._screen_for_horizon(
+            shared, session.isoformat(), "3m", govt_profile_errors=errs, isolated_faults_out=iso
+        )
+        assert all(s["journal_only"] is True for s in sigs) and iso == []
+        assert health[0].status == "data_failure"
+        assert health[0].evidence["provider_errors"] == {"market_cap": "non_causal_market_cap"}
+    finally:
+        runner.close()

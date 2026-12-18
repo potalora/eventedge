@@ -259,6 +259,36 @@ def test_response_memo_analyzer_routing_committee_503_and_cred_matrix(monkeypatc
     monkeypatch.setattr("tradingagents.strategies.data_sources.llm_utils.model_backoff", lambda _d: None)
     assert committee._call_llm(system="s", prompt="p") == "[]" and attempts == ["gemini-4-neon", "gemini-4-neon"]
 
+
+def test_r3_m2_gemini_mid_stream_read_error_retries_and_recovers(monkeypatch) -> None:
+    """R3-M2: mid-stream httpx.ReadError inside read_bounded_response re-raises httpx.ReadError so call_analysis_model retries."""
+    class _BrokenOnceStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'{"candidates":'
+            raise httpx.ReadError("connection reset mid-stream")
+
+    ok_body = json.dumps({
+        "responseId": "r3-m2",
+        "modelVersion": "gemini-4-neon-002",
+        "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": '{"direction":"long"}'}]}}],
+    }).encode("utf-8")
+    calls = 0
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(200, headers={"content-type": "application/json"}, stream=_BrokenOnceStream(), request=req)
+        return httpx.Response(200, headers={"content-type": "application/json"}, content=ok_body, request=req)
+
+    monkeypatch.setattr("tradingagents.strategies.data_sources.llm_utils.model_backoff", lambda _d: None)
+    with httpx.Client(transport=httpx.MockTransport(_handler), follow_redirects=False) as http_cli:
+        monkeypatch.setattr("tradingagents.strategies.data_sources.llm_utils.get_http_client", lambda: http_cli)
+        client = GeminiClient(api_key="AIzaSyRetryTestKey12345")
+        with model_budget(time.monotonic() + 10):
+            text = call_analysis_model(client, model="gemini-4-neon", system="s", prompt="p", max_tokens=256, temperature=0.0, effort="high", max_retries=2)
+    assert text == '{"direction":"long"}' and calls == 2
+
     profile = json.loads(GEMINI4_PROFILE.read_text(encoding="utf-8"))
     assert missing_gemini_credentials(profile, {}) is True
     assert missing_gemini_credentials(profile, {"GEMINI_API_KEY": "   "}) is True

@@ -550,7 +550,6 @@ def classify_tier2_containment(
         if transient_hits:
             if len(missing_mcap) == len(candidates):
                 blocking.setdefault("yfinance_profile", "unavailable")
-                na_out.extend(c for c, _ in transient_hits)
             else:
                 for c, err_rc in transient_hits:
                     tkr = str(getattr(c, "ticker", "")).strip().upper()

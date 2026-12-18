@@ -194,7 +194,20 @@ def test_foreign_usd_same_day_aggregation_max_payable_and_missing_ex_date_rules(
     db_acts = provider(monkeypatch, MON, get=lambda *_a, **_kw: httpx.Response(200, json=env_db)).get_corporate_actions(["AAPL"], MON)
     assert len(db_acts) == 1 and db_acts[0].cash_per_share == D("0.50") and db_acts[0].payment_date is None
 
-    for bad_row in ({**future_null, "process_date": str(MON)}, {**future_null, "process_date": None}):
+    for bad_row in (
+        {**future_null, "process_date": str(MON)},
+        {**future_null, "process_date": None},
+        {**future_null, "process_date": f"{MON.isoformat()}T00:00:00Z"},
+        {**future_null, "process_date": "not-a-date"},
+    ):
         bad_ex = {"corporate_actions": {"cash_dividends": [bad_row]}, "next_page_token": None}
-        with pytest.raises(CorporateActionValidationError, match="ex_date"):
+        with pytest.raises(CorporateActionValidationError):
             provider(monkeypatch, MON, get=lambda *_a, _e=bad_ex, **_kw: httpx.Response(200, json=_e)).get_corporate_actions(["AAPL"], MON)
+
+    # R3-M3: duplicate non-empty provider dividend id within same (symbol, session) fails closed.
+    dup_env = {
+        "corporate_actions": {"cash_dividends": [native_row(id="ca-dup", symbol="COST", rate=1.16), native_row(id="ca-dup", symbol="COST", rate=1.16)]},
+        "next_page_token": None,
+    }
+    with pytest.raises(CorporateActionValidationError, match="duplicate cash_dividend id"):
+        provider(monkeypatch, MON, get=lambda *_a, **_kw: httpx.Response(200, json=dup_env)).get_corporate_actions(["COST"], MON)

@@ -546,7 +546,7 @@ class CorporateActionsMixin:
         processed_at: datetime | None = None,
         *,
         allow_prior: bool = False,
-        split_reference_prices: Mapping[str, Decimal] | None = None,
+        split_reference_prices: Mapping[str | tuple[str, date], Decimal] | None = None,
     ) -> list[LedgerEvent]:
         """Apply verified actions once per cohort, or durably quarantine invalid batches."""
         processed = processed_at or max(
@@ -801,7 +801,7 @@ class CorporateActionsMixin:
         processed_at: datetime,
         *,
         run_session: date | None = None,
-        split_reference_prices: Mapping[str, Decimal] | None = None,
+        split_reference_prices: Mapping[str | tuple[str, date], Decimal] | None = None,
         later_ratio: Decimal = Decimal("1"),
     ) -> list[LedgerEvent]:
         assert action.ratio is not None

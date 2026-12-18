@@ -550,7 +550,7 @@ class USASpendingSource:
             days_back: How many days back to search.
             as_of: Reference date string (YYYY-MM-DD). Defaults to today if None.
             max_pages: Bounded page cap for exhaustive window pagination (default 200).
-            max_detail_lookups: Per-run cap on unresolved award detail lookups (default 100).
+            max_detail_lookups: Per-run cap on unresolved award detail lookups (default 300).
             budget_seconds: Optional budget cap in seconds (never extends an active outer budget).
 
         Returns:

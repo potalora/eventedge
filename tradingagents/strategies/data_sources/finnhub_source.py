@@ -264,19 +264,31 @@ class FinnhubSource:
         )
 
         def _do_request() -> Any:
+            body_chunks: list[bytes] = []
+
+            def _read_body(resp: Any) -> None:
+                body_chunks[:] = [
+                    read_bounded_response(resp, provider="finnhub", max_bytes=max_bytes)
+                ]
+
             response = provider_request(
                 "finnhub",
                 "GET",
                 url,
                 operation=endpoint,
                 transport=transport,
+                response_validator=_read_body,
                 params=query,
                 timeout=(cfg["connect_timeout_s"], cfg["read_timeout_s"]),
                 stream=True,
                 allow_redirects=False,
             )
             try:
-                raw = read_bounded_response(response, provider="finnhub", max_bytes=max_bytes)
+                raw = (
+                    body_chunks[0]
+                    if body_chunks
+                    else read_bounded_response(response, provider="finnhub", max_bytes=max_bytes)
+                )
             finally:
                 response.close()
             try:
@@ -304,7 +316,7 @@ class FinnhubSource:
         with provider_budget(
             "finnhub",
             workflow_deadline,
-            clock=self._monotonic,
+            clock=self._monotonic_fn or time.monotonic,
             sleep=self._sleep,
             random_fn=random_fn,
             max_attempts=cfg["max_attempts"],

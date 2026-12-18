@@ -205,12 +205,24 @@ class USDASource:
             else nullcontext()
         )
         with budget_ctx:
+            body_chunks: list[bytes] = []
+
+            def _read_body(resp: Any) -> None:
+                body_chunks[:] = [
+                    read_bounded_response(resp, provider="usda", max_bytes=8 * 1024 * 1024)
+                ]
+
             response = provider_request(
                 "usda", "GET", BASE_URL, operation="crop_condition",
+                response_validator=_read_body,
                 params=params, timeout=15, stream=True,
             )
             try:
-                raw = read_bounded_response(response, provider="usda", max_bytes=8 * 1024 * 1024)
+                raw = (
+                    body_chunks[0]
+                    if body_chunks
+                    else read_bounded_response(response, provider="usda", max_bytes=8 * 1024 * 1024)
+                )
                 data = json.loads(raw)
                 if not isinstance(data, dict) or not isinstance(data.get("data"), list) or not all(isinstance(row, dict) for row in data["data"]):
                     raise ValueError("invalid crop schema")

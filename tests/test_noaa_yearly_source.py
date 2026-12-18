@@ -121,3 +121,38 @@ def test_noaa_real_http_503_diagnostics_and_timeout(monkeypatch):
         assert exc.value.reason_code == "timeout" and diag.get("error_class") and diag.get("error_message")
     finally:
         srv.shutdown(); srv.server_close(); t.join(timeout=2)
+
+
+def test_r3_m2_noaa_mid_body_read_error_retries_and_recovers(monkeypatch):
+    """R3-M2: mid-body httpx.ReadError inside provider_request response_validator closes stream, retries, and recovers."""
+    import httpx
+
+    csv_bytes = _build_cornbelt_csv("2026-06-12", "2026-07-18", heat_days=4)
+
+    class _BrokenCSVResponse:
+        def __init__(self) -> None:
+            self.status_code = 200
+            self.headers = {"Content-Length": str(len(csv_bytes))}
+            self.closed = False
+
+        def iter_content(self, chunk_size: int):
+            yield csv_bytes[: min(32, chunk_size)]
+            raise httpx.ReadError("reset mid-csv")
+
+        def close(self) -> None:
+            self.closed = True
+
+    first_resp = _BrokenCSVResponse()
+    good_resp = StreamedCSVResponse(csv_bytes)
+    calls = 0
+
+    def _flaky_get(_url: str, **_kw):
+        nonlocal calls
+        calls += 1
+        return first_resp if calls == 1 else good_resp
+
+    monkeypatch.setattr(module, "current_vintage_date", lambda: "2026-07-19")
+    monkeypatch.setattr(module, "_yearly_http_get", _flaky_get)
+    with provider_budget("noaa", time.monotonic() + 10, max_attempts=2, base_backoff=0.0, jitter=0.0, limits=()):
+        out = module.NOAAYearlySource().fetch_ag_weather_summary("2026-07-18", lookback_days=30)
+    assert out["coverage"]["complete"] is True and calls == 2 and first_resp.closed and good_resp.closed

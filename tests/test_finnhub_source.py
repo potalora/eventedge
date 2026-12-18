@@ -200,3 +200,18 @@ def test_earnings_invalid_estimate_rejects_and_retains_siblings(estimate) -> Non
     with pytest.raises(SourceFetchError) as caught:
         s.fetch_recent_earnings("2026-10-08", "2026-10-15")
     assert caught.value.reason_code == "invalid_response" and caught.value.partial_data["earnings"] == [rows[0], rows[2]]
+
+
+def test_r3_m2_finnhub_mid_body_read_error_retries_and_recovers() -> None:
+    """R3-M2: mid-body httpx.ReadError inside provider_request response_validator retries and recovers."""
+    class _BrokenStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'[{"headline":'
+            raise httpx.ReadError("reset mid-body")
+
+    s, cli, _ = _src([
+        httpx.Response(200, headers={"content-type": "application/json"}, stream=_BrokenStream()),
+        [{"headline": "Recovered wire", "summary": "S", "source": "x", "datetime": 1, "url": "u", "category": "c"}],
+    ])
+    res = s.fetch_company_news("AAPL", "2026-05-01", "2026-05-08")
+    assert len(res) == 1 and res[0]["headline"] == "Recovered wire" and len(cli.calls) == 2

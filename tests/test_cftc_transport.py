@@ -177,3 +177,29 @@ def test_cftc_row_limit_dedup_partial_and_stream_bounds(monkeypatch):
         with pytest.raises(SourceFetchError) as e_big:
             fetch()
         assert e_big.value.reason_code == "invalid_response"
+
+
+def test_r3_m1_cftc_total_outage_maps_unavailable_not_partial(monkeypatch):
+    """R3-M1: 100% CFTC outage with diagnostic keys maps to _coverage.status=='unavailable' (not 'partial')."""
+    from tradingagents.strategies.data_sources.registry import DataSourceRegistry
+    from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
+
+    monkeypatch.setattr(request_policy, "PROVIDER_LIMITS", {})
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    reg = DataSourceRegistry()
+    reg.register(cftc_source.CFTCSource())
+    acq = DataAcquisitionService(config={}, registry=reg)
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda req: httpx.Response(503, content=b"down", request=req)),
+        follow_redirects=False,
+    ) as client:
+        monkeypatch.setattr(http_client, "get_http_client", lambda: client)
+        out = acq.fetch_cftc_data("2026-10-12")
+
+    assert "error" in out
+    cov = out["_coverage"]
+    assert cov["status"] == "unavailable"
+    assert cov["reason_code"] == "http_error"
+    assert cov["http_status"] == 503
+    assert cov["attempts"] >= 1

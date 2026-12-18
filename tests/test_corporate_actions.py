@@ -202,3 +202,61 @@ def test_skipped_session_fractional_reverse_split_fetches_continuity_bar_for_cil
         assert cil == Decimal("100.0000")
     finally:
         ledger.close()
+
+
+def test_r3_m4_continuity_bars_validated_and_split_reference_prices_guarded(tmp_path):
+    """R3-M4: _validate_bundle validates continuity_bars (scope/OHLC/pre-close/SIP) & _split_reference_prices rejects bad keys."""
+    from dataclasses import replace
+    from datetime import timedelta
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+    from tradingagents.strategies.execution.price_source import BarValidationError
+    from tradingagents.strategies.orchestration.session_executor import SessionExecutor, SessionInputBundle
+    from tradingagents.strategies.trading_calendar import next_session, session_close
+
+    s0 = SESSION
+    s1 = next_session(s0)
+    s2 = next_session(s1)
+    at_s2 = session_close(s2) + timedelta(minutes=20)
+    good_s2 = MarketBar("AAPL", s2, Decimal("100"), Decimal("101"), Decimal("99"), Decimal("100"), "alpaca-sip-1d-raw", at_s2, False)
+
+    def _bundle(cont_bars: dict[tuple[str, date], MarketBar], coverage: dict[date, tuple[str, ...]] | None = None) -> SessionInputBundle:
+        return SessionInputBundle(
+            session=s2,
+            tickers=("AAPL",),
+            bars={("AAPL", s2): good_s2},
+            actions=(),
+            benchmarks={},
+            action_coverage=coverage if coverage is not None else {s1: ("AAPL",)},
+            continuity_bars=cont_bars,
+        )
+
+    cfg = replace(DEFAULT_GENERATION_CONFIG, paper_ledger=replace(DEFAULT_GENERATION_CONFIG.paper_ledger, benchmark_symbols=("SPY",)))
+    ledger = PortfolioLedger(tmp_path / "r3_m4.db", COHORT, Decimal("5000"))
+    try:
+        ex = SessionExecutor(ledger, cfg)
+        # 1) Wrong scope (bar_day >= session or ticker not in action_coverage)
+        with pytest.raises(BarValidationError, match="continuity bar scope"):
+            ex._validate_bundle(_bundle({("AAPL", s2): good_s2}), ("AAPL",), s2, at_s2)
+        with pytest.raises(BarValidationError, match="continuity bar scope"):
+            ex._validate_bundle(_bundle({("MSFT", s1): replace(good_s2, ticker="MSFT", session=s1)}), ("AAPL",), s2, at_s2)
+        # 2) Pre-close continuity bar
+        pre_close = MarketBar("AAPL", s1, Decimal("300"), Decimal("300"), Decimal("300"), Decimal("300"), "alpaca-sip-1d-raw", session_close(s1) - timedelta(minutes=5), False)
+        with pytest.raises(BarValidationError):
+            ex._validate_bundle(_bundle({("AAPL", s1): pre_close}), ("AAPL",), s2, at_s2)
+        # 3) Non-SIP provenance under SIP pricing_version
+        non_sip = MarketBar("AAPL", s1, Decimal("300"), Decimal("300"), Decimal("300"), Decimal("300"), "yahoo-raw", at_s2, False)
+        with pytest.raises(BarValidationError, match="SIP price policy"):
+            ex._validate_bundle(_bundle({("AAPL", s1): non_sip}), ("AAPL",), s2, at_s2)
+        # 4) Valid SIP continuity bar passes _validate_bundle
+        valid_c = MarketBar("AAPL", s1, Decimal("300"), Decimal("300"), Decimal("300"), Decimal("300"), "alpaca-sip-1d-raw", at_s2, False)
+        ex._validate_bundle(_bundle({("AAPL", s1): valid_c}), ("AAPL",), s2, at_s2)
+        # 5) _split_reference_prices ignores bar_day >= session and mismatched bar.ticker
+        bad_same_day = replace(good_s2, open=Decimal("999"))
+        bad_ticker = replace(valid_c, ticker="MSFT", open=Decimal("888"))
+        prices = SessionExecutor._split_reference_prices(
+            {"AAPL": good_s2},
+            _bundle({("AAPL", s2): bad_same_day, ("AAPL", s1): bad_ticker}),
+        )
+        assert prices == {"AAPL": Decimal("100")}
+    finally:
+        ledger.close()

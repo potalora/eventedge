@@ -699,7 +699,6 @@ class PortfolioPolicy:
         max_qty: int | None = None,
         staged_notional: Decimal | None = None,
         adverse_gap_pct: float | None = None,
-        abs_gap_pct: float | None = None,
         staged_cap_notional: Decimal | None = None,
         prior_strategy_counts: Mapping[str, int] | None = None,
     ) -> SizingDecision:

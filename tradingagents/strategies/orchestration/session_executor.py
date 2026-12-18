@@ -418,6 +418,7 @@ class SessionExecutor:
                     if (
                         bar is not None
                         and not bar.adjusted
+                        and bar.ticker == tk
                         and bar.session == split_day
                         and bar.open.is_finite()
                         and bar.open > 0
@@ -572,7 +573,9 @@ class SessionExecutor:
         }
         for (tk, bar_day), bar in bundle.continuity_bars.items():
             if (
-                not bar.adjusted
+                bar_day < bundle.session
+                and bar.ticker == tk
+                and not bar.adjusted
                 and bar.session == bar_day
                 and bar.open.is_finite()
                 and bar.open > 0
@@ -795,7 +798,7 @@ class SessionExecutor:
                     lambda: self._apply_inventory_actions(
                         session,
                         actions,
-                        processed_at,
+                        market_validated_at,
                         split_reference_prices=split_ref_prices,
                     ),
                 )
@@ -1296,6 +1299,25 @@ class SessionExecutor:
                 for bar in bars.values()
             ):
                 raise BarValidationError("primary SIP price policy provenance conflict")
+        for (tk, bar_day), cbar in bundle.continuity_bars.items():
+            if bar_day >= session or cbar.ticker != tk or tk not in bundle.action_coverage.get(bar_day, ()):
+                raise BarValidationError(f"invalid continuity bar scope {tk}/{bar_day}")
+            validate_required_bars({(tk, bar_day): cbar}, {tk}, bar_day, validation_at, max_age)
+            day_cutoff = session_close(bar_day)
+            if cbar.fetched_at < day_cutoff:
+                raise BarValidationError(f"pre-close {tk}/{bar_day}")
+            if self.pricing_version == SIP_PRICING_VERSION:
+                from tradingagents.strategies.execution.alpaca_daily_bar import (
+                    HISTORICAL_DELAY,
+                    SOURCE,
+                )
+
+                if (
+                    cbar.source != SOURCE
+                    or cbar.adjusted
+                    or cbar.fetched_at < day_cutoff + HISTORICAL_DELAY
+                ):
+                    raise BarValidationError("primary SIP price policy provenance conflict")
         # Diagnostic benchmarks are decoupled from Tier-1 P0 epoch-invalidation:
         # validate each present symbol independently and skip missing/invalid ones.
         benchmarks: dict[str, AdjustedClose] = {}

@@ -116,3 +116,30 @@ def test_usda_incident_regressions_states_classes_and_decline_guards(monkeypatch
         rows = exc.value.partial_data["crop_progress"]["CORN"]
         assert WeatherAgStrategy._check_crop_decline({"crop_progress": {"CORN": rows}}) == 0
         assert rows[-1]["week_ending"] == "2026-09-20" and rows[-1]["condition_valid"] is False and "good_pct" not in rows[-1] and "excellent_pct" not in rows[-1]
+
+
+def test_r3_m2_usda_mid_body_read_error_retries_and_recovers(monkeypatch):
+    """R3-M2: mid-body httpx.ReadError inside provider_request response_validator retries and recovers."""
+    import json
+    from tradingagents.strategies.data_sources import http_client
+
+    class _BrokenStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b'{"data":['
+            raise httpx.ReadError("reset mid-body")
+
+    calls = 0
+    ok_bytes = json.dumps(MOCK_NASS_RESPONSE).encode("utf-8")
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(200, headers={"content-type": "application/json"}, stream=_BrokenStream(), request=req)
+        return httpx.Response(200, headers={"content-type": "application/json"}, content=ok_bytes, request=req)
+
+    src = USDASource(api_key="test-key-123")
+    with httpx.Client(transport=httpx.MockTransport(_handler), follow_redirects=False) as client:
+        monkeypatch.setattr(http_client, "get_http_client", lambda: client)
+        rows = src.fetch_crop_progress("CORN", 2025, "IA")
+    assert len(rows) == 1 and rows[0]["good_pct"] == 44 and calls == 2

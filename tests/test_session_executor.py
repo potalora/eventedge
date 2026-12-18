@@ -989,3 +989,76 @@ def test_direct_execute_open_and_mark_advances_validation_clock_after_fetch(tmp_
         assert ledger.open_positions()[0]["ticker"] == "AAPL"
     finally:
         ledger.close()
+
+
+def test_r3_b1_direct_execute_open_and_mark_uses_post_fetch_clock_for_actions_and_div_enrichment(tmp_path, monkeypatch):
+    """R3-B1: direct execute_open_and_mark passes market_validated_at to _apply_inventory_actions so live actions & dividend payment refresh succeed."""
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+    from tradingagents.strategies.orchestration import session_executor as se_mod
+    from tradingagents.strategies.trading_calendar import next_session
+
+    s_prev, s_cur = FRIDAY, MONDAY
+    pay_day = next_session(s_cur)
+    prev_at = session_close(s_prev) + timedelta(minutes=20)
+    processed_at = session_close(s_cur) + timedelta(minutes=20)
+    fetched_at = processed_at + timedelta(seconds=12)
+    clock_now = [processed_at]
+
+    class _SlowLiveActionSource:
+        def get_daily_bars(self, tickers, start, end, *, adjusted=False):
+            clock_now[0] = fetched_at
+            return {
+                (tk, s_cur): MarketBar(tk, s_cur, Decimal("100"), Decimal("101"), Decimal("99"), Decimal("100"), "alpaca-sip-1d-raw", fetched_at, False)
+                for tk in tickers
+            }
+
+        def get_corporate_actions(self, tickers, session):
+            clock_now[0] = fetched_at
+            if session == s_cur and "AAPL" in tickers:
+                return [CorporateAction("ca-r3b1-split", "AAPL", s_cur, "split", Decimal("2"), None, "alpaca", fetched_at, True)]
+            return []
+
+        def enrich_dividend_payment_terms(self, actions, *, session):
+            clock_now[0] = fetched_at
+            return [
+                replace(
+                    a,
+                    payment_date=pay_day,
+                    payment_source="alpaca-corporate-actions-v1",
+                    payment_reference="r3-b1-refresh",
+                    payment_observed_at=fetched_at,
+                )
+                for a in actions
+            ]
+
+        def get_total_return_closes(self, symbols, start_session, end_session_inclusive):
+            return {}
+
+    monkeypatch.setattr(se_mod, "_utc_now", lambda: clock_now[0])
+    cfg = replace(DEFAULT_GENERATION_CONFIG, paper_ledger=replace(DEFAULT_GENERATION_CONFIG.paper_ledger, benchmark_symbols=("SPY",)))
+    ledger = PortfolioLedger(tmp_path / "r3_b1.db", "horizon_30d_size_50k", Decimal("50000"))
+    try:
+        _open_long(ledger, "AAPL", 10, reference=date(2026, 7, 30), opened=s_prev)
+        _open_long(ledger, "MSFT", 10, reference=date(2026, 7, 30), opened=s_prev)
+        unpaid = CorporateAction("ca-r3b1-div", "MSFT", s_prev, "cash_dividend", None, Decimal("1.50"), "alpaca", prev_at, True)
+        ledger.apply_corporate_actions(s_prev, [unpaid], prev_at)
+        ledger.record_marks(
+            s_prev,
+            {
+                "AAPL": MarketBar("AAPL", s_prev, *(Decimal("100"),) * 4, "alpaca-sip-1d-raw", prev_at, False),
+                "MSFT": MarketBar("MSFT", s_prev, *(Decimal("100"),) * 4, "alpaca-sip-1d-raw", prev_at, False),
+            },
+            prev_at,
+            persist_all=True,
+        )
+        ledger.snapshot_account(s_prev, "ep-r3b1", prev_at)
+        ledger.record_session_complete(s_prev, prev_at)
+
+        res = SessionExecutor(ledger, cfg).execute_open_and_mark(s_cur, "ep-r3b1", _SlowLiveActionSource(), {}, processed_at)
+        assert res.valid and res.snapshot is not None
+        aapl_qty = int(ledger.connection.execute("SELECT open_qty FROM lots WHERE ticker='AAPL'").fetchone()[0])
+        assert aapl_qty == 20
+        row = ledger.connection.execute("SELECT payment_date FROM corporate_actions WHERE action_id='ca-r3b1-div'").fetchone()
+        assert row is not None and row[0] == pay_day.isoformat()
+    finally:
+        ledger.close()

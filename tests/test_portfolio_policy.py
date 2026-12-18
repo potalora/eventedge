@@ -225,12 +225,12 @@ def test_size_order_tight_bp_sequential_buy_cash_reserve_and_directional_open_tr
     fav = PortfolioPolicy().size_order(
         TradeRecommendation("DDD", "long", 0.20, 0.9, "r", ["earnings_call"]), ctx_m2, Decimal("92"),
         cost_fn=cost_model.estimate_entry_cost, max_qty=20, staged_notional=Decimal("1840"),
-        adverse_gap_pct=-0.08, abs_gap_pct=0.08, staged_cap_notional=Decimal("2000"),
+        adverse_gap_pct=-0.08, staged_cap_notional=Decimal("2000"),
     )
     assert fav.approved_qty == 19 and fav.trimmed_at_open is True and not fav.hard_rejected
     adv = PortfolioPolicy().size_order(
         TradeRecommendation("DDD", "long", 0.20, 0.9, "r", ["earnings_call"]), ctx_m2, Decimal("108"),
         cost_fn=cost_model.estimate_entry_cost, max_qty=20, staged_notional=Decimal("2160"),
-        adverse_gap_pct=0.08, abs_gap_pct=0.08, staged_cap_notional=Decimal("2000"),
+        adverse_gap_pct=0.08, staged_cap_notional=Decimal("2000"),
     )
     assert adv.approved_qty == 0 and adv.hard_rejected is True and "max_open_chase_pct" in adv.reason

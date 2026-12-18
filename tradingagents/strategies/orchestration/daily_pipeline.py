@@ -1070,16 +1070,16 @@ class DailyRunner:
             else exchange_date(post_fetch_at).isoformat()
         )
         mcap_entries = _sc.causal_market_caps_from_enrichment({"profiles": profiles}, observed_date=obs_date)
-        if obs_date > session.isoformat():
-            for t in govt_tickers:
-                tk_u = str(t).strip().upper()
-                if tk_u in profile_errors:
-                    continue
-                entry = mcap_entries.get(tk_u)
-                if not isinstance(entry, Mapping) or not _mapping_is_causal(
-                    entry, session.isoformat(), _MARKET_CAP_DATE_KEYS
-                ):
+        for t in govt_tickers:
+            tk_u = str(t).strip().upper()
+            if tk_u in profile_errors:
+                continue
+            entry = mcap_entries.get(tk_u)
+            if isinstance(entry, Mapping):
+                if not _mapping_is_causal(entry, session.isoformat(), _MARKET_CAP_DATE_KEYS):
                     profile_errors[tk_u] = {"status": "non_causal", "reason_code": "non_causal_market_cap"}
+            elif obs_date > session.isoformat():
+                profile_errors[tk_u] = {"status": "non_causal", "reason_code": "non_causal_market_cap"}
         shared_data["market_caps"] = mcap_entries
         return profiles, profile_errors
 

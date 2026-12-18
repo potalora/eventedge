@@ -639,7 +639,8 @@ class AlpacaCorporateActionsSource:
                 raise CorporateActionValidationError(
                     f"invalid {field_label}: missing both ex_date and process_date"
                 )
-            if isinstance(raw_proc, str) and raw_proc.strip() == session.isoformat():
+            proc_date = _parse_iso_date_strict(raw_proc, f"{field_label}.process_date")
+            if proc_date == session:
                 raise CorporateActionValidationError(
                     f"invalid {field_label}: missing on process_date"
                 )
@@ -669,6 +670,7 @@ class AlpacaCorporateActionsSource:
         # Aggregate same-(symbol, session) USD cash dividends (e.g. regular + special)
         # into one CorporateAction summing rate so dual dividends never collide in P0.
         div_groups: dict[str, list[tuple[Decimal, date | None, str | None, bool]]] = {}
+        div_seen_ids: dict[str, set[str]] = {}
         for row in buckets["cash_dividends"]:
             raw_symbol = row.get("symbol")
             if not isinstance(raw_symbol, str) or not raw_symbol.strip():
@@ -699,6 +701,13 @@ class AlpacaCorporateActionsSource:
                 if cand is not None and cand >= session:
                     parsed_payable = cand
             clean_id = raw_id.strip() if isinstance(raw_id, str) and raw_id.strip() else None
+            if clean_id is not None:
+                seen_ids = div_seen_ids.setdefault(symbol, set())
+                if clean_id in seen_ids:
+                    raise CorporateActionValidationError(
+                        f"duplicate cash_dividend id {clean_id} for {symbol}/{session}"
+                    )
+                seen_ids.add(clean_id)
             unsupported = self._has_unsupported_dividend_flags(row)
             div_groups.setdefault(symbol, []).append(
                 (cash_per_share, parsed_payable, clean_id, unsupported)

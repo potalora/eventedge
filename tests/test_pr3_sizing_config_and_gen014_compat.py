@@ -410,7 +410,6 @@ def test_size_order_gaps_costed_notional_and_short_deposit() -> None:
         max_qty=25,
         staged_notional=Decimal("2500"),
         adverse_gap_pct=-0.08,
-        abs_gap_pct=0.08,
     )
     assert fav.approved_qty == 25 and fav.hard_rejected is False
 
@@ -423,7 +422,6 @@ def test_size_order_gaps_costed_notional_and_short_deposit() -> None:
         max_qty=25,
         staged_notional=Decimal("2500"),
         adverse_gap_pct=0.08,
-        abs_gap_pct=0.08,
     )
     assert adv.approved_qty == 0 and adv.hard_rejected is True and "max_open_chase_pct" in adv.reason
 
