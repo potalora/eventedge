@@ -361,7 +361,11 @@ def _validated_usaspending_coverage(cov: Mapping[str, Any] | None) -> tuple[int,
         if type(ra) is not int or ra < 0:
             return None
         attempted = ra
-    if lf > 0 and (attempted <= 0 or lf >= attempted):
+    if lf > 0 and (
+        attempted <= 0
+        or lf >= attempted
+        or lf >= max(2, math.ceil(0.25 * attempted))
+    ):
         return None
     return unres, skipped, lf, attempted
 
@@ -540,20 +544,15 @@ def classify_tier2_containment(
                 true_missing.append(c)
 
         if non_causal_hits:
-            if len(missing_mcap) == len(candidates):
-                reasons.add("non_causal_market_cap")
-                blocking["market_cap"] = "non_causal_market_cap"
-                na_out.extend(non_causal_hits)
-            else:
-                for c in non_causal_hits:
-                    _add_fault(c, "market_cap", "missing_data", "missing_market_cap")
+            reasons.add("non_causal_market_cap")
+            blocking["market_cap"] = "non_causal_market_cap"
+            na_out.extend(non_causal_hits)
         if transient_hits:
             if len(missing_mcap) == len(candidates):
                 blocking.setdefault("yfinance_profile", "unavailable")
                 na_out.extend(c for c, _ in transient_hits)
             else:
                 for c, err_rc in transient_hits:
-                    na_out.append(c)
                     tkr = str(getattr(c, "ticker", "")).strip().upper()
                     if tkr:
                         meta = c.metadata if isinstance(c.metadata, Mapping) else {}

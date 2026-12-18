@@ -140,3 +140,65 @@ def test_split_chain_causal_order_and_audit_time_validation(tmp_path):
         assert l2.connection.execute("SELECT COUNT(*) FROM corporate_actions WHERE action_id='too-early'").fetchone()[0] == 0
     finally:
         l2.close()
+
+
+def test_skipped_session_fractional_reverse_split_fetches_continuity_bar_for_cil(tmp_path):
+    """DC-M4: skipped-session fractional reverse split fetches split-day raw bar and settles CIL accurately."""
+    from dataclasses import replace
+    from datetime import timedelta
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+    from tradingagents.strategies.orchestration.session_executor import SessionExecutor
+    from tradingagents.strategies.trading_calendar import next_session, session_close
+
+    s0 = SESSION
+    s1 = next_session(s0)  # Skipped session where 1-for-3 reverse split occurs on 10 shares -> 3 shares + 1/3 CIL
+    s2 = next_session(s1)
+    at_s0 = session_close(s0) + timedelta(minutes=20)
+    at_s1 = session_close(s1) + timedelta(minutes=20)
+    at_s2 = session_close(s2) + timedelta(minutes=20)
+
+    class _ContinuitySource:
+        def __init__(self) -> None:
+            self.bar_requests: list[tuple[tuple[str, ...], date, date]] = []
+
+        def get_daily_bars(self, tickers, start, end, *, adjusted=False):
+            self.bar_requests.append((tuple(sorted(tickers)), start, end))
+            bars: dict[tuple[str, date], MarketBar] = {}
+            for tk in tickers:
+                if start <= s1 <= end:
+                    bars[(tk, s1)] = MarketBar(tk, s1, Decimal("300"), Decimal("300"), Decimal("300"), Decimal("300"), "alpaca-sip-1d-raw", at_s1, False)
+                if start <= s2 <= end:
+                    bars[(tk, s2)] = MarketBar(tk, s2, Decimal("306"), Decimal("306"), Decimal("306"), Decimal("306"), "alpaca-sip-1d-raw", at_s2, False)
+            return bars
+
+        def get_corporate_actions(self, tickers, session):
+            if session == s1 and "AAPL" in tickers:
+                return [CorporateAction("ca-rev-s1", "AAPL", s1, "split", Decimal("1") / Decimal("3"), None, "alpaca", at_s1, True)]
+            return []
+
+        def get_total_return_closes(self, symbols, start_session, end_session_inclusive):
+            return {}
+
+    cfg = replace(DEFAULT_GENERATION_CONFIG, paper_ledger=replace(DEFAULT_GENERATION_CONFIG.paper_ledger, benchmark_symbols=("SPY",)))
+    ledger = PortfolioLedger(tmp_path / "cont_cil.db", COHORT, Decimal("5000"))
+    try:
+        entry = _intent("entry-m4", "sig-m4", "buy", qty=10)
+        ledger.record_signal(_signal("sig-m4"))
+        ledger.stage_intent(entry)
+        ledger.apply_fill(entry, _fill(entry, "100"))
+        ledger.record_marks(s0, {"AAPL": MarketBar("AAPL", s0, *(Decimal("100"),) * 4, "fixture", at_s0, False)}, at_s0, persist_all=True)
+        ledger.snapshot_account(s0, "ep-m4", at_s0)
+        ledger.record_session_complete(s0, at_s0)
+
+        src = _ContinuitySource()
+        ex = SessionExecutor(ledger, cfg)
+        res = ex.execute_open_and_mark(s2, "ep-m4", src, {}, at_s2)
+        assert res.valid and res.snapshot is not None
+        # Confirm continuity split-day raw bar (s1) was fetched and used for 1/3 fractional CIL = $100.00!
+        assert (("AAPL",), s1, s1) in src.bar_requests
+        open_qty = int(ledger.connection.execute("SELECT open_qty FROM lots WHERE ticker='AAPL'").fetchone()[0])
+        assert open_qty == 3
+        cil = Decimal(str(ledger.connection.execute("SELECT amount FROM cash_events WHERE event_type='split_cash_in_lieu'").fetchone()[0]))
+        assert cil == Decimal("100.0000")
+    finally:
+        ledger.close()

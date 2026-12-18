@@ -98,6 +98,7 @@ class SessionInputBundle:
     continuity_actions: tuple[CorporateAction, ...] = ()
     action_coverage: Mapping[date, tuple[str, ...]] = field(default_factory=dict)
     payment_actions: tuple[CorporateAction, ...] = ()
+    continuity_bars: Mapping[tuple[str, date], MarketBar] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "action_coverage", MappingProxyType({day: tuple(sorted(set(tickers))) for day, tickers in self.action_coverage.items()}))
@@ -105,6 +106,11 @@ class SessionInputBundle:
             self,
             "governed_failure_map",
             MappingProxyType(dict(sorted(self.governed_failure_map.items()))),
+        )
+        object.__setattr__(
+            self,
+            "continuity_bars",
+            MappingProxyType(dict(self.continuity_bars)),
         )
 
     def for_tickers(self, tickers: tuple[str, ...]) -> SessionInputBundle:
@@ -127,6 +133,11 @@ class SessionInputBundle:
                 ticker: reason
                 for ticker, reason in self.governed_failure_map.items()
                 if ticker in selected
+            },
+            continuity_bars={
+                key: value
+                for key, value in self.continuity_bars.items()
+                if key[0] in selected
             },
         )
 
@@ -377,6 +388,7 @@ class SessionExecutor:
         actions = ()
         continuity_actions = []
         action_coverage = {}
+        continuity_bars: dict[tuple[str, date], MarketBar] = {}
         current_actions_accepted = False
         sorted_continuity = sorted((continuity_requirements or {}).items())
         for day, held_tickers in sorted_continuity:
@@ -391,6 +403,26 @@ class SessionExecutor:
             for day, held_tickers in sorted_continuity:
                 continuity_actions.extend(price_source.get_corporate_actions(list(held_tickers), day))
                 action_coverage[day] = tuple(held_tickers)
+            # DC-M4: fetch raw split-session bars for any skipped-session continuity splits
+            # so fractional reverse splits have an exact post-split CIL reference price.
+            continuity_split_days: dict[date, set[str]] = {}
+            for act in continuity_actions:
+                if act.action_type == "split" and act.session < session:
+                    continuity_split_days.setdefault(act.session, set()).add(act.ticker)
+            for split_day, split_tickers in sorted(continuity_split_days.items()):
+                day_bars = price_source.get_daily_bars(
+                    sorted(split_tickers), split_day, split_day, adjusted=False
+                )
+                for tk in sorted(split_tickers):
+                    bar = day_bars.get((tk, split_day))
+                    if (
+                        bar is not None
+                        and not bar.adjusted
+                        and bar.session == split_day
+                        and bar.open.is_finite()
+                        and bar.open > 0
+                    ):
+                        continuity_bars[(tk, split_day)] = bar
         except (
             SourceFetchError,
             BarValidationError,
@@ -527,7 +559,26 @@ class SessionExecutor:
             tuple(continuity_actions),
             action_coverage,
             payment_actions,
+            continuity_bars,
         )
+
+    @staticmethod
+    def _split_reference_prices(
+        bars: Mapping[str, MarketBar],
+        bundle: SessionInputBundle,
+    ) -> dict[str | tuple[str, date], Decimal]:
+        prices: dict[str | tuple[str, date], Decimal] = {
+            ticker: bar.open for ticker, bar in bars.items()
+        }
+        for (tk, bar_day), bar in bundle.continuity_bars.items():
+            if (
+                not bar.adjusted
+                and bar.session == bar_day
+                and bar.open.is_finite()
+                and bar.open > 0
+            ):
+                prices[(tk, bar_day)] = bar.open
+        return prices
 
     def validate_execution_input_bundle(
         self,
@@ -542,7 +593,7 @@ class SessionExecutor:
         bars, actions, _ = self._validate_bundle(
             bundle, required, session, processed_at, epoch_id=epoch_id
         )
-        split_ref_prices = {ticker: bar.open for ticker, bar in bars.items()}
+        split_ref_prices = self._split_reference_prices(bars, bundle)
         state_errors = self.ledger.corporate_action_batch_errors(
             session,
             actions,
@@ -615,6 +666,7 @@ class SessionExecutor:
             )
 
         in_outer_tx = self.ledger.connection.in_transaction
+        validation_at = processed_at
         try:
             if isinstance(price_source, SessionInputBundle):
                 bundle = price_source
@@ -627,6 +679,7 @@ class SessionExecutor:
                     required,
                     price_source,
                     self.benchmark_symbols,
+                    processed_at=processed_at,
                     dividend_actions=self.ledger.pending_dividend_actions(),
                     continuity_requirements=self.ledger.inventory_action_requirements(
                         session
@@ -636,14 +689,20 @@ class SessionExecutor:
                         sym: row.session for sym, row in prior_bench.items()
                     },
                 )
+                after_fetch = _utc_now()
+                if (
+                    processed_at <= after_fetch
+                    and after_fetch - processed_at <= self._bar_max_age()
+                ):
+                    validation_at = after_fetch
             bars, actions, benchmarks = self._validate_bundle(
-                bundle, required, session, processed_at, epoch_id=epoch_id
+                bundle, required, session, validation_at, epoch_id=epoch_id
             )
-            split_ref_prices = {ticker: bar.open for ticker, bar in bars.items()}
+            split_ref_prices = self._split_reference_prices(bars, bundle)
             state_errors = self.ledger.corporate_action_batch_errors(
                 session,
                 actions,
-                processed_at,
+                validation_at,
                 allow_prior=True,
                 split_reference_prices=split_ref_prices,
             )
@@ -687,7 +746,7 @@ class SessionExecutor:
 
         bridge = ExecutionBridge(self.config, ledger=self.ledger)
         opening_prices = {ticker: bar.open for ticker, bar in bars.items()}
-        market_validated_at = processed_at
+        market_validated_at = validation_at
         completed: list[str] = []
 
         def _run_step(phase: str, operation: Callable[[], object]) -> object:
@@ -704,7 +763,10 @@ class SessionExecutor:
                     session, session_open(session)
                 )
                 self.ledger.bind_session_opening_equity(
-                    session, opening_prices, actions
+                    session,
+                    opening_prices,
+                    actions,
+                    split_reference_prices=split_ref_prices,
                 )
                 _run_step("validate_market_data", lambda: None)
                 _run_step(
@@ -734,7 +796,7 @@ class SessionExecutor:
                         session,
                         actions,
                         processed_at,
-                        split_reference_prices=opening_prices,
+                        split_reference_prices=split_ref_prices,
                     ),
                 )
                 _run_step(
@@ -1102,7 +1164,7 @@ class SessionExecutor:
         actions: tuple[CorporateAction, ...],
         processed_at: datetime,
         *,
-        split_reference_prices: dict[str, Decimal] | None = None,
+        split_reference_prices: Mapping[str | tuple[str, date], Decimal] | None = None,
     ) -> None:
         events = self.ledger.apply_corporate_actions(
             session,

@@ -304,23 +304,47 @@ def test_frozen_gen014_28_table_db_and_legacy_config_run_status_and_report_reado
 def test_sparse_gemini4_profile_long_only_follows_size_profiles_and_manager_freezes_resolved(
     tmp_path: Path,
 ) -> None:
-    """Sparse gemini4-clean.json loads with allow_legacy_keys=False; 5k/10k long-only, 50k/100k short-eligible."""
+    """Sparse gemini4-clean.json defaults fail-closed long_only=True; explicit False/None unlocks 50k/100k."""
     raw = json.loads(GEMINI4_PROFILE.read_text(encoding="utf-8"))
     assert "paper_ledger" not in raw
     assert "rate_delay_s" not in json.dumps(raw)
+    assert raw["risk_gate"]["long_only"] is True
 
     _, cfg, _ = read_generation_config_bytes(GEMINI4_PROFILE, allow_legacy_keys=False)
-    assert cfg.risk_gate.long_only is None
-    for small in ("5k", "10k"):
-        sp = SIZE_PROFILES[small]
-        c_small = cfg.for_size_profile(sp)
-        assert c_small.risk_gate.long_only is True
-        assert PortfolioPolicyConfig.from_size_profile(sp, c_small.portfolio_policy).short_eligible is False
-    for large in ("50k", "100k"):
-        sp = SIZE_PROFILES[large]
-        c_large = cfg.for_size_profile(sp)
-        assert c_large.risk_gate.long_only is False
-        assert PortfolioPolicyConfig.from_size_profile(sp, c_large.portfolio_policy).short_eligible is True
+    assert cfg.risk_gate.long_only is True
+    for sz in ("5k", "10k", "50k", "100k"):
+        sp = SIZE_PROFILES[sz]
+        c_live = cfg.for_size_profile(sp)
+        assert c_live.risk_gate.long_only is True
+        assert (
+            PortfolioPolicyConfig.from_size_profile(
+                sp, c_live.portfolio_policy, force_long_only=bool(c_live.risk_gate.long_only)
+            ).short_eligible
+            is False
+        )
+
+    for unlocked_flag in (False, None):
+        unlocked = replace(cfg, risk_gate=replace(cfg.risk_gate, long_only=unlocked_flag))
+        for small in ("5k", "10k"):
+            sp = SIZE_PROFILES[small]
+            c_small = unlocked.for_size_profile(sp)
+            assert c_small.risk_gate.long_only is True
+            assert (
+                PortfolioPolicyConfig.from_size_profile(
+                    sp, c_small.portfolio_policy, force_long_only=bool(c_small.risk_gate.long_only)
+                ).short_eligible
+                is False
+            )
+        for large in ("50k", "100k"):
+            sp = SIZE_PROFILES[large]
+            c_large = unlocked.for_size_profile(sp)
+            assert c_large.risk_gate.long_only is False
+            assert (
+                PortfolioPolicyConfig.from_size_profile(
+                    sp, c_large.portfolio_policy, force_long_only=bool(c_large.risk_gate.long_only)
+                ).short_eligible
+                is True
+            )
 
     repo = tmp_path / "repo"
     _init_git_repo(repo)
@@ -331,6 +355,43 @@ def test_sparse_gemini4_profile_long_only_follows_size_profiles_and_manager_free
     assert info.config_sha256 == hashlib.sha256(frozen_bytes).hexdigest()
     frozen_json = json.loads(frozen_bytes.decode("utf-8"))
     assert {"paper_ledger", "portfolio_policy", "risk_gate", "short_selling"}.issubset(frozen_json.keys())
+    assert frozen_json["risk_gate"]["long_only"] is True
+
+
+def test_retired_gen001_to_gen007_legacy_config_keys_allowed_readonly_and_rejected_strict() -> None:
+    """ZO-M3: all 7 retired gen_001..gen_007 legacy config keys load with allow_legacy_keys=True and fail strict."""
+    from tradingagents.strategies.config import ConfigValidationError, GenerationConfig
+
+    base = DEFAULT_GENERATION_CONFIG.to_dict()
+    legacy_payload = {
+        **base,
+        "chatgpt_plan_auth_path": "/legacy/auth.json",
+        "llm_billing_mode": "subscription",
+        "proposals_per_strategy": 5,
+        "disabled_strategies": ["weather_ag"],
+        "portfolio_policy": {**base["portfolio_policy"], "options_overlays_enabled": False},
+        "short_selling": {
+            **base["short_selling"],
+            "borrow_cost_tiers": {"easy": 0.01},
+            "hard_to_borrow_si_pct": 0.25,
+        },
+    }
+    loaded = GenerationConfig.from_dict(legacy_payload, allow_legacy_keys=True)
+    assert loaded == DEFAULT_GENERATION_CONFIG
+
+    # Every single one of the 7 retired keys must be rejected individually when allow_legacy_keys=False.
+    strict_cases = [
+        {"chatgpt_plan_auth_path": "/legacy/auth.json"},
+        {"llm_billing_mode": "subscription"},
+        {"proposals_per_strategy": 5},
+        {"disabled_strategies": ["weather_ag"]},
+        {"portfolio_policy": {**base["portfolio_policy"], "options_overlays_enabled": False}},
+        {"short_selling": {**base["short_selling"], "borrow_cost_tiers": {"easy": 0.01}}},
+        {"short_selling": {**base["short_selling"], "hard_to_borrow_si_pct": 0.25}},
+    ]
+    for override in strict_cases:
+        with pytest.raises(ConfigValidationError):
+            GenerationConfig.from_dict({**base, **override}, allow_legacy_keys=False)
 
 
 def test_size_order_gaps_costed_notional_and_short_deposit() -> None:

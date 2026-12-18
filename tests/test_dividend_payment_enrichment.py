@@ -151,3 +151,50 @@ def test_provenance_backdate_crash_rollback_and_readonly_preservation(tmp_path):
     assert ro.dividend_receivable() == D(10) and len(ro.pending_dividend_actions()) == 1
     ro.close()
     assert p5.read_bytes() == before
+
+
+def test_foreign_usd_same_day_aggregation_max_payable_and_missing_ex_date_rules(monkeypatch):
+    """DC-B1, DC-B2, DC-B5, DC-M2: foreign USD, regular+special aggregation on max(payable), ex_date/due_bill."""
+    from datetime import timedelta
+    from tradingagents.strategies.execution.price_source import CorporateActionValidationError
+
+    pay = next_session(MON)
+    pay_later = next_session(pay)
+
+    # DC-B1: foreign=True USD cash dividend allowed (get + enrich); non-USD rejected (get) / ignored (enrich).
+    usd_foreign = native_row(id="ca-tsm-usd", symbol="TSM", rate=0.62, foreign=True, currency="USD", payable_date=str(pay))
+    env_usd = {"corporate_actions": {"cash_dividends": [usd_foreign]}, "next_page_token": None}
+    src_usd = provider(monkeypatch, MON, get=lambda *_a, **_kw: httpx.Response(200, json=env_usd), payment_terms_fetcher=lambda *_a, **_kw: env_usd)
+    acts = src_usd.get_corporate_actions(["tsm"], MON)
+    assert len(acts) == 1 and acts[0].ticker == "TSM" and acts[0].cash_per_share == D("0.62") and acts[0].payment_date == pay
+    unpaid_tsm = replace(acts[0], payment_date=None, payment_source="", payment_reference="", payment_observed_at=None)
+    assert src_usd.enrich_dividend_payment_terms([unpaid_tsm], session=MON)[0].payment_date == pay
+
+    bad_env = {"corporate_actions": {"cash_dividends": [{**usd_foreign, "id": "ca-tsm-twd", "currency": "TWD"}]}, "next_page_token": None}
+    bad_src = provider(monkeypatch, MON, get=lambda *_a, **_kw: httpx.Response(200, json=bad_env), payment_terms_fetcher=lambda *_a, **_kw: bad_env)
+    with pytest.raises(CorporateActionValidationError, match="non-USD cash dividend unsupported"):
+        bad_src.get_corporate_actions(["TSM"], MON)
+    assert bad_src.enrich_dividend_payment_terms([unpaid_tsm], session=MON)[0].payment_date is None
+
+    # DC-B2 + DC-M2: same-day regular + special USD dividends aggregate rate & settle on max(payable_date).
+    reg = native_row(id="ca-reg", symbol="COST", rate=1.16, special=False, payable_date=str(pay))
+    spec = native_row(id="ca-spec", symbol="COST", rate=15.00, special=True, payable_date=str(pay))
+    for spec_row, expected_pay in ((spec, pay), ({**spec, "payable_date": str(pay_later)}, pay_later)):
+        env_agg = {"corporate_actions": {"cash_dividends": [reg, spec_row]}, "next_page_token": None}
+        src_agg = provider(monkeypatch, MON, get=lambda *_a, _e=env_agg, **_kw: httpx.Response(200, json=_e), payment_terms_fetcher=lambda *_a, _e=env_agg, **_kw: _e)
+        agg = src_agg.get_corporate_actions(["COST"], MON)
+        assert len(agg) == 1 and agg[0].cash_per_share == D("16.16") and agg[0].payment_date == expected_pay
+        unpaid_cost = replace(agg[0], payment_date=None, payment_source="", payment_reference="", payment_observed_at=None)
+        assert src_agg.enrich_dividend_payment_terms([unpaid_cost], session=MON)[0].payment_date == expected_pay
+
+    # DC-B5: future ex_date=None skipped; due_bill_redemption_date withholds payment_date; same-day/missing-both fail closed.
+    future_null = native_row(id="ca-fut", ex_date=None, process_date=str(MON + timedelta(days=5)), rate=0.25)
+    due_bill = native_row(id="ca-db", ex_date=str(MON), process_date=str(MON), rate=0.50, due_bill_redemption_date=str(pay_later))
+    env_db = {"corporate_actions": {"cash_dividends": [future_null, due_bill]}, "next_page_token": None}
+    db_acts = provider(monkeypatch, MON, get=lambda *_a, **_kw: httpx.Response(200, json=env_db)).get_corporate_actions(["AAPL"], MON)
+    assert len(db_acts) == 1 and db_acts[0].cash_per_share == D("0.50") and db_acts[0].payment_date is None
+
+    for bad_row in ({**future_null, "process_date": str(MON)}, {**future_null, "process_date": None}):
+        bad_ex = {"corporate_actions": {"cash_dividends": [bad_row]}, "next_page_token": None}
+        with pytest.raises(CorporateActionValidationError, match="ex_date"):
+            provider(monkeypatch, MON, get=lambda *_a, _e=bad_ex, **_kw: httpx.Response(200, json=_e)).get_corporate_actions(["AAPL"], MON)

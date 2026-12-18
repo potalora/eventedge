@@ -83,9 +83,16 @@ def _soql_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _parse_iso_dt(raw: str) -> datetime:
+    text = raw.strip()
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    return datetime.fromisoformat(text)
+
+
 def _report_freshness_scope(as_of: str, assessed_at: str) -> dict[str, Any]:
     """Derive expected COT Tuesday cutoff & freshness window without HTML scraping."""
-    assessed = datetime.fromisoformat(assessed_at)
+    assessed = _parse_iso_dt(assessed_at)
     eastern = ZoneInfo("America/New_York")
     if assessed.utcoffset() is None:
         raise SourceFetchError("CFTC acquisition clock invalid", reason_code="invalid_response")
@@ -128,6 +135,13 @@ def _fetch_open_data_rows(
         "$order": "report_date_as_yyyy_mm_dd ASC, market_and_exchange_names ASC",
         "$limit": str(MAX_ROWS),
     }
+    body_chunks: list[bytes] = []
+
+    def _read_body(resp: Any) -> None:
+        body_chunks[:] = [
+            read_bounded_response(resp, provider="cftc", max_bytes=MAX_RESPONSE_BYTES)
+        ]
+
     response = provider_request(
         "cftc",
         "GET",
@@ -135,10 +149,15 @@ def _fetch_open_data_rows(
         params=params,
         headers={"Accept": "application/json"},
         operation="cot_report",
+        response_validator=_read_body,
         stream=True,
     )
     try:
-        raw = read_bounded_response(response, provider="cftc", max_bytes=MAX_RESPONSE_BYTES)
+        raw = (
+            body_chunks[0]
+            if body_chunks
+            else read_bounded_response(response, provider="cftc", max_bytes=MAX_RESPONSE_BYTES)
+        )
         provider_timeout("cftc")
         payload = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
     except SourceFetchError:
@@ -197,7 +216,13 @@ class CFTCSource:
         try:
             return handler(params)
         except SourceFetchError as exc:
-            return {**exc.partial_data, "error": str(exc)}
+            return {
+                **exc.partial_data,
+                "error": str(exc),
+                "reason_code": exc.reason_code,
+                **({"http_status": exc.http_status} if exc.http_status is not None else {}),
+                **({"attempts": exc.attempts} if exc.attempts is not None else {}),
+            }
         except Exception:
             logger.error("CFTCSource.fetch(%s) failed", method)
             return {"error": f"{method} fetch failed"}
@@ -312,8 +337,8 @@ class CFTCSource:
         max_report_date = expected_tuesday + timedelta(days=1)
         max_report_date_iso = max_report_date.isoformat()
         cutoff_day = date.fromisoformat(coverage['cutoff_date'])
-        release_at = datetime.fromisoformat(coverage['expected_release_at'])
-        acquired_dt = datetime.fromisoformat(acquired_at)
+        release_at = _parse_iso_dt(coverage['expected_release_at'])
+        acquired_dt = _parse_iso_dt(acquired_at)
         for commodity in commodities:
             provider_timeout('cftc')
             code = COMMODITY_CODES.get(commodity)

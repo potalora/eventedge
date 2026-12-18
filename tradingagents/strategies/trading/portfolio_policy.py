@@ -888,12 +888,6 @@ class PortfolioPolicy:
         )
         if staged_notional is None or staged_notional > effective_stage_cap + Decimal("1e-6"):
             return SizingDecision(0, max_at_marked, False, fail_r, trimmed_at_open=False)
-        if adverse_gap_pct is not None and float(adverse_gap_pct) > context.config.max_open_chase_pct + self._EPSILON:
-            return SizingDecision(
-                0, max_at_marked, True,
-                f"max_open_chase_pct: overnight gap {adverse_gap_pct:.2%} > {context.config.max_open_chase_pct:.2%}",
-                trimmed_at_open=False,
-            )
 
         fill_qty = min(max_qty - 1, int(max_at_marked // reference_price))
         while fill_qty >= 1:

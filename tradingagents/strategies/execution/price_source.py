@@ -502,6 +502,17 @@ class AlpacaCorporateActionsSource:
                             ) from exc
                     else:
                         response = None
+                        body_chunks: list[bytes] = []
+
+                        def _read_body(resp: object) -> None:
+                            body_chunks[:] = [
+                                read_bounded_response(
+                                    resp,
+                                    provider="alpaca",
+                                    max_bytes=self.MAX_BYTES - total_bytes,
+                                )
+                            ]
+
                         try:
                             response = provider_request(
                                 "alpaca",
@@ -509,6 +520,7 @@ class AlpacaCorporateActionsSource:
                                 self.BASE_URL,
                                 operation=operation,
                                 transport=self._get,
+                                response_validator=_read_body,
                                 params=req_params,
                                 headers=headers,
                                 timeout=self.REQUEST_TIMEOUT,
@@ -520,10 +532,14 @@ class AlpacaCorporateActionsSource:
                                 raise CorporateActionValidationError(
                                     f"Alpaca corporate actions HTTP {response.status_code}"
                                 )
-                            content = read_bounded_response(
-                                response,
-                                provider="alpaca",
-                                max_bytes=self.MAX_BYTES - total_bytes,
+                            content = (
+                                body_chunks[0]
+                                if body_chunks
+                                else read_bounded_response(
+                                    response,
+                                    provider="alpaca",
+                                    max_bytes=self.MAX_BYTES - total_bytes,
+                                )
                             )
                             total_bytes += len(content)
                             provider_timeout("alpaca")
@@ -619,8 +635,14 @@ class AlpacaCorporateActionsSource:
         raw_ex = row.get("ex_date")
         if raw_ex is None or raw_ex == "":
             raw_proc = row.get("process_date")
+            if raw_proc is None or (isinstance(raw_proc, str) and not raw_proc.strip()):
+                raise CorporateActionValidationError(
+                    f"invalid {field_label}: missing both ex_date and process_date"
+                )
             if isinstance(raw_proc, str) and raw_proc.strip() == session.isoformat():
-                raise CorporateActionValidationError(f"invalid {field_label}: missing on process_date")
+                raise CorporateActionValidationError(
+                    f"invalid {field_label}: missing on process_date"
+                )
             return None
         return _parse_iso_date_strict(raw_ex, field_label)
 
@@ -695,9 +717,9 @@ class AlpacaCorporateActionsSource:
                     for _, payable, row_id, unsupported in group
                 )
             ):
-                unique_payables = {payable for _, payable, _, _ in group}
-                if len(unique_payables) == 1:
-                    payment_date = next(iter(unique_payables))
+                unique_payables = {payable for _, payable, _, _ in group if payable is not None}
+                if unique_payables:
+                    payment_date = max(unique_payables)
                     payment_source = self.SOURCE
                     ids = [str(row_id) for _, _, row_id, _ in group]
                     payment_reference = (
@@ -796,7 +818,7 @@ class AlpacaCorporateActionsSource:
         secret = os.environ.get("ALPACA_SECRET_KEY", "").strip()
         if not unknown or not key or not secret:
             return list(actions)
-        observed = self._now()
+        observed = self._fetched_at()
         if session is not None and _is_late_payment_observation(observed, session):
             return list(actions)
         try:
@@ -817,7 +839,7 @@ class AlpacaCorporateActionsSource:
             )
             return list(actions)
         rows = buckets["cash_dividends"]
-        observed = self._now()
+        observed = self._fetched_at()
         if session is not None and _is_late_payment_observation(observed, session):
             return list(actions)
         grouped: dict[tuple[str, str], list[dict[str, object]]] = {}
@@ -861,13 +883,13 @@ class AlpacaCorporateActionsSource:
                     rates.append(rate)
                     payables.add(payable)
                     ids.append(raw_id.strip())
-                if sum(rates, Decimal("0")) != action.cash_per_share or len(payables) != 1:
+                if sum(rates, Decimal("0")) != action.cash_per_share or not payables:
                     raise ValueError("aggregated rate or payable_date mismatch")
                 payment_ref = ids[0] if len(ids) == 1 else "+".join(sorted(ids))
                 enriched.append(
                     replace(
                         action,
-                        payment_date=next(iter(payables)),
+                        payment_date=max(payables),
                         payment_source=self.SOURCE,
                         payment_reference=payment_ref,
                         payment_observed_at=observed,

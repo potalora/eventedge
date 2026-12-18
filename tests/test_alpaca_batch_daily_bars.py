@@ -122,12 +122,12 @@ def test_missing_deadline_errors_limits_duplicates_and_revalidation(monkeypatch)
         second = resolve(src, ["BRC", "ICE"])
         assert set(second.bars) == {("BRC", SESSION), ("ICE", SESSION)} and len(calls) == 2
 
-    # Deadline exhaustion and provider errors hide secrets.
+    # Deadline exhaustion during streaming body read records attempt and hides secrets.
     c1, calls1 = Clock(), []
     src_to = AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(get=lambda *a, **kw: (calls1.append(kw), setattr(c1, "now", 300), Response({"bars": {"BRC": [row()]}, "next_page_token": "second"}))[2]), now=lambda: NOW)
     with provider_budget("alpaca", 300, clock=c1, sleep=c1.sleep, random_fn=lambda: 0):
         r_to = resolve(src_to, ["BRC", "ICE"])
-    assert r_to.bars == {} and len(calls1) == 1 and all("reason=timeout" in a.validation_error and "attempts=0" in a.validation_error for a in r_to.attempts)
+    assert r_to.bars == {} and len(calls1) == 1 and all("reason=timeout" in a.validation_error and "attempts=1" in a.validation_error for a in r_to.attempts)
 
     src_err = AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(get=lambda *a, **kw: (_ for _ in ()).throw(httpx.ReadTimeout("PRIVATE_SECRET"))), now=lambda: NOW)
     with provider_budget("alpaca", 300, clock=Clock(), sleep=lambda _: None, random_fn=lambda: 0):

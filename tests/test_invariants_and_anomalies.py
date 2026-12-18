@@ -1616,3 +1616,61 @@ def test_candidate_exclusion_spike_boundaries_and_informational_semantics(
         assert "candidate_exclusion_spike" in render_operational_report(rep)
     else:
         assert spikes == [], label
+
+
+def test_one_third_reverse_split_partially_closed_lot_exact_fraction_invariants(tmp_path: Path) -> None:
+    """DC-M10: repeating 1/3 reverse split on partially closed lot passes check_session_invariants cleanly."""
+    from dataclasses import replace
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+    from tradingagents.strategies.config import RiskGateSettings
+    from tradingagents.strategies.execution import CorporateAction
+    from tradingagents.strategies.execution.cost_model import PaperCostModel
+    from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
+    from tradingagents.strategies.trading.execution_bridge import ExecutionBridge
+    from tradingagents.strategies.trading_calendar import previous_session, session_close
+
+    s0 = date(2026, 8, 3)
+    s1 = next_session(s0)
+    s2 = next_session(s1)
+    cohort_id = "horizon_30d_size_50k"
+    ledger = PortfolioLedger(tmp_path / GENERATION_DB_FILENAME, cohort_id, Decimal("50000"))
+    try:
+        with ledger.db.transaction(immediate=True) as conn:
+            conn.execute(
+                "INSERT INTO metric_epochs (epoch_id, generation_id, schema_version, status, start_session, end_session, payload_json) "
+                "VALUES ('ep-m10', 'gen_m10', 3, 'open', ?, NULL, '{}')",
+                (s0.isoformat(),),
+            )
+        zero_cost = PaperCostModel({"slippage_bps": 0, "commission_per_fill": 0, "other_fee_per_fill": 0})
+        cfg = replace(
+            DEFAULT_GENERATION_CONFIG,
+            risk_gate=RiskGateSettings(min_position_value=1.0, max_position_pct=1.0),
+        )
+        bridge = ExecutionBridge(cfg, ledger=ledger)
+        bar = lambda d, px: MarketBar("RVSP", d, *(Decimal(px),) * 4, "fixture", session_close(d) + timedelta(minutes=20), False)
+        sig = SignalRecord(
+            "sig-1", "ep-m10", "foundation-30d", "ek-1", "earnings_call", "RVSP", "long",
+            session_close(s0) - timedelta(days=3), session_close(s0) - timedelta(days=3), previous_session(s0), Decimal("30"), session_close(s0) - timedelta(days=3), "ev-1",
+        )
+        ledger.record_signal(sig)
+        buy_i = OrderIntent("int-buy", ("sig-1",), cohort_id, "buy", 10, sig.decision_at, s0, "next_session_open", "pending", None, None)
+        ledger.stage_intent(buy_i)
+        assert bridge.execute_due_intent(buy_i, bar(s0, "30"), ledger.account_state(), {"processing_at": session_close(s0) + timedelta(minutes=25)}, zero_cost).status == "filled"
+        lot_id = str(ledger.connection.execute("SELECT lot_id FROM lots WHERE open_qty > 0").fetchone()[0])
+        sell_i = OrderIntent("int-sell", ("sig-1",), cohort_id, "sell", 4, session_close(s0), s1, "next_session_open", "pending", None, None)
+        ledger.stage_exit_intent(sell_i, ((lot_id, 4),))
+        assert bridge.execute_due_intent(sell_i, bar(s1, "30"), ledger.account_state(), {"processing_at": session_close(s1) + timedelta(minutes=25)}, zero_cost).status == "filled"
+
+        split_act = CorporateAction("ca-rev3", "RVSP", s2, "split", Decimal("1") / Decimal("3"), None, "alpaca", session_close(s2), True)
+        ledger.apply_corporate_actions(s2, [split_act], session_close(s2))
+        ledger.record_marks(s2, {"RVSP": MarketBar("RVSP", s2, *(Decimal("90"),) * 4, "fixture", session_close(s2), False)}, session_close(s2), persist_all=True)
+        ledger.snapshot_account(s2, "ep-m10", session_close(s2))
+        ledger.record_session_complete(s2, session_close(s2))
+
+        with ledger.db.connect(readonly=True) as ro_conn:
+            violations = check_session_invariants(
+                ro_conn, session=s2.isoformat(), epoch_id="ep-m10", cohorts=[cohort_id], strict_ledger=True
+            )
+        assert violations == [], f"Unexpected 1/3 reverse split violations: {violations}"
+    finally:
+        ledger.close()

@@ -218,6 +218,15 @@ class AlpacaHistoricalSIPSource:
 
         for _ in range(MAX_BATCH_PAGES):
             response = None
+            body_chunks: list[bytes] = []
+
+            def _read_body(resp: object) -> None:
+                body_chunks[:] = [
+                    read_bounded_response(
+                        resp, provider="alpaca", max_bytes=MAX_BATCH_BYTES - total_bytes,
+                    )
+                ]
+
             try:
                 response = provider_request(
                     "alpaca",
@@ -225,6 +234,7 @@ class AlpacaHistoricalSIPSource:
                     "https://data.alpaca.markets/v2/stocks/bars",
                     operation=operation,
                     transport=self._get,
+                    response_validator=_read_body,
                     params={**params, **({"page_token": token} if token is not None else {})},
                     headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret},
                     timeout=REQUEST_TIMEOUT,
@@ -234,8 +244,12 @@ class AlpacaHistoricalSIPSource:
                 provider_timeout("alpaca")
                 if response.status_code != 200:
                     raise _AlpacaHTTPStatusError(response.status_code)
-                content = read_bounded_response(
-                    response, provider="alpaca", max_bytes=MAX_BATCH_BYTES - total_bytes,
+                content = (
+                    body_chunks[0]
+                    if body_chunks
+                    else read_bounded_response(
+                        response, provider="alpaca", max_bytes=MAX_BATCH_BYTES - total_bytes,
+                    )
                 )
                 total_bytes += len(content)
                 provider_timeout("alpaca")

@@ -1044,6 +1044,8 @@ class LedgerBookMixin:
         wanted = set(symbols) if symbols is not None else None
         latest: dict[str, BenchmarkObservation] = {}
         for row in rows:
+            if not row.valid:
+                continue
             if wanted is not None and row.symbol not in wanted:
                 continue
             prev = latest.get(row.symbol)
@@ -1990,6 +1992,8 @@ class LedgerBookMixin:
         session: date,
         prices: Mapping[str, Decimal],
         actions: tuple[CorporateAction, ...] = (),
+        *,
+        split_reference_prices: Mapping[str | tuple[str, date], Decimal] | None = None,
     ) -> Decimal:
         """Compute exact pre-fill opening equity with session splits and ex-date dividends."""
         summary = self._accounting_summary()
@@ -2036,7 +2040,10 @@ class LedgerBookMixin:
                             action, unapplied_splits
                         )
                         cil_price = self._resolve_split_cil_price(
-                            action, session, prices, later_ratio
+                            action,
+                            session,
+                            split_reference_prices if split_reference_prices is not None else prices,
+                            later_ratio,
                         )
                         if cil_price is None:
                             raise ValueError(
@@ -2057,8 +2064,15 @@ class LedgerBookMixin:
         session: date,
         prices: Mapping[str, Decimal],
         actions: tuple[CorporateAction, ...] = (),
+        *,
+        split_reference_prices: Mapping[str | tuple[str, date], Decimal] | None = None,
     ) -> Decimal:
-        equity = self.compute_opening_equity(session, prices, actions)
+        equity = self.compute_opening_equity(
+            session,
+            prices,
+            actions,
+            split_reference_prices=split_reference_prices,
+        )
         self._session_opening_equity[session] = equity
         return equity
 

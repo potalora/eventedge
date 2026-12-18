@@ -94,11 +94,29 @@ def test_streaming_bounds_compression_chunked_timeouts_and_zero_byte_reader():
         res = adapter.AlpacaHistoricalSIPSource(get=lambda *a, **kw: pages.pop(0)).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
     assert all(i.bar is None for i in res.values()) and b1.acquired + b2.acquired <= adapter.MAX_BATCH_BYTES + 65536 and b1.closed and b2.closed
 
-    # Body read timeout does not retry or leak secrets; HTTP 403 body never read.
-    calls, b_to = [], Body(good_body(), advance=lambda: (_ for _ in ()).throw(httpx.ReadTimeout("PRIVATE_SECRET")))
+    # Mid-body read timeout retries cleanly inside provider_request (bounded attempts, closes every body, hides secrets).
+    calls, to_bodies = [], []
+    def _mid_body_timeout(*a, **kw):
+        calls.append(kw)
+        b = Body(good_body(), advance=lambda: (_ for _ in ()).throw(httpx.ReadTimeout("PRIVATE_SECRET")))
+        to_bodies.append(b)
+        return response(b)
     with provider_budget("alpaca", 300, clock=Clock(), sleep=lambda _: None, limits=()):
-        r_to = adapter.AlpacaHistoricalSIPSource(get=lambda *a, **kw: (calls.append(kw), response(b_to))[1]).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
-    assert len(calls) == 1 and all(i.bar is None and i.reason_code == "timeout" for i in r_to.values()) and "PRIVATE_SECRET" not in repr(r_to) and b_to.closed
+        r_to = adapter.AlpacaHistoricalSIPSource(get=_mid_body_timeout).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
+    assert len(calls) == 3 and all(i.bar is None and i.reason_code == "timeout" for i in r_to.values())
+    assert "PRIVATE_SECRET" not in repr(r_to) and all(b.closed for b in to_bodies)
+
+    # Mid-body read timeout on attempt 1 recovers cleanly on retry attempt 2.
+    rec_bodies = [
+        Body(good_body(), advance=lambda: (_ for _ in ()).throw(httpx.ReadTimeout("mid-body reset"))),
+        Body(good_body()),
+    ]
+    rec_calls = []
+    with provider_budget("alpaca", 300, clock=Clock(), sleep=lambda _: None, limits=()):
+        r_rec = adapter.AlpacaHistoricalSIPSource(
+            get=lambda *a, **kw: (rec_calls.append(kw), response(rec_bodies[len(rec_calls) - 1]))[1]
+        ).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
+    assert len(rec_calls) == 2 and all(i.bar is not None for i in r_rec.values()) and all(b.closed for b in rec_bodies)
 
     b_403 = Body(infinite=True)
     with provider_budget("alpaca", 300, clock=Clock(), sleep=lambda _: None, limits=()):

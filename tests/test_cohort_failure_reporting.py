@@ -59,6 +59,7 @@ def test_invalid_metric_epoch_exit_hydrates_issue_and_reset_refuses(policy_id, e
     )
     ledger = SimpleNamespace(
         committee_decision=lambda s, eid, pid: (None if committee_status is None else {"status": committee_status}) if (s, eid, pid) == (session, issue.epoch_id, expected_policy_id) else pytest.fail(),
+        session_completed=lambda s: False,
         session_invalid_reason=lambda s: "metric epoch conflict",
         session_failed=lambda s: None,
     )

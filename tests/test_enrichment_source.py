@@ -78,3 +78,59 @@ def test_fetch_profile_rejects_missing_or_mismatched_metadata(monkeypatch):
     batch = src.fetch_profiles(["AAPL"])
     assert not batch["profiles"]
     assert batch["errors"]["AAPL"]["reason_code"] == "invalid_response"
+
+
+def test_finnhub_deadline_budget_profile_normalization_and_empty_dict_not_found(monkeypatch):
+    """DC-B4 (>=75s Finnhub budget), DC-M7 (non-USD & blank industry), DC-B3 (HTTP 200 {} -> not_found)."""
+    import time
+    from tradingagents.strategies.data_sources.request_policy import (
+        current_provider_deadline,
+        provider_budget,
+    )
+
+    monkeypatch.setenv("FINNHUB_API_KEY", "fh-test-key")
+    seen_remaining: list[float] = []
+
+    def _ok_request(method, url, **kwargs):
+        dl = current_provider_deadline("finnhub")
+        assert dl is not None
+        seen_remaining.append(dl - time.monotonic())
+        return httpx.Response(
+            200,
+            json={"ticker": "AAPL", "name": "Apple Inc.", "finnhubIndustry": "Technology", "marketCapitalization": 3000000, "currency": "USD"},
+        )
+
+    monkeypatch.setattr(http_client, "httpx_request", _ok_request)
+    src = mod.EnrichmentSource(api_key="fh-test-key")
+    # DC-B4: default >=75s, wide outer capped at 75s, tighter outer respected.
+    assert src.fetch_profile("AAPL")["market_cap"] == pytest.approx(3.0e12)
+    assert seen_remaining[-1] >= 70.0
+    with provider_budget("finnhub", time.monotonic() + 180.0):
+        src.fetch_profile("AAPL")
+    assert 70.0 <= seen_remaining[-1] <= 76.0
+    with provider_budget("enrichment", time.monotonic() + 12.0):
+        src.fetch_profile("AAPL")
+    assert seen_remaining[-1] <= 12.5
+
+    # DC-M7: non-USD marketCap -> None (keeps sector); blank industry keeps USD marketCap (sector=Unknown).
+    fx = mod._normalize_profile(
+        "TSM", {"ticker": "TSM", "name": "TSMC", "finnhubIndustry": "Semiconductors", "marketCapitalization": 25000000, "currency": "TWD"},
+    )
+    assert fx["market_cap"] is None and fx["sector"] == "Semiconductors"
+    blank = mod._normalize_profile(
+        "KTOS", {"ticker": "KTOS", "name": "Kratos Defense", "finnhubIndustry": "", "marketCapitalization": 5000, "currency": "USD"},
+    )
+    assert blank["market_cap"] == pytest.approx(5.0e9) and blank["sector"] == "Unknown" and blank["industry"] == ""
+
+    # DC-B3 (R2): HTTP 200 {} -> not_found in fetch_profiles; malformed JSON -> invalid_response.
+    def _empty_or_bad(method, url, **kwargs):
+        sym = (kwargs.get("params") or {}).get("symbol")
+        if sym == "MISS":
+            return httpx.Response(200, json={})
+        return httpx.Response(200, content=b"{not-json")
+
+    monkeypatch.setattr(http_client, "httpx_request", _empty_or_bad)
+    batch = src.fetch_profiles(["MISS", "BADJ"])
+    assert batch["profiles"] == {}
+    assert batch["errors"]["MISS"]["status"] == "not_found" and batch["errors"]["MISS"]["reason_code"] == "not_found"
+    assert batch["errors"]["BADJ"]["reason_code"] == "invalid_response" and "status" not in batch["errors"]["BADJ"]

@@ -185,3 +185,36 @@ def test_sqlite_wal_retry_concurrency_and_deadline_clamping(tmp_path: Any, monke
     with pytest.raises(sqlite3.OperationalError, match="locked"):
         io_mod._configure_writable_wal(slow, 1000)  # type: ignore[arg-type]
     assert slow.attempts == 1 and sleeps == []
+
+
+def test_python310_z_suffix_timestamps_and_cftc_fetch_error_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ZO-M8: 'Z'/'z' ISO timestamps parse cleanly on Python >=3.10; CFTCSource.fetch preserves error metadata."""
+    from datetime import datetime, timezone
+    from tradingagents.strategies.data_sources import cftc_source, drought_monitor_source
+    from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError, source_date
+    from tradingagents.strategies.state.ledger.connection import _datetime
+
+    for ts in ("2026-08-10T20:00:00Z", "2026-08-10T20:00:00z"):
+        assert source_date(ts) is True
+        dt_conn = _datetime(ts)
+        assert dt_conn == datetime(2026, 8, 10, 20, 0, tzinfo=timezone.utc)
+        assert cftc_source._parse_iso_dt(ts) == dt_conn
+
+    scope = cftc_source._report_freshness_scope("2026-08-10", "2026-08-10T20:30:00Z")
+    assert scope["cutoff_date"] == "2026-08-10" and scope["expected_observation_date"] == "2026-08-04"
+
+    monkeypatch.setattr(drought_monitor_source, "acquisition_time", lambda: "2026-08-10T20:30:00Z")
+    assert drought_monitor_source._published_observation_start("2026-08-10") == "2026-08-04"
+
+    # CFTCSource.fetch preserves reason_code / http_status / attempts on SourceFetchError.
+    src = cftc_source.CFTCSource()
+    monkeypatch.setattr(
+        cftc_source,
+        "_fetch_open_data_rows",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            SourceFetchError("cftc down", reason_code="http_error", http_status=503, attempts=3)
+        ),
+    )
+    today = cftc_source.current_session_date()
+    out = src.fetch({"method": "cot_report", "as_of": today, "commodities": ["gold"]})
+    assert out["reason_code"] == "http_error" and out["http_status"] == 503 and out["attempts"] == 3

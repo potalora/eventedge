@@ -217,14 +217,22 @@ def _all_strategies() -> list:
 
 class TestT2LongOnlyEnforcement:
     def test_for_size_profile_honors_parent_long_only_flag(self) -> None:
-        lo = GenerationConfig(risk_gate=RiskGateSettings(long_only=True))
-        for sz in ("5k", "10k", "50k", "100k"):
-            assert lo.for_size_profile(SIZE_PROFILES[sz]).risk_gate.long_only is True
-
+        default_cfg = GenerationConfig()
         _, profile_cfg, _ = read_generation_config_bytes(GEMINI4_PROFILE)
-        assert profile_cfg.risk_gate.long_only is None
-        for cfg in (GenerationConfig(risk_gate=RiskGateSettings(long_only=False)), profile_cfg):
-            assert [cfg.for_size_profile(SIZE_PROFILES[s]).risk_gate.long_only for s in ("5k", "10k", "50k", "100k")] == [True, True, False, False]
+        assert default_cfg.risk_gate.long_only is True
+        assert profile_cfg.risk_gate.long_only is True
+        for lo in (default_cfg, profile_cfg, GenerationConfig(risk_gate=RiskGateSettings(long_only=True))):
+            for sz in ("5k", "10k", "50k", "100k"):
+                assert lo.for_size_profile(SIZE_PROFILES[sz]).risk_gate.long_only is True
+
+        for unlocked in (
+            GenerationConfig(risk_gate=RiskGateSettings(long_only=False)),
+            GenerationConfig(risk_gate=RiskGateSettings(long_only=None)),
+        ):
+            assert [
+                unlocked.for_size_profile(SIZE_PROFILES[s]).risk_gate.long_only
+                for s in ("5k", "10k", "50k", "100k")
+            ] == [True, True, False, False]
 
     def test_policy_from_size_profile_threads_force_long_only(self) -> None:
         assert _risk_context("100k").config.short_eligible is True
@@ -387,8 +395,9 @@ class TestT5CommodityRulesAndReadmeSchemaCount:
         readme = README_PATH.read_text(encoding="utf-8")
         assert f"{len(tables)} tables ({len(SHARED_TABLES)} shared + {len(COHORT_TABLES)} cohort) + {len(views)} `accounting_state` VIEW" in readme
         assert "36 total tables" not in readme
-        direct_count = len(SOURCE_TAXONOMY.accounting_sources) + len(SOURCE_TAXONOMY.strategy_sources)
-        assert direct_count == 10 and f"{direct_count} direct source integrations" in readme and "`yfinance_profile`" in readme
+        assert "Zero-Yahoo live architecture" in readme
+        assert "`AlpacaCorporateActionsSource`" in readme and "Finnhub Profiles + Static ETF Map" in readme
+        assert "`yfinance_profile`" not in readme and "`yfinance_actions_benchmarks`" not in readme
         assert all(sub in readme for sub in ("cli start ", "cli run ", "cli status ", "cli report ", "cli check-sources ", "cli retire "))
 
 

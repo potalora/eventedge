@@ -24,7 +24,7 @@ BASE_URL = "https://api.usaspending.gov/api/v2/"
 DEFAULT_MIN_AMOUNT = 50_000_000
 DEFAULT_MAX_PAGES = 200
 MAX_PAGES_LIMIT = 1000
-DEFAULT_MAX_DETAIL_LOOKUPS = 100
+DEFAULT_MAX_DETAIL_LOOKUPS = 300
 DEFAULT_MIN_BUDGET_SECONDS = 120.0
 _FALLBACK_SECONDS_PER_REQUEST = 0.5
 
@@ -306,8 +306,18 @@ class USASpendingSource:
         }
 
         try:
+            body_chunks: list[bytes] = []
+
+            def _read_search_body(resp: Any) -> None:
+                body_chunks[:] = [
+                    read_bounded_response(
+                        resp, provider="usaspending", max_bytes=8 * 1024 * 1024
+                    )
+                ]
+
             resp = provider_request("usaspending", "POST",
                 f"{BASE_URL}search/spending_by_award/",
+                response_validator=_read_search_body,
                 json=payload,
                 timeout=30,
                 stream=True,
@@ -316,7 +326,13 @@ class USASpendingSource:
                 if resp.status_code != 200:
                     logger.warning("USASpending search returned %d", resp.status_code)
                     raise SourceFetchError("USASpending request failed", reason_code="http_error", http_status=resp.status_code)
-                raw = read_bounded_response(resp, provider="usaspending", max_bytes=8 * 1024 * 1024)
+                raw = (
+                    body_chunks[0]
+                    if body_chunks
+                    else read_bounded_response(
+                        resp, provider="usaspending", max_bytes=8 * 1024 * 1024
+                    )
+                )
             finally:
                 resp.close()
 
@@ -440,8 +456,17 @@ class USASpendingSource:
 
         url = f"{BASE_URL}awards/{quote(str(native_key), safe='')}/"
         try:
+            detail_chunks: list[bytes] = []
+
+            def _read_detail_body(resp: Any) -> None:
+                detail_chunks[:] = [
+                    read_bounded_response(
+                        resp, provider="usaspending", max_bytes=2 * 1024 * 1024
+                    )
+                ]
+
             response = provider_request("usaspending", "GET", url, timeout=30, stream=True,
-                                        return_statuses=(404,))
+                                        return_statuses=(404,), response_validator=_read_detail_body)
             try:
                 if response.status_code == 404:
                     return
@@ -451,7 +476,13 @@ class USASpendingSource:
                         reason_code="http_error",
                         http_status=response.status_code,
                     )
-                raw = read_bounded_response(response, provider="usaspending", max_bytes=2 * 1024 * 1024)
+                raw = (
+                    detail_chunks[0]
+                    if detail_chunks
+                    else read_bounded_response(
+                        response, provider="usaspending", max_bytes=2 * 1024 * 1024
+                    )
+                )
             finally:
                 response.close()
             detail = json.loads(raw)

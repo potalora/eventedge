@@ -188,8 +188,9 @@ def test_35_session_messy_provider_stress(
         )
         bucket["earnings_calendar"] = cal
 
-    # IR-M4: inject deterministic short-side supply-chain disruptions on fresh universe equities (DE, BA)
-    # so $50k/$100k genuinely execute short entries while $5k/$10k remain strictly long-only.
+    # ZO-B1: inject deterministic short-side supply-chain disruptions on fresh universe equities (DE, BA)
+    # to verify the live gemini4-clean fail-closed long_only=True default rejects shorts cleanly
+    # (0 short intents/fills and 0 borrow_unavailable rejections across all 16 books).
     for sc_idx, sc_sym, sc_headline in (
         (1, "DE", "DE faces supply chain factory shutdown and severe component shortage case 1"),
         (3, "BA", "BA faces supply chain factory shutdown and severe component shortage case 1"),
@@ -244,6 +245,7 @@ def test_35_session_messy_provider_stress(
     )
 
     gen_cfg = build_soak_generation_config("matrix")
+    assert gen_cfg.risk_gate.long_only is True, "Live matrix default must be fail-closed long_only=True"
     cfg_path = tmp_path / "gen-config.json"
     cfg_path.write_text(gen_cfg.canonical_json() + "\n", encoding="utf-8")
 
@@ -331,21 +333,6 @@ def test_35_session_messy_provider_stress(
         price_source=price_source,
         data_acquisition=data_acq,
     )
-
-    # Supply synthetic borrow-rate quotes for DE/BA so short-eligible tiers ($50k/$100k)
-    # actually execute short fills and carry short lots through P0 accounting/invariants,
-    # while $5k/$10k stay strictly long-only.
-    synthetic_borrow = {"DE": Decimal("0.015"), "BA": Decimal("0.015")}
-    for book in runner.cohorts:
-        orig_exec = book.executor.execute_open_and_mark
-
-        def _exec_with_borrow(
-            sess, ep_id, src_or_bundle, borrow_rates, proc_at, *, _orig=orig_exec, **kw
-        ):
-            rates = dict(borrow_rates) if borrow_rates else dict(synthetic_borrow)
-            return _orig(sess, ep_id, src_or_bundle, rates, proc_at, **kw)
-
-        book.executor.execute_open_and_mark = _exec_with_borrow  # type: ignore[method-assign]
 
     clean_sessions = 0
     fallback_verified = False
@@ -505,14 +492,22 @@ def test_35_session_messy_provider_stress(
         assert yfinance_calls == [], f"Live yfinance calls detected: {yfinance_calls}"
 
         # Verify $5k and $10k sub-floor slot reclamation (staging_sizing_skips > 0, fills > 0, min_value_rejections == 0),
-        # and verify $50k/$100k executed shorts while $5k/$10k remained strictly long-only (IR-M4).
+        # and verify all 16 books honor the live fail-closed long_only=True default (0 shorts, 0 borrow_unavailable).
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
             assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
-            for tier in ("5k", "10k"):
-                assert staging_sizing_skips_by_tier[tier] > 0, (
-                    f"Size tier {tier} expected staging_sizing_skips > 0 on high-price ticker {HIGH_PRICE_TICKER}"
-                )
+            borrow_rej = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM order_intents "
+                    "WHERE status = 'rejected' AND terminal_reason LIKE '%borrow_unavailable%'"
+                ).fetchone()[0]
+            )
+            assert borrow_rej == 0, f"Live long_only=True profile must have 0 borrow_unavailable rejections, got {borrow_rej}"
+            for tier in ("5k", "10k", "50k", "100k"):
+                if tier in ("5k", "10k"):
+                    assert staging_sizing_skips_by_tier[tier] > 0, (
+                        f"Size tier {tier} expected staging_sizing_skips > 0 on high-price ticker {HIGH_PRICE_TICKER}"
+                    )
                 fills = int(
                     conn.execute(
                         "SELECT COUNT(*) FROM fills WHERE cohort_id LIKE ? AND side = 'buy'",
@@ -533,26 +528,18 @@ def test_35_session_messy_provider_stress(
                     ).fetchone()[0]
                 )
                 assert short_fills == 0 and short_intents == 0, (
-                    f"Long-only tier {tier} must never stage or fill shorts (fills={short_fills}, intents={short_intents})"
+                    f"Live long_only=True tier {tier} must never stage or fill shorts (fills={short_fills}, intents={short_intents})"
                 )
-                min_val_rej = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM order_intents "
-                        "WHERE cohort_id LIKE ? AND status = 'rejected' "
-                        "AND terminal_reason LIKE '%min_position_value%'",
-                        (f"%_size_{tier}",),
-                    ).fetchone()[0]
-                )
-                assert min_val_rej == 0, f"Size tier {tier} had {min_val_rej} min_position_value rejections"
-
-            for tier in ("50k", "100k"):
-                short_fills = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM fills WHERE cohort_id LIKE ? AND side = 'short'",
-                        (f"%_size_{tier}",),
-                    ).fetchone()[0]
-                )
-                assert short_fills > 0, f"Short-eligible tier {tier} must execute at least one short across 35 sessions"
+                if tier in ("5k", "10k"):
+                    min_val_rej = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM order_intents "
+                            "WHERE cohort_id LIKE ? AND status = 'rejected' "
+                            "AND terminal_reason LIKE '%min_position_value%'",
+                            (f"%_size_{tier}",),
+                        ).fetchone()[0]
+                    )
+                    assert min_val_rej == 0, f"Size tier {tier} had {min_val_rej} min_position_value rejections"
         finally:
             conn.close()
     finally:

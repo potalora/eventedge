@@ -157,3 +157,80 @@ def test_hard_rejections_short_caps_borrow_and_pending_cash_margin_buffers() -> 
     # Pending long cash floor & pending short 0.5x Reg-T margin buffer.
     assert pol.apply([_rec("MSFT", 0.08)], _ctx(pending=(_pos("AAPL", 0.10, sector="Consumer"),), cash=30_000.0, sectors={"MSFT": "Tech"}))[0].position_size_pct == pytest.approx(0.05)
     assert pol.apply([_rec("MSFT", 0.05, direction="short")], _ctx(pending=(_pos("AAPL", 0.04, direction="short", sector="Consumer"),), cash=23_500.0, margin_used=5_000.0, sectors={"MSFT": "Tech"}, borrow_available={"MSFT": True}))[0].position_size_pct == pytest.approx(0.03)
+
+
+def test_size_order_tight_bp_sequential_buy_cash_reserve_and_directional_open_trim() -> None:
+    """IR-B1 (sequential tight-BP BUY), IR-M1 (no double-count cash reserve), IR-M2 (directional open trim gap)."""
+    from decimal import Decimal
+    from tradingagents.strategies.execution.cost_model import PaperCostModel
+
+    cost_model = PaperCostModel()
+    p_cfg = PortfolioPolicyConfig(
+        profile_name="10k", version="portfolio_policy_v2",
+        max_positions=8, max_position_pct=0.25, max_sector_exposure_pct=1.0,
+        max_strategy_exposure_pct=1.0, max_event_cluster_exposure_pct=1.0,
+        short_eligible=False, max_short_exposure_pct=0.0, max_single_short_pct=0.0,
+        max_correlated_shorts=0, cash_reserve_pct=0.0, margin_cash_buffer_pct=0.0,
+        volatility_lookback_sessions=60, annualized_volatility_floor=0.15, max_open_chase_pct=0.05,
+    )
+
+    # IR-B1: multi-order tight-BP BUY never over-stages above sequential remaining BP.
+    policy = PortfolioPolicy()
+    recs = [
+        TradeRecommendation("AAA", "long", 0.25, 0.9, "r1", ["earnings_call"]),
+        TradeRecommendation("BBB", "long", 0.25, 0.9, "r2", ["earnings_call"]),
+    ]
+    ctx_tight = build_portfolio_risk_context(
+        portfolio_value=10000.0, cash=3000.0, current_positions=[], pending_positions=[],
+        price_cache=None, annualized_volatility_evidence={"AAA": 0.15, "BBB": 0.15},
+        earnings_dates={}, short_interest={}, borrow_available={},
+        margin_used=0.0, consumed_event_keys=frozenset(), config=p_cfg, require_borrow=False,
+        net_equity=Decimal("10000"), buying_power=Decimal("3000"), cash_decimal=Decimal("3000"),
+        margin_used_decimal=Decimal("0"), min_position_value=Decimal("100"),
+    )
+    approved_recs, decisions = policy.evaluate(
+        recs, ctx_tight, reference_prices={"AAA": Decimal("250"), "BBB": Decimal("250")},
+        cost_fn=cost_model.estimate_entry_cost,
+    )
+    assert len(approved_recs) == 2 and len(decisions) == 2
+    sd_a, sd_b = policy.last_sizing_decisions["AAA"], policy.last_sizing_decisions["BBB"]
+    assert sd_a.approved_qty == 9 and sd_b.approved_qty == 2
+    assert (sd_a.approved_qty + sd_b.approved_qty) * Decimal("250") <= Decimal("3000")
+
+    # IR-M1: buy cash_reserve doesn't double-count entry_cost (10 * 199.80 + 10bps = 1999.998 <= 2000).
+    cfg_m1 = dataclasses.replace(p_cfg, max_position_pct=0.50, cash_reserve_pct=0.80)
+    ctx_m1 = build_portfolio_risk_context(
+        portfolio_value=10000.0, cash=10000.0, current_positions=[], pending_positions=[],
+        price_cache=None, annualized_volatility_evidence={"CCC": 0.15},
+        earnings_dates={}, short_interest={}, borrow_available={},
+        margin_used=0.0, consumed_event_keys=frozenset(), config=cfg_m1, require_borrow=False,
+        net_equity=Decimal("10000"), buying_power=Decimal("10000"), cash_decimal=Decimal("10000"),
+        margin_used_decimal=Decimal("0"), min_position_value=Decimal("100"),
+    )
+    assert PortfolioPolicy().size_order(
+        TradeRecommendation("CCC", "long", 0.20, 0.9, "r", ["earnings_call"]),
+        ctx_m1, Decimal("199.80"), cost_fn=cost_model.estimate_entry_cost,
+    ).approved_qty == 10
+
+    # IR-M2: T+1 open trim allows favorable -8% gap-down on equity drop, rejects adverse +8% gap-up.
+    cfg_m2 = dataclasses.replace(p_cfg, max_position_pct=0.20, max_open_chase_pct=0.05)
+    ctx_m2 = build_portfolio_risk_context(
+        portfolio_value=9000.0, cash=9000.0, current_positions=[], pending_positions=[],
+        price_cache=None, annualized_volatility_evidence={"DDD": 0.15},
+        earnings_dates={}, short_interest={}, borrow_available={},
+        margin_used=0.0, consumed_event_keys=frozenset(), config=cfg_m2, require_borrow=False,
+        net_equity=Decimal("9000"), buying_power=Decimal("9000"), cash_decimal=Decimal("9000"),
+        margin_used_decimal=Decimal("0"), min_position_value=Decimal("100"),
+    )
+    fav = PortfolioPolicy().size_order(
+        TradeRecommendation("DDD", "long", 0.20, 0.9, "r", ["earnings_call"]), ctx_m2, Decimal("92"),
+        cost_fn=cost_model.estimate_entry_cost, max_qty=20, staged_notional=Decimal("1840"),
+        adverse_gap_pct=-0.08, abs_gap_pct=0.08, staged_cap_notional=Decimal("2000"),
+    )
+    assert fav.approved_qty == 19 and fav.trimmed_at_open is True and not fav.hard_rejected
+    adv = PortfolioPolicy().size_order(
+        TradeRecommendation("DDD", "long", 0.20, 0.9, "r", ["earnings_call"]), ctx_m2, Decimal("108"),
+        cost_fn=cost_model.estimate_entry_cost, max_qty=20, staged_notional=Decimal("2160"),
+        adverse_gap_pct=0.08, abs_gap_pct=0.08, staged_cap_notional=Decimal("2000"),
+    )
+    assert adv.approved_qty == 0 and adv.hard_rejected is True and "max_open_chase_pct" in adv.reason

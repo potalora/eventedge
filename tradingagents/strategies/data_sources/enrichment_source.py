@@ -62,8 +62,14 @@ def _etf_profile(symbol: str) -> dict[str, Any]:
     }
 
 
+class _ProfileNotFoundError(SourceFetchError):
+    """Raised when Finnhub /stock/profile2 returns HTTP 200 empty dict ``{}``."""
+
+
 def _normalize_profile(ticker: str, payload: Any) -> dict[str, Any]:
-    if not isinstance(payload, dict) or not payload:
+    if isinstance(payload, dict) and not payload:
+        raise _ProfileNotFoundError("Profile not found", reason_code="invalid_response")
+    if not isinstance(payload, dict):
         raise SourceFetchError("Profile unavailable", reason_code="invalid_response")
     returned_symbol = payload.get("ticker")
     if returned_symbol is not None:
@@ -86,10 +92,8 @@ def _normalize_profile(ticker: str, payload: Any) -> dict[str, Any]:
         clean_industry = ""
         sector = "Unknown"
     raw_currency = payload.get("currency")
-    currency_usd = (
-        raw_currency is None
-        or (isinstance(raw_currency, str) and raw_currency.strip() in {"", "USD", "usd"})
-        or (isinstance(raw_currency, str) and raw_currency.strip().upper() == "USD")
+    currency_usd = raw_currency is None or (
+        isinstance(raw_currency, str) and raw_currency.strip().upper() in {"", "USD"}
     )
     raw_cap = payload.get("marketCapitalization")
     market_cap: float | None = None
@@ -147,19 +151,33 @@ class EnrichmentSource:
             raise SourceFetchError("Finnhub API key unavailable", reason_code="provider_error")
 
         def _request() -> dict[str, Any]:
+            body_chunks: list[bytes] = []
+
+            def _read_body(resp: Any) -> None:
+                body_chunks[:] = [
+                    read_bounded_response(
+                        resp, provider="finnhub", max_bytes=_MAX_PROFILE_BYTES
+                    )
+                ]
+
             response = provider_request(
                 "finnhub",
                 "GET",
                 FINNHUB_PROFILE_URL,
                 operation="stock_profile2",
+                response_validator=_read_body,
                 params={"symbol": symbol, "token": api_key},
                 timeout=_PROFILE_TIMEOUT,
                 allow_redirects=False,
                 stream=True,
             )
             try:
-                raw = read_bounded_response(
-                    response, provider="finnhub", max_bytes=_MAX_PROFILE_BYTES
+                raw = (
+                    body_chunks[0]
+                    if body_chunks
+                    else read_bounded_response(
+                        response, provider="finnhub", max_bytes=_MAX_PROFILE_BYTES
+                    )
                 )
             finally:
                 response.close()
@@ -189,6 +207,12 @@ class EnrichmentSource:
         for ticker in ordered:
             try:
                 profiles[ticker] = self.fetch_profile(ticker)
+            except _ProfileNotFoundError as exc:
+                errors[ticker] = {
+                    "status": "not_found",
+                    "error": str(exc),
+                    "reason_code": "not_found",
+                }
             except Exception as exc:
                 err = source_fetch_error("Profile enrichment failed", exc)
                 errors[ticker] = {"error": str(err), "reason_code": err.reason_code}

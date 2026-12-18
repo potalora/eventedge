@@ -375,3 +375,79 @@ def test_invalid_authoritative_account_fails_before_any_ledger_mutation(tmp_path
             with pytest.raises(ValueError, match="authoritative high_water_mark"):
                 bridge.execute_due_intent(intent, _bar(), invalid, {"processing_at": EXEC_AT}, PaperCostModel())
         assert ledger.intent(intent.intent_id).status == "pending" and ledger.read_fills() == [] and ledger.account_state() == before
+
+
+def test_exact_decimal_cost_parity_approved_qty_cap_and_short_bp_deposit(tmp_path):
+    """IR-B3 (exact Decimal cost parity px=33.34), IR-B1 (approved_qty parity), IR-B2 (short BP/0.50 cap)."""
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+    from tradingagents.strategies.config import RiskGateSettings
+    from tradingagents.strategies.trading_calendar import previous_session, session_close
+
+    dec_at = session_close(FRIDAY)
+    exec_at = session_close(MONDAY) + timedelta(minutes=20)
+    cost_model = PaperCostModel()
+
+    # IR-B3: exact Decimal parity on px=33.34 qty=1 -> fills with buying_power == 0 (never negative).
+    px = Decimal("33.34")
+    est = cost_model.estimate_entry_cost(1, px, "buy")
+    expected_fill = px * (Decimal("1") + cost_model.slippage_bps / Decimal("10000"))
+    assert est == abs(expected_fill - px)
+
+    cfg_b3 = replace(DEFAULT_GENERATION_CONFIG, risk_gate=RiskGateSettings(min_position_value=1.0, max_position_pct=1.0))
+    l_b3 = PortfolioLedger(tmp_path / "b3.db", "c_b3", px + est)
+    try:
+        sig = SignalRecord("s-b3", "ep", "pol", "ek-b3", "earnings_call", "TINY", "long", dec_at, dec_at, FRIDAY, px, dec_at, "ev-b3")
+        l_b3.record_signal(sig)
+        bridge_b3 = ExecutionBridge(cfg_b3, ledger=l_b3)
+        intent_b3 = bridge_b3.stage_intent(
+            TradeRecommendation("TINY", "long", 1.0, 0.9, "exact", ["earnings_call"]),
+            (sig,), l_b3.account_state(), dec_at, MONDAY, approved_qty=1,
+        )
+        assert bridge_b3.execute_due_intent(intent_b3, _bar(MONDAY, ticker="TINY", open_="33.34", low="33.34", high="33.34", close="33.34", fetched_at=exec_at), l_b3.account_state(), {"processing_at": exec_at}, cost_model).status == "filled"
+        acct_after = l_b3.account_state()
+        assert acct_after.cash >= Decimal("0") and acct_after.buying_power == Decimal("0")
+    finally:
+        l_b3.close()
+
+    # IR-B1: stage_intent honors exact approved_qty without exceeding staged_cap_notional.
+    cfg_b1 = replace(DEFAULT_GENERATION_CONFIG, risk_gate=RiskGateSettings(min_position_value=100.0, max_position_pct=0.25))
+    l_b1 = PortfolioLedger(tmp_path / "b1.db", "c_b1", Decimal("10000"))
+    try:
+        s_a = SignalRecord("s-a", "ep", "pol", "ek-a", "earnings_call", "AAA", "long", dec_at, dec_at, FRIDAY, Decimal("250"), dec_at, "ev-a")
+        l_b1.record_signal(s_a)
+        bridge_b1 = ExecutionBridge(cfg_b1, ledger=l_b1)
+        staged = bridge_b1.stage_intent(
+            TradeRecommendation("AAA", "long", 0.25, 0.9, "r1", ["earnings_call"]),
+            (s_a,), l_b1.account_state(), dec_at, MONDAY,
+            meta={"staged_cap_notional": "2500"}, approved_qty=9,
+        )
+        assert staged.requested_qty == 9 and Decimal(staged.requested_qty) * Decimal("250") <= Decimal("2500")
+    finally:
+        l_b1.close()
+
+    # IR-B2: short stage_intent without approved_qty caps at buying_power / 0.50.
+    cfg_b2 = replace(DEFAULT_GENERATION_CONFIG, risk_gate=RiskGateSettings(long_only=False, min_position_value=100.0, max_position_pct=0.95))
+    l_b2 = PortfolioLedger(tmp_path / "b2.db", "c_b2", Decimal("10000"))
+    try:
+        zero_cost = PaperCostModel({"slippage_bps": 0, "commission_per_fill": 0, "other_fee_per_fill": 0})
+        bridge_b2 = ExecutionBridge(cfg_b2, ledger=l_b2)
+        s_hold = SignalRecord("s-hold", "ep", "pol", "ek-hold", "earnings_call", "SPY", "long", dec_at - timedelta(days=2), dec_at - timedelta(days=2), previous_session(FRIDAY), Decimal("100"), dec_at - timedelta(days=2), "ev-hold")
+        l_b2.record_signal(s_hold)
+        hold_i = OrderIntent("int-hold", ("s-hold",), "c_b2", "buy", 90, s_hold.decision_at, FRIDAY, "next_session_open", "pending", None, None)
+        l_b2.stage_intent(hold_i)
+        spy_bar = _bar(FRIDAY, ticker="SPY", open_="100", low="100", high="100", close="100", fetched_at=dec_at + timedelta(minutes=5))
+        assert bridge_b2.execute_due_intent(hold_i, spy_bar, l_b2.account_state(), {"processing_at": dec_at + timedelta(minutes=10)}, zero_cost).status == "filled"
+        l_b2.record_marks(FRIDAY, {"SPY": spy_bar}, dec_at + timedelta(minutes=5), persist_all=True)
+
+        s_sh = SignalRecord("s-sh", "ep", "pol", "ek-sh", "supply_chain", "MSFT", "short", dec_at, dec_at, FRIDAY, Decimal("100"), dec_at, "ev-sh")
+        l_b2.record_signal(s_sh)
+        acct_b2 = l_b2.account_state(max_mark_session=FRIDAY)
+        assert acct_b2.net_equity == Decimal("10000") and acct_b2.buying_power == Decimal("1000")
+        sh_intent = bridge_b2.stage_intent(
+            TradeRecommendation("MSFT", "short", 0.30, 0.85, "short", ["supply_chain"]),
+            (s_sh,), acct_b2, dec_at, MONDAY,
+        )
+        assert sh_intent.requested_qty == 20
+        assert Decimal(l_b2.intent_meta(sh_intent.intent_id)["staged_cap_notional"]) == Decimal("2000")
+    finally:
+        l_b2.close()

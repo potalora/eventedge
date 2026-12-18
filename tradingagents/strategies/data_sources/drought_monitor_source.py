@@ -43,7 +43,9 @@ def _published_observation_start(end: str) -> str:
     """
     eastern = ZoneInfo("America/New_York")
     reference = datetime.combine(datetime.strptime(end, "%Y-%m-%d").date(), day_time.max, eastern)
-    cutoff = min(reference, datetime.fromisoformat(acquisition_time()).astimezone(eastern))
+    raw_acq = acquisition_time().strip()
+    norm_acq = f"{raw_acq[:-1]}+00:00" if raw_acq.endswith(("Z", "z")) else raw_acq
+    cutoff = min(reference, datetime.fromisoformat(norm_acq).astimezone(eastern))
     release_date = cutoff.date() - timedelta(days=(cutoff.weekday() - 3) % 7)
     release = datetime.combine(release_date, day_time(8, 30), eastern)
     if cutoff < release:
@@ -126,18 +128,34 @@ class DroughtMonitorSource:
             else nullcontext()
         )
         with budget_ctx:
+            body_chunks: list[bytes] = []
+
+            def _read_body(resp: Any) -> None:
+                body_chunks[:] = [
+                    read_bounded_response(
+                        resp, provider="drought_monitor", max_bytes=8 * 1024 * 1024
+                    )
+                ]
+
             response = provider_request(
                 "drought_monitor",
                 "GET",
                 BASE_URL,
                 operation="severity",
+                response_validator=_read_body,
                 params=params,
                 headers={"Accept": "application/json"},
                 timeout=(5.0, 15.0),
                 stream=True,
             )
             try:
-                raw = read_bounded_response(response, provider="drought_monitor", max_bytes=8 * 1024 * 1024)
+                raw = (
+                    body_chunks[0]
+                    if body_chunks
+                    else read_bounded_response(
+                        response, provider="drought_monitor", max_bytes=8 * 1024 * 1024
+                    )
+                )
                 data = json.loads(raw)
                 if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
                     raise ValueError("invalid drought schema")

@@ -276,7 +276,12 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 if report_json.is_file():
                     try:
                         loaded = json.loads(report_json.read_text(encoding="utf-8"))
-                        if isinstance(loaded, dict) and "invariant_violations" in loaded:
+                        if (
+                            isinstance(loaded, dict)
+                            and "invariant_violations" in loaded
+                            and loaded.get("outcome") in ("clean", "degraded")
+                            and not loaded.get("invariant_violations")
+                        ):
                             rep = loaded
                     except Exception:
                         rep = None

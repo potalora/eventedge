@@ -29,6 +29,7 @@ from .connection import (
     LedgerConflictError,
     _canonical_json,
     _date,
+    _datetime,
     _decimal,
     _encode,
     _require_timezone_aware,
@@ -308,20 +309,23 @@ class CorporateActionsMixin:
         self,
         action: CorporateAction,
         run_session: date,
-        split_reference_prices: Mapping[str, Decimal] | None,
+        split_reference_prices: Mapping[str | tuple[str, date], Decimal] | None,
         later_ratio: Decimal = Decimal("1"),
     ) -> Decimal | None:
         """Return valid positive post-split reference price for cash-in-lieu settlement."""
         base: Decimal | None = None
-        if (
-            action.session == run_session
-            and split_reference_prices is not None
-            and action.ticker in split_reference_prices
-        ):
-            raw = split_reference_prices[action.ticker]
-            if not isinstance(raw, Decimal):
-                return None
-            base = raw
+        if split_reference_prices is not None:
+            pair_key = (action.ticker, action.session)
+            if pair_key in split_reference_prices:
+                raw = split_reference_prices[pair_key]
+                if not isinstance(raw, Decimal):
+                    return None
+                base = raw
+            elif action.session == run_session and action.ticker in split_reference_prices:
+                raw = split_reference_prices[action.ticker]
+                if not isinstance(raw, Decimal):
+                    return None
+                base = raw
         if base is None:
             row = self._connection.execute(
                 "SELECT open FROM marks WHERE ticker = ? AND session = ? AND adjusted = 0",
@@ -343,7 +347,7 @@ class CorporateActionsMixin:
         actions: tuple[CorporateAction, ...],
         *,
         allow_prior: bool = False,
-        split_reference_prices: Mapping[str, Decimal] | None = None,
+        split_reference_prices: Mapping[str | tuple[str, date], Decimal] | None = None,
     ) -> tuple[str, ...]:
         """Validate a complete action batch against live lot/intent state."""
         errors: list[str] = []
@@ -513,7 +517,7 @@ class CorporateActionsMixin:
         processed_at: datetime,
         *,
         allow_prior: bool = False,
-        split_reference_prices: Mapping[str, Decimal] | None = None,
+        split_reference_prices: Mapping[str | tuple[str, date], Decimal] | None = None,
     ) -> tuple[str, ...]:
         """Validate structural and state-dependent action invariants without mutation."""
         errors: list[str] = list(
@@ -770,7 +774,7 @@ class CorporateActionsMixin:
                 None,
                 _decimal(row["cash_per_share"]),
                 row["source"],
-                datetime.fromisoformat(row["fetched_at"]),
+                _datetime(row["fetched_at"]),
                 bool(row["verified"]),
             )
             for row in rows
@@ -1275,7 +1279,7 @@ class CorporateActionsMixin:
                    ORDER BY r.receivable_id""",
                 (self.cohort_id, session.isoformat()),
             ).fetchall():
-                if row["observed_at"] and datetime.fromisoformat(
+                if row["observed_at"] and _datetime(
                     row["observed_at"]
                 ) >= session_open(session):
                     continue

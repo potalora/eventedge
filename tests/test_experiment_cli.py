@@ -288,7 +288,7 @@ def test_daily_pipeline_cap_normalized_prefetches_causal_caps_single_pass(tmp_pa
     assert "cap_normalization_deferred" not in health[0].evidence and health[0].evidence["admission_manifest"]["budget"] == 3
     assert len(persisted) == 1 and persisted[0].status == "signals" and persisted[0].evidence["admission_manifest"]["budget"] == 3
 
-    # Historical replay: undated & future-dated caps isolate cleanly without failing sibling signals.
+    # Historical replay: ANY undated/future-dated non-causal cap fails closed unconditionally on govt_contracts (ST-M1).
     hist_profiles = {
         tickers[1]: {"market_cap": 1e9, "sector": "Industrials"},
         tickers[2]: {"market_cap": 600e6, "sector": "Industrials", "as_of_date": "2026-08-13"},
@@ -300,9 +300,11 @@ def test_daily_pipeline_cap_normalized_prefetches_causal_caps_single_pass(tmp_pa
         registry=_enr_registry(hist_profiles), processed_at=datetime(2026, 8, 17, 21, 0, tzinfo=timezone.utc),
         stage=True, iso_out=h_iso, min_award_amount=10_000_000.0, min_award_to_mcap=0.005, full_score_ratio=0.05,
     )
-    assert [s["ticker"] for s in sigs_h] == [tickers[3]] and sigs_h[0]["journal_only"] is False
-    assert {f.ticker for f in h_iso} == {tickers[1], tickers[2]}
-    assert persisted_h[0].status == "signals" and persisted_h[0].evidence["actionable_candidate_count"] == 1
+    assert h_iso == []
+    assert {s["ticker"] for s in sigs_h if s["journal_only"]} == {tickers[1], tickers[2]}
+    assert [s["ticker"] for s in sigs_h if not s["journal_only"]] == [tickers[3]]
+    assert persisted_h[0].status == "data_failure"
+    assert persisted_h[0].evidence["provider_errors"] == {"market_cap": "non_causal_market_cap"}
 
 
 def test_cap_normalized_missing_market_cap_and_profile_error_health_immutability(tmp_path: Path) -> None:

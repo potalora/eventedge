@@ -951,3 +951,41 @@ def test_timeout_held_policy_stage_persists_failed_committee_coverage_and_replay
         assert replay["replayed"] is True and replay["committee_decision_status"] == st and ledger.committee_decision(FRIDAY, "epoch", "foundation-30d") == accepted and ledger.pending_intents(MONDAY) == []
     finally:
         ledger.close()
+
+
+def test_direct_execute_open_and_mark_advances_validation_clock_after_fetch(tmp_path, monkeypatch):
+    """DC-M3: direct PriceSource fetch advances validation_at to post-fetch clock so fresh bars aren't future-rejected."""
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+    from tradingagents.strategies.orchestration import session_executor as se_mod
+
+    s0 = MONDAY
+    processed_at = session_close(s0) + timedelta(minutes=20)
+    fetched_at = processed_at + timedelta(seconds=12)
+    clock_now = [processed_at]
+
+    class _SlowLiveSource:
+        def get_daily_bars(self, tickers, start, end, *, adjusted=False):
+            clock_now[0] = fetched_at
+            return {
+                (tk, s0): MarketBar(tk, s0, Decimal("100"), Decimal("101"), Decimal("99"), Decimal("100"), "alpaca-sip-1d-raw", fetched_at, False)
+                for tk in tickers
+            }
+
+        def get_corporate_actions(self, tickers, session):
+            return []
+
+        def get_total_return_closes(self, symbols, start_session, end_session_inclusive):
+            return {}
+
+    monkeypatch.setattr(se_mod, "_utc_now", lambda: clock_now[0])
+    cfg = replace(DEFAULT_GENERATION_CONFIG, paper_ledger=replace(DEFAULT_GENERATION_CONFIG.paper_ledger, benchmark_symbols=("SPY",)))
+    ledger = PortfolioLedger(tmp_path / "dc_m3.db", "horizon_30d_size_50k", Decimal("50000"))
+    try:
+        sig = SignalRecord("sig-m3", "ep-m3", "foundation-30d", "ek-m3", "earnings_call", "AAPL", "long", session_close(FRIDAY), session_close(FRIDAY), FRIDAY, Decimal("100"), session_close(FRIDAY), "ev-m3")
+        ledger.record_signal(sig)
+        ledger.stage_intent(OrderIntent("int-m3", ("sig-m3",), "horizon_30d_size_50k", "buy", 10, session_close(FRIDAY), s0, "next_session_open", "pending", None, None))
+        res = SessionExecutor(ledger, cfg).execute_open_and_mark(s0, "ep-m3", _SlowLiveSource(), {}, processed_at)
+        assert res.valid and res.snapshot is not None
+        assert ledger.open_positions()[0]["ticker"] == "AAPL"
+    finally:
+        ledger.close()

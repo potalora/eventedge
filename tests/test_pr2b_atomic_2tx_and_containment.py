@@ -435,3 +435,347 @@ def test_build_regime_model_supports_dict_fred_and_series_inputs() -> None:
     assert model["credit_spread_bps"] == pytest.approx(340.0)
     assert model["yield_curve_slope"] == pytest.approx(0.45)
     assert model["overall_regime"] != "unknown"
+
+
+def test_phase3b_empty_sip_no_peer_spoof_and_partial_profile_timeout_never_persists_signal(tmp_path: Path) -> None:
+    """ST-B1 (no governed_bars peer spoof) & ST-B2 (partial Finnhub timeout -> provider_outage, NOT signals/skipped)."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+    from tradingagents.strategies.config import CohortConfig
+    from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
+    from tradingagents.strategies.modules.govt_contracts import load_govt_contracts_crosswalk
+    from tradingagents.strategies.orchestration import staging_core as _sc
+    from tradingagents.strategies.orchestration.daily_pipeline import _StagingOutageAbort
+    from tradingagents.strategies.trading_calendar import session_close
+
+    session = date(2026, 8, 10)
+    # 1) Empty HTTP 200 SIP without a real 61-session peer in price_cache -> _StagingOutageAbort, 0 skipped_events.
+    runner = DailyRunner(
+        [CohortConfig("horizon_3m_size_50k", str(tmp_path / "sip"), "3m", "50k", use_llm=False)],
+        DEFAULT_GENERATION_CONFIG,
+        generation_id="gen_stb1",
+        generation_commit="a" * 40,
+        state_dir=tmp_path / "sip",
+        price_source=SimpleNamespace(
+            fetch_close_history=lambda tks, *_a, **_kw: CloseHistoryResult(closes={}, missing=tuple(tks), provider_outage=False)
+        ),
+        strategies=[],
+    )
+    try:
+        assert not hasattr(runner, "_active_governed_bars")
+        skipped: list[Any] = []
+        with pytest.raises(_StagingOutageAbort):
+            runner._run_phase3b_candidate_volatility(
+                session,
+                session_close(session) + timedelta(minutes=20),
+                {"yfinance": {"prices": {}}},
+                {"3m": ([{"ticker": "UI", "strategy": "earnings_call", "metadata": {"year": 2026, "quarter": 2}}], {}, ())},
+                lambda *_a, **_kw: None,
+                lambda tk: skipped.append(tk),
+            )
+        assert skipped == []
+    finally:
+        runner.close()
+
+    # 2) ST-B2: partial Finnhub timeout -> severity="provider_outage", NOT in non_actionable (signals) & NOT isolated;
+    #    HTTP 200 {} ("not_found") -> isolates cleanly via true_missing!
+    cw = load_govt_contracts_crosswalk()["verified_uei_issuers"]
+    pairs, seen_tk = [], set()
+    for uei, meta in cw.items():
+        if meta["ticker"] not in seen_tk:
+            seen_tk.add(meta["ticker"])
+            pairs.append((uei, meta))
+        if len(pairs) == 3:
+            break
+    (u1, m1), (u2, m2), (u3, m3) = pairs
+    tk1, tk2, tk3 = m1["ticker"], m2["ticker"], m3["ticker"]
+    contracts = [
+        {
+            "award_id": f"AWD-TO-{i}", "award_key": f"k-to-{i}", "amount": 60_000_000.0,
+            "base_obligation_date": session.isoformat(), "observed_at": f"{session.isoformat()}T14:00:00Z",
+            "award_scope": "new_awards_only", "amount_basis": "cumulative_award_obligations",
+            "recipient_name": m["issuer_name"], "recipient_uei": u, "recipient_identity_status": "native_award_verified",
+        }
+        for i, (u, m) in enumerate(((u1, m1), (u2, m2), (u3, m3)))
+    ]
+    pop = GovtContractsStrategy().screen(
+        {"usaspending": {"data": {"contracts": contracts}}, "market_caps": {tk1: {"market_cap": 1_000_000_000.0, "as_of_date": session.isoformat()}}},
+        session.isoformat(),
+        {"scoring_mode": "cap_normalized", "analysis_budget": 3},
+    )
+    cont = _sc.classify_tier2_containment(
+        strategy_name="govt_contracts",
+        candidates=pop,
+        session=session,
+        base_provider_errors={},
+        admission_manifest=pop.admission_manifest,
+        govt_profile_errors={
+            tk2: {"status": "unavailable", "reason_code": "timeout"},
+            tk3: {"status": "not_found", "reason_code": "not_found"},
+        },
+    )
+    assert any(f.ticker == tk2 and f.severity == "provider_outage" and f.reason_code == "provider_error" for f in cont.isolated_faults)
+    assert not any(f.ticker == tk2 and f.severity == "isolated" for f in cont.isolated_faults)
+    assert all(getattr(c, "ticker", "") != tk2 for c in cont.non_actionable), "Transient timeout must NEVER persist into signals"
+    assert any(f.ticker == tk3 and f.severity == "isolated" and f.reason_code == "missing_data" for f in cont.isolated_faults)
+
+
+def test_post_open_and_partial_non_causal_market_cap_fail_closed(tmp_path: Path) -> None:
+    """DC-M8 & ST-M1: post-open & partial non_causal_market_cap fail closed unconditionally."""
+    from datetime import timedelta
+    import time
+    from tradingagents.strategies.config import CohortConfig, GenerationConfig, USASpendingConfig
+    from tradingagents.strategies.data_sources.registry import DataSourceRegistry
+    from tradingagents.strategies.modules.govt_contracts import load_govt_contracts_crosswalk
+    from tradingagents.strategies.orchestration.data_acquisition import DataAcquisitionService
+    from tradingagents.strategies.trading_calendar import next_session, session_open
+
+    session = date(2026, 8, 10)
+    late_now = session_open(next_session(session)) + timedelta(minutes=10)
+    cfg = GenerationConfig(
+        enabled_strategies=("govt_contracts",),
+        usaspending=USASpendingConfig(scoring_mode="cap_normalized", min_award_amount=10_000_000.0),
+    )
+    uei, meta = next(iter(load_govt_contracts_crosswalk()["verified_uei_issuers"].items()))
+    tk = meta["ticker"]
+    contracts = [
+        {
+            "award_id": "AWD-M8", "award_key": "k-m8", "amount": 50_000_000.0,
+            "base_obligation_date": session.isoformat(), "observed_at": f"{session.isoformat()}T18:00:00Z",
+            "award_scope": "new_awards_only", "amount_basis": "cumulative_award_obligations",
+            "recipient_name": meta["issuer_name"], "recipient_uei": uei, "recipient_identity_status": "native_award_verified",
+        }
+    ]
+
+    class _StubEnr:
+        name = "enrichment"
+        def is_available(self) -> bool:
+            return True
+        def fetch_profiles(self, tickers):
+            return {"profiles": {t: {"market_cap": 500_000_000.0, "sector": "Industrials"} for t in tickers}}
+
+    reg = DataSourceRegistry()
+    reg.register(_StubEnr())
+    runner = DailyRunner(
+        [CohortConfig("horizon_3m_size_100k", str(tmp_path / "c"), "3m", "100k", use_llm=False)],
+        cfg,
+        generation_id="gen_m8",
+        generation_commit="a" * 40,
+        state_dir=tmp_path,
+        data_acquisition=DataAcquisitionService(cfg, registry=reg),
+        strategies=[GovtContractsStrategy()],
+    )
+    try:
+        runner._epoch_id = "ep-m8"
+        shared = {"usaspending": {"data": {"contracts": contracts}}}
+        _, errs = runner._prefetch_govt_market_caps(
+            session.isoformat(), session, late_now, shared, (), time.monotonic() + 60.0
+        )
+        assert errs == {tk: {"status": "non_causal", "reason_code": "non_causal_market_cap"}}
+        iso: list[Any] = []
+        sigs, _, health = runner._screen_for_horizon(
+            shared, session.isoformat(), "3m", govt_profile_errors=errs, isolated_faults_out=iso
+        )
+        assert all(s["journal_only"] is True for s in sigs) and iso == []
+        assert health[0].status == "data_failure"
+        assert health[0].evidence["provider_errors"] == {"market_cap": "non_causal_market_cap"}
+    finally:
+        runner.close()
+
+
+def test_unclassified_strategy_silence_stops_failed_report_and_prior_epoch_invalid(tmp_path: Path) -> None:
+    """ST-B2 (R1): missing active strategy triggers unclassified_strategy_silence -> stops, outcome=failed, prior_epoch_invalid."""
+    from tradingagents.strategies.metrics.epochs import EpochManager
+    from tradingagents.strategies.orchestration.operational_report import build_operational_report
+
+    market, clock, _, _, runner, db_path = _setup_single_runner(tmp_path, sessions=4)
+    cohorts = [b.config for b in runner.cohorts]
+    try:
+        with clock.patch():
+            assert all(r["staging_valid"] for r in runner.run_daily(market.sessions[0].isoformat()).values())
+            clock.advance_to_session(market.sessions[1])
+            assert all(r["staging_valid"] for r in runner.run_daily(market.sessions[1].isoformat()).values())
+
+            day2 = market.sessions[2]
+            clock.advance_to_session(day2)
+            open_tickers = {str(pos["ticker"]) for book in runner.cohorts for pos in book.ledger.open_positions()}
+            assert open_tickers, "Expected at least one open position by Day 2"
+            for tk in open_tickers:
+                bar = market.bars[(tk, day2)]
+                dip = (bar.open * Decimal("0.92")).quantize(Decimal("0.01"))
+                market.bars[(tk, day2)] = replace(bar, close=dip, low=min(bar.low, dip), adj_close=dip)
+
+            # Drop one active strategy from runner.strategies so real Phase 2 emits unclassified_silence=True.
+            runner.strategies = runner.strategies[:-1]
+            res2 = runner.run_daily(day2.isoformat())
+            assert all(r["execution_valid"] is True and r["staging_valid"] is False for r in res2.values())
+
+            epoch = runner.generation_db.load_epoch(runner._epoch_id)
+            assert epoch is not None and epoch.status == "invalid" and epoch.end_session == day2
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                exits = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM order_intents WHERE eligible_session = ? AND side = 'sell' AND status = 'pending'",
+                        (market.sessions[3].isoformat(),),
+                    ).fetchone()[0]
+                )
+                assert exits >= len(cohorts)
+            finally:
+                conn.close()
+
+            rep = build_operational_report(
+                tmp_path, "gen_001", day2.isoformat(), expected_cohorts=tuple(c.name for c in cohorts)
+            )
+            assert rep["outcome"] == "failed"
+
+            next_ep = EpochManager(runner.generation_db).ensure_epoch(runner._metric_epoch_context, market.sessions[3])
+            assert next_ep.epoch_id != epoch.epoch_id and next_ep.status == "open" and next_ep.boundary_reason == "prior_epoch_invalid"
+    finally:
+        runner.close()
+
+
+def test_tx2_rollback_commits_protective_exits_fallback_and_keeps_session_retryable(tmp_path: Path) -> None:
+    """ST-M2: TX 2 failure rolls back staging cleanly and runs protective-exit fallback before re-raising."""
+    market, clock, _, _, runner, db_path = _setup_single_runner(tmp_path, sessions=4)
+    try:
+        with clock.patch():
+            assert all(r["staging_valid"] for r in runner.run_daily(market.sessions[0].isoformat()).values())
+            clock.advance_to_session(market.sessions[1])
+            assert all(r["staging_valid"] for r in runner.run_daily(market.sessions[1].isoformat()).values())
+
+            day2 = market.sessions[2]
+            clock.advance_to_session(day2)
+            assert any(book.ledger.open_positions() for book in runner.cohorts)
+
+            # Force a real SQLite TX 2 failure via BEFORE INSERT trigger on staging_runs (zero method monkeypatch).
+            with runner.generation_db.transaction(immediate=True) as conn:
+                conn.execute(
+                    "CREATE TEMP TRIGGER fail_tx2_staging_runs BEFORE INSERT ON staging_runs "
+                    "BEGIN SELECT RAISE(ABORT, 'simulated_tx2_failure'); END"
+                )
+            with pytest.raises(sqlite3.IntegrityError, match="simulated_tx2_failure"):
+                runner.run_daily(day2.isoformat())
+
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                assert int(conn.execute("SELECT COUNT(*) FROM staging_runs WHERE session = ?", (day2.isoformat(),)).fetchone()[0]) == 0
+                open_lots = int(conn.execute("SELECT COUNT(*) FROM lots WHERE open_qty > 0").fetchone()[0])
+                stops = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM order_intents WHERE status = 'pending' AND (stop_price IS NOT NULL OR side IN ('sell', 'cover'))"
+                    ).fetchone()[0]
+                )
+                assert open_lots > 0 and stops >= open_lots
+            finally:
+                conn.close()
+    finally:
+        runner.close()
+
+
+def test_st_m3_phase2_signal_validation_guards_unknown_strategy_and_records_type_error(tmp_path: Path) -> None:
+    """ST-M3: unknown/disabled strategy defect aborts fail-closed; active TypeError records exception_type='TypeError'."""
+    from tradingagents.strategies.orchestration.daily_pipeline import _StagingOutageAbort
+
+    d1 = tmp_path / "type_err"
+    d1.mkdir()
+    market, clock, _, _, runner, _ = _setup_single_runner(d1, sessions=2)
+    day_str = market.sessions[0].isoformat()
+
+    class _TypeErrStrategy:
+        name = "earnings_call"
+        data_sources = ["finnhub"]
+        def get_default_params(self, *, horizon: str) -> dict[str, Any]:
+            return {}
+        def screen(self, data: dict[str, Any], trading_date: str, params: dict[str, Any]):
+            from tradingagents.strategies.modules.admission import admit_candidates
+            class _Pop(list):
+                admission_manifest = admit_candidates("earnings_call", [], budget=None).admission_manifest
+            return _Pop([Candidate(ticker="AAPL", date=day_str, direction="long", score=0.9, metadata={"year": object(), "quarter": 2, "observed_at": f"{day_str}T15:00:00+00:00"})])  # type: ignore[dict-item]
+
+    runner.strategies = [_TypeErrStrategy()]
+    runner._active_strategy_names = frozenset({"earnings_call"})
+    try:
+        with clock.patch():
+            res = runner.run_daily(day_str)
+            assert all(res[b.config.name]["staging_valid"] is True for b in runner.cohorts)
+            health = runner.generation_db.read_strategy_health(runner._epoch_id, session=market.sessions[0])
+            assert health and all(h.status == "strategy_defect" and h.evidence.get("exception_type") == "TypeError" for h in health)
+    finally:
+        runner.close()
+
+    # Disabled strategy emitting invalid signal raises _StagingOutageAbort (not swallowed into strategy_health).
+    d2 = tmp_path / "unknown_strat"
+    d2.mkdir()
+    market2, clock2, _, _, runner2, _ = _setup_single_runner(d2, sessions=2)
+    day_str2 = market2.sessions[0].isoformat()
+
+    class _DisabledLeakStrategy:
+        name = "earnings_call"
+        data_sources = ["finnhub"]
+        def get_default_params(self, *, horizon: str) -> dict[str, Any]:
+            return {}
+        def screen(self, data: dict[str, Any], trading_date: str, params: dict[str, Any]) -> list[Candidate]:
+            runner2._disabled_strategies["earnings_call"] = "disabled_for_test"
+            return [Candidate(ticker="AAPL", date=day_str2, direction="long", score=0.9, metadata={})]
+
+    runner2.strategies = [_DisabledLeakStrategy()]
+    runner2._active_strategy_names = frozenset({"earnings_call"})
+    try:
+        with clock2.patch():
+            runner2._epoch_id = "ep-rogue"
+            with pytest.raises(_StagingOutageAbort, match="candidate identity is incomplete"):
+                runner2._run_phase2_screening(day_str2, market2.sessions[0], "ep-rogue", clock2.now(), {})
+    finally:
+        runner2.close()
+
+
+def test_st_b4_tx1_ticker_quarantine_abort_invalidates_cancels_due_and_fails_report(tmp_path: Path) -> None:
+    """ST-B4: real TX 1 ticker_quarantines abort invalidates session, cancels due intents, and fails report."""
+    from tradingagents.strategies.orchestration.operational_report import build_operational_report
+
+    market, clock, _, _, runner, db_path = _setup_single_runner(tmp_path, sessions=3)
+    cohorts = [b.config for b in runner.cohorts]
+    try:
+        with clock.patch():
+            assert all(r["staging_valid"] for r in runner.run_daily(market.sessions[0].isoformat()).values())
+            day1 = market.sessions[1]
+            clock.advance_to_session(day1)
+
+            # Inject a real persisted ticker_quarantines row on second cohort for a due ticker -> TX 1 aborts naturally!
+            target_book = runner.cohorts[1]
+            due_intents = target_book.ledger.pending_intents(day1)
+            assert due_intents, "Expected at least one due intent for Day 1"
+            due_tk = str(
+                target_book.ledger.connection.execute(
+                    "SELECT s.ticker FROM intent_signals isig JOIN signals s ON s.signal_id = isig.signal_id "
+                    "WHERE isig.intent_id = ? LIMIT 1",
+                    (due_intents[0].intent_id,),
+                ).fetchone()[0]
+            )
+            with runner.generation_db.transaction(immediate=True) as conn:
+                conn.execute(
+                    "INSERT INTO ticker_quarantines (quarantine_id, cohort_id, ticker, reason, quarantined_at) "
+                    "VALUES ('q-stb4', ?, ?, 'non-recoverable P0 quarantine', ?)",
+                    (target_book.config.name, due_tk, clock.now().isoformat()),
+                )
+
+            res1 = runner.run_daily(day1.isoformat())
+            assert all(r["execution_valid"] is False and r["staging_valid"] is False for r in res1.values())
+
+            epoch = runner.generation_db.load_epoch(runner._epoch_id)
+            assert epoch is not None and epoch.status == "invalid"
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+            try:
+                assert int(conn.execute("SELECT COUNT(*) FROM order_intents WHERE eligible_session = ? AND status = 'pending'", (day1.isoformat(),)).fetchone()[0]) == 0
+                assert int(conn.execute("SELECT COUNT(*) FROM session_runs WHERE session = ? AND valid = 0", (day1.isoformat(),)).fetchone()[0]) == len(cohorts)
+            finally:
+                conn.close()
+
+            rep = build_operational_report(
+                tmp_path, "gen_001", day1.isoformat(), expected_cohorts=tuple(c.name for c in cohorts)
+            )
+            assert rep["outcome"] == "failed"
+    finally:
+        runner.close()

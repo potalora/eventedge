@@ -47,10 +47,19 @@ LEGACY_READONLY_CONFIG_KEYS: frozenset[str] = frozenset(
         "isolated_horizon",
         "rate_delay_s",
         "max_position_risk_contribution_pct",
+        "chatgpt_plan_auth_path",
+        "llm_billing_mode",
+        "proposals_per_strategy",
+        "disabled_strategies",
     }
 )
 _LEGACY_FINNHUB_KEYS: frozenset[str] = frozenset({"rate_delay_s"})
-_LEGACY_POLICY_KEYS: frozenset[str] = frozenset({"max_position_risk_contribution_pct"})
+_LEGACY_POLICY_KEYS: frozenset[str] = frozenset(
+    {"max_position_risk_contribution_pct", "options_overlays_enabled"}
+)
+_LEGACY_SHORT_SELLING_KEYS: frozenset[str] = frozenset(
+    {"borrow_cost_tiers", "hard_to_borrow_si_pct"}
+)
 MAX_CONFIG_BYTES: int = 64 * 1024
 FROZEN_CONFIG_NAME = "generation-config.json"
 
@@ -551,8 +560,11 @@ class ShortSellingConfig:
         )
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> ShortSellingConfig:
-        return _from_mapping(cls, data, "short_selling")
+    def from_dict(
+        cls, data: Mapping[str, Any], *, allow_legacy_keys: bool = False
+    ) -> ShortSellingConfig:
+        ignore = _LEGACY_SHORT_SELLING_KEYS if allow_legacy_keys else frozenset()
+        return _from_mapping(cls, data, "short_selling", ignore_keys=ignore)
 
     def to_dict(self) -> dict[str, Any]:
         return _to_plain(self)
@@ -567,7 +579,7 @@ class RiskGateSettings:
     max_drawdown_pct: float = 0.15
     per_strategy_max: int = 3
     global_stop_loss_pct: float = 0.08
-    long_only: bool | None = None
+    long_only: bool | None = True
 
     def __post_init__(self) -> None:
         _validate_section(
@@ -680,6 +692,7 @@ class USASpendingConfig:
     full_score_ratio: float = 0.05
     crosswalk_path: str | None = None
     crosswalk_sha256: str | None = None
+    max_detail_lookups: int = 300
 
     def __post_init__(self) -> None:
         _check_str(
@@ -712,6 +725,7 @@ class USASpendingConfig:
                 "full_score_ratio": ("float", 0.0, 10.0, True),
                 "crosswalk_path": ("opt_str",),
                 "crosswalk_sha256": ("opt_str",),
+                "max_detail_lookups": ("int", 1, 2000),
             },
         )
         if self.full_score_ratio < self.min_award_to_mcap:
@@ -799,7 +813,7 @@ class GenerationConfig:
         """Construct and strictly validate a GenerationConfig from a mapping.
 
         ``allow_legacy_keys=True`` is reserved for read-only historical inspection
-        of ``gen_008..gen_014`` frozen v3 configs carrying retired fields.
+        of ``gen_001..gen_014`` frozen configs carrying retired fields.
         """
         ignore = LEGACY_READONLY_CONFIG_KEYS if allow_legacy_keys else frozenset()
         return _from_mapping(
@@ -816,7 +830,7 @@ class GenerationConfig:
                 "usaspending": USASpendingConfig,
             },
             ignore_keys=ignore,
-            legacy_sub_types=frozenset({"finnhub_reliability", "portfolio_policy"}),
+            legacy_sub_types=frozenset({"finnhub_reliability", "portfolio_policy", "short_selling"}),
             allow_legacy_keys=allow_legacy_keys,
         )
 

@@ -113,3 +113,73 @@ def test_alpaca_sip_total_return_closes_supports_all_four_etf_pairs(monkeypatch)
     assert paired["VT", session].previous_close == Decimal("130")
     assert calls[0][1]["adjustment"] == "all"
     assert {row.source for row in paired.values()} == {"alpaca-sip-1d-all"}
+
+
+def test_skipped_benchmark_session_chains_without_reset_and_ignores_invalid_rows(tmp_path):
+    """DC-B3 + valid-row filter: skipped benchmark session chains from last valid anchor without 100.00 reset."""
+    from dataclasses import replace
+    from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+    from tradingagents.strategies.execution.price_source import AdjustedClose, paired_adjusted_closes
+    from tradingagents.strategies.orchestration.session_executor import SessionExecutor
+    from tradingagents.strategies.trading_calendar import next_session, previous_session, session_close
+
+    s0 = date(2026, 8, 3)
+    s_prev, s1 = previous_session(s0), next_session(s0)
+    s2 = next_session(s1)
+    bench_closes = {
+        ("SPY", s_prev): Decimal("500"),
+        ("SPY", s0): Decimal("500"),
+        ("SPY", s1): Decimal("510"),
+        ("SPY", s2): Decimal("550"),  # +10% from s0 -> chains 100 -> 110!
+    }
+    fetch_ranges: list[tuple[date, date]] = []
+
+    class _BenchSource:
+        def __init__(self, fail_sessions: set[date]) -> None:
+            self.fail_sessions = fail_sessions
+
+        def get_daily_bars(self, tickers, start, end):
+            return {}
+
+        def get_corporate_actions(self, tickers, session):
+            return []
+
+        def get_total_return_closes(self, symbols, start_session, end_session_inclusive):
+            fetch_ranges.append((start_session, end_session_inclusive))
+            if end_session_inclusive in self.fail_sessions:
+                raise SourceFetchError("simulated benchmark gap", reason_code="provider_error")
+            now = session_close(end_session_inclusive) + timedelta(minutes=15)
+            return {
+                (sym, d): AdjustedClose(sym, d, px, "alpaca", now, "all")
+                for (sym, d), px in bench_closes.items()
+                if sym in symbols and start_session <= d <= end_session_inclusive
+            }
+
+    cfg = replace(DEFAULT_GENERATION_CONFIG, paper_ledger=replace(DEFAULT_GENERATION_CONFIG.paper_ledger, benchmark_symbols=("SPY",)))
+    ledger = PortfolioLedger(tmp_path / "bench.sqlite3", "horizon_30d_size_50k", Decimal("50000"))
+    try:
+        ex = SessionExecutor(ledger, cfg)
+        assert ex.execute_open_and_mark(s0, "ep-b3", _BenchSource(set()), {}, session_close(s0) + timedelta(minutes=20)).valid
+        assert ledger.latest_benchmark_observations_before(s1, "ep-b3", ("SPY",))["SPY"].close == Decimal("100.00")
+
+        # s1: benchmark outage skips observation; also inject an invalid s1 row to verify valid-row filter.
+        assert ex.execute_open_and_mark(s1, "ep-b3", _BenchSource({s1}), {}, session_close(s1) + timedelta(minutes=20)).valid
+        ledger.record_benchmark_observation(BenchmarkObservation(
+            "SPY-invalid-s1", "horizon_30d_size_50k", "ep-b3", s1, "SPY", Decimal("999.00"),
+            "paired_total_return_index_v2", "corrupt", session_close(s1) + timedelta(minutes=20), False, "corrupt",
+        ))
+        assert ledger.latest_benchmark_observations_before(s2, "ep-b3", ("SPY",))["SPY"].session == s0
+
+        # s2: chains from s0 (last valid anchor) -> s2 in one same-vintage fetch: 100 * 550 / 500 = 110.0000!
+        assert ex.execute_open_and_mark(s2, "ep-b3", _BenchSource(set()), {}, session_close(s2) + timedelta(minutes=20)).valid
+        obs_s2 = ledger.latest_benchmark_observations_before(next_session(s2), "ep-b3", ("SPY",))["SPY"]
+        assert obs_s2.session == s2 and obs_s2.close == Decimal("110.0000") and obs_s2.valid is True
+        assert (s0, s2) in fetch_ranges
+
+        pairs = paired_adjusted_closes(
+            {k: AdjustedClose(k[0], k[1], v, "alpaca", session_close(s2), "all") for k, v in bench_closes.items()},
+            ("SPY",), s2, prior_sessions={"SPY": s0},
+        )
+        assert pairs[("SPY", s2)].previous_session == s0 and pairs[("SPY", s2)].previous_close == Decimal("500")
+    finally:
+        ledger.close()

@@ -478,3 +478,154 @@ def test_usaspending_detail_dedup_cap_sibling_identity_and_conflict(monkeypatch)
     for st in ("lookup_failed", "lookup_skipped"):
         blk = gc.resolve_govt_contract_issuer({"recipient_name": "BETA INC", "recipient_uei": "UUUUUUUUUUU1", "recipient_identity_status": st}, crosswalk=cw)
         assert blk["verified"] is False and blk["reason"] == "unverified_recipient_issuer"
+
+
+def test_usaspending_partial_lookup_threshold_parity_and_detail_cap_config() -> None:
+    """DC-M1: >= max(2, ceil(0.25*n)) lookup failures fail closed in BOTH layers; max_detail_lookups=300 default."""
+    from datetime import date
+    from tradingagents.strategies.config import GenerationConfig, USASpendingConfig
+    from tradingagents.strategies.orchestration import staging_core as _sc
+
+    assert usa.DEFAULT_MAX_DETAIL_LOOKUPS == 300
+    assert USASpendingConfig().max_detail_lookups == 300
+
+    class _CList(list):
+        def __init__(self, items, coverage):
+            super().__init__(items)
+            self.coverage = coverage
+
+    def _cov(lf: int, attempted: int) -> dict[str, Any]:
+        return {
+            "mode": "exhaustive_window",
+            "complete": True,
+            "issuer_attribution": {
+                "complete": lf == 0,
+                "unresolved": lf,
+                "lookup_failures": lf,
+                "detail_lookups_performed": attempted,
+                "identity_mismatches": 0,
+                "detail_lookups_skipped": 0,
+            },
+        }
+
+    seen_caps: list[int | None] = []
+
+    class _StubUSA(usa.USASpendingSource):
+        def __init__(self, cov):
+            super().__init__()
+            self._cov = cov
+
+        def get_recent_large_contracts(self, **kw):
+            seen_caps.append(kw.get("max_detail_lookups"))
+            return _CList([{"award_id": "A1", "amount": 50_000_000.0}], self._cov)
+
+    # (lookup_failures, attempted, expect_fail_closed)
+    cases = [
+        (1, 2, False),   # 1 < max(2, ceil(0.5))=2 -> isolated
+        (2, 2, True),    # all failed -> fail closed
+        (1, 8, False),   # 1 < max(2, 2)=2 -> isolated
+        (2, 8, True),    # 2 >= max(2, ceil(2.0))=2 -> fail closed
+        (2, 10, False),  # 2 < max(2, ceil(2.5))=3 -> isolated
+        (3, 10, True),   # 3 >= max(2, ceil(2.5))=3 -> fail closed
+    ]
+    for lf, attempted, expect_fail in cases:
+        cov = _cov(lf, attempted)
+        svc = DataAcquisitionService(
+            GenerationConfig(),
+            registry=SimpleNamespace(get=lambda n, _c=cov: _StubUSA(_c) if n == "usaspending" else None),
+        )
+        payload = svc.fetch_usaspending_data("2026-08-10")
+        cont = _sc.classify_tier2_containment(
+            strategy_name="govt_contracts",
+            candidates=[],
+            session=date(2026, 8, 10),
+            base_provider_errors={},
+            admission_manifest={"scope_exclusions": {"lookup_failed": lf}},
+            usaspending_coverage=cov,
+        )
+        if expect_fail:
+            assert payload.get("error") and payload["_coverage"]["status"] == "partial", (lf, attempted)
+            assert cont.blocking_provider_errors == {"analysis": "required_evidence_unavailable"}, (lf, attempted)
+        else:
+            assert "error" not in payload, (lf, attempted)
+            assert cont.blocking_provider_errors == {} and "lookup_failed" in cont.non_actionable_reasons, (lf, attempted)
+
+    # Custom USASpendingConfig.max_detail_lookups threads into get_recent_large_contracts.
+    seen_caps.clear()
+    DataAcquisitionService(
+        GenerationConfig(usaspending=USASpendingConfig(max_detail_lookups=450)),
+        registry=SimpleNamespace(get=lambda n: _StubUSA(_cov(0, 5)) if n == "usaspending" else None),
+    ).fetch_usaspending_data("2026-08-10")
+    assert seen_caps == [450]
+
+
+@pytest.mark.parametrize("bad_kind", ["conflicting_recipient_issuer", "lookup_skipped"])
+def test_govt_contracts_systemic_fault_fails_closed_even_when_budget_3_full(bad_kind: str) -> None:
+    """ST-B3: systemic conflicting_recipient_issuer / lookup_skipped below budget=3 cutoff still fails closed."""
+    from datetime import date
+    from tradingagents.strategies.orchestration import staging_core as _sc
+
+    session = date(2026, 8, 10)
+    cw = gc.load_govt_contracts_crosswalk()["verified_uei_issuers"]
+    seen_tk: set[str] = set()
+    listed_rows: list[dict[str, Any]] = []
+    caps: dict[str, dict[str, Any]] = {}
+    for uei, meta in cw.items():
+        if meta["ticker"] in seen_tk:
+            continue
+        seen_tk.add(meta["ticker"])
+        idx = len(listed_rows)
+        listed_rows.append(
+            {
+                "award_id": f"AWD-LIST-{idx}",
+                "award_key": f"k-list-{idx}",
+                "amount": float(100_000_000 - idx * 5_000_000),
+                "base_obligation_date": session.isoformat(),
+                "observed_at": f"{session.isoformat()}T14:00:00Z",
+                "award_scope": "new_awards_only",
+                "amount_basis": "cumulative_award_obligations",
+                "recipient_name": meta["issuer_name"],
+                "recipient_uei": uei,
+                "recipient_identity_status": "native_award_verified",
+            }
+        )
+        caps[meta["ticker"]] = {"market_cap": 1_000_000_000.0, "as_of_date": session.isoformat()}
+        if len(listed_rows) == 4:
+            break
+
+    if bad_kind == "conflicting_recipient_issuer":
+        bad_row = {
+            **listed_rows[0],
+            "award_id": "AWD-BAD-CONF",
+            "award_key": "k-bad-conf",
+            "amount": 20_000_000.0,
+            "parent_recipient_uei": listed_rows[1]["recipient_uei"],
+        }
+        cov = {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "unresolved": 1, "lookup_failures": 0}}
+    else:
+        bad_row = {
+            **listed_rows[0],
+            "award_id": "AWD-BAD-SKIP",
+            "award_key": "k-bad-skip",
+            "amount": 20_000_000.0,
+            "recipient_uei": "ZZZZZZZZZZZZ",
+            "recipient_name": "SKIPPED CONTRACTOR LLC",
+            "recipient_identity_status": "lookup_skipped",
+        }
+        cov = {"mode": "exhaustive_window", "complete": True, "issuer_attribution": {"complete": False, "unresolved": 1, "lookup_failures": 0, "detail_lookups_skipped": 1}}
+
+    pop = gc.GovtContractsStrategy().screen(
+        {"usaspending": {"data": {"contracts": [*listed_rows, bad_row]}, "coverage": cov}, "market_caps": caps},
+        session.isoformat(),
+        {"scoring_mode": "cap_normalized", "analysis_budget": 3},
+    )
+    assert pop.admission_manifest["scope_exclusions"][bad_kind] == 1
+    cont = _sc.classify_tier2_containment(
+        strategy_name="govt_contracts",
+        candidates=pop,
+        session=session,
+        base_provider_errors={},
+        admission_manifest=pop.admission_manifest,
+        usaspending_coverage=cov,
+    )
+    assert cont.blocking_provider_errors == {"analysis": "required_evidence_unavailable"}

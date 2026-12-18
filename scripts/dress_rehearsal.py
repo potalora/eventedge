@@ -45,7 +45,6 @@ from tradingagents.strategies.trading_calendar import (
 
 _ET = ZoneInfo("America/New_York")
 _CACHE_ENV_KEYS = (
-    "EVENTEDGE_YFINANCE_CACHE_DIR",
     "EVENTEDGE_SOURCE_CACHE_DIR",
     "EVENTEDGE_NOAA_CACHE_DIR",
 )
@@ -133,9 +132,7 @@ def _clean_env(work: Path) -> dict[str, str]:
     env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONPATH"] = str(_SCRIPT_REPO_ROOT)
     env["TMPDIR"] = str(work / "tmp")
-    env["EVENTEDGE_YFINANCE_CACHE_DIR"] = str(work / "yf-cache")
     (work / "tmp").mkdir(mode=0o700, exist_ok=True)
-    (work / "yf-cache").mkdir(mode=0o700, exist_ok=True)
     return env
 
 

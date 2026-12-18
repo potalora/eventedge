@@ -53,9 +53,6 @@ def matches_epoch_context(epoch: MetricEpoch, context: EpochContext) -> bool:
     )
 
 
-_matches_context = matches_epoch_context
-
-
 class EpochManager:
     def __init__(
         self,
@@ -84,7 +81,7 @@ class EpochManager:
             and current.status == "invalid"
             and current.end_session == session
         ):
-            if _matches_context(current, context):
+            if matches_epoch_context(current, context):
                 return current
             raise ValueError("invalidated session context conflict")
         if (
@@ -99,7 +96,7 @@ class EpochManager:
         if (
             current is not None
             and current.status == "open"
-            and _matches_context(current, context)
+            and matches_epoch_context(current, context)
         ):
             return current
         if current is not None and current.status == "open":
@@ -126,7 +123,7 @@ class EpochManager:
                 if current is None
                 else (
                     "prior_epoch_invalid"
-                    if current.status == "invalid" and _matches_context(current, context)
+                    if current.status == "invalid" and matches_epoch_context(current, context)
                     else "semantic_hash_changed"
                 )
             ),

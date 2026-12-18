@@ -38,6 +38,9 @@ from tradingagents.strategies.data_sources.request_policy import (
     current_provider_deadline,
     provider_budget,
 )
+from tradingagents.strategies.data_sources.usaspending_source import (
+    DEFAULT_MAX_DETAIL_LOOKUPS,
+)
 from tradingagents.strategies.modules.earnings_call import earnings_priority_key
 from tradingagents.strategies.modules.supply_chain import get_supply_chain_universe
 from tradingagents.strategies.modules.weather_ag import AG_TICKERS_FULL, AG_TICKERS_WINTER
@@ -880,7 +883,7 @@ class DataAcquisitionService:
                 )
 
         data: dict[str, Any] = {}
-        # Core equity batch via Alpaca SIP (keeps data["yfinance"]["prices"] key until PR 2B).
+        # Core equity batch via Alpaca SIP (keeps legacy data["yfinance"]["prices"] payload key).
         has_sip_history = callable(getattr(self._price_source, "fetch_close_history", None))
         if "yfinance" in requested and (
             has_sip_history or "yfinance" in overrides or "fetch_yfinance_data" in self.__dict__
@@ -1324,12 +1327,15 @@ class DataAcquisitionService:
         try:
             usa_cfg = _resolve_usaspending_config(self.config, self.ar_config)
             assert usa_cfg.min_fetch_amount is not None
-            contracts = source.get_recent_large_contracts(
-                min_amount=float(usa_cfg.min_fetch_amount),
-                days_back=30,
-                as_of=trading_date,
-                max_pages=usa_cfg.max_pages,
-            )
+            usa_kwargs: dict[str, Any] = {
+                "min_amount": float(usa_cfg.min_fetch_amount),
+                "days_back": 30,
+                "as_of": trading_date,
+                "max_pages": usa_cfg.max_pages,
+            }
+            if usa_cfg.max_detail_lookups != DEFAULT_MAX_DETAIL_LOOKUPS:
+                usa_kwargs["max_detail_lookups"] = usa_cfg.max_detail_lookups
+            contracts = source.get_recent_large_contracts(**usa_kwargs)
             result = {"contracts": list(contracts)}
             if hasattr(contracts, "coverage"):
                 result["coverage"] = contracts.coverage
@@ -1345,7 +1351,14 @@ class DataAcquisitionService:
                     identity_mismatches = int(attr.get("identity_mismatches", 0))
                     detail_lookups_skipped = int(attr.get("detail_lookups_skipped", 0))
                     if (
-                        (lookup_failures > 0 and (attempted <= 0 or lookup_failures >= attempted))
+                        (
+                            lookup_failures > 0
+                            and (
+                                attempted <= 0
+                                or lookup_failures >= attempted
+                                or lookup_failures >= max(2, math.ceil(0.25 * attempted))
+                            )
+                        )
                         or identity_mismatches > 0
                         or detail_lookups_skipped > 0
                     ):

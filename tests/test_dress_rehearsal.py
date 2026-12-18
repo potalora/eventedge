@@ -208,7 +208,8 @@ def test_clean_pass_isolates_env_caches_git_and_cleans_tmp(tmp_path: Path, monke
     tmp_base = tmp_path / "tmp#special?dir"
     monkeypatch.setenv("GEMINI_API_KEY", "AMBIENT_SHOULD_BE_STRIPPED")
     monkeypatch.setenv("ALPACA_API_KEY", "AMBIENT_ALPACA")
-    monkeypatch.setenv("EVENTEDGE_YFINANCE_CACHE_DIR", str(tmp_path / "outside_cache"))
+    monkeypatch.setenv("EVENTEDGE_SOURCE_CACHE_DIR", str(tmp_path / "outside_cache"))
+    monkeypatch.setenv("EVENTEDGE_NOAA_CACHE_DIR", str(tmp_path / "outside_noaa"))
     monkeypatch.setenv("GIT_DIR", str(tmp_path / "wrong.git"))
     runner, calls = _fake_runner(fills_s2=3)
 
@@ -232,7 +233,9 @@ def test_clean_pass_isolates_env_caches_git_and_cleans_tmp(tmp_path: Path, monke
     for call in calls:
         assert "GEMINI_API_KEY" not in call["env"] and "ALPACA_API_KEY" not in call["env"]
         assert call["env"]["PYTHONNOUSERSITE"] == "1"
-        assert str(tmp_base) in call["env"]["EVENTEDGE_YFINANCE_CACHE_DIR"]
+        assert "EVENTEDGE_SOURCE_CACHE_DIR" not in call["env"]
+        assert "EVENTEDGE_NOAA_CACHE_DIR" not in call["env"]
+        assert str(tmp_base) in call["env"]["TMPDIR"]
         assert call["env"]["PYTHONPATH"] == str(REPO_ROOT)
 
 

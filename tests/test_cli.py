@@ -318,3 +318,58 @@ def test_status_legacy_config_report_retire_relative_paths_and_systemd(tmp_path:
     sc.chmod(0o755)
     proc = subprocess.run(["bash", str(sd / "install.sh")], env={**os.environ, "PATH": f"{stub_bin}:{os.environ['PATH']}", "REPO_ROOT": "/srv/ee", "RUN_USER": "ee", "SYSTEMD_DIR": str(target_sd)}, capture_output=True, text=True)
     assert proc.returncode == 0 and "User=ee" in (target_sd / "trade.service").read_text() and "enable --now trade.timer" in log.read_text()
+
+
+def test_cli_incomplete_retry_single_history_and_stale_report_self_heal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """DC-M9 (1-shot retry writes run_history once with 300s cap) & DC-B2 (stale incomplete JSON self-heals from SQLite)."""
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-secret")
+    assert cli.main(["start", "retry and self-heal test", "--config-file", str(GEMINI4_PROFILE), "--repo-root", str(repo)]) == 0
+    capsys.readouterr()
+
+    gen = GenerationManager(repo).get_generation("gen_001")
+    assert gen is not None
+    state_dir = Path(gen.state_dir)
+    attempts, sleeps = [0], []
+
+    class _RetryRunner:
+        def __init__(self, *_a, **_kw) -> None:
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *_a):
+            pass
+        def run_daily(self, trading_date: str):
+            attempts[0] += 1
+            staged_limit = 10 if attempts[0] == 1 else 16
+            _seed_complete_session(state_dir, gen_id="gen_001", session=trading_date)
+            if staged_limit < 16:
+                db = GenerationDB(state_dir / GENERATION_DB_FILENAME)
+                with db.transaction(immediate=True) as conn:
+                    for cid in CANONICAL_COHORTS[staged_limit:]:
+                        conn.execute("DELETE FROM staging_runs WHERE cohort_id = ? AND session = ?", (cid, trading_date))
+            return {}
+
+    monkeypatch.setattr(cli, "DailyRunner", _RetryRunner)
+    monkeypatch.setattr(cli.time, "sleep", lambda s: sleeps.append(s))
+    assert cli.main(["run", "--repo-root", str(repo), "--date", "2026-10-14", "--incomplete-retry-delay-s", "999"]) == 0
+    assert attempts[0] == 2 and sleeps == [300.0]
+    updated = GenerationManager(repo).get_generation("gen_001")
+    assert updated is not None and len(updated.run_history) == 1 and updated.run_history[0]["retried"] is True
+
+    # DC-B2: crash-window stale incomplete/failed/violated report JSON on disk is rebuilt from SQLite.
+    report_path = repo / "docs" / "reports" / "2026-10-15-gen_001-operational-report.json"
+    _seed_complete_session(state_dir, gen_id="gen_001", session="2026-10-15")
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    for bad_payload in (
+        {"outcome": "incomplete", "invariant_violations": []},
+        {"outcome": "failed", "invariant_violations": []},
+        {"outcome": "clean", "invariant_violations": ["stale_err"]},
+    ):
+        report_path.write_text(json.dumps(bad_payload), encoding="utf-8")
+        assert cli.main(["run", "--repo-root", str(repo), "--date", "2026-10-15"]) == 0
+        rebuilt = json.loads(report_path.read_text(encoding="utf-8"))
+        assert rebuilt["outcome"] == "clean" and rebuilt["invariant_violations"] == []

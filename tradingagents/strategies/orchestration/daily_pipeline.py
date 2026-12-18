@@ -60,7 +60,9 @@ from tradingagents.strategies.modules import get_paper_trade_strategies
 from tradingagents.strategies.modules.admission import admit_candidates
 from tradingagents.strategies.modules.base import Candidate
 from tradingagents.strategies.modules.govt_contracts import (
+    _MARKET_CAP_DATE_KEYS,
     CAP_NORM_DEFAULT_MIN_AWARD_AMOUNT,
+    _mapping_is_causal,
     extract_govt_contract_tickers,
 )
 from tradingagents.strategies.orchestration import staging_core as _sc
@@ -338,27 +340,22 @@ class DailyRunner:
         logger.info("=== DailyRunner session: %s ===", trading_date)
         # ST-M7: Verify mixed_partial & already-completed session epoch conflicts BEFORE
         # calling ensure_metric_epoch (which can close/create metric_epochs rows).
-        pre_p0_flags = [
-            bool(b.ledger.session_completed(session))
-            for b in self.cohorts
-            if hasattr(b.ledger, "session_completed")
-        ]
-        if len(pre_p0_flags) == len(self.cohorts):
-            if any(pre_p0_flags) and not all(pre_p0_flags):
-                raise LedgerConflictError(f"mixed partial cross-cohort state for session {session}")
-            if any(pre_p0_flags) and self.generation_db is not None:
-                existing_epoch = self.generation_db.current_epoch()
-                if existing_epoch is not None:
-                    if not matches_epoch_context(existing_epoch, self._metric_epoch_context):
-                        raise LedgerConflictError(
-                            f"metric epoch context conflict for already-completed session {session}"
-                        )
-                    if existing_epoch.status != "open" and not (
-                        existing_epoch.status == "invalid" and existing_epoch.end_session == session
-                    ):
-                        raise LedgerConflictError(
-                            f"cannot reopen {existing_epoch.status} metric epoch for already-completed session {session}"
-                        )
+        pre_p0_flags = [b.ledger.session_completed(session) for b in self.cohorts]
+        if any(pre_p0_flags) and not all(pre_p0_flags):
+            raise LedgerConflictError(f"mixed partial cross-cohort state for session {session}")
+        if any(pre_p0_flags):
+            existing_epoch = self.generation_db.current_epoch()
+            if existing_epoch is not None:
+                if not matches_epoch_context(existing_epoch, self._metric_epoch_context):
+                    raise LedgerConflictError(
+                        f"metric epoch context conflict for already-completed session {session}"
+                    )
+                if existing_epoch.status != "open" and not (
+                    existing_epoch.status == "invalid" and existing_epoch.end_session == session
+                ):
+                    raise LedgerConflictError(
+                        f"cannot reopen {existing_epoch.status} metric epoch for already-completed session {session}"
+                    )
         metric_epoch = self.cohorts[0].executor.ensure_metric_epoch(self._metric_epoch_context, session)
         epoch_id = self._epoch_id = metric_epoch.epoch_id
 
@@ -563,10 +560,9 @@ class DailyRunner:
             }
             with self.generation_db.transaction(immediate=True) as conn:
                 for book in self.cohorts:
-                    tx_conn = conn if book.ledger.path == self.generation_db.path else None
                     if not book.ledger.session_invalid_reason(session):
                         book.ledger.invalidate_session_and_cancel_due(
-                            session, abort_reason, processed_at, conn=tx_conn
+                            session, abort_reason, processed_at, conn=conn
                         )
                     entry = results.setdefault(book.config.name, failure_result(abort_reason))
                     if isinstance(entry, dict):
@@ -601,7 +597,6 @@ class DailyRunner:
         with self.generation_db.transaction(immediate=True) as conn:
             for book in self.cohorts:
                 name, ledger, executor = book.config.name, book.ledger, book.executor
-                tx_conn = conn if ledger.path == self.generation_db.path else None
                 committed = bool(
                     ledger.session_completed(session)
                     and ledger.read_snapshots(session, session, epoch_id=epoch_id, valid_only=True)
@@ -610,13 +605,13 @@ class DailyRunner:
                 if ca_err is not None:
                     ledger.reject_corporate_action_batch(
                         session, ca_err.actions, executor.required_tickers(session, epoch_id),
-                        ca_err.errors, processed_at, preserve_committed_session=committed, conn=tx_conn,
+                        ca_err.errors, processed_at, preserve_committed_session=committed, conn=conn,
                     )
                 if committed:
                     results.setdefault(name, failure_result(reason or "critical_market_data_gap", **fail_flags))
                     continue
                 if not ledger.session_invalid_reason(session):
-                    ledger.invalidate_session_and_cancel_due(session, "critical_market_data_gap", processed_at, conn=tx_conn)
+                    ledger.invalidate_session_and_cancel_due(session, "critical_market_data_gap", processed_at, conn=conn)
                 results[name] = failure_result(
                     ledger.session_invalid_reason(session) or reason or "critical_market_data_gap", **fail_flags
                 )
@@ -697,7 +692,6 @@ class DailyRunner:
                         if ek and st:
                             pending_skips.setdefault(pid, set()).add((ek, st))
 
-        self._active_governed_bars: Mapping[str, Any] = governed_bars
         try:
             # Phase 2: fetch, prefilter, screen, LLM enrich, R5 containment, R12 validate, cutoff partition
             phase2 = self._run_phase2_screening(trading_date, session, epoch_id, processed_at, prior_timely)
@@ -764,21 +758,26 @@ class DailyRunner:
             except Exception as fb_err:
                 logger.exception("Best-effort protective-exit fallback failed after Phase 2-4A error: %s", fb_err)
             raise
-        finally:
-            self._active_governed_bars = {}
 
         # TX 2: atomic cross-cohort commit of all 12 staging tables + staging_runs
-        return self._commit_staging_tx2(
-            session=session, epoch_id=epoch_id, governed_bars=governed_bars,
-            candidate_bars=cand_bars, bar_quarantines=sorted(bar_quarantines),
-            shared_data=shared_data, horizon_signals=horizon_signals,
-            horizon_non_actionable=phase2["horizon_non_actionable"],
-            vol_evidence=vol_evidence, enrichment=enrichment,
-            committee_by_book=committee_by_book, model_coverage=phase2["model_coverage"],
-            prior_any=prior_any, prior_timely=prior_timely,
-            pending_issues=list(pending_issues.values()), pending_cohorts=pending_cohorts,
-            pending_skips=pending_skips,
-        )
+        try:
+            return self._commit_staging_tx2(
+                session=session, epoch_id=epoch_id, governed_bars=governed_bars,
+                candidate_bars=cand_bars, bar_quarantines=sorted(bar_quarantines),
+                shared_data=shared_data, horizon_signals=horizon_signals,
+                horizon_non_actionable=phase2["horizon_non_actionable"],
+                vol_evidence=vol_evidence, enrichment=enrichment,
+                committee_by_book=committee_by_book, model_coverage=phase2["model_coverage"],
+                prior_any=prior_any, prior_timely=prior_timely,
+                pending_issues=list(pending_issues.values()), pending_cohorts=pending_cohorts,
+                pending_skips=pending_skips,
+            )
+        except Exception:
+            try:
+                self._commit_protective_exits_fallback(session, governed_bars, shared_data)
+            except Exception as fb_err:
+                logger.exception("Best-effort protective-exit fallback failed after TX 2 rollback: %s", fb_err)
+            raise
 
     def _load_governed_reference_bars(
         self, session: date, epoch_id: str, bundle: Any, cohort_scopes: Mapping[str, tuple[str, ...]]
@@ -899,17 +898,20 @@ class DailyRunner:
             ):
                 return {"shared_data": shared_data, "unclassified_silence": True}
 
-        # R12: validate candidate identities per strategy; isolate defects into strategy_health.
+        # R12: validate candidate identities per active strategy; isolate defects into strategy_health.
         for h, (sigs, reg, hlth) in list(horizon_signals.items()):
-            defective: dict[str, str] = {}
+            defective: dict[str, tuple[str, str]] = {}
             for sig in sigs:
                 strat_name = str(sig.get("strategy", "")).strip()
                 try:
                     _sc.validate_phase2_signals([sig], session)
                 except (TypeError, ValueError) as exc:
                     _log_boundary_failure("phase2_signal_validation", session, exc)
-                    if strat_name:
-                        defective.setdefault(strat_name, str(exc))
+                    if (
+                        strat_name in self._active_strategy_names
+                        and strat_name not in self._disabled_strategies
+                    ):
+                        defective.setdefault(strat_name, (type(exc).__name__, str(exc)))
                     else:
                         raise _StagingOutageAbort("candidate identity is incomplete", degraded=False) from exc
             if defective:
@@ -917,6 +919,7 @@ class DailyRunner:
                 new_hlth: list[StrategyHealthRecord] = []
                 for rec in hlth:
                     if rec.strategy in defective:
+                        exc_type, exc_msg = defective[rec.strategy]
                         new_hlth.append(
                             replace(
                                 rec,
@@ -925,8 +928,8 @@ class DailyRunner:
                                 evidence={
                                     **rec.evidence,
                                     "actionable_candidate_count": 0,
-                                    "exception_type": "ValueError",
-                                    "validation_error": defective[rec.strategy][:160],
+                                    "exception_type": exc_type,
+                                    "validation_error": exc_msg[:160],
                                 },
                             )
                         )
@@ -1073,12 +1076,9 @@ class DailyRunner:
                 if tk_u in profile_errors:
                     continue
                 entry = mcap_entries.get(tk_u)
-                entry_date = (
-                    str(entry.get("as_of_date") or entry.get("as_of") or entry.get("observed_at") or "")[:10]
-                    if isinstance(entry, Mapping)
-                    else ""
-                )
-                if not entry_date or entry_date > session.isoformat():
+                if not isinstance(entry, Mapping) or not _mapping_is_causal(
+                    entry, session.isoformat(), _MARKET_CAP_DATE_KEYS
+                ):
                     profile_errors[tk_u] = {"status": "non_causal", "reason_code": "non_causal_market_cap"}
         shared_data["market_caps"] = mcap_entries
         return profiles, profile_errors
@@ -1090,7 +1090,7 @@ class DailyRunner:
         govt_profile_errors: Mapping[str, Any] | None = None,
         isolated_faults_out: list[_sc.IsolatedCandidateFault] | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any], list[StrategyHealthRecord]]:
-        """Screen all configured strategies for one horizon (preserved hook until PR 4)."""
+        """Screen all configured strategies for one horizon."""
         if self._epoch_id is None:
             raise RuntimeError("metric epoch must exist before strategy screening")
         policy_id = self._policy_id_for_horizon(horizon)
@@ -1420,12 +1420,10 @@ class DailyRunner:
         inv = lambda ts: _sc.invalid_volatility_tickers(price_cache, ts, lookback=lookback, floor=floor, expected_sessions=expected)
 
         vol_q: set[str] = set()
-        governed_bars = getattr(self, "_active_governed_bars", None) or {}
         try:
             need = inv(cand_tickers)
             yf_payload = shared_data.get("yfinance") if isinstance(shared_data, Mapping) else None
             fetch_hist = getattr(self._price_source, "fetch_close_history", None)
-            sip_closes: dict[str, Any] = {}
             sip_missing: set[str] = set()
             sip_ok = False
             if need and callable(fetch_hist):
@@ -1434,8 +1432,7 @@ class DailyRunner:
                 res = fetch_hist(sorted(need), expected[0], expected[-1], adjustment="split", now=processed_at)
                 if not isinstance(res, CloseHistoryResult) or res.provider_outage:
                     raise RuntimeError("price history provider outage")
-                sip_closes = dict(res.closes)
-                price_cache.update(sip_closes)
+                price_cache.update(res.closes)
                 sip_missing = {str(t).strip().upper() for t in res.missing}
                 sip_ok = True
 
@@ -1443,8 +1440,7 @@ class DailyRunner:
             if to_q:
                 if not sip_ok and _has_yfinance_price_outage(yf_payload):
                     raise RuntimeError("price history provider outage")
-                has_valid_peer = any(not inv([p]) for p in sorted(set(price_cache) - set(to_q)))
-                has_peer = has_valid_peer or bool(governed_bars)
+                has_peer = any(not inv([p]) for p in sorted(set(price_cache) - set(to_q)))
                 reasons_by_tk = {tk: _classify_volatility_reason(price_cache, tk, expected) for tk in to_q}
                 unproven = [
                     tk for tk, rc in reasons_by_tk.items()
@@ -1479,9 +1475,7 @@ class DailyRunner:
         self, signals: list[dict[str, Any]], *,
         prefetched_profiles: Mapping[str, Any] | None = None,
         prefetched_profile_errors: Mapping[str, Any] | None = None,
-        observed_at: datetime | None = None,
     ) -> dict[str, Any]:
-        _ = observed_at
         tickers = sorted({str(s.get("ticker", "")) for s in signals if s.get("ticker")})
         if not tickers:
             return {}
