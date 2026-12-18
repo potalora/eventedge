@@ -240,7 +240,7 @@ def test_cli_run_uses_16_book_matrix_layout_and_preserves_zero_stdout(tmp_path: 
 
         assert cli.main(["status", "--repo-root", str(repo), "--json"]) == 0
         gen0 = json.loads(capsys.readouterr().out)["generations"][0]
-        assert (gen0["total_sessions"], gen0["consecutive_valid_sessions"]) == (1, 1) and "diagnostics" not in gen0
+        assert (gen0["total_sessions"], gen0["consecutive_valid_sessions"]) == (1, 1) and gen0["diagnostics"] == []
         rep = json.loads((repo / "docs" / "reports" / "2026-10-14-gen_001-operational-report.json").read_text(encoding="utf-8"))
         assert len(rep["cohorts"]) == 16 and rep["outcome"] == "clean"
     finally:

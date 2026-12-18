@@ -45,6 +45,14 @@ SCHEMA_NAME: str = "eventedge_generation_db_v3"
 SUPPORTED_READONLY_SCHEMA_VERSIONS: frozenset[int] = frozenset({3})
 DEFAULT_BUSY_TIMEOUT_MS: int = 10000
 
+
+class LegacyGenerationSchemaError(ValueError):
+    """Raised when opening a retired pre-v3 generation database (schema_version 1..v2)."""
+
+    def __init__(self, version: int) -> None:
+        self.version = version
+        super().__init__(f"unsupported generation database schema_version: {version}")
+
 SHARED_TABLES: frozenset[str] = frozenset(
     {
         "schema_metadata",
@@ -523,6 +531,8 @@ class GenerationDB:
                 raise FileNotFoundError(self.path)
             version = self.schema_version()
             if version not in SUPPORTED_READONLY_SCHEMA_VERSIONS:
+                if 1 <= version < min(SUPPORTED_READONLY_SCHEMA_VERSIONS):
+                    raise LegacyGenerationSchemaError(version)
                 raise ValueError(
                     f"unsupported generation database schema_version: {version}"
                 )
@@ -1212,4 +1222,5 @@ __all__ = [
     "ALL_TABLES",
     "DDL_STATEMENTS",
     "GenerationDB",
+    "LegacyGenerationSchemaError",
 ]

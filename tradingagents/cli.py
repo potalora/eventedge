@@ -424,6 +424,7 @@ def _generation_status_payload(
         sessions_limit=sessions_limit,
         config_path=cfg_path,
         expected_config_sha256=gen.config_sha256,
+        allow_legacy_archive=(gen.status == "retired"),
     )
     return {
         "gen_id": gen.gen_id,
@@ -458,7 +459,12 @@ def _cmd_status(args: argparse.Namespace) -> int:
         return 0
     for item in items:
         diag_codes = ",".join(d["code"] for d in item.get("diagnostics", ()))
-        suffix = f" diagnostics={diag_codes}" if diag_codes else ""
+        parts: list[str] = []
+        if item.get("legacy_schema_version") is not None:
+            parts.append(f"legacy_schema=v{item['legacy_schema_version']}")
+        if diag_codes:
+            parts.append(f"diagnostics={diag_codes}")
+        suffix = f" {' '.join(parts)}" if parts else ""
         print(
             f"{item['gen_id']} [{item['status']}] commit={item['git_commit'][:12]} "
             f"sessions={item['total_sessions']} streak={item['consecutive_valid_sessions']} "

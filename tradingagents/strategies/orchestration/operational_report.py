@@ -38,6 +38,7 @@ from tradingagents.strategies.trading_calendar import (
 from tradingagents.strategies.state.generation_db import (
     GENERATION_DB_FILENAME,
     GenerationDB,
+    LegacyGenerationSchemaError,
 )
 from tradingagents.strategies.state.ledger.corporate_actions import (
     _snap_split_fraction,
@@ -1460,6 +1461,7 @@ def read_generation_session_status(
     expected_cohorts: Sequence[str] | None = None,
     config_path: str | Path | None = None,
     expected_config_sha256: str | None = None,
+    allow_legacy_archive: bool = False,
 ) -> dict[str, Any]:
     """Read deterministic generation status & recent sessions via one read-only SQL pass."""
     frozen_profile_invalid = False
@@ -1481,14 +1483,21 @@ def read_generation_session_status(
         "consecutive_valid_sessions": 0,
         "latest_session": None,
         "recent_sessions": [],
+        "diagnostics": [],
     }
     if frozen_profile_invalid:
-        result["diagnostics"] = [{"code": "frozen_profile_invalid"}]
+        result["diagnostics"].append({"code": "frozen_profile_invalid"})
     target = Path(db_path)
     if not target.is_file():
         return result
 
-    db = GenerationDB.open_readonly(target)
+    try:
+        db = GenerationDB.open_readonly(target)
+    except LegacyGenerationSchemaError as exc:
+        if not allow_legacy_archive:
+            raise
+        result["legacy_schema_version"] = exc.version
+        return result
     with db.connect(readonly=True) as conn:
         epoch = _select_epoch_row(conn, generation_id)
         if epoch is not None:
