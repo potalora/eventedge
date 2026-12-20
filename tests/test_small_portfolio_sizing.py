@@ -491,7 +491,7 @@ class TestGen013SizeProfilesAndDefaults:
         default_cfg = GenerationConfig()
         assert default_cfg.risk_gate.min_position_value == 50.0
         assert loaded_profile.risk_gate.min_position_value == 50.0
-        assert loaded_profile == default_cfg
+        assert loaded_profile.risk_gate.global_stop_loss_pct == 0.15
 
 
 class TestGen012ObservedSizingAcrossAllTiers:

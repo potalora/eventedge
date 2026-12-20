@@ -19,7 +19,7 @@ from types import ModuleType
 import zipfile
 
 REAL_DATETIME = clock_module.datetime
-SYMBOLS = ['SPY', 'BIL', 'SHY', 'TLT', 'VTI', 'VT', 'DBA', 'AAPL', 'MSFT', 'GOOGL', 'AMZN', 'META', 'NVDA', 'TSLA', 'JPM']
+SYMBOLS = ['SPY', 'IWM', 'BIL', 'SHY', 'TLT', 'VTI', 'VT', 'DBA', 'AAPL', 'MSFT', 'GOOGL', 'AMZN', 'META', 'NVDA', 'TSLA', 'JPM']
 
 
 def scenario():

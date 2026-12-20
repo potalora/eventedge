@@ -7,11 +7,7 @@
   "bounded_model": "gemini-4-hydrogen",
   "candidate_analysis_workers": 32,
   "enabled_strategies": [
-    "earnings_call",
-    "supply_chain",
-    "govt_contracts",
-    "weather_ag",
-    "commodity_macro"
+    "earnings_call"
   ],
   "execution_mode": "paper",
   "finnhub_reliability": {
@@ -46,13 +42,14 @@
     "bar_max_age_hours": 24,
     "benchmark_symbols": [
       "SPY",
+      "IWM",
       "BIL",
       "VTI",
       "VT"
     ],
     "calendar": "XNYS",
     "commission_per_fill": "0",
-    "cost_model_version": "equity-10bps-act365-v2",
+    "cost_model_version": "equity-25bps-act365-v3",
     "execution_clock_version": "causal-xnys-open-stops-v2",
     "existing_short_missing_borrow_rate": "0.30",
     "idle_cash_yield_rate": "0",
@@ -60,7 +57,7 @@
     "margin_requirement": "1.50",
     "other_fee_per_fill": "0",
     "pricing_version": "raw-alpaca-sip-v1",
-    "slippage_bps": "10"
+    "slippage_bps": "25"
   },
   "portfolio_committee_effort": "high",
   "portfolio_committee_model": "gemini-4-neon",
@@ -77,7 +74,7 @@
   },
   "risk_gate": {
     "daily_loss_limit_pct": 0.03,
-    "global_stop_loss_pct": 0.08,
+    "global_stop_loss_pct": 0.15,
     "long_only": true,
     "max_drawdown_pct": 0.15,
     "max_position_pct": 0.15,

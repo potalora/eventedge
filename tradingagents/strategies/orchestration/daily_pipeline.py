@@ -6,7 +6,7 @@ one ``DataAcquisitionService``, one thread-safe ``LLMAnalyzer``, and lightweight
 """
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
@@ -2554,6 +2554,73 @@ class DailyRunner:
         state.prior_any_by_policy = prior_any
         state.prior_timely_by_policy = prior_timely
 
+    def _build_earnings_liquidity_prefilter(
+        self,
+        state: DailyRunState,
+    ) -> Callable[[Sequence[str]], dict[str, str] | None] | None:
+        """Build a single-call SIP liquidity prefilter for upstream Finnhub news budgeting."""
+        if (
+            "earnings_call" not in self._active_strategy_names
+            or "earnings_call" in self._disabled_strategies
+        ):
+            return None
+        fetch_fn = getattr(self._price_source, "fetch_liquidity_metrics", None)
+        if not callable(fetch_fn):
+            return None
+
+        def _prefilter(tickers: Sequence[str]) -> dict[str, str]:
+            symbols = sorted({str(tk).strip().upper() for tk in tickers if str(tk).strip()})
+            if not symbols:
+                return {}
+            cap = time.monotonic() + 60.0
+            raw_deadline = current_provider_deadline("finnhub")
+            alpaca_deadline = (
+                min(raw_deadline, cap)
+                if raw_deadline is not None and math.isfinite(raw_deadline)
+                else cap
+            )
+            try:
+                with provider_budget("alpaca", alpaca_deadline):
+                    res = fetch_fn(
+                        symbols,
+                        state.session,
+                        lookback_sessions=20,
+                        now=state.processed_at,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "Alpaca SIP upstream liquidity prefilter error (%s) on %s; "
+                    "deferring tradability validation to Phase 3A",
+                    type(exc).__name__,
+                    state.trading_date,
+                )
+                return {}
+            if not isinstance(res, LiquidityCheckResult):
+                return {}
+            if res.provider_outage:
+                logger.warning(
+                    "Alpaca SIP liquidity pre-filter encountered provider outage on %s; "
+                    "deferring tradability validation to Phase 3A",
+                    state.trading_date,
+                )
+                return {}
+            try:
+                return {
+                    str(tk).strip().upper(): "illiquid_or_untradable"
+                    for tk, metrics in res.metrics.items()
+                    if not metrics.passes_liquidity_gate()
+                }
+            except Exception as exc:
+                logger.warning(
+                    "Alpaca SIP liquidity gate evaluation error (%s) on %s; "
+                    "deferring tradability validation to Phase 3A",
+                    type(exc).__name__,
+                    state.trading_date,
+                )
+                return {}
+
+        return _prefilter
+
     def _prefilter_earnings_liquidity(
         self,
         state: DailyRunState,
@@ -2573,6 +2640,14 @@ class DailyRunner:
         )
         if not isinstance(finnhub, Mapping):
             state.earnings_liquidity_exclusions = {}
+            return
+        precomputed = finnhub.get("earnings_liquidity_exclusions")
+        if isinstance(precomputed, Mapping):
+            state.earnings_liquidity_exclusions = {
+                str(tk).strip().upper(): str(reason)
+                for tk, reason in precomputed.items()
+                if str(tk).strip()
+            }
             return
 
         blocked = {
@@ -2617,12 +2692,22 @@ class DailyRunner:
             state.earnings_liquidity_exclusions = None
             return
 
-        res = fetch_fn(
-            sorted(tickers),
-            state.session,
-            lookback_sessions=20,
-            now=state.processed_at,
-        )
+        try:
+            res = fetch_fn(
+                sorted(tickers),
+                state.session,
+                lookback_sessions=20,
+                now=state.processed_at,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Alpaca SIP liquidity pre-filter error (%s) on %s; "
+                "deferring tradability validation to Phase 3A",
+                type(exc).__name__,
+                state.trading_date,
+            )
+            state.earnings_liquidity_exclusions = {}
+            return
         if not isinstance(res, LiquidityCheckResult):
             state.earnings_liquidity_exclusions = None
             return
@@ -2803,6 +2888,16 @@ class DailyRunner:
             self.data_acquisition.fetch_all_data, "prior_earnings_event_keys"
         ):
             fetch_kwargs["prior_earnings_event_keys"] = prior_earnings_event_keys
+        if _accepts_kwarg(
+            self.data_acquisition.fetch_all_data, "earnings_liquidity_prefilter"
+        ):
+            prefilter_fn = self._build_earnings_liquidity_prefilter(state)
+            if prefilter_fn is not None:
+                fetch_kwargs["earnings_liquidity_prefilter"] = prefilter_fn
+        if _accepts_kwarg(
+            self.data_acquisition.fetch_all_data, "blocked_tickers"
+        ):
+            fetch_kwargs["blocked_tickers"] = self.config.blocked_tickers
         state.shared_data = self.data_acquisition.fetch_all_data(
             lookback_start, state.trading_date, **fetch_kwargs
         )

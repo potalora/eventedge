@@ -253,13 +253,19 @@ def test_probe_live_all_pass_with_off_season_noaa_usda(
     )
     _install_mock_http_and_yf(monkeypatch, transport)
 
+    all_five_cfg = repo / "all_five.json"
+    all_five_cfg.write_text(
+        json.dumps({"enabled_strategies": ["earnings_call", "supply_chain", "govt_contracts", "weather_ag", "commodity_macro"]}),
+        encoding="utf-8",
+    )
+
     rc = cli.main(
         [
             "check-sources",
             "--repo-root",
             str(repo),
             "--config-file",
-            str(GEMINI4_PROFILE),
+            str(all_five_cfg),
             "--date",
             winter_date,
             "--probe-live",

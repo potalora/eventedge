@@ -78,7 +78,7 @@ UTC = timezone.utc
 # Spans Mar 2026 -> Mar 2027 across 252 sessions: growing-season boundaries (Apr/Oct),
 # DST flips (Mar/Nov/Mar), 13:00 ET half-days, US holidays, and 2026->2027 rollover.
 DEFAULT_START_DATE = date(2026, 3, 2)
-BENCHMARK_SYMBOLS: tuple[str, ...] = ("SPY", "BIL", "VTI", "VT")
+BENCHMARK_SYMBOLS: tuple[str, ...] = ("SPY", "IWM", "BIL", "VTI", "VT")
 EQUITY_UNIVERSE: tuple[str, ...] = ("AAPL", "MSFT", "AMZN", "NVDA", "CAT", "DE", "LMT", "BA", "ACN", "BAH", "OMC")
 QUARANTINE_TICKER = "QRTN"
 REVERSE_SPLIT_TICKER = "RVSP"
@@ -120,7 +120,7 @@ _UNRESOLVED_AWARD_ISSUER: tuple[str, str] = (
 
 # Compact ticker metadata: (base_price, sector, market_cap, asset_type)
 _TICKER_META: dict[str, tuple[float, str, float, str]] = {
-    "SPY": (540.0, "ETF", 5.0e11, "ETF"), "BIL": (91.5, "ETF", 3.5e10, "ETF"),
+    "SPY": (540.0, "ETF", 5.0e11, "ETF"), "IWM": (215.0, "ETF", 7.0e10, "ETF"), "BIL": (91.5, "ETF", 3.5e10, "ETF"),
     "VTI": (270.0, "ETF", 4.0e11, "ETF"), "VT": (115.0, "ETF", 4.0e10, "ETF"),
     "SHY": (82.0, "ETF", 2.5e10, "ETF"), "TLT": (92.0, "ETF", 5.0e10, "ETF"),
     "AAPL": (195.0, "Technology", 3.1e12, "EQUITY"), "MSFT": (410.0, "Technology", 2.9e12, "EQUITY"),
@@ -442,8 +442,8 @@ class SyntheticMarket:
             if a.action_type == "cash_dividend" and a.cash_per_share is not None
         }
 
-        # Targeted stress events: flash dips (-12.5% low -> resting stops),
-        # strategy stop-loss close dip (-6% close, low -6.5% > -8% resting stop -> check_exit stop_loss),
+        # Targeted stress events: flash dips (-18% low -> -15% resting stops),
+        # strategy stop-loss close dip (-13% close, low -13.5% > -15% resting stop -> check_exit -12% stop_loss),
         # and >5% overnight open gaps on T+1 odd sessions -> max_open_chase_pct rejections.
         flash_dip_targets: set[tuple[str, date]] = set()
         strategy_stop_targets: set[tuple[str, date]] = set()
@@ -502,16 +502,16 @@ class SyntheticMarket:
                     gap = 0.075
                 open_px = max(1.0, raw_close * (1.0 + gap))
                 if (tk, day) in strategy_stop_targets and day in active_set:
-                    # -6% close dip staying above -8% resting stop -> triggers EarningsCallStrategy.check_exit stop_loss
-                    close_px = max(1.0, open_px * 0.94)
+                    # -13% close dip staying above -15% resting stop -> triggers EarningsCallStrategy.check_exit (-12%) stop_loss
+                    close_px = max(1.0, open_px * 0.87)
                     high_px = open_px * 1.005
-                    low_px = max(0.50, open_px * 0.935)
+                    low_px = max(0.50, open_px * 0.865)
                 else:
                     close_px = max(1.0, open_px * (1.0 + drift + tk_rng.gauss(0.0, vol)))
                     high_px = max(open_px, close_px) * (1.0 + abs(tk_rng.gauss(0.006, 0.004)))
                     low_px = max(0.50, min(open_px, close_px) * (1.0 - abs(tk_rng.gauss(0.006, 0.004))))
                     if (tk, day) in flash_dip_targets and day in active_set:
-                        low_px = max(0.50, min(low_px, open_px * 0.875))
+                        low_px = max(0.50, min(low_px, open_px * 0.82))
 
                 div_amt = float(div_lookup.get((tk, day), Decimal("0")))
                 adj_close = max(0.50, adj_close * (1.0 + ((close_px + div_amt) / max(0.01, raw_close)) - 1.0))
@@ -1438,6 +1438,7 @@ class SoakReport:
 def build_soak_generation_config(layout: str, *, long_only: bool | None = None) -> GenerationConfig:
     """Build a typed ``GenerationConfig`` matching production defaults for ``layout``."""
     raw = DEFAULT_GENERATION_CONFIG.to_dict()
+    raw["risk_gate"]["global_stop_loss_pct"] = 0.15
     raw["cohort_layout"] = layout
     if layout == "isolated":
         raw["isolated_horizon"] = "3m"

@@ -56,13 +56,7 @@ GEMINI4_PROFILE = REPO_ROOT / "config" / "profiles" / "gemini4-clean.json"
 class TestGenerationConfig:
     def test_gemini4_clean_profile_matches_exact_contract(self) -> None:
         _, cfg, _ = read_generation_config_bytes(GEMINI4_PROFILE)
-        assert cfg.enabled_strategies == (
-            "earnings_call",
-            "supply_chain",
-            "govt_contracts",
-            "weather_ag",
-            "commodity_macro",
-        )
+        assert cfg.enabled_strategies == ("earnings_call",)
         assert cfg.thesis_model == "gemini-4-neon"
         assert cfg.thesis_effort == "high"
         assert cfg.portfolio_committee_model == "gemini-4-neon"
@@ -74,10 +68,10 @@ class TestGenerationConfig:
         pl = cfg.paper_ledger
         assert pl.calendar == "XNYS"
         assert pl.pricing_version == "raw-alpaca-sip-v1"
-        assert pl.cost_model_version == "equity-10bps-act365-v2"
+        assert pl.cost_model_version == "equity-25bps-act365-v3"
         assert pl.execution_clock_version == "causal-xnys-open-stops-v2"
-        assert pl.benchmark_symbols == ("SPY", "BIL", "VTI", "VT")
-        assert pl.slippage_bps == "10"
+        assert pl.benchmark_symbols == ("SPY", "IWM", "BIL", "VTI", "VT")
+        assert pl.slippage_bps == "25"
         assert pl.commission_per_fill == "0"
         assert pl.other_fee_per_fill == "0"
         assert pl.margin_requirement == "1.50"
@@ -85,6 +79,7 @@ class TestGenerationConfig:
         assert pl.idle_cash_yield_rate == "0"
         assert pl.margin_financing_rate == "0"
         assert pl.bar_max_age_hours == 24
+        assert cfg.risk_gate.global_stop_loss_pct == 0.15
 
         pp = cfg.portfolio_policy
         assert pp.version == "portfolio_policy_v2"
@@ -100,7 +95,9 @@ class TestGenerationConfig:
         ss = cfg.short_selling
         assert ss.borrow_cost_reject_above == 0.05
 
-        assert cfg == DEFAULT_GENERATION_CONFIG
+        # Python GenerationConfig defaults stay untouched for historical gen replay hashes
+        assert DEFAULT_GENERATION_CONFIG.paper_ledger.slippage_bps == "10"
+        assert DEFAULT_GENERATION_CONFIG.paper_ledger.benchmark_symbols == ("SPY", "BIL", "VTI", "VT")
 
     def test_roundtrip_canonical_json_and_sha256_pinning(self, tmp_path: Path) -> None:
         _, cfg, _ = read_generation_config_bytes(GEMINI4_PROFILE)

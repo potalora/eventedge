@@ -11,7 +11,7 @@ sibling strategies or invalidates clean Tier-1 accounting.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import date, datetime, timedelta, timezone
 import inspect
@@ -35,7 +35,10 @@ from tradingagents.strategies.data_sources.registry import (
 )
 from tradingagents.strategies.data_sources.request_policy import provider_budget
 from tradingagents.strategies.http_client import get_http_client, strip_url_query
-from tradingagents.strategies.modules.earnings_call import earnings_priority_key
+from tradingagents.strategies.modules.earnings_call import (
+    compute_eps_surprise_pct,
+    earnings_priority_key,
+)
 from tradingagents.strategies.modules.supply_chain import get_supply_chain_universe
 from tradingagents.strategies.modules.weather_ag import AG_TICKERS_FULL
 from tradingagents.strategies.orchestration._io import SOURCE_TAXONOMY
@@ -43,18 +46,20 @@ from tradingagents.strategies.orchestration.trading_calendar import (
     exchange_date,
     is_session,
     latest_completed_session,
+    previous_session,
     session_close,
 )
 
 logger = logging.getLogger(__name__)
 
+# Market/regime proxies always required for _build_regime_model().
+YAHOO_REGIME_CORE_TICKERS: tuple[str, ...] = ("SPY", "SHY", "TLT")
+
 # Derived from market/regime proxies plus the full weather_ag ticker universe
 # (19 live tickers; single source of truth via AG_TICKERS_FULL).
 YAHOO_RESEARCH_CORE_TICKERS: tuple[str, ...] = (
-    "SPY",
-    "SHY",
-    "TLT",
-) + tuple(AG_TICKERS_FULL.values())
+    YAHOO_REGIME_CORE_TICKERS + tuple(AG_TICKERS_FULL.values())
+)
 
 # Canonical mapping from runtime data-source keys to _io.SOURCE_TAXONOMY names.
 _SOURCE_TAXONOMY_ALIASES: dict[str, str] = {
@@ -113,16 +118,6 @@ def _has_valid_numeric_eps_surprise(record: Mapping[str, Any]) -> bool:
     actual = _finite_float(record.get("epsActual"))
     estimate = _finite_float(record.get("epsEstimate"))
     return actual is not None and estimate is not None
-
-
-def _eps_surprise_magnitude(record: Mapping[str, Any]) -> float:
-    actual = _finite_float(record.get("epsActual"))
-    estimate = _finite_float(record.get("epsEstimate"))
-    if actual is None or estimate is None:
-        return -1.0
-    diff = abs(actual - estimate)
-    denom = max(abs(estimate), 0.10)
-    return diff / denom
 
 
 def _fetch_timeout_s() -> float:
@@ -852,6 +847,10 @@ class DataAcquisitionService:
         self.price_cache: dict[str, pd.DataFrame] = {}
         self.last_source_status: dict[str, dict[str, Any]] = {}
 
+    def _enabled_strategies(self) -> tuple[str, ...]:
+        enabled, _ = _extract_enabled_and_registry_cfg(self.config)
+        return tuple(str(s) for s in enabled)
+
     def fetch_all_data(
         self,
         start_date: str,
@@ -862,6 +861,8 @@ class DataAcquisitionService:
         acquisition_purpose: str = "decision",
         fetcher_overrides: Mapping[str, Any] | None = None,
         prior_earnings_event_keys: Collection[str] | None = None,
+        earnings_liquidity_prefilter: Callable[[Sequence[str]], Mapping[str, str] | None] | None = None,
+        blocked_tickers: Collection[str] | None = None,
     ) -> dict[str, Any]:
         """Fetch all Tier-2 research data once per session with circuit-breaker isolation."""
         acquisition_start = time.monotonic()
@@ -885,7 +886,12 @@ class DataAcquisitionService:
 
         overrides = dict(fetcher_overrides or {})
         available = set(self.registry.available_sources())
-        requested = set(needed_sources or {"yfinance", "fred", "finnhub", "usaspending", "noaa", "usda", "drought_monitor", "cftc"})
+        if needed_sources is not None:
+            requested = set(needed_sources)
+        elif self.config is not None:
+            requested = set(_required_tier2_sources(self._enabled_strategies()))
+        else:
+            requested = {"yfinance", "fred", "finnhub", "usaspending", "noaa", "usda", "drought_monitor", "cftc"}
         for req_name in requested:
             if canonical_taxonomy_source(req_name) in SOURCE_TAXONOMY.accounting_sources:
                 raise ValueError(
@@ -946,6 +952,14 @@ class DataAcquisitionService:
                 finnhub_fetcher, "prior_earnings_event_keys"
             ):
                 finnhub_kwargs["prior_earnings_event_keys"] = prior_earnings_event_keys
+            if earnings_liquidity_prefilter is not None and _accepts_kwarg(
+                finnhub_fetcher, "liquidity_prefilter"
+            ):
+                finnhub_kwargs["liquidity_prefilter"] = earnings_liquidity_prefilter
+            if blocked_tickers is not None and _accepts_kwarg(
+                finnhub_fetcher, "blocked_tickers"
+            ):
+                finnhub_kwargs["blocked_tickers"] = blocked_tickers
             api_tasks["finnhub"] = (
                 _acquire,
                 ("finnhub", finnhub_fetcher, (end_date,), finnhub_kwargs),
@@ -1123,7 +1137,11 @@ class DataAcquisitionService:
             logger.warning("yfinance research source not available")
             return {}
 
-        core_tickers = list(YAHOO_RESEARCH_CORE_TICKERS)
+        core_tickers = (
+            list(YAHOO_RESEARCH_CORE_TICKERS)
+            if "weather_ag" in self._enabled_strategies()
+            else list(YAHOO_REGIME_CORE_TICKERS)
+        )
         core_ticker_set = set(core_tickers)
         result: dict[str, Any] = {}
         failures: list[str] = []
@@ -1188,12 +1206,17 @@ class DataAcquisitionService:
         max_workflow_budget_s: float | None = None,
         *,
         prior_earnings_event_keys: Collection[str] | None = None,
+        liquidity_prefilter: Callable[[Sequence[str]], Mapping[str, str] | None] | None = None,
+        blocked_tickers: Collection[str] | None = None,
+        lookback_days: int | None = None,
+        include_supply_chain: bool | None = None,
     ) -> dict[str, Any]:
-        """Fetch Finnhub earnings + supply-chain news/peers.
+        """Fetch Finnhub earnings + optional supply-chain news/peers.
 
         Prioritizes earnings by EPS surprise magnitude and liquidity (never
-        alphabetically) and retains valid numeric EPS surprises even when
-        Finnhub returns 0 news articles.
+        alphabetically), filters illiquid tickers upstream of the news budget
+        when a liquidity_prefilter is supplied, and retains valid numeric EPS
+        surprises even when Finnhub returns 0 news articles.
         """
         source = self.registry.get("finnhub")
         if source is None:
@@ -1204,13 +1227,26 @@ class DataAcquisitionService:
             raise ValueError("finnhub_acquisition must be a mapping")
         earnings_news_budget = settings.get("earnings_news_budget", 10)
         earnings_article_budget = settings.get("earnings_article_budget", 5)
+        resolved_lookback = (
+            lookback_days
+            if lookback_days is not None
+            else settings.get("earnings_lookback_days", 3)
+        )
         if (
             type(earnings_news_budget) is not int
             or type(earnings_article_budget) is not int
+            or type(resolved_lookback) is not int
             or earnings_news_budget < 0
             or earnings_article_budget < 0
+            or resolved_lookback < 0
         ):
-            raise ValueError("Finnhub acquisition budgets must be nonnegative integers")
+            raise ValueError("Finnhub acquisition budgets and lookback must be nonnegative integers")
+
+        run_supply_chain = (
+            bool(include_supply_chain)
+            if include_supply_chain is not None
+            else ("supply_chain" in self._enabled_strategies())
+        )
 
         result: dict[str, Any] = {}
         failures: list[str] = []
@@ -1229,9 +1265,14 @@ class DataAcquisitionService:
 
         deadline = source.new_workflow_deadline(max_budget_s=max_workflow_budget_s)
         date_to = trading_date
-        date_from = (
-            datetime.strptime(trading_date, "%Y-%m-%d") - timedelta(days=7)
-        ).strftime("%Y-%m-%d")
+        session_date = date.fromisoformat(trading_date)
+        raw_from = session_date - timedelta(days=resolved_lookback)
+        if resolved_lookback > 0:
+            prev_sess = previous_session(session_date)
+            if prev_sess < raw_from:
+                raw_from = prev_sess
+        date_from = raw_from.isoformat()
+        sc_date_from = (session_date - timedelta(days=7)).isoformat()
 
         # 1. Earnings calendar — rank by EPS surprise magnitude & liquidity (NOT alphabetical!)
         raw_earnings = _acquire(
@@ -1268,7 +1309,6 @@ class DataAcquisitionService:
             if prior_earnings_event_keys
             else frozenset()
         )
-        session_date = date.fromisoformat(trading_date)
         fresh_ranked_earnings: list[dict[str, Any]] = []
         for rec in ranked_earnings:
             is_prior = False
@@ -1290,7 +1330,51 @@ class DataAcquisitionService:
                 fresh_ranked_earnings.append(rec)
 
         earnings_news_skipped_prior = len(ranked_earnings) - len(fresh_ranked_earnings)
-        news_candidates = fresh_ranked_earnings[:earnings_news_budget]
+        blocked_set = {
+            str(tk).strip().upper()
+            for tk in (blocked_tickers or ())
+            if str(tk).strip()
+        }
+        liquidity_exclusions: dict[str, str] | None = None
+        if liquidity_prefilter is not None:
+            candidate_syms = sorted(
+                {
+                    rec["symbol"]
+                    for rec in fresh_ranked_earnings
+                    if rec["symbol"] and rec["symbol"] not in blocked_set
+                }
+            )
+            if candidate_syms:
+                try:
+                    raw_exclusions = liquidity_prefilter(candidate_syms)
+                except Exception as exc:
+                    logger.warning(
+                        "Upstream earnings liquidity prefilter failed (%s); deferring to Phase 3A",
+                        type(exc).__name__,
+                    )
+                    raw_exclusions = {}
+                if isinstance(raw_exclusions, Mapping):
+                    liquidity_exclusions = {
+                        str(tk).strip().upper(): str(reason).strip()
+                        for tk, reason in raw_exclusions.items()
+                        if str(tk).strip() and str(reason).strip()
+                    }
+                else:
+                    liquidity_exclusions = {}
+            else:
+                liquidity_exclusions = {}
+            result["earnings_liquidity_exclusions"] = dict(liquidity_exclusions)
+
+        illiquid_set = set(liquidity_exclusions) if liquidity_exclusions is not None else set()
+        non_blocked_fresh = [
+            rec for rec in fresh_ranked_earnings if rec["symbol"] not in blocked_set
+        ]
+        earnings_news_skipped_blocked = len(fresh_ranked_earnings) - len(non_blocked_fresh)
+        eligible_for_news = [
+            rec for rec in non_blocked_fresh if rec["symbol"] not in illiquid_set
+        ]
+        earnings_news_skipped_illiquid = len(non_blocked_fresh) - len(eligible_for_news)
+        news_candidates = eligible_for_news[:earnings_news_budget]
         news_candidate_keys = {
             (r["symbol"], r["date"], r.get("year"), r.get("quarter"))
             for r in news_candidates
@@ -1343,7 +1427,7 @@ class DataAcquisitionService:
                         "eps_estimate": rec.get("epsEstimate"),
                         "revenue_actual": rec.get("revenueActual"),
                         "revenue_estimate": rec.get("revenueEstimate"),
-                        "eps_surprise_pct": round(_eps_surprise_magnitude(rec), 6)
+                        "eps_surprise_pct": compute_eps_surprise_pct(rec)
                         if _has_valid_numeric_eps_surprise(rec)
                         else None,
                         **({"published_at": max(pub_times)} if pub_times else {"observed_at": cal_observed}),
@@ -1365,7 +1449,7 @@ class DataAcquisitionService:
                         "eps_estimate": rec.get("epsEstimate"),
                         "revenue_actual": rec.get("revenueActual"),
                         "revenue_estimate": rec.get("revenueEstimate"),
-                        "eps_surprise_pct": round(_eps_surprise_magnitude(rec), 6),
+                        "eps_surprise_pct": compute_eps_surprise_pct(rec),
                         "observed_at": cal_observed,
                     }
                 )
@@ -1373,35 +1457,37 @@ class DataAcquisitionService:
         if transcripts:
             result["transcripts"] = transcripts
 
-        # 2. Supply chain disruption news & peer relationships
-        sc_symbols = _resolve_supply_chain_universe(self.ar_config)
-        all_news: list[dict[str, Any]] = []
-        for symbol in sc_symbols:
-            news = _acquire(
-                "company_news",
-                source.fetch_company_news,
-                symbol,
-                date_from,
-                date_to,
-                deadline=deadline,
-            )
-            for article in news or []:
-                if isinstance(article, Mapping):
-                    all_news.append(dict(article, symbol=symbol))
-        if all_news:
-            result["disruption_news"] = all_news
+        # 2. Supply chain disruption news & peer relationships (skipped when disabled)
+        sc_symbols: list[str] = []
+        if run_supply_chain:
+            sc_symbols = _resolve_supply_chain_universe(self.ar_config)
+            all_news: list[dict[str, Any]] = []
+            for symbol in sc_symbols:
+                news = _acquire(
+                    "company_news",
+                    source.fetch_company_news,
+                    symbol,
+                    sc_date_from,
+                    date_to,
+                    deadline=deadline,
+                )
+                for article in news or []:
+                    if isinstance(article, Mapping):
+                        all_news.append(dict(article, symbol=symbol))
+            if all_news:
+                result["disruption_news"] = all_news
 
-        chains: dict[str, list[str]] = {}
-        peer_batches = _acquire(
-            "peers", source.fetch_supply_chains, sc_symbols, deadline=deadline
-        )
-        if isinstance(peer_batches, Mapping):
-            for symbol, peers in peer_batches.items():
-                chains[symbol] = [
-                    p["ticker"] for p in (peers or []) if isinstance(p, Mapping) and p.get("ticker")
-                ]
-        if chains:
-            result["supply_chains"] = chains
+            chains: dict[str, list[str]] = {}
+            peer_batches = _acquire(
+                "peers", source.fetch_supply_chains, sc_symbols, deadline=deadline
+            )
+            if isinstance(peer_batches, Mapping):
+                for symbol, peers in peer_batches.items():
+                    chains[symbol] = [
+                        p["ticker"] for p in (peers or []) if isinstance(p, Mapping) and p.get("ticker")
+                    ]
+            if chains:
+                result["supply_chains"] = chains
 
         if failures:
             result["error"] = "; ".join(failures)
@@ -1419,6 +1505,8 @@ class DataAcquisitionService:
             "earnings_discovered": len(valid_earnings),
             "earnings_news_queried": len(news_candidates),
             "earnings_news_skipped_prior": earnings_news_skipped_prior,
+            "earnings_news_skipped_blocked": earnings_news_skipped_blocked,
+            "earnings_news_skipped_illiquid": earnings_news_skipped_illiquid,
             "earnings_emitted": len(transcripts),
         }
         return result

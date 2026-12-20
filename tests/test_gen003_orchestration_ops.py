@@ -244,20 +244,16 @@ def test_generation_config_validates_gemini4_clean_profile():
     digest = hashlib.sha256(raw).hexdigest()
     assert actual_digest == digest
     assert isinstance(config, GenerationConfig)
-    assert config.enabled_strategies == (
-        "earnings_call",
-        "supply_chain",
-        "govt_contracts",
-        "weather_ag",
-        "commodity_macro",
-    )
+    assert config.enabled_strategies == ("earnings_call",)
     assert "award_attribution_policy" not in asdict(config)
 
 
 def test_gemini4_clean_applies_without_award_attribution_policy():
     profile_path = REPO_ROOT / "config" / "profiles" / "gemini4-clean.json"
     _, loaded, _ = read_generation_config_bytes(profile_path, allow_legacy_keys=False)
-    assert loaded == DEFAULT_GENERATION_CONFIG
+    assert loaded.enabled_strategies == ("earnings_call",)
+    assert loaded.paper_ledger.slippage_bps == "25"
+    assert loaded.paper_ledger.benchmark_symbols == ("SPY", "IWM", "BIL", "VTI", "VT")
     assert not hasattr(loaded, "award_attribution_policy")
 
 

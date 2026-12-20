@@ -785,8 +785,8 @@ class TestIsolatedConfigAndLayout:
     def test_generation_config_defaults_roundtrip_and_backwards_compat(self) -> None:
         _, loaded_profile, _ = read_generation_config_bytes(GEMINI4_PROFILE)
         default_cfg = GenerationConfig()
-        assert loaded_profile == default_cfg
-        assert loaded_profile.canonical_json() == default_cfg.canonical_json()
+        assert loaded_profile.enabled_strategies == ("earnings_call",)
+        assert GenerationConfig.from_dict(loaded_profile.to_dict()) == loaded_profile
         assert default_cfg.cohort_layout == "matrix"
         assert default_cfg.isolated_horizon == "3m"
         assert default_cfg.search_mode == "push"

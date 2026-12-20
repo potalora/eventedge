@@ -40,20 +40,37 @@ def _eps_pair(item: Mapping[str, Any]) -> tuple[float | None, float | None]:
     return eps_actual, eps_estimate
 
 
-def _eps_surprise_magnitude(item: Mapping[str, Any]) -> float | None:
-    """Return fractional absolute EPS surprise magnitude, or None if unavailable."""
+EPS_SURPRISE_DENOM_FLOOR: float = 0.25
+DEFAULT_STOP_LOSS_PCT: float = 0.12
+
+
+def compute_eps_surprise_fraction(item: Mapping[str, Any]) -> float | None:
+    """Return signed fractional EPS surprise using canonical denominator floor."""
     eps_actual, eps_estimate = _eps_pair(item)
     if eps_actual is not None and eps_estimate is not None:
-        denom = max(abs(eps_estimate), 0.10)
-        if denom > 0.0:
-            return abs(eps_actual - eps_estimate) / denom
+        denom = max(abs(eps_estimate), EPS_SURPRISE_DENOM_FLOOR)
+        return (eps_actual - eps_estimate) / denom
     pct = _finite_float(item.get("eps_surprise_pct"))
     if pct is not None:
-        return abs(pct) / 100.0
+        return pct / 100.0
     meta = item.get("metadata")
     if isinstance(meta, Mapping):
-        return _eps_surprise_magnitude(meta)
+        return compute_eps_surprise_fraction(meta)
     return None
+
+
+def compute_eps_surprise_pct(item: Mapping[str, Any]) -> float | None:
+    """Return signed percentage EPS surprise (e.g. 25.0 for +25%), or None."""
+    frac = compute_eps_surprise_fraction(item)
+    if frac is None:
+        return None
+    return round(frac * 100.0, 2)
+
+
+def _eps_surprise_magnitude(item: Mapping[str, Any]) -> float | None:
+    """Return fractional absolute EPS surprise magnitude, or None if unavailable."""
+    frac = compute_eps_surprise_fraction(item)
+    return abs(frac) if frac is not None else None
 
 
 _LIQUIDITY_KEYS = (
@@ -150,6 +167,7 @@ class EarningsCallStrategy:
         return {
             "hold_days": hp["hold_days_default"],
             "max_positions": 4,
+            "stop_loss_pct": DEFAULT_STOP_LOSS_PCT,
         }
 
     def screen(self, data: dict, date: str, params: dict) -> list[Candidate]:
@@ -260,12 +278,14 @@ class EarningsCallStrategy:
             score = 0.5
             if has_numeric_surprise:
                 assert eps_actual is not None and eps_estimate is not None
-                surprise = (eps_actual - eps_estimate) / max(abs(eps_estimate), 0.10)
+                surprise = (eps_actual - eps_estimate) / max(
+                    abs(eps_estimate), EPS_SURPRISE_DENOM_FLOOR
+                )
                 metadata.update(
                     {
                         "eps_actual": eps_actual,
                         "eps_estimate": eps_estimate,
-                        "eps_surprise_pct": round(surprise * 100, 2),
+                        "eps_surprise_pct": round(surprise * 100.0, 2),
                     }
                 )
                 if has_nonzero_surprise:
@@ -345,9 +365,14 @@ class EarningsCallStrategy:
         hold_days = params.get("hold_days", 20)
         if holding_days >= hold_days:
             return True, "hold_period"
-        # Stop loss at 5%
-        if entry_price > 0:
+        # Configurable close-to-close tail stop (default 12% so normal post-earnings
+        # volatility is not whipsawed by a tight 5% threshold; None disables it).
+        raw_stop = params.get("stop_loss_pct", DEFAULT_STOP_LOSS_PCT)
+        if raw_stop is not None and entry_price > 0:
+            stop_pct = _finite_float(raw_stop)
+            if stop_pct is None or stop_pct <= 0.0:
+                raise ValueError("stop_loss_pct must be a positive finite float or None")
             pnl_pct = (1 if direction == "long" else -1) * (current_price - entry_price) / entry_price
-            if pnl_pct < -0.05:
+            if pnl_pct < -stop_pct:
                 return True, "stop_loss"
         return False, ""

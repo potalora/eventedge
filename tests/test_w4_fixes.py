@@ -569,6 +569,10 @@ def test_earnings_call_check_exit_guards_nonpositive_entry_price():
     assert strat.check_exit("AAPL", -10.0, 100.0, 5, {}, {}) == (False, "")
     assert strat.check_exit("AAPL", 0.0, 100.0, 20, {}, {}) == (True, "hold_period")
     assert strat.check_exit("AAPL", 100.0, 94.0, 5, {}, {}, direction="long") == (
+        False,
+        "",
+    )
+    assert strat.check_exit("AAPL", 100.0, 87.0, 5, {}, {}, direction="long") == (
         True,
         "stop_loss",
     )

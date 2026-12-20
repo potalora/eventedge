@@ -398,9 +398,9 @@ class TestUpstreamAdmissionAndFiveStrategies:
         assert finnhub_payload["coverage"]["earnings_news_skipped_prior"] == 2
         assert finnhub_payload["coverage"]["earnings_emitted"] == 5
 
-        # Unconditional $0.10 denominator floor in BOTH snake_case and camelCase
-        assert _eps_surprise_magnitude({"eps_actual": 0.04, "eps_estimate": 0.01}) == pytest.approx(0.30)
-        assert _eps_surprise_magnitude({"epsActual": 0.04, "epsEstimate": 0.01}) == pytest.approx(0.30)
+        # Unconditional $0.25 denominator floor in BOTH snake_case and camelCase
+        assert _eps_surprise_magnitude({"eps_actual": 0.04, "eps_estimate": 0.01}) == pytest.approx(0.12)
+        assert _eps_surprise_magnitude({"epsActual": 0.04, "epsEstimate": 0.01}) == pytest.approx(0.12)
 
         # Strategy screen preserves prior_evaluated in discovered, excludes illiquid TINY, admits FRESH1+FRESH2
         strat = EarningsCallStrategy()
@@ -422,7 +422,7 @@ class TestUpstreamAdmissionAndFiveStrategies:
             "FRESH2": "admitted",
             "TINY": "illiquid_or_untradable",
         }
-        # Verify screen() also applied $0.10 floor (30.0%, NOT 300.0%) and preserved eps_estimate != 0.0 guard
+        # Verify screen() also applied $0.25 floor (12.0%, NOT 300.0%) and preserved eps_estimate != 0.0 guard
         tiny_only = strat.screen(
             {
                 "finnhub": {
@@ -436,7 +436,7 @@ class TestUpstreamAdmissionAndFiveStrategies:
             {"analysis_budget": 4},
         )
         assert [c.ticker for c in tiny_only] == ["TINY"]
-        assert tiny_only[0].metadata["eps_surprise_pct"] == 30.0
+        assert tiny_only[0].metadata["eps_surprise_pct"] == 12.0
 
     def test_supply_chain_breaks_alphabetical_lockup_across_sessions(self) -> None:
         universe = ["AAPL", "AMD", "AMZN", "AVGO", "BA", "CAT"]
