@@ -24,9 +24,13 @@ BASE_URL = "https://api.usaspending.gov/api/v2/"
 DEFAULT_MIN_AMOUNT = 50_000_000
 DEFAULT_MAX_PAGES = 200
 MAX_PAGES_LIMIT = 1000
-DEFAULT_MAX_DETAIL_LOOKUPS = 100
+DEFAULT_MAX_DETAIL_LOOKUPS = 300
 DEFAULT_MIN_BUDGET_SECONDS = 120.0
 _FALLBACK_SECONDS_PER_REQUEST = 0.5
+
+
+class _RecipientIdentityMismatchError(ValueError):
+    """Raised when award-detail recipient identity conflicts with search metadata."""
 
 
 def _validate_min_amount(min_amount: float | None) -> float | None:
@@ -116,7 +120,7 @@ class USASpendingSource:
     requires_api_key: bool = False
 
     def __init__(self) -> None:
-        self._cache: dict[str, Any] = {}
+        pass
 
     # ------------------------------------------------------------------
     # Protocol methods
@@ -302,8 +306,18 @@ class USASpendingSource:
         }
 
         try:
+            body_chunks: list[bytes] = []
+
+            def _read_search_body(resp: Any) -> None:
+                body_chunks[:] = [
+                    read_bounded_response(
+                        resp, provider="usaspending", max_bytes=8 * 1024 * 1024
+                    )
+                ]
+
             resp = provider_request("usaspending", "POST",
                 f"{BASE_URL}search/spending_by_award/",
+                response_validator=_read_search_body,
                 json=payload,
                 timeout=30,
                 stream=True,
@@ -312,7 +326,13 @@ class USASpendingSource:
                 if resp.status_code != 200:
                     logger.warning("USASpending search returned %d", resp.status_code)
                     raise SourceFetchError("USASpending request failed", reason_code="http_error", http_status=resp.status_code)
-                raw = read_bounded_response(resp, provider="usaspending", max_bytes=8 * 1024 * 1024)
+                raw = (
+                    body_chunks[0]
+                    if body_chunks
+                    else read_bounded_response(
+                        resp, provider="usaspending", max_bytes=8 * 1024 * 1024
+                    )
+                )
             finally:
                 resp.close()
 
@@ -387,6 +407,7 @@ class USASpendingSource:
             "resolved": resolved,
             "unresolved": len(records) - resolved,
             "lookup_failures": sum(row.get("recipient_identity_status") == "lookup_failed" for row in records),
+            "identity_mismatches": sum(row.get("recipient_identity_status") == "identity_mismatch" for row in records),
             "crosswalk_version": CROSSWALK_VERSION,
         }
         if detail_state is not None:
@@ -435,35 +456,54 @@ class USASpendingSource:
 
         url = f"{BASE_URL}awards/{quote(str(native_key), safe='')}/"
         try:
+            detail_chunks: list[bytes] = []
+
+            def _read_detail_body(resp: Any) -> None:
+                detail_chunks[:] = [
+                    read_bounded_response(
+                        resp, provider="usaspending", max_bytes=2 * 1024 * 1024
+                    )
+                ]
+
             response = provider_request("usaspending", "GET", url, timeout=30, stream=True,
-                                        return_statuses=(404,))
+                                        return_statuses=(404,), response_validator=_read_detail_body)
             try:
                 if response.status_code == 404:
                     return
                 if response.status_code != 200:
-                    raise ValueError("identity lookup unavailable")
-                raw = read_bounded_response(response, provider="usaspending", max_bytes=2 * 1024 * 1024)
+                    raise SourceFetchError(
+                        "USASpending identity lookup unavailable",
+                        reason_code="http_error",
+                        http_status=response.status_code,
+                    )
+                raw = (
+                    detail_chunks[0]
+                    if detail_chunks
+                    else read_bounded_response(
+                        response, provider="usaspending", max_bytes=2 * 1024 * 1024
+                    )
+                )
             finally:
                 response.close()
             detail = json.loads(raw)
             recipient = detail.get("recipient") if isinstance(detail, dict) else None
             if not isinstance(recipient, dict):
-                raise ValueError("identity detail invalid")
+                raise TypeError("identity detail invalid")
             if (contract.get("generated_internal_id") and
                     detail.get("generated_unique_award_id") != contract["generated_internal_id"]):
-                raise ValueError("award identity mismatch")
+                raise _RecipientIdentityMismatchError("award identity mismatch")
             if contract.get("internal_id") is not None and (
                     type(detail.get("id")) is not int or detail["id"] != contract["internal_id"]):
-                raise ValueError("award internal identity mismatch")
+                raise _RecipientIdentityMismatchError("award internal identity mismatch")
             uei = native_uei(recipient.get("recipient_uei"))
             if (not uei or (contract["recipient_uei"] and contract["recipient_uei"] != uei)
                     or (contract["recipient_id"] and contract["recipient_id"] != recipient.get("recipient_hash"))):
-                raise ValueError("recipient identity mismatch")
+                raise _RecipientIdentityMismatchError("recipient identity mismatch")
             parent = recipient.get("parent_recipient_uei")
             if isinstance(parent, str) and not parent.strip():
                 parent = None
             if parent is not None and not native_uei(parent):
-                raise ValueError("parent identity invalid")
+                raise _RecipientIdentityMismatchError("parent identity invalid")
             raw_parent_name = recipient.get("parent_recipient_name")
             parent_name = raw_parent_name.strip() if isinstance(raw_parent_name, str) else ""
             search_had_uei = bool(contract["recipient_uei"])
@@ -487,7 +527,9 @@ class USASpendingSource:
                     and not distinct_parent_name
                 ):
                     detail_state["recipient_seen"].add(recipient_key)
-        except Exception:
+        except _RecipientIdentityMismatchError:
+            contract["recipient_identity_status"] = "identity_mismatch"
+        except (SourceFetchError, json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError):
             # Award acquisition remains complete. Attribution is separately
             # incomplete and cannot create an actionable issuer or guessed ID.
             contract["recipient_identity_status"] = "lookup_failed"
@@ -508,7 +550,7 @@ class USASpendingSource:
             days_back: How many days back to search.
             as_of: Reference date string (YYYY-MM-DD). Defaults to today if None.
             max_pages: Bounded page cap for exhaustive window pagination (default 200).
-            max_detail_lookups: Per-run cap on unresolved award detail lookups (default 100).
+            max_detail_lookups: Per-run cap on unresolved award detail lookups (default 300).
             budget_seconds: Optional budget cap in seconds (never extends an active outer budget).
 
         Returns:
@@ -518,15 +560,12 @@ class USASpendingSource:
         max_pages = _validate_max_pages(max_pages)
         max_detail_lookups = _validate_max_detail_lookups(max_detail_lookups)
         budget_seconds = _validate_budget_seconds(budget_seconds)
-        cache_key = f"recent_large|{min_amount}|{days_back}|{as_of}|{max_pages}|{max_detail_lookups}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
 
         ref_date = datetime.strptime(as_of, "%Y-%m-%d") if as_of else datetime.fromisoformat(current_session_date())
         date_from = (ref_date - timedelta(days=days_back)).strftime("%Y-%m-%d")
         date_to = ref_date.strftime("%Y-%m-%d")
 
-        results = self.search_contracts(
+        return self.search_contracts(
             date_from=date_from,
             date_to=date_to,
             min_amount=min_amount,
@@ -534,24 +573,6 @@ class USASpendingSource:
             max_detail_lookups=max_detail_lookups,
             budget_seconds=budget_seconds,
         )
-        cov = getattr(results, "coverage", None)
-        attr_cov = cov.get("issuer_attribution") if isinstance(cov, dict) else None
-        lookup_failures = (
-            int(attr_cov.get("lookup_failures", 0))
-            if isinstance(attr_cov, dict)
-            else sum(row.get("recipient_identity_status") == "lookup_failed" for row in results)
-        )
-        if lookup_failures == 0:
-            self._cache[cache_key] = results
-        return results
-
-    # ------------------------------------------------------------------
-    # Cache management
-    # ------------------------------------------------------------------
-
-    def clear_cache(self) -> None:
-        """Clear all cached data."""
-        self._cache.clear()
 
     # ------------------------------------------------------------------
     # Internal dispatch helpers

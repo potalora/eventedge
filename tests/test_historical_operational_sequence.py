@@ -54,6 +54,10 @@ def test_retained_five_session_path_enters_holds_stops_and_replays_sixteen_books
             return fixture.response(response.text.replace("NVDA", "KTOS").replace("NVIDIA", "Kratos"), response.status_code)
         if "data.alpaca.markets" not in url:
             return response
+        if "/corporate-actions" in url:
+            if "date.lte" in params:
+                assert date.fromisoformat(params["date.lte"][:10]) <= fixture.session, "future action requested"
+            return response
         start_day = params["start"][:10]
         end_day = (params.get("end") or params["start"])[:10]
         assert date.fromisoformat(end_day) <= fixture.session, "future bar requested"
@@ -100,7 +104,7 @@ def test_retained_five_session_path_enters_holds_stops_and_replays_sixteen_books
 
     monkeypatch.setattr(fixture, "http", http)
     monkeypatch.setattr(yfinance, "download", yahoo)
-    from tradingagents.strategies import llm_utils
+    from tradingagents.strategies.data_sources import llm_utils
     monkeypatch.setattr(llm_utils, "call_analysis_model", model)
     decisions = {}
     for index, (day, values) in enumerate(HISTORICAL.items()):

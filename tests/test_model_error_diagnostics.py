@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tradingagents.strategies.llm_utils import GeminiClient, GeminiTransportError, call_analysis_model
+from tradingagents.strategies.data_sources.llm_utils import GeminiClient, GeminiTransportError, call_analysis_model
 from tradingagents.strategies.runtime_deadline import (
     ModelTransportError,
     extract_error_metadata,

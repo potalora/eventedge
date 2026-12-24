@@ -6,7 +6,7 @@ import httpx
 import pandas as pd
 import pytest
 
-from tradingagents.strategies import http_client
+from tradingagents.strategies.data_sources import http_client
 from tradingagents.strategies.data_sources.fred_source import FREDSource
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 
@@ -49,7 +49,7 @@ def test_incomplete_or_changing_pages_fail_instead_of_healthy_prefix(monkeypatch
     with pytest.raises(SourceFetchError, match="invalid_response"):
         source.fetch_series("TXUR", "2026-07-01", "2026-10-11")
     assert len(calls) == 2
-    assert not source._cache
+    assert not hasattr(source, "_cache")
 
 
 def test_snapshot_retains_plain_records_and_forward_capture_clock(monkeypatch):
@@ -83,7 +83,7 @@ def test_later_page_deadline_failure_cannot_cache_a_successful_prefix(monkeypatc
             source.fetch_series("TXUR", "2026-07-01", "2026-10-11")
     assert caught.value.failed_operations == {"TXUR": "timeout"}
     assert calls == [0, 1]
-    assert not source._cache
+    assert not hasattr(source, "_cache")
 
 
 @pytest.mark.parametrize("payload", [
@@ -125,7 +125,7 @@ def test_branded_maintenance_retries_before_success_and_keeps_real_http_status(m
     assert (error.reason_code, error.http_status, error.attempts) == ('provider_maintenance', 200, 3)
     assert error.failed_operations == {'UNRATE': 'provider_maintenance'}
     assert error.failed_http_statuses == {'UNRATE': 200}
-    assert len(calls) == 3 and not source._cache
+    assert len(calls) == 3 and not hasattr(source, '_cache')
     assert diagnostics == [{'provider': 'fred', 'operation': 'UNRATE', 'reason_code': 'provider_maintenance',
                            'http_status': 200, 'attempts': 3, 'recovered': False}]
     assert 'SECRET_API_KEY' not in str(error) + caplog.text + json.dumps(diagnostics)

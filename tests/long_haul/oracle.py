@@ -190,7 +190,8 @@ class SessionOracle:
 
         open_lots_by_cohort: dict[str, list[tuple[str, str, Decimal, int]]] = defaultdict(list)
         for lot_id, cohort_id, ticker, direction, entry_price, open_qty in conn.execute(
-            "SELECT lot_id, cohort_id, ticker, direction, entry_price, open_qty FROM lots"
+            "SELECT lot_id, cohort_id, ticker, direction, entry_price, open_qty FROM lots "
+            "ORDER BY cohort_id, ticker, direction, opened_session, lot_id"
         ):
             cid = str(cohort_id)
             ep = _dec(entry_price)

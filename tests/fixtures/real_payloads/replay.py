@@ -13,6 +13,7 @@ from contextlib import ExitStack
 import copy
 import csv
 from datetime import date, datetime, time as day_time, timedelta, timezone
+import ftplib
 import gzip
 import io
 import json
@@ -24,7 +25,6 @@ import threading
 import time as _real_time
 from typing import Any
 from unittest.mock import patch
-import zipfile
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -118,13 +118,6 @@ class _VirtualTimeModule:
         return getattr(_real_time, name)
 
 
-def _zip_csv(member_name: str, csv_text: str) -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr(member_name, csv_text.encode("utf-8"))
-    return buf.getvalue()
-
-
 def _parse_usdm_date(text: str) -> str:
     if "/" in text:
         m, d, y = text.split("/")
@@ -164,6 +157,7 @@ class RealWireReplay:
         ticker_aliases: Mapping[str, str] | None = None,
         gemini_responder: Callable[[str, dict[str, Any]], str] | None = None,
         http_override: Callable[[httpx.Request], httpx.Response | None] | None = None,
+        ibkr_borrow_override: Callable[[], str] | None = None,
         extra_env: Mapping[str, str] | None = None,
     ) -> None:
         self.session_date = session_date
@@ -174,6 +168,7 @@ class RealWireReplay:
         self.ticker_aliases = dict(ticker_aliases or {})
         self.gemini_responder = gemini_responder
         self.http_override = http_override
+        self.ibkr_borrow_override = ibkr_borrow_override
         self.extra_env = dict(extra_env or {})
         self.clock = VirtualMonotonicClock()
         self.requests: list[tuple[str, str]] = []
@@ -182,11 +177,12 @@ class RealWireReplay:
         self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
 
     def __enter__(self) -> RealWireReplay:
-        from tradingagents.strategies import http_client, llm_utils, runtime_deadline
+        from tradingagents.strategies import runtime_deadline
+        from tradingagents.strategies.data_sources import http_client, llm_utils
         from tradingagents.strategies.data_sources import (
             cftc_source, drought_monitor_source, enrichment_source, evidence,
-            finnhub_source, finra_query, fred_source, noaa_yearly_source,
-            prediction_markets, request_policy, usaspending_source, usda_source,
+            finnhub_source, fred_source, noaa_yearly_source,
+            request_policy, usaspending_source, usda_source,
         )
         from tradingagents.strategies.execution import alpaca_daily_bar, price_source
         from tradingagents.strategies.orchestration import data_acquisition
@@ -229,7 +225,7 @@ class RealWireReplay:
         vtime = _VirtualTimeModule(self.clock)
         for mod in (request_policy, finnhub_source, llm_utils, runtime_deadline, data_acquisition,
                     price_source, drought_monitor_source, cftc_source, enrichment_source,
-                    fred_source, noaa_yearly_source, usda_source, usaspending_source, prediction_markets):
+                    fred_source, noaa_yearly_source, usda_source, usaspending_source):
             if hasattr(mod, "time"):
                 self._stack.enter_context(patch.object(mod, "time", vtime))
         self._stack.enter_context(patch.object(alpaca_daily_bar, "clock_time", vtime))
@@ -243,7 +239,7 @@ class RealWireReplay:
             eff_iso = eff_now.isoformat()
             for mod in (evidence, cftc_source, drought_monitor_source, usda_source, usaspending_source):
                 self._stack.enter_context(patch.object(mod, "current_session_date", lambda s=eff_sess: s))
-            for mod in (evidence, cftc_source, drought_monitor_source, usda_source, enrichment_source, finra_query):
+            for mod in (evidence, cftc_source, drought_monitor_source, usda_source, enrichment_source):
                 if hasattr(mod, "acquisition_time"):
                     self._stack.enter_context(patch.object(mod, "acquisition_time", lambda i=eff_iso: i))
             self._stack.enter_context(patch.object(noaa_yearly_source, "current_vintage_date", lambda s=eff_sess: s))
@@ -265,6 +261,44 @@ class RealWireReplay:
         self._stack.enter_context(patch.object(yf.Ticker, "get_info", lambda ticker_obj, *a, **kw: self._yf_get_info(ticker_obj, *a, **kw)))
         self._stack.enter_context(patch.object(yf.Ticker, "info", property(lambda ticker_obj: self._yf_get_info(ticker_obj))))
         self._stack.enter_context(patch.object(yf.utils, "is_isin", lambda _x: False))
+
+        # IBKR anonymous FTP short-stock borrow boundary (zero live sockets)
+        replay = self
+
+        class _OfflineIBKRFTP:
+            def __init__(self, *_a: Any, **_kw: Any) -> None:
+                self._host = ""
+
+            def connect(self, host: str = "", port: int = 21, timeout: float | None = None) -> str:
+                del port, timeout
+                assert host == "ftp2.interactivebrokers.com", f"Unexpected FTP host: {host!r}"
+                self._host = host
+                return "220 offline IBKR FTP"
+
+            def login(self, user: str = "", passwd: str = "") -> str:
+                del passwd
+                assert user == "shortstock", f"Unexpected FTP user: {user!r}"
+                return "230 logged in"
+
+            def set_pasv(self, val: bool) -> None:
+                assert val is True
+
+            def retrbinary(self, cmd: str, callback: Callable[[bytes], None], blocksize: int = 8192) -> str:
+                assert cmd == "RETR usa.txt", f"Unexpected FTP command: {cmd!r}"
+                replay.requests.append(("FTP", f"ftp://{self._host}/usa.txt"))
+                raw_text = replay._ibkr_shortstock_payload()
+                data = raw_text.encode("utf-8")
+                for offset in range(0, len(data), max(1, blocksize)):
+                    callback(data[offset : offset + blocksize])
+                return "226 Transfer complete"
+
+            def quit(self) -> str:
+                return "221 Goodbye"
+
+            def close(self) -> None:
+                return None
+
+        self._stack.enter_context(patch.object(ftplib, "FTP", _OfflineIBKRFTP))
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -344,16 +378,6 @@ class RealWireReplay:
             return self._handle_usdm(req, params)
         if host == "api.finnhub.io":
             return self._handle_finnhub(req, path, params)
-        if host == "api.finra.org" and path.endswith("/consolidatedShortInterest"):
-            return self._handle_finra(req)
-        if host == "mba.tuck.dartmouth.edu" and "ken.french" in path:
-            return self._handle_ken_french(req, path)
-        if host == "api.elections.kalshi.com" and path == "/trade-api/v2/markets":
-            if params.get("cursor"):
-                return self._json_resp(req, {"cursor": "", "markets": []})
-            return self._json_resp(req, _load_fixture(REAL_PAYLOADS_DIR / "kalshi_live_markets.json"))
-        if host in {"gamma-api.polymarket.com", "clob.polymarket.com"}:
-            return self._handle_polymarket(req, host, path, params)
         raise AssertionError(f"Unmatched offline HTTP request: {req.method} {req.url}")
 
     def _handle_alpaca_bars(self, req: httpx.Request, params: httpx.QueryParams) -> httpx.Response:
@@ -380,18 +404,41 @@ class RealWireReplay:
             }
             return self._json_resp(req, {"bars": filtered_bars, "next_page_token": page["next_page_token"]})
         tape = _load_market_tape()
+        adj = (params.get("adjustment") or "raw").strip().lower()
         symbols = [s.strip() for s in params.get("symbols", "").split(",") if s.strip()]
         bars: dict[str, list[dict[str, Any]]] = {}
         for sym in symbols:
             src_sym = self.ticker_aliases.get(sym, sym)
             day_map = tape.get(src_sym, {})
+            cum_after: dict[str, float] = {}
+            if adj in ("split", "dividend"):
+                factor = 1.0
+                for d_str in sorted(day_map, reverse=True):
+                    cum_after[d_str] = factor
+                    sp = day_map[d_str].get("split")
+                    if sp:
+                        factor *= float(sp)
             matched = []
             for d_str in sorted(day_map):
                 if start_day <= d_str <= end_day:
                     r = day_map[d_str]
+                    raw_o, raw_h, raw_l, raw_c = float(r["o"]), float(r["h"]), float(r["l"]), float(r["c"])
+                    if adj == "split":
+                        f = cum_after[d_str]
+                        o, h, l, c = raw_o / f, raw_h / f, raw_l / f, raw_c / f
+                    elif adj == "all":
+                        c = float(r["adj_close"])
+                        scale = (c / raw_c) if raw_c > 0 else 1.0
+                        o, h, l = raw_o * scale, raw_h * scale, raw_l * scale
+                    elif adj == "dividend":
+                        c = float(r["adj_close"]) * cum_after[d_str]
+                        scale = (c / raw_c) if raw_c > 0 else 1.0
+                        o, h, l = raw_o * scale, raw_h * scale, raw_l * scale
+                    else:
+                        o, h, l, c = raw_o, raw_h, raw_l, raw_c
                     matched.append({
-                        "t": r["t"], "o": float(r["o"]), "h": float(r["h"]),
-                        "l": float(r["l"]), "c": float(r["c"]),
+                        "t": r["t"], "o": o, "h": h,
+                        "l": l, "c": c,
                         "v": int(float(r["v"])), "n": int(float(r["n"])),
                     })
             if matched:
@@ -489,63 +536,32 @@ class RealWireReplay:
         if path.endswith("/stock/peers"):
             sym = params.get("symbol", "")
             return self._json_resp(req, fh["stock_peers"].get(sym, [sym] if sym else []))
+        if path.endswith("/stock/profile2"):
+            from tradingagents.strategies.data_sources.enrichment_source import KNOWN_ETF_SYMBOLS
+
+            sym = params.get("symbol", "").strip().upper()
+            if not sym or sym in KNOWN_ETF_SYMBOLS:
+                return self._json_resp(req, {})
+            infos = _load_fixture(REAL_PAYLOADS_DIR / "yfinance_ticker_info_equity_etf.json")
+            src_sym = self.ticker_aliases.get(sym, sym)
+            info = infos.get(src_sym)
+            if info is not None:
+                if str(info.get("quoteType", "")).upper() == "ETF":
+                    return self._json_resp(req, {})
+                cap = info.get("marketCap")
+                return self._json_resp(req, {
+                    "ticker": sym,
+                    "name": info.get("shortName") or f"{sym} Corp",
+                    "finnhubIndustry": info.get("industry") or info.get("sector") or "Industrials",
+                    "marketCapitalization": round(float(cap) / 1_000_000.0, 2) if cap else 10000.0,
+                })
+            return self._json_resp(req, {
+                "ticker": sym,
+                "name": f"{sym} Corporation",
+                "finnhubIndustry": "Industrials",
+                "marketCapitalization": 50000.0,
+            })
         raise AssertionError(f"Unmatched Finnhub path: {path}")
-
-    def _handle_finra(self, req: httpx.Request) -> httpx.Response:
-        body = json.loads(req.content.decode("utf-8"))
-        rows = _load_fixture(REAL_PAYLOADS_DIR / "finra_short_interest_live.json")
-        target_settle = next(
-            (f["fieldValue"] for f in body.get("compareFilters", []) if f.get("fieldName") == "settlementDate"),
-            None,
-        )
-        wanted_syms = set()
-        for df in body.get("domainFilters", []):
-            if df.get("fieldName") == "symbolCode":
-                wanted_syms.update(df.get("values", []))
-        matched = [
-            r for r in rows
-            if (not target_settle or r.get("settlementDate") == target_settle)
-            and (not wanted_syms or r.get("symbolCode") in wanted_syms)
-        ]
-        offset, limit = int(body.get("offset", 0)), int(body.get("limit", 5000))
-        page = matched[offset:offset + limit]
-        hdrs = {
-            "Record-Total": str(len(matched)),
-            "Record-Offset": str(offset),
-            "Record-Limit": str(limit),
-            "Total-Records-On-Page": str(len(page)),
-        }
-        return self._json_resp(req, page, headers=hdrs)
-
-    def _handle_ken_french(self, req: httpx.Request, path: str) -> httpx.Response:
-        kf = _load_fixture(REAL_PAYLOADS_DIR / "ken_french_3f_5f_live.json.gz")
-        entry = kf["ff5"] if "5_Factors" in path else kf["ff3"]
-        excerpt = entry["excerpt"]
-        if self.session_date:
-            cutoff_ym = int(self.session_date[:4]) * 100 + int(self.session_date[5:7])
-            kept_lines = []
-            for line in excerpt.splitlines():
-                head = line.split(",", 1)[0].strip()
-                if len(head) == 6 and head.isdigit() and int(head) >= cutoff_ym:
-                    continue
-                kept_lines.append(line)
-            excerpt = "\n".join(kept_lines) + "\n"
-        return self._bytes_resp(req, _zip_csv(entry["filename"], excerpt), content_type="application/zip")
-
-    def _handle_polymarket(self, req: httpx.Request, host: str, path: str, params: httpx.QueryParams) -> httpx.Response:
-        pm = _load_fixture(REAL_PAYLOADS_DIR / "polymarket_live_markets.json")
-        if host == "gamma-api.polymarket.com" and path == "/markets":
-            return self._json_resp(req, pm["gamma_markets"])
-        tok = params.get("token_id", "")
-        by_tok = {s["token_id"]: s for s in pm["clob_samples"]}
-        sample = by_tok.get(tok)
-        if path == "/book":
-            return self._json_resp(req, sample["book"] if sample else {"bids": [], "asks": []})
-        if path == "/midpoint":
-            if sample and sample.get("midpoint"):
-                return self._json_resp(req, sample["midpoint"])
-            return self._json_resp(req, {"error": "No orderbook exists"}, status=404)
-        raise AssertionError(f"Unmatched Polymarket URL: {req.url}")
 
     def _yf_download(self, tickers: Any, **kwargs: Any) -> pd.DataFrame:
         req_list = [tickers] if isinstance(tickers, str) else list(tickers)
@@ -610,6 +626,23 @@ class RealWireReplay:
         df = pd.DataFrame(data, index=idx)
         df.columns = pd.MultiIndex.from_tuples(df.columns, names=["Price", "Ticker"])
         return df
+
+    def _ibkr_shortstock_payload(self) -> str:
+        if self.ibkr_borrow_override is not None:
+            return self.ibkr_borrow_override()
+        raw = _load_fixture(REAL_PAYLOADS_DIR / "ibkr_shortstock_usa_sample.txt")
+        eff_now = self.now
+        if eff_now is None and self.session_date is not None:
+            eff_now = datetime.combine(
+                date.fromisoformat(self.session_date), day_time(17, 0), _ET
+            ).astimezone(timezone.utc)
+        if eff_now is None:
+            eff_now = datetime.now(timezone.utc)
+        et_now = eff_now.astimezone(_ET)
+        lines = raw.splitlines()
+        if lines and lines[0].startswith("#BOF|"):
+            lines[0] = f"#BOF|{et_now:%Y.%m.%d}|{et_now:%H:%M:%S}"
+        return "\n".join(lines) + "\n"
 
     def _yf_get_info(self, ticker_obj: Any, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
         sym = getattr(ticker_obj, "ticker", "")

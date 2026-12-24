@@ -5,7 +5,7 @@ Copies ``config/`` and ``.env`` into a temporary git repo, runs two consecutive
 completed XNYS sessions plus an idempotent replay of the second session in fresh
 cold subprocesses, and checks ``outcome == "clean"``, T+1 ``fills``, replay DB
 immutability (including WAL sidecar), ``PRAGMA quick_check``, read-only
-``audit``, and unchanged live ``manifest.json`` / active ``generation.sqlite3``
+``status --json``, and unchanged live ``manifest.json`` / active ``generation.sqlite3``
 (+ ``-wal``) SHA-256 checksums.
 """
 
@@ -34,8 +34,10 @@ if str(_SCRIPT_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_SCRIPT_REPO_ROOT))
 
 from tradingagents.cli import SECRET_ENV_ALLOWLIST
-from tradingagents.strategies.http_client import strip_url_query
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.data_sources.http_client import strip_url_query
+from tradingagents.strategies.execution.alpaca_daily_bar import HISTORICAL_DELAY
+from tradingagents.strategies.metrics.models import has_blocking_candidate_issues
+from tradingagents.strategies.trading_calendar import (
     is_session,
     latest_completed_session,
     previous_session,
@@ -43,7 +45,6 @@ from tradingagents.strategies.orchestration.trading_calendar import (
 
 _ET = ZoneInfo("America/New_York")
 _CACHE_ENV_KEYS = (
-    "EVENTEDGE_YFINANCE_CACHE_DIR",
     "EVENTEDGE_SOURCE_CACHE_DIR",
     "EVENTEDGE_NOAA_CACHE_DIR",
 )
@@ -52,16 +53,16 @@ import sys
 repo_root, sess, acq_utc, use_llm = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
 if acq_utc:
     from tradingagents.strategies.data_sources import (
-        cftc_source, drought_monitor_source, enrichment_source, evidence,
-        finra_query, noaa_yearly_source, usaspending_source, usda_source,
+        cftc_source, drought_monitor_source, evidence,
+        noaa_yearly_source, usaspending_source, usda_source,
     )
     for mod in (evidence, cftc_source, drought_monitor_source, usda_source, usaspending_source):
         mod.current_session_date = lambda _s=sess: _s
-    for mod in (evidence, cftc_source, drought_monitor_source, usda_source, enrichment_source, finra_query):
+    for mod in (evidence, cftc_source, drought_monitor_source, usda_source):
         mod.acquisition_time = lambda _t=acq_utc: _t
     noaa_yearly_source.current_vintage_date = lambda _s=sess: _s
 from tradingagents.cli import main
-argv = ["run", "--repo-root", repo_root, "--date", sess]
+argv = ["run", "--repo-root", repo_root, "--date", sess, "--incomplete-retry-delay-s", "0"]
 if not use_llm:
     argv.append("--no-llm")
 raise SystemExit(main(argv))
@@ -100,7 +101,7 @@ def _snapshot_live_hashes(repo_root: Path) -> dict[str, str | None]:
 
 def _resolve_sessions(raw: str | None) -> tuple[str, str]:
     if raw is None:
-        s2 = latest_completed_session()
+        s2 = latest_completed_session(datetime.now(timezone.utc) - HISTORICAL_DELAY)
         s1 = previous_session(s2)
         return s1.isoformat(), s2.isoformat()
     parts = [p.strip() for p in raw.split(",") if p.strip()]
@@ -131,9 +132,7 @@ def _clean_env(work: Path) -> dict[str, str]:
     env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONPATH"] = str(_SCRIPT_REPO_ROOT)
     env["TMPDIR"] = str(work / "tmp")
-    env["EVENTEDGE_YFINANCE_CACHE_DIR"] = str(work / "yf-cache")
     (work / "tmp").mkdir(mode=0o700, exist_ok=True)
-    (work / "yf-cache").mkdir(mode=0o700, exist_ok=True)
     return env
 
 
@@ -162,65 +161,40 @@ def _call_proc(run_proc: Any, cmd: list[str], *, cwd: Path, env: dict[str, str],
         return SimpleNamespace(returncode=124, stdout="", stderr=f"timed out after {timeout}s")
 
 
-_REQUIRED_AUDIT_KEYS = (
-    "schema_version",
-    "generated_at",
-    "config_sha256",
-    "dataset_fingerprint",
-    "pre_registered_thresholds",
-    "parameters",
-    "databases",
-    "corpus_summary",
-    "sections",
-    "ledger_record",
-)
-_REQUIRED_AUDIT_SECTIONS = (
-    "causal_car",
-    "matched_random_null",
-    "track1_breakdown",
-    "pm_selection_spread",
-    "rule_only_replay",
-    "budget_sweep",
-)
-
-
-def _validate_audit_json(raw_stdout: str) -> tuple[dict[str, Any] | None, list[str]]:
+def _validate_status_json(raw_stdout: str) -> tuple[dict[str, Any] | None, list[str]]:
     errors: list[str] = []
     if not raw_stdout.strip():
-        return None, ["audit --json emitted empty stdout"]
+        return None, ["status --json emitted empty stdout"]
     try:
         parsed = json.loads(raw_stdout)
     except (TypeError, ValueError) as exc:
-        return None, [f"audit --json invalid JSON: {exc}"]
+        return None, [f"status --json invalid JSON: {exc}"]
     if not isinstance(parsed, dict):
-        return None, [f"audit --json expected JSON object, got {type(parsed).__name__}"]
-    if parsed.get("ok") is False:
-        errors.append("audit --json reported ok=False")
+        return None, [f"status --json expected JSON object, got {type(parsed).__name__}"]
     for err_key in ("error", "errors", "failure", "failures"):
         if parsed.get(err_key):
-            errors.append(f"audit --json reported unexpected {err_key}")
-    missing = [k for k in _REQUIRED_AUDIT_KEYS if k not in parsed]
+            errors.append(f"status --json reported unexpected {err_key}")
+    generations = parsed.get("generations")
+    if not isinstance(generations, list) or not generations:
+        errors.append("status --json generations must be a non-empty list")
+        return None, errors
+    first = generations[0]
+    if not isinstance(first, dict):
+        errors.append("status --json generation entry must be an object")
+        return None, errors
+    missing = [k for k in ("gen_id", "total_sessions", "diagnostics") if k not in first]
     if missing:
-        errors.append(f"audit --json missing keys: {', '.join(missing)}")
-    if "schema_version" in parsed and parsed.get("schema_version") != 1:
-        errors.append(f"audit --json schema_version={parsed.get('schema_version')!r} (expected 1)")
-    databases = parsed.get("databases")
-    if "databases" in parsed and (not isinstance(databases, list) or not databases):
-        errors.append("audit --json databases must be a non-empty list")
-    if "corpus_summary" in parsed and not isinstance(parsed.get("corpus_summary"), dict):
-        errors.append("audit --json corpus_summary must be an object")
-    sections = parsed.get("sections")
-    if "sections" in parsed:
-        if not isinstance(sections, dict):
-            errors.append("audit --json sections must be an object")
-        else:
-            missing_sec = [s for s in _REQUIRED_AUDIT_SECTIONS if s not in sections]
-            if missing_sec:
-                errors.append(f"audit --json missing sections: {', '.join(missing_sec)}")
+        errors.append(f"status --json missing keys: {', '.join(missing)}")
+    diags = first.get("diagnostics")
+    if isinstance(diags, list) and diags:
+        errors.append(f"status --json reported diagnostics={len(diags)}")
+    elif "diagnostics" in first and not isinstance(diags, list):
+        errors.append("status --json diagnostics must be a list")
     summary = {
-        "schema_version": parsed.get("schema_version"),
-        "databases": len(databases) if isinstance(databases, list) else 0,
-        "sections": sorted(sections) if isinstance(sections, dict) else [],
+        "generations": len(generations),
+        "gen_id": first.get("gen_id"),
+        "total_sessions": first.get("total_sessions"),
+        "latest_session": first.get("latest_session"),
     }
     return summary, errors
 
@@ -304,8 +278,8 @@ def run_rehearsal(args: argparse.Namespace, *, run_proc: Any = subprocess.run) -
     open_lots = 0
     quick_check = "not_run"
     replay_unchanged = False
-    audit_rc: int | None = None
-    audit_summary: dict[str, Any] | None = None
+    status_rc: int | None = None
+    status_summary: dict[str, Any] | None = None
     committee_decisions: dict[str, Any] = {"table_present": False, "total_rows": 0, "by_session": {}}
 
     try:
@@ -401,9 +375,9 @@ def run_rehearsal(args: argparse.Namespace, *, run_proc: Any = subprocess.run) -
                     failures.append(f"{sess} staging_valid={staging_valid!r} (expected True)")
                 if not issues_present:
                     failures.append(f"{sess} missing candidate_input_issues in operational report")
-                elif candidate_issues != []:
+                elif not isinstance(candidate_issues, list) or has_blocking_candidate_issues(candidate_issues):
                     count = len(candidate_issues) if isinstance(candidate_issues, list) else 1
-                    failures.append(f"{sess} candidate_input_issues={count} (expected [])")
+                    failures.append(f"{sess} blocking candidate_input_issues={count} (expected 0 blocking)")
                 if not diags_present:
                     failures.append(f"{sess} missing diagnostics in operational report")
                 elif diagnostics != []:
@@ -429,18 +403,18 @@ def run_rehearsal(args: argparse.Namespace, *, run_proc: Any = subprocess.run) -
                 if fills_count < min_fills:
                     failures.append(f"fills={fills_count} < min_fills={min_fills}")
 
-                aud = _call_proc(
+                st = _call_proc(
                     run_proc,
-                    [sys.executable, "-m", "tradingagents.cli", "audit", "--db", str(db_path),
-                     "--null-draws", "50", "--seed", "1", "--json"],
-                    cwd=work_repo, env=env, timeout=120,
+                    [sys.executable, "-m", "tradingagents.cli", "status",
+                     "--repo-root", str(work_repo), "--json"],
+                    cwd=work_repo, env=env, timeout=60,
                 )
-                audit_rc = int(aud.returncode)
-                if audit_rc != 0:
-                    failures.append(f"audit failed (rc={audit_rc})")
+                status_rc = int(st.returncode)
+                if status_rc != 0:
+                    failures.append(f"status failed (rc={status_rc})")
                 else:
-                    audit_summary, audit_errors = _validate_audit_json(aud.stdout)
-                    failures.extend(audit_errors)
+                    status_summary, status_errors = _validate_status_json(st.stdout)
+                    failures.extend(status_errors)
     finally:
         if not args.keep_tmp:
             shutil.rmtree(work, ignore_errors=True)
@@ -460,8 +434,8 @@ def run_rehearsal(args: argparse.Namespace, *, run_proc: Any = subprocess.run) -
         "open_lots": open_lots,
         "quick_check": quick_check,
         "replay_db_unchanged": replay_unchanged,
-        "audit_rc": audit_rc,
-        "audit_summary": audit_summary,
+        "status_rc": status_rc,
+        "status_summary": status_summary,
         "committee_decisions": committee_decisions,
         "live_unchanged": live_unchanged,
         "runs": runs,

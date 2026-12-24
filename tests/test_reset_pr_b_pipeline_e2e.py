@@ -1,1048 +1,299 @@
-"""End-to-end RealWireReplay -> DataAcquisitionService -> DailyRunner tests for PR B.
-
-Exercises the unmodified production pipeline against captured market tape and
-HTTP wires with ZERO direct mocks of ``DataAcquisitionService`` or
-``DailyRunner._screen_for_horizon``.
-"""
+"""End-to-end RealWireReplay -> DataAcquisitionService -> DailyRunner tests for PR B."""
 from __future__ import annotations
 
 from dataclasses import replace
 from datetime import date, datetime, time, timezone
-import hashlib
 import json
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
-from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
 
 from tests.fixtures.real_payloads.replay import RealWireReplay
-from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
-from tradingagents.strategies.config import CohortConfig, GenerationConfig, RiskGateSettings
-from tradingagents.strategies.data_sources import usaspending_source
-from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaHistoricalSIPSource
-from tradingagents.strategies.execution.price_source import (
-    AlpacaSIPPriceSource,
-    YahooActionsBenchmarksSource,
+from tests.helpers.pipeline_harness import (
+    DEFAULT_TEST_COMMIT as _COMMIT,
+    ET,
+    after_close,
+    alpaca_bar,
+    json_resp,
+    patch_pipeline_clock,
+    patch_usaspending_clock,
+    real_price_source,
+    register_generation,
+    single_day_alpaca_bar_symbols,
+    trailing_sessions,
+    two_horizon_cohorts,
+    yfinance_requested_symbols,
 )
+from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+from tradingagents.strategies.config import CohortConfig, RiskGateSettings
 from tradingagents.strategies.modules.earnings_call import EarningsCallStrategy
 from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
-from tradingagents.strategies.orchestration import daily_pipeline
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.operational_report import build_operational_report
-from tradingagents.strategies.orchestration.trading_calendar import previous_session
 
-_ET = ZoneInfo("America/New_York")
-DAY0 = date(2026, 12, 4)
-DAY1 = date(2026, 12, 7)
-DAY2 = date(2026, 12, 8)
-_COMMIT = "b" * 40
+DAY0, DAY1, DAY2 = date(2026, 12, 4), date(2026, 12, 7), date(2026, 12, 8)
 
 
-def _after_close(session: date) -> datetime:
-    return datetime.combine(session, time(17, 0), _ET).astimezone(timezone.utc)
+def _cfg(strategy: str, **extra: Any):
+    return replace(DEFAULT_GENERATION_CONFIG, enabled_strategies=(strategy,), paper_ledger=replace(DEFAULT_GENERATION_CONFIG.paper_ledger, benchmark_symbols=("SPY", "BIL")), **extra)
 
 
-def _json_resp(req: httpx.Request, payload: Any, *, status: int = 200) -> httpx.Response:
-    body = json.dumps(payload).encode("utf-8")
-    return httpx.Response(
-        status,
-        headers={"Content-Type": "application/json", "Content-Length": str(len(body))},
-        content=body,
-        request=req,
-    )
+def _earning(sym: str, session: date, actual: float, est: float, hour: str = "bmo") -> dict[str, Any]:
+    return {"symbol": sym, "date": session.isoformat(), "year": 2026, "quarter": 4, "hour": hour, "epsActual": actual, "epsEstimate": est}
 
 
-def _trailing_sessions(end_session: date, count: int) -> list[date]:
-    days = [end_session]
-    cur = end_session
-    for _ in range(count - 1):
-        cur = previous_session(cur)
-        days.append(cur)
-    return sorted(days)
-
-
-def _alpaca_bar(session: date, *, close: float, volume: int, trades: int = 500) -> dict[str, Any]:
-    stamp = datetime.combine(session, time.min, _ET).astimezone(timezone.utc)
-    return {
-        "t": stamp.isoformat().replace("+00:00", "Z"),
-        "o": close,
-        "h": round(close * 1.02, 4),
-        "l": round(close * 0.98, 4),
-        "c": close,
-        "v": volume,
-        "n": trades,
-    }
-
-
-def _real_price_source(now_utc: datetime) -> AlpacaSIPPriceSource:
-    return AlpacaSIPPriceSource(
-        sip_source=AlpacaHistoricalSIPSource(),
-        actions_source=YahooActionsBenchmarksSource(now=lambda: now_utc),
-        now=lambda: now_utc,
-    )
-
-
-def _patch_pipeline_clock(monkeypatch: pytest.MonkeyPatch, now_utc: datetime) -> None:
-    class _FixedDateTime(datetime):
-        @classmethod
-        def now(cls, tz: Any = None) -> datetime:
-            return now_utc if tz is None else now_utc.astimezone(tz)
-
-    monkeypatch.setattr(daily_pipeline, "datetime", _FixedDateTime)
-
-
-def _patch_usaspending_clock(monkeypatch: pytest.MonkeyPatch, obs_utc: datetime) -> None:
-    class _FixedObs(datetime):
-        @classmethod
-        def now(cls, tz: Any = None) -> datetime:
-            return obs_utc if tz is None else obs_utc.astimezone(tz)
-
-    monkeypatch.setattr(usaspending_source, "datetime", _FixedObs)
-
-
-def _register_generation(
-    repo_root: Path,
-    gen_id: str,
-    cfg: GenerationConfig,
-    created_session: date,
-) -> Path:
-    state_dir = repo_root / "data" / "generations" / gen_id
-    state_dir.mkdir(parents=True, exist_ok=True)
-    raw_cfg = cfg.canonical_json().encode("utf-8")
-    cfg_path = state_dir / "generation-config.json"
-    cfg_path.write_bytes(raw_cfg)
-    (state_dir.parent / "manifest.json").write_text(
-        json.dumps(
-            {
-                "generations": [
-                    {
-                        "gen_id": gen_id,
-                        "git_commit": _COMMIT,
-                        "git_branch": "main",
-                        "worktree_path": "",
-                        "state_dir": str(state_dir),
-                        "config_file": str(cfg_path),
-                        "config_sha256": hashlib.sha256(raw_cfg).hexdigest(),
-                        "created_at": f"{created_session.isoformat()}T00:00:00+00:00",
-                        "status": "active",
-                        "description": f"PR B e2e {gen_id}",
-                        "run_history": [],
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    return state_dir
-
-
-def _two_horizon_cohorts(state_dir: Path, *, use_llm: bool) -> list[CohortConfig]:
-    return [
-        CohortConfig(
-            name="horizon_30d_size_50k",
-            state_dir=str(state_dir / "horizon_30d_size_50k"),
-            horizon="30d",
-            size_profile="50k",
-            use_llm=use_llm,
-        ),
-        CohortConfig(
-            name="horizon_3m_size_50k",
-            state_dir=str(state_dir / "horizon_3m_size_50k"),
-            horizon="3m",
-            size_profile="50k",
-            use_llm=use_llm,
-        ),
-    ]
-
-
-def _single_day_alpaca_bar_symbols(requests: list[tuple[str, str]]) -> set[str]:
-    requested: set[str] = set()
-    for _method, url in requests:
-        parsed = urlparse(url)
-        if parsed.hostname != "data.alpaca.markets" or parsed.path != "/v2/stocks/bars":
-            continue
-        qs = parse_qs(parsed.query)
-        start_d = (qs.get("start") or [""])[0][:10]
-        end_d = (qs.get("end") or [start_d])[0][:10]
-        if start_d and start_d == end_d:
-            for raw in qs.get("symbols", []):
-                requested.update(s.strip().upper() for s in raw.split(",") if s.strip())
-    return requested
-
-
-def _yfinance_requested_symbols(calls: list[dict[str, Any]]) -> set[str]:
-    requested: set[str] = set()
-    for call in calls:
-        for tk in call.get("tickers") or ():
-            requested.add(str(tk).strip().upper())
-    return requested
-
-
-def _make_gemini_responder(
-    prompts_seen: list[str],
-    *,
-    per_ticker_direction: dict[str, tuple[str, float]] | None = None,
-    selected_tickers: list[str] | None = None,
-) -> Any:
-    direction_map = per_ticker_direction or {}
+def _make_gemini_responder(prompts_seen: list[str], *, per_ticker_direction: dict[str, tuple[str, float]] | None = None, selected_tickers: list[str] | None = None) -> Any:
+    dmap = per_ticker_direction or {}
 
     def _respond(_model: str, body: dict[str, Any]) -> str:
-        prompt_parts: list[str] = []
-        for item in body.get("contents", []):
-            for part in item.get("parts", []):
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    prompt_parts.append(part["text"])
-        prompt_text = "\n".join(prompt_parts)
-        prompts_seen.append(prompt_text)
-
-        sys_text = ""
+        prompt = "\n".join(p["text"] for item in body.get("contents", []) for p in item.get("parts", []) if isinstance(p, dict) and isinstance(p.get("text"), str))
+        prompts_seen.append(prompt)
         sys_inst = body.get("systemInstruction")
-        if isinstance(sys_inst, dict):
-            sys_text = " ".join(
-                str(p.get("text", ""))
-                for p in sys_inst.get("parts", [])
-                if isinstance(p, dict)
-            )
-        combined = f"{sys_text}\n{prompt_text}".lower()
-        if "portfolio committee" in combined or "contributing_strategies" in combined:
-            tickers = selected_tickers if selected_tickers is not None else ["AAPL"]
-            chosen = [tk for tk in tickers if tk in prompt_text]
-            return json.dumps(
-                [
-                    {
-                        "ticker": tk,
-                        "direction": direction_map.get(tk, ("long", 0.80))[0],
-                        "confidence": direction_map.get(tk, ("long", 0.80))[1],
-                        "rationale": f"Verified catalyst for {tk}.",
-                        "contributing_strategies": ["earnings_call"],
-                        "regime_alignment": "aligned",
-                    }
-                    for tk in chosen
-                    if direction_map.get(tk, ("long", 0.80))[0] in {"long", "short"}
-                ]
-            )
-        for tk, (direction, score) in direction_map.items():
-            if f"({tk})" in prompt_text or f" {tk} " in prompt_text or f"ticker: {tk}" in prompt_text.lower() or tk in prompt_text:
-                return json.dumps(
-                    {
-                        "direction": direction,
-                        "score": score,
-                        "reasoning": f"Evaluated earnings release for {tk}.",
-                        "evidence_claim": f"Observed reported results for {tk}.",
-                    }
-                )
-        return json.dumps(
-            {
-                "direction": "long",
-                "score": 0.80,
-                "reasoning": "Strong revenue beat and raised full-year guidance.",
-                "evidence_claim": "Quarterly EPS beat estimates and management raised guidance.",
-            }
-        )
+        sys_text = " ".join(str(p.get("text", "")) for p in sys_inst.get("parts", []) if isinstance(p, dict)) if isinstance(sys_inst, dict) else ""
+        if "portfolio committee" in f"{sys_text}\n{prompt}".lower() or "contributing_strategies" in f"{sys_text}\n{prompt}".lower():
+            tks = selected_tickers if selected_tickers is not None else ["AAPL"]
+            return json.dumps([{"ticker": tk, "direction": dmap.get(tk, ("long", 0.80))[0], "confidence": dmap.get(tk, ("long", 0.80))[1], "rationale": f"Verified {tk}.", "contributing_strategies": ["earnings_call"], "regime_alignment": "aligned"} for tk in tks if tk in prompt and dmap.get(tk, ("long", 0.80))[0] in {"long", "short"}])
+        for tk, (direction, score) in dmap.items():
+            if tk in prompt:
+                return json.dumps({"direction": direction, "score": score, "reasoning": f"Evaluated {tk}.", "evidence_claim": f"Observed {tk}."})
+        return json.dumps({"direction": "long", "score": 0.80, "reasoning": "Strong revenue beat.", "evidence_claim": "EPS beat and raised guidance."})
 
     return _respond
 
 
-# ---------------------------------------------------------------------------
-# 1. Carryover-late lacking today's SIP bar / Yahoo vol -> skips Phase 3A/3B
-#    -> reference_close=None, 0 quarantines, staging_valid=True -> T+1 executes!
-# ---------------------------------------------------------------------------
+def _finnhub_bars_override(replay: RealWireReplay, *, earnings, news_ts, liq_only, liq_sessions, news_calls=None):
+    orig_bars = replay._handle_alpaca_bars
 
-
-def test_e2e_carryover_late_lacking_today_sip_and_vol_skips_phase3_and_executes_on_t1(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    gen_id = "gen-prb-carryover"
-    cfg = replace(
-        DEFAULT_GENERATION_CONFIG,
-        enabled_strategies=("earnings_call",),
-        paper_ledger=replace(
-            DEFAULT_GENERATION_CONFIG.paper_ledger,
-            benchmark_symbols=("SPY", "BIL"),
-        ),
-    )
-    state_dir = _register_generation(tmp_path, gen_id, cfg, DAY0)
-    cohorts = _two_horizon_cohorts(state_dir, use_llm=True)
-    cohort_names = tuple(c.name for c in cohorts)
-
-    timely_ts = int(datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc).timestamp())  # 10:00 ET
-    late_ts = int(datetime(2026, 12, 4, 21, 30, tzinfo=timezone.utc).timestamp())   # 16:30 ET (post-close)
-    sessions_20_d0 = _trailing_sessions(DAY0, 20)
-
-    earnings_d0 = [
-        {
-            "symbol": "AAPL",
-            "date": DAY0.isoformat(),
-            "year": 2026,
-            "quarter": 4,
-            "hour": "bmo",
-            "epsActual": 2.45,
-            "epsEstimate": 2.10,
-        },
-        {
-            "symbol": "LATEONLY",
-            "date": DAY0.isoformat(),
-            "year": 2026,
-            "quarter": 4,
-            "hour": "amc",
-            "epsActual": 3.20,
-            "epsEstimate": 2.75,
-        },
-    ]
-
-    # --- Day 0 (2026-12-04): LATEONLY is cutoff-late and lacks today's SIP bar & Yahoo vol ---
-    now_d0 = _after_close(DAY0)
-    _patch_pipeline_clock(monkeypatch, now_d0)
-    prompts_d0: list[str] = []
-    with RealWireReplay(
-        session_date=DAY0.isoformat(),
-        now=now_d0,
-        gemini_responder=_make_gemini_responder(prompts_d0, selected_tickers=["AAPL"]),
-    ) as replay_d0:
-        orig_bars = replay_d0._handle_alpaca_bars
-
-        def _http_d0(req: httpx.Request) -> httpx.Response | None:
-            host, path, params = req.url.host, req.url.path, req.url.params
-            if host == "api.finnhub.io" and path.endswith("/calendar/earnings"):
-                return _json_resp(req, {"earningsCalendar": earnings_d0})
-            if host == "api.finnhub.io" and path.endswith("/company-news"):
+    def _http(req: httpx.Request) -> httpx.Response | None:
+        host, path, params = req.url.host, req.url.path, req.url.params
+        if host == "api.finnhub.io":
+            if path.endswith("/calendar/earnings"):
+                return json_resp(req, {"earningsCalendar": earnings})
+            if path.endswith("/company-news"):
                 sym = params.get("symbol", "")
-                ts = timely_ts if sym == "AAPL" else late_ts
-                return _json_resp(
-                    req,
-                    [
-                        {
-                            "id": 301 if sym == "AAPL" else 302,
-                            "headline": f"{sym} Q4 earnings beat expectations",
-                            "summary": f"{sym} raised full-year outlook.",
-                            "source": "Reuters",
-                            "datetime": ts,
-                            "url": f"https://example.test/{sym.lower()}",
-                            "category": "company",
-                        }
-                    ],
-                )
-            if host == "api.finnhub.io" and path.endswith("/stock/peers"):
-                return _json_resp(req, [])
-            if host == "data.alpaca.markets" and path == "/v2/stocks/bars":
-                start_d = params.get("start", "")[:10]
-                end_d = params.get("end", start_d)[:10]
-                syms = [s.strip() for s in params.get("symbols", "").split(",") if s.strip()]
-                resp = orig_bars(req, params)
-                doc = json.loads(resp.content.decode("utf-8"))
-                # Serve 20-day liquidity bars for LATEONLY, but NO single-day SIP bar on DAY0!
-                if "LATEONLY" in syms and start_d < end_d:
-                    doc["bars"]["LATEONLY"] = [
-                        _alpaca_bar(d, close=120.0, volume=1_000_000) for d in sessions_20_d0
-                    ]
+                if news_calls is not None:
+                    news_calls.append(sym)
+                if sym not in news_ts:
+                    return json_resp(req, [])
+                return json_resp(req, [{"id": hash(sym) & 0xFFFF, "headline": f"{sym} Q4 earnings", "summary": f"{sym} raised outlook.", "source": "Reuters", "datetime": news_ts[sym], "url": f"https://example.test/{sym.lower()}", "category": "company"}])
+            if path.endswith("/stock/peers"):
+                return json_resp(req, [])
+        if host == "data.alpaca.markets" and path == "/v2/stocks/bars":
+            s_d, e_d = params.get("start", "")[:10], params.get("end", params.get("start", ""))[:10]
+            syms = [s.strip() for s in params.get("symbols", "").split(",") if s.strip()]
+            doc = json.loads(orig_bars(req, params).content.decode("utf-8"))
+            for tk, px in liq_only.items():
+                if tk in syms and s_d < e_d:
+                    doc["bars"][tk] = [alpaca_bar(d, close=px, volume=1_000_000) for d in liq_sessions]
                 else:
-                    doc["bars"].pop("LATEONLY", None)
-                return _json_resp(req, doc)
-            return None
-
-        replay_d0.http_override = _http_d0
-        with DailyRunner(
-            cohorts,
-            cfg,
-            generation_id=gen_id,
-            generation_commit=_COMMIT,
-            state_dir=state_dir,
-            price_source=_real_price_source(now_d0),
-            strategies=[EarningsCallStrategy()],
-        ) as runner:
-            res_d0 = runner.run_daily(DAY0.isoformat())
-            for name, row in res_d0.items():
-                assert row["error"] is False, f"{name}: {row}"
-                assert row["execution_valid"] is True
-                assert row["staging_valid"] is True
-                assert row["degraded"] is False
-                assert row["candidate_bar_quarantines"] == []
-                assert not row.get("candidate_input_issues")
-                by_tkr = {s["ticker"]: s for s in row["signals"]}
-                assert set(by_tkr) == {"AAPL", "LATEONLY"}
-                assert by_tkr["AAPL"]["reference_close"] is not None
-                assert by_tkr["LATEONLY"]["reference_close"] is None
-                assert by_tkr["LATEONLY"]["signal_id"] in row["cutoff_late"]
-                assert by_tkr["AAPL"]["signal_id"] not in row["cutoff_late"]
-
-            # Verify SQLite row directly: reference_close IS NULL & status == "cutoff-late".
-            conn = runner.generation_db.shared_connection
-            late_rows = conn.execute(
-                """SELECT s.reference_close, c.payload_json
-                   FROM signals s
-                   JOIN signal_candidate_contexts c ON c.signal_id = s.signal_id
-                   WHERE s.ticker = 'LATEONLY' AND s.reference_session = ?""",
-                (DAY0.isoformat(),),
-            ).fetchall()
-            assert len(late_rows) == 2
-            for ref_close_val, payload_json in late_rows:
-                assert ref_close_val is None
-                assert json.loads(payload_json)["journal_payload"]["status"] == "cutoff-late"
-
-        # Phase 3A & 3B NEVER requested LATEONLY on DAY0!
-        assert "LATEONLY" not in _single_day_alpaca_bar_symbols(replay_d0.requests)
-        assert "LATEONLY" not in _yfinance_requested_symbols(replay_d0.yfinance_calls)
-
-    rep_d0 = build_operational_report(tmp_path, gen_id, DAY0.isoformat(), expected_cohorts=cohort_names)
-    assert rep_d0["outcome"] == "clean"
-    assert rep_d0["invariant_violations"] == []
-
-    # --- Day 1 (2026-12-07): LATEONLY now has SIP bar & Yahoo vol; carries over & stages cleanly ---
-    now_d1 = _after_close(DAY1)
-    _patch_pipeline_clock(monkeypatch, now_d1)
-    prompts_d1: list[str] = []
-
-    def _empty_finnhub(req: httpx.Request) -> httpx.Response | None:
-        if req.url.host == "api.finnhub.io" and req.url.path.endswith("/calendar/earnings"):
-            return _json_resp(req, {"earningsCalendar": []})
-        if req.url.host == "api.finnhub.io" and req.url.path.endswith("/company-news"):
-            return _json_resp(req, [])
-        if req.url.host == "api.finnhub.io" and req.url.path.endswith("/stock/peers"):
-            return _json_resp(req, [])
+                    doc["bars"].pop(tk, None)
+            return json_resp(req, doc)
         return None
 
-    with RealWireReplay(
-        session_date=DAY1.isoformat(),
-        now=now_d1,
-        ticker_aliases={"LATEONLY": "LMT"},
-        gemini_responder=_make_gemini_responder(prompts_d1, selected_tickers=["LATEONLY"]),
-        http_override=_empty_finnhub,
-    ):
-        with DailyRunner(
-            cohorts,
-            cfg,
-            generation_id=gen_id,
-            generation_commit=_COMMIT,
-            state_dir=state_dir,
-            price_source=_real_price_source(now_d1),
-            strategies=[EarningsCallStrategy()],
-        ) as runner:
-            res_d1 = runner.run_daily(DAY1.isoformat())
-            for name, row in res_d1.items():
-                assert row["error"] is False, f"{name}: {row}"
-                assert row["execution_valid"] is True
-                assert row["staging_valid"] is True
-                assert row["degraded"] is False
-                assert row["cutoff_late"] == []
-                assert [s["ticker"] for s in row["signals"]] == ["LATEONLY"]
-                assert row["signals"][0]["reference_close"] is not None
-                assert any(r["ticker"] == "LATEONLY" for r in row["recommendations"])
-                assert row["intents_staged"]
-
-    # --- Day 2 (2026-12-08): LATEONLY T+1 entry intent fills cleanly at open ---
-    now_d2 = _after_close(DAY2)
-    _patch_pipeline_clock(monkeypatch, now_d2)
-    with RealWireReplay(
-        session_date=DAY2.isoformat(),
-        now=now_d2,
-        ticker_aliases={"LATEONLY": "LMT"},
-        gemini_responder=_make_gemini_responder([], selected_tickers=[]),
-        http_override=_empty_finnhub,
-    ):
-        with DailyRunner(
-            cohorts,
-            cfg,
-            generation_id=gen_id,
-            generation_commit=_COMMIT,
-            state_dir=state_dir,
-            price_source=_real_price_source(now_d2),
-            strategies=[EarningsCallStrategy()],
-        ) as runner:
-            res_d2 = runner.run_daily(DAY2.isoformat())
-            for name, row in res_d2.items():
-                assert row["error"] is False, f"{name}: {row}"
-                assert row["execution_valid"] is True
-                assert row["staging_valid"] is True
-                assert row["degraded"] is False
-                assert row["trades_opened"], f"{name}: expected LATEONLY fill on T+1 open"
-            for book in runner.cohorts:
-                fills = book.ledger.read_fills(DAY2, DAY2)
-                assert any(f.side == "buy" and f.quantity > 0 for f in fills)
-                positions = book.ledger.open_positions()
-                assert any(p["ticker"] == "LATEONLY" for p in positions)
+    return _http
 
 
-# ---------------------------------------------------------------------------
-# 2. neutral, journal_only, & globally-long_only short skip Phase 3A/3B,
-#    persist reference_close=None, preserve Day-2 prior_evaluated dedup, clean!
-# ---------------------------------------------------------------------------
+def _empty_finnhub(req: httpx.Request) -> httpx.Response | None:
+    if req.url.host == "api.finnhub.io":
+        if req.url.path.endswith("/calendar/earnings"):
+            return json_resp(req, {"earningsCalendar": []})
+        if req.url.path.endswith(("/company-news", "/stock/peers")):
+            return json_resp(req, [])
+    return None
 
 
-def test_e2e_neutral_journal_only_and_long_only_short_skip_phase3_and_dedup_day2(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    gen_id = "gen-prb-nonactionable"
-    cfg = replace(
-        DEFAULT_GENERATION_CONFIG,
-        enabled_strategies=("earnings_call",),
-        risk_gate=RiskGateSettings(long_only=True),
-        paper_ledger=replace(
-            DEFAULT_GENERATION_CONFIG.paper_ledger,
-            benchmark_symbols=("SPY", "BIL"),
-        ),
-    )
-    state_dir = _register_generation(tmp_path, gen_id, cfg, DAY1)
-    cohorts = _two_horizon_cohorts(state_dir, use_llm=True)
+def _runner(cohorts, cfg, gen_id, state_dir, now_utc, strategy):
+    return DailyRunner(cohorts, cfg, generation_id=gen_id, generation_commit=_COMMIT, state_dir=state_dir, price_source=real_price_source(now_utc), strategies=[strategy])
+
+
+def _assert_clean(results: dict[str, Any]) -> None:
+    assert all(not r["error"] and r["execution_valid"] and r["staging_valid"] and not r["degraded"] for r in results.values())
+
+
+def test_e2e_carryover_late_lacking_today_sip_and_vol_skips_phase3_and_executes_on_t1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gen_id, cfg = "gen-prb-carryover", _cfg("earnings_call")
+    state_dir = register_generation(tmp_path, gen_id, cfg, DAY0)
+    cohorts = two_horizon_cohorts(state_dir, use_llm=True)
     cohort_names = tuple(c.name for c in cohorts)
+    timely_ts = int(datetime(2026, 12, 4, 15, 0, tzinfo=timezone.utc).timestamp())
+    late_ts = int(datetime(2026, 12, 4, 21, 30, tzinfo=timezone.utc).timestamp())
 
-    # Thin subclass that tags JRNL as clean journal_only=True while leaving AAPL/NEUT/SHRT untouched.
-    class JournalTaggingEarningsStrategy(EarningsCallStrategy):
-        def screen(self, data: dict, date: str, params: dict):
-            pop = super().screen(data, date, params)
-            for cand in pop:
-                if cand.ticker == "JRNL":
-                    cand.journal_only = True
+    # Day 0: LATEONLY cutoff-late & lacks today's SIP bar / Yahoo vol -> skips Phase 3A/3B.
+    now_d0 = after_close(DAY0)
+    patch_pipeline_clock(monkeypatch, now_d0)
+    with RealWireReplay(session_date=DAY0.isoformat(), now=now_d0, gemini_responder=_make_gemini_responder([], selected_tickers=["AAPL"])) as replay_d0:
+        replay_d0.http_override = _finnhub_bars_override(replay_d0, earnings=[_earning("AAPL", DAY0, 2.45, 2.10, "bmo"), _earning("LATEONLY", DAY0, 3.20, 2.75, "amc")], news_ts={"AAPL": timely_ts, "LATEONLY": late_ts}, liq_only={"LATEONLY": 120.0}, liq_sessions=trailing_sessions(DAY0, 20))
+        with _runner(cohorts, cfg, gen_id, state_dir, now_d0, EarningsCallStrategy()) as runner:
+            res_d0 = runner.run_daily(DAY0.isoformat())
+            _assert_clean(res_d0)
+            for row in res_d0.values():
+                assert row["candidate_bar_quarantines"] == [] and not row.get("candidate_input_issues")
+                by_tkr = {s["ticker"]: s for s in row["signals"]}
+                assert set(by_tkr) == {"AAPL", "LATEONLY"} and by_tkr["AAPL"]["reference_close"] is not None and by_tkr["LATEONLY"]["reference_close"] is None
+                assert by_tkr["LATEONLY"]["signal_id"] in row["cutoff_late"] and by_tkr["AAPL"]["signal_id"] not in row["cutoff_late"]
+            late_rows = runner.generation_db.shared_connection.execute("SELECT s.reference_close, c.payload_json FROM signals s JOIN signal_candidate_contexts c ON c.signal_id = s.signal_id WHERE s.ticker = 'LATEONLY' AND s.reference_session = ?", (DAY0.isoformat(),)).fetchall()
+            assert len(late_rows) == 2 and all(rc is None and json.loads(pj)["journal_payload"]["status"] == "cutoff-late" for rc, pj in late_rows)
+        assert "LATEONLY" not in single_day_alpaca_bar_symbols(replay_d0.requests) and "LATEONLY" not in yfinance_requested_symbols(replay_d0.yfinance_calls)
+
+    rep_d0 = build_operational_report(tmp_path, gen_id, DAY0.isoformat(), expected_cohorts=cohort_names)
+    assert rep_d0["outcome"] == "clean" and rep_d0["invariant_violations"] == []
+
+    # Day 1: LATEONLY carries over & stages; Day 2: fills at open.
+    for sess, selected in ((DAY1, ["LATEONLY"]), (DAY2, [])):
+        now = after_close(sess)
+        patch_pipeline_clock(monkeypatch, now)
+        with RealWireReplay(session_date=sess.isoformat(), now=now, ticker_aliases={"LATEONLY": "LMT"}, gemini_responder=_make_gemini_responder([], selected_tickers=selected), http_override=_empty_finnhub):
+            with _runner(cohorts, cfg, gen_id, state_dir, now, EarningsCallStrategy()) as runner:
+                res = runner.run_daily(sess.isoformat())
+                _assert_clean(res)
+                if sess == DAY1:
+                    for row in res.values():
+                        assert row["cutoff_late"] == [] and [s["ticker"] for s in row["signals"]] == ["LATEONLY"] and row["signals"][0]["reference_close"] is not None
+                        assert any(r["ticker"] == "LATEONLY" for r in row["recommendations"]) and row["intents_staged"]
+                else:
+                    assert all(row["trades_opened"] for row in res.values())
+                    for book in runner.cohorts:
+                        assert any(f.side == "buy" and f.quantity > 0 for f in book.ledger.read_fills(DAY2, DAY2))
+                        assert any(p["ticker"] == "LATEONLY" for p in book.ledger.open_positions())
+
+
+def test_e2e_neutral_journal_only_and_long_only_short_skip_phase3_and_dedup_day2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gen_id, cfg = "gen-prb-nonactionable", _cfg("earnings_call", risk_gate=RiskGateSettings(long_only=True))
+    state_dir = register_generation(tmp_path, gen_id, cfg, DAY1)
+    cohorts = two_horizon_cohorts(state_dir, use_llm=True)
+
+    class _JournalEarnings(EarningsCallStrategy):
+        def screen(self, data: dict, date_str: str, params: dict):
+            pop = super().screen(data, date_str, params)
+            for c in pop:
+                if c.ticker == "JRNL":
+                    c.journal_only = True
             return pop
 
     timely_ts = int(datetime(2026, 12, 7, 15, 0, tzinfo=timezone.utc).timestamp())
-    sessions_20_d1 = _trailing_sessions(DAY1, 20)
-    # Use MSFT (aliased to AAPL; outside supply_chain universe) + NEUT/SHRT/JRNL so
-    # Day-2 Finnhub /company-news requests drop cleanly to ZERO for all 4 tickers.
-    earnings_rows = [
-        {"symbol": "MSFT", "date": DAY1.isoformat(), "year": 2026, "quarter": 4, "hour": "bmo", "epsActual": 3.40, "epsEstimate": 3.10},
-        {"symbol": "NEUT", "date": DAY1.isoformat(), "year": 2026, "quarter": 4, "hour": "bmo", "epsActual": 1.60, "epsEstimate": 1.40},
-        {"symbol": "SHRT", "date": DAY1.isoformat(), "year": 2026, "quarter": 4, "hour": "bmo", "epsActual": 0.90, "epsEstimate": 1.30},
-        {"symbol": "JRNL", "date": DAY1.isoformat(), "year": 2026, "quarter": 4, "hour": "bmo", "epsActual": 2.10, "epsEstimate": 1.80},
-    ]
-    per_ticker_dir = {
-        "MSFT": ("long", 0.84),
-        "NEUT": ("neutral", 0.45),
-        "SHRT": ("short", 0.82),
-        "JRNL": ("long", 0.72),
-    }
-    skipped_tickers = {"NEUT", "SHRT", "JRNL"}
+    earnings = [_earning("MSFT", DAY1, 3.40, 3.10), _earning("NEUT", DAY1, 1.60, 1.40), _earning("SHRT", DAY1, 0.90, 1.30), _earning("JRNL", DAY1, 2.10, 1.80)]
+    per_dir = {"MSFT": ("long", 0.84), "NEUT": ("neutral", 0.45), "SHRT": ("short", 0.82), "JRNL": ("long", 0.72)}
+    skipped, news_map = {"NEUT", "SHRT", "JRNL"}, {tk: timely_ts for tk in ("MSFT", "NEUT", "SHRT", "JRNL")}
 
-    def _build_override(
-        replay_obj: RealWireReplay, news_calls: list[str], liq_sessions: list[date]
-    ) -> Any:
-        orig_bars = replay_obj._handle_alpaca_bars
-
-        def _http_override(req: httpx.Request) -> httpx.Response | None:
-            host, path, params = req.url.host, req.url.path, req.url.params
-            if host == "api.finnhub.io" and path.endswith("/calendar/earnings"):
-                return _json_resp(req, {"earningsCalendar": earnings_rows})
-            if host == "api.finnhub.io" and path.endswith("/company-news"):
-                sym = params.get("symbol", "")
-                news_calls.append(sym)
-                if sym not in {"MSFT", "NEUT", "SHRT", "JRNL"}:
-                    return _json_resp(req, [])
-                return _json_resp(
-                    req,
-                    [
-                        {
-                            "id": hash(sym) & 0xFFFF,
-                            "headline": f"{sym} quarterly earnings report",
-                            "summary": f"{sym} released quarterly financials and outlook.",
-                            "source": "Reuters",
-                            "datetime": timely_ts,
-                            "url": f"https://example.test/{sym.lower()}-q4",
-                            "category": "company",
-                        }
-                    ],
-                )
-            if host == "api.finnhub.io" and path.endswith("/stock/peers"):
-                return _json_resp(req, [])
-            if host == "data.alpaca.markets" and path == "/v2/stocks/bars":
-                start_d = params.get("start", "")[:10]
-                end_d = params.get("end", start_d)[:10]
-                syms = [s.strip() for s in params.get("symbols", "").split(",") if s.strip()]
-                resp = orig_bars(req, params)
-                doc = json.loads(resp.content.decode("utf-8"))
-                # Provide 20-day liquidity bars for NEUT/SHRT/JRNL, but NO single-day SIP bars!
-                for tk in skipped_tickers:
-                    if tk in syms and start_d < end_d:
-                        doc["bars"][tk] = [
-                            _alpaca_bar(d, close=60.0, volume=1_000_000) for d in liq_sessions
-                        ]
-                    else:
-                        doc["bars"].pop(tk, None)
-                return _json_resp(req, doc)
-            return None
-
-        return _http_override
-
-    # --- Day 1 (2026-12-07) ---
-    now_d1 = _after_close(DAY1)
-    _patch_pipeline_clock(monkeypatch, now_d1)
-    d1_news: list[str] = []
-    d1_prompts: list[str] = []
-    with RealWireReplay(
-        session_date=DAY1.isoformat(),
-        now=now_d1,
-        ticker_aliases={"MSFT": "AAPL"},
-        gemini_responder=_make_gemini_responder(
-            d1_prompts,
-            per_ticker_direction=per_ticker_dir,
-            selected_tickers=["MSFT"],
-        ),
-    ) as replay_d1:
-        replay_d1.http_override = _build_override(replay_d1, d1_news, sessions_20_d1)
-        with DailyRunner(
-            cohorts,
-            cfg,
-            generation_id=gen_id,
-            generation_commit=_COMMIT,
-            state_dir=state_dir,
-            price_source=_real_price_source(now_d1),
-            strategies=[JournalTaggingEarningsStrategy()],
-        ) as runner:
+    # Day 1: MSFT priced & recommended; NEUT/SHRT/JRNL skip Phase 3A/3B with reference_close=None.
+    now_d1 = after_close(DAY1)
+    patch_pipeline_clock(monkeypatch, now_d1)
+    with RealWireReplay(session_date=DAY1.isoformat(), now=now_d1, ticker_aliases={"MSFT": "AAPL"}, gemini_responder=_make_gemini_responder([], per_ticker_direction=per_dir, selected_tickers=["MSFT"])) as r1:
+        r1.http_override = _finnhub_bars_override(r1, earnings=earnings, news_ts=news_map, liq_only={tk: 60.0 for tk in skipped}, liq_sessions=trailing_sessions(DAY1, 20))
+        with _runner(cohorts, cfg, gen_id, state_dir, now_d1, _JournalEarnings()) as runner:
             res_d1 = runner.run_daily(DAY1.isoformat())
-            for name, row in res_d1.items():
-                assert row["error"] is False, f"{name}: {row}"
-                assert row["execution_valid"] is True
-                assert row["staging_valid"] is True
-                assert row["degraded"] is False
-                assert row["candidate_bar_quarantines"] == []
-                assert not row.get("candidate_input_issues")
-                assert row["cutoff_late"] == []
+            _assert_clean(res_d1)
+            for row in res_d1.values():
+                assert row["candidate_bar_quarantines"] == [] and not row.get("candidate_input_issues") and row["cutoff_late"] == []
                 by_tkr = {s["ticker"]: s for s in row["signals"]}
-                assert set(by_tkr) == {"MSFT", "NEUT", "SHRT", "JRNL"}
-                assert by_tkr["MSFT"]["reference_close"] is not None
-                for tk in skipped_tickers:
-                    assert by_tkr[tk]["reference_close"] is None, f"{name}/{tk}"
-                assert [r["ticker"] for r in row["recommendations"]] == ["MSFT"]
+                assert set(by_tkr) == {"MSFT", "NEUT", "SHRT", "JRNL"} and by_tkr["MSFT"]["reference_close"] is not None
+                assert all(by_tkr[tk]["reference_close"] is None for tk in skipped) and [r["ticker"] for r in row["recommendations"]] == ["MSFT"]
+        assert not (skipped & single_day_alpaca_bar_symbols(r1.requests)) and not (skipped & yfinance_requested_symbols(r1.yfinance_calls))
+    rep_d1 = build_operational_report(tmp_path, gen_id, DAY1.isoformat(), expected_cohorts=tuple(c.name for c in cohorts))
+    assert rep_d1["outcome"] == "clean" and rep_d1["source_health_failures"] == [] and rep_d1["invariant_violations"] == []
 
-        # ZERO single-day SIP bar requests and ZERO Yahoo vol calls on NEUT, SHRT, JRNL!
-        assert not (skipped_tickers & _single_day_alpaca_bar_symbols(replay_d1.requests))
-        assert not (skipped_tickers & _yfinance_requested_symbols(replay_d1.yfinance_calls))
-
-    rep_d1 = build_operational_report(tmp_path, gen_id, DAY1.isoformat(), expected_cohorts=cohort_names)
-    assert rep_d1["outcome"] == "clean"
-    assert rep_d1["source_health_failures"] == []
-    assert rep_d1["invariant_violations"] == []
-
-    # --- Day 2 (2026-12-08): All 4 (including reference_close=None rows) dedup as prior_evaluated! ---
-    now_d2 = _after_close(DAY2)
-    _patch_pipeline_clock(monkeypatch, now_d2)
-    d2_news: list[str] = []
-    d2_prompts: list[str] = []
-    sessions_20_d2 = _trailing_sessions(DAY2, 20)
-    with RealWireReplay(
-        session_date=DAY2.isoformat(),
-        now=now_d2,
-        ticker_aliases={"MSFT": "AAPL"},
-        gemini_responder=_make_gemini_responder(
-            d2_prompts,
-            per_ticker_direction=per_ticker_dir,
-            selected_tickers=[],
-        ),
-    ) as replay_d2:
-        replay_d2.http_override = _build_override(replay_d2, d2_news, sessions_20_d2)
-        with DailyRunner(
-            cohorts,
-            cfg,
-            generation_id=gen_id,
-            generation_commit=_COMMIT,
-            state_dir=state_dir,
-            price_source=_real_price_source(now_d2),
-            strategies=[JournalTaggingEarningsStrategy()],
-        ) as runner:
+    # Day 2: all 4 dedup as prior_evaluated (0 Finnhub news, 0 LLM prompts).
+    now_d2, d2_news, d2_prompts = after_close(DAY2), [], []
+    patch_pipeline_clock(monkeypatch, now_d2)
+    with RealWireReplay(session_date=DAY2.isoformat(), now=now_d2, ticker_aliases={"MSFT": "AAPL"}, gemini_responder=_make_gemini_responder(d2_prompts, per_ticker_direction=per_dir, selected_tickers=[])) as r2:
+        r2.http_override = _finnhub_bars_override(r2, earnings=earnings, news_ts=news_map, liq_only={tk: 60.0 for tk in skipped}, liq_sessions=trailing_sessions(DAY2, 20), news_calls=d2_news)
+        with _runner(cohorts, cfg, gen_id, state_dir, now_d2, _JournalEarnings()) as runner:
             res_d2 = runner.run_daily(DAY2.isoformat())
-            for name, row in res_d2.items():
-                assert row["error"] is False, f"{name}: {row}"
-                assert row["staging_valid"] is True
-                assert row["degraded"] is False
-                assert row["signals"] == []
-            assert not ({"MSFT", "NEUT", "SHRT", "JRNL"} & set(d2_news))
-            assert d2_prompts == []
-
-            health_d2 = runner._metric_store.read_strategy_health(runner._epoch_id, session=DAY2)
-            assert len(health_d2) == 2
-            for rec in health_d2:
-                assert rec.status == "legitimate_no_event"
-                excl = {r["ticker"]: r["reason"] for r in rec.evidence["admission_manifest"]["excluded"]}
-                assert excl == {
-                    "MSFT": "prior_evaluated",
-                    "NEUT": "prior_evaluated",
-                    "SHRT": "prior_evaluated",
-                    "JRNL": "prior_evaluated",
-                }
+            _assert_clean(res_d2)
+            assert all(row["signals"] == [] for row in res_d2.values()) and not (set(news_map) & set(d2_news)) and d2_prompts == []
+            health = runner.generation_db.read_strategy_health(runner._epoch_id, session=DAY2)
+            assert len(health) == 2
+            assert all(rec.status == "legitimate_no_event" and {r["ticker"]: r["reason"] for r in rec.evidence["admission_manifest"]["excluded"]} == {tk: "prior_evaluated" for tk in news_map} for rec in health)
 
 
-# ---------------------------------------------------------------------------
-# 3. use_llm=False / isolated view projection: LLM neutral/short with
-#    raw_direction=="long" stays actionable for use_llm=False cohort!
-# ---------------------------------------------------------------------------
-
-
-def test_e2e_use_llm_false_isolated_view_projection_keeps_raw_long_actionable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    gen_id = "gen-prb-view-proj"
-    cfg = replace(
-        DEFAULT_GENERATION_CONFIG,
-        cohort_layout="isolated",
-        isolated_horizon="3m",
-        enabled_strategies=("earnings_call",),
-        risk_gate=RiskGateSettings(long_only=True),
-        paper_ledger=replace(
-            DEFAULT_GENERATION_CONFIG.paper_ledger,
-            benchmark_symbols=("SPY", "BIL"),
-        ),
-    )
-    state_dir = _register_generation(tmp_path, gen_id, cfg, DAY2)
+def test_e2e_use_llm_false_isolated_view_projection_keeps_raw_long_actionable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gen_id, cfg = "gen-prb-view-proj", _cfg("earnings_call", risk_gate=RiskGateSettings(long_only=True))
+    state_dir = register_generation(tmp_path, gen_id, cfg, DAY2)
     cohorts = [
-        CohortConfig(
-            name="iso_llm_3m",
-            state_dir=str(state_dir / "iso_llm_3m"),
-            horizon="3m",
-            size_profile="50k",
-            use_llm=True,
-            committee_mode="committee",
-        ),
-        CohortConfig(
-            name="iso_nollm_3m",
-            state_dir=str(state_dir / "iso_nollm_3m"),
-            horizon="3m",
-            size_profile="50k",
-            use_llm=False,
-            committee_mode="formula",
-        ),
+        CohortConfig(name="iso_llm_3m", state_dir=str(state_dir / "iso_llm_3m"), horizon="3m", size_profile="50k", use_llm=True, committee_mode="committee"),
+        CohortConfig(name="iso_nollm_3m", state_dir=str(state_dir / "iso_nollm_3m"), horizon="3m", size_profile="50k", use_llm=False, committee_mode="formula"),
+    ]
+    timely_ts, now_d2 = int(datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc).timestamp()), after_close(DAY2)
+    patch_pipeline_clock(monkeypatch, now_d2)
+
+    with RealWireReplay(session_date=DAY2.isoformat(), now=now_d2, ticker_aliases={"MSFT": "LMT"}, gemini_responder=_make_gemini_responder([], per_ticker_direction={"AAPL": ("neutral", 0.45), "MSFT": ("short", 0.80), "ONLYSHRT": ("short", 0.85)}, selected_tickers=[])) as replay:
+        replay.http_override = _finnhub_bars_override(replay, earnings=[_earning("AAPL", DAY2, 2.60, 2.10), _earning("MSFT", DAY2, 3.80, 3.10), _earning("ONLYSHRT", DAY2, 0.60, 1.20)], news_ts={"AAPL": timely_ts, "MSFT": timely_ts, "ONLYSHRT": timely_ts}, liq_only={"ONLYSHRT": 55.0}, liq_sessions=trailing_sessions(DAY2, 20))
+        with _runner(cohorts, cfg, gen_id, state_dir, now_d2, EarningsCallStrategy()) as runner:
+            res = runner.run_daily(DAY2.isoformat())
+            _assert_clean(res)
+            for row in res.values():
+                by_tkr = {s["ticker"]: s for s in row["signals"]}
+                assert row["candidate_bar_quarantines"] == [] and set(by_tkr) == {"AAPL", "MSFT", "ONLYSHRT"}
+                assert by_tkr["AAPL"]["reference_close"] is not None and by_tkr["MSFT"]["reference_close"] is not None and by_tkr["ONLYSHRT"]["reference_close"] is None
+            nollm, llm = res["iso_nollm_3m"], res["iso_llm_3m"]
+            assert {r["ticker"] for r in nollm["recommendations"]} == {"AAPL", "MSFT"} and all(r["direction"] == "long" for r in nollm["recommendations"]) and len(nollm["intents_staged"]) == 2
+            assert llm["recommendations"] == [] and llm["intents_staged"] == []
+        assert "ONLYSHRT" not in single_day_alpaca_bar_symbols(replay.requests) and "ONLYSHRT" not in yfinance_requested_symbols(replay.yfinance_calls)
+
+
+def test_e2e_single_pass_govt_contracts_cap_norm_prefetch_reuse_and_unreviewed_anomaly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gen_id = "gen-prb-govt-singlepass"
+    cfg = _cfg("govt_contracts", blocked_tickers=("GD",), usaspending=replace(DEFAULT_GENERATION_CONFIG.usaspending, scoring_mode="cap_normalized", min_award_amount=10_000_000.0, min_award_to_mcap=0.001, full_score_ratio=0.05))
+    state_dir = register_generation(tmp_path, gen_id, cfg, DAY1)
+    cohorts = two_horizon_cohorts(state_dir, use_llm=False)
+    cohort_names = tuple(c.name for c in cohorts)
+    awd = lambda iid, key, aid, name, uei, amt: {"internal_id": iid, "generated_internal_id": key, "Award ID": aid, "Recipient Name": name, "Recipient UEI": uei, "recipient_id": f"hash-{iid}", "Award Amount": amt, "Awarding Agency": "Department of Defense", "Base Obligation Date": "2026-12-04", "Start Date": "2026-12-04", "Last Modified Date": "2026-12-04 12:00:00"}
+    awards = [
+        awd(991001, "CONT_AWD_PRB_LMT_0001", "PRB-LMT-0001", "LOCKHEED MARTIN CORPORATION", "H7PNSVNN5827", 6_500_000_000.0),
+        awd(991002, "CONT_AWD_PRB_GD_0002", "PRB-GD-0002", "GENERAL DYNAMICS CORPORATION", "SMNWM6HN79X5", 3_000_000_000.0),
+        awd(991003, "CONT_AWD_PRB_UNV_0003", "PRB-UNV-0003", "ALPHA PRIVATE HOLDINGS GROUP LLC", "ZZZZZZZZZZZZ", 120_000_000.0),
     ]
 
-    timely_ts = int(datetime(2026, 12, 8, 15, 0, tzinfo=timezone.utc).timestamp())
-    sessions_20 = _trailing_sessions(DAY2, 20)
-    # AAPL & MSFT have positive EPS surprise (raw_direction == "long"),
-    # while Gemini overrides AAPL -> "neutral" and MSFT -> "short".
-    # ONLYSHRT has negative EPS surprise (raw_direction == "short") AND Gemini -> "short",
-    # so under long_only=True neither cohort can trade it -> skips Phase 3A/3B!
-    earnings_rows = [
-        {"symbol": "AAPL", "date": DAY2.isoformat(), "year": 2026, "quarter": 4, "hour": "bmo", "epsActual": 2.60, "epsEstimate": 2.10},
-        {"symbol": "MSFT", "date": DAY2.isoformat(), "year": 2026, "quarter": 4, "hour": "bmo", "epsActual": 3.80, "epsEstimate": 3.10},
-        {"symbol": "ONLYSHRT", "date": DAY2.isoformat(), "year": 2026, "quarter": 4, "hour": "bmo", "epsActual": 0.60, "epsEstimate": 1.20},
-    ]
-    per_ticker_dir = {
-        "AAPL": ("neutral", 0.45),
-        "MSFT": ("short", 0.80),
-        "ONLYSHRT": ("short", 0.85),
-    }
+    def _run_day(session: date):
+        now_utc, pf = after_close(session), []
+        patch_pipeline_clock(monkeypatch, now_utc)
+        patch_usaspending_clock(monkeypatch, datetime.combine(session, time(15, 0), ET).astimezone(timezone.utc))
 
-    now_d2 = _after_close(DAY2)
-    _patch_pipeline_clock(monkeypatch, now_d2)
-    prompts: list[str] = []
-    with RealWireReplay(
-        session_date=DAY2.isoformat(),
-        now=now_d2,
-        ticker_aliases={"MSFT": "LMT"},
-        gemini_responder=_make_gemini_responder(
-            prompts,
-            per_ticker_direction=per_ticker_dir,
-            selected_tickers=[],
-        ),
-    ) as replay:
-        orig_bars = replay._handle_alpaca_bars
-
-        def _http_override(req: httpx.Request) -> httpx.Response | None:
-            host, path, params = req.url.host, req.url.path, req.url.params
-            if host == "api.finnhub.io" and path.endswith("/calendar/earnings"):
-                return _json_resp(req, {"earningsCalendar": earnings_rows})
-            if host == "api.finnhub.io" and path.endswith("/company-news"):
-                sym = params.get("symbol", "")
-                if sym not in {"AAPL", "MSFT", "ONLYSHRT"}:
-                    return _json_resp(req, [])
-                return _json_resp(
-                    req,
-                    [
-                        {
-                            "id": hash(sym) & 0xFFFF,
-                            "headline": f"{sym} Q4 earnings results",
-                            "summary": f"{sym} reported quarterly results.",
-                            "source": "Reuters",
-                            "datetime": timely_ts,
-                            "url": f"https://example.test/{sym.lower()}",
-                            "category": "company",
-                        }
-                    ],
-                )
-            if host == "api.finnhub.io" and path.endswith("/stock/peers"):
-                return _json_resp(req, [])
-            if host == "data.alpaca.markets" and path == "/v2/stocks/bars":
-                start_d = params.get("start", "")[:10]
-                end_d = params.get("end", start_d)[:10]
-                syms = [s.strip() for s in params.get("symbols", "").split(",") if s.strip()]
-                resp = orig_bars(req, params)
-                doc = json.loads(resp.content.decode("utf-8"))
-                if "ONLYSHRT" in syms and start_d < end_d:
-                    doc["bars"]["ONLYSHRT"] = [
-                        _alpaca_bar(d, close=55.0, volume=1_000_000) for d in sessions_20
-                    ]
-                else:
-                    doc["bars"].pop("ONLYSHRT", None)
-                return _json_resp(req, doc)
+        def _http(req: httpx.Request) -> httpx.Response | None:
+            if req.url.host == "api.finnhub.io" and req.url.path.endswith("/stock/profile2"):
+                pf.append(str(req.url.params.get("symbol") or "").strip().upper())
+                return None
+            if req.url.host == "api.usaspending.gov":
+                if req.url.path.endswith("/search/spending_by_award/"):
+                    return json_resp(req, {"results": awards, "page_metadata": {"page": 1, "hasNext": False}})
+                if "/awards/" in req.url.path:
+                    key = req.url.path.rstrip("/").split("/awards/", 1)[1]
+                    for row in awards:
+                        if row["generated_internal_id"] == key:
+                            return json_resp(req, {"id": row["internal_id"], "generated_unique_award_id": key, "piid": row["Award ID"], "recipient": {"recipient_hash": row["recipient_id"], "recipient_name": row["Recipient Name"], "recipient_uei": row["Recipient UEI"], "parent_recipient_name": row["Recipient Name"], "parent_recipient_uei": row["Recipient UEI"]}})
             return None
 
-        replay.http_override = _http_override
-        with DailyRunner(
-            cohorts,
-            cfg,
-            generation_id=gen_id,
-            generation_commit=_COMMIT,
-            state_dir=state_dir,
-            price_source=_real_price_source(now_d2),
-            strategies=[EarningsCallStrategy()],
-        ) as runner:
-            res = runner.run_daily(DAY2.isoformat())
-            for name, row in res.items():
-                assert row["error"] is False, f"{name}: {row}"
-                assert row["staging_valid"] is True
-                assert row["degraded"] is False
-                assert row["candidate_bar_quarantines"] == []
-                by_tkr = {s["ticker"]: s for s in row["signals"]}
-                assert set(by_tkr) == {"AAPL", "MSFT", "ONLYSHRT"}
-                assert by_tkr["AAPL"]["reference_close"] is not None
-                assert by_tkr["MSFT"]["reference_close"] is not None
-                assert by_tkr["ONLYSHRT"]["reference_close"] is None
+        with RealWireReplay(session_date=session.isoformat(), now=now_utc, http_override=_http) as replay:
+            with _runner(cohorts, cfg, gen_id, state_dir, now_utc, GovtContractsStrategy()) as runner:
+                return runner.run_daily(session.isoformat()), runner.generation_db.read_strategy_health(runner._epoch_id, session=session), pf, replay.yfinance_calls
 
-            # use_llm=False isolated cohort restores raw_direction=="long" and trades BOTH AAPL & MSFT!
-            nollm = res["iso_nollm_3m"]
-            assert {r["ticker"] for r in nollm["recommendations"]} == {"AAPL", "MSFT"}
-            assert all(r["direction"] == "long" for r in nollm["recommendations"])
-            assert len(nollm["intents_staged"]) == 2
+    expected_anomaly = lambda sess: [{"code": "govt_contracts_unreviewed_top_award", "strategy": "govt_contracts", "session": sess.isoformat(), "horizons": ["30d", "3m"], "count": 1, "award_ids": ["PRB-UNV-0003"]}]
 
-            # use_llm=True cohort sees LLM neutral/short under long_only=True -> abstains cleanly!
-            llm = res["iso_llm_3m"]
-            assert llm["recommendations"] == []
-            assert llm["intents_staged"] == []
-
-        # ONLYSHRT skipped Phase 3A & 3B completely (0 SIP bar & 0 Yahoo vol calls).
-        assert "ONLYSHRT" not in _single_day_alpaca_bar_symbols(replay.requests)
-        assert "ONLYSHRT" not in _yfinance_requested_symbols(replay.yfinance_calls)
-
-
-# ---------------------------------------------------------------------------
-# 4. Single-pass govt_contracts cap-normalization E2E: blocked & prior-evaluated
-#    trigger 0 Yahoo profile fetches; verified prefetches once, reuses in Phase 4,
-#    and emits govt_contracts_unreviewed_top_award cleanly!
-# ---------------------------------------------------------------------------
-
-
-def test_e2e_single_pass_govt_contracts_cap_norm_prefetch_reuse_and_unreviewed_anomaly(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    gen_id = "gen-prb-govt-singlepass"
-    cfg = replace(
-        DEFAULT_GENERATION_CONFIG,
-        enabled_strategies=("govt_contracts",),
-        blocked_tickers=("GD",),
-        usaspending=replace(
-            DEFAULT_GENERATION_CONFIG.usaspending,
-            scoring_mode="cap_normalized",
-            min_award_amount=10_000_000.0,
-            min_award_to_mcap=0.001,
-            full_score_ratio=0.05,
-        ),
-        paper_ledger=replace(
-            DEFAULT_GENERATION_CONFIG.paper_ledger,
-            benchmark_symbols=("SPY", "BIL"),
-        ),
-    )
-    state_dir = _register_generation(tmp_path, gen_id, cfg, DAY1)
-    cohorts = _two_horizon_cohorts(state_dir, use_llm=False)
-    cohort_names = tuple(c.name for c in cohorts)
-
-    awards = [
-        {
-            "internal_id": 991001,
-            "generated_internal_id": "CONT_AWD_PRB_LMT_0001",
-            "Award ID": "PRB-LMT-0001",
-            "Recipient Name": "LOCKHEED MARTIN CORPORATION",
-            "Recipient UEI": "H7PNSVNN5827",
-            "recipient_id": "lmt-hash-prb-1",
-            "Award Amount": 6_500_000_000.0,
-            "Awarding Agency": "Department of Defense",
-            "Base Obligation Date": "2026-12-04",
-            "Start Date": "2026-12-04",
-            "Last Modified Date": "2026-12-04 12:00:00",
-        },
-        {
-            "internal_id": 991002,
-            "generated_internal_id": "CONT_AWD_PRB_GD_0002",
-            "Award ID": "PRB-GD-0002",
-            "Recipient Name": "GENERAL DYNAMICS CORPORATION",
-            "Recipient UEI": "SMNWM6HN79X5",
-            "recipient_id": "gd-hash-prb-2",
-            "Award Amount": 3_000_000_000.0,
-            "Awarding Agency": "Department of Defense",
-            "Base Obligation Date": "2026-12-04",
-            "Start Date": "2026-12-04",
-            "Last Modified Date": "2026-12-04 12:00:00",
-        },
-        {
-            "internal_id": 991003,
-            "generated_internal_id": "CONT_AWD_PRB_UNV_0003",
-            "Award ID": "PRB-UNV-0003",
-            "Recipient Name": "ALPHA PRIVATE HOLDINGS GROUP LLC",
-            "Recipient UEI": "ZZZZZZZZZZZZ",
-            "recipient_id": "unv-hash-prb-3",
-            "Award Amount": 120_000_000.0,
-            "Awarding Agency": "Department of Defense",
-            "Base Obligation Date": "2026-12-04",
-            "Start Date": "2026-12-04",
-            "Last Modified Date": "2026-12-04 12:00:00",
-        },
-    ]
-
-    def _usa_override(req: httpx.Request) -> httpx.Response | None:
-        host, path = req.url.host, req.url.path
-        if host == "api.usaspending.gov" and path.endswith("/search/spending_by_award/"):
-            return _json_resp(
-                req,
-                {"results": awards, "page_metadata": {"page": 1, "hasNext": False}},
-            )
-        if host == "api.usaspending.gov" and "/awards/" in path:
-            award_key = path.rstrip("/").split("/awards/", 1)[1]
-            for row in awards:
-                if row["generated_internal_id"] == award_key:
-                    return _json_resp(
-                        req,
-                        {
-                            "id": row["internal_id"],
-                            "generated_unique_award_id": award_key,
-                            "piid": row["Award ID"],
-                            "recipient": {
-                                "recipient_hash": row["recipient_id"],
-                                "recipient_name": row["Recipient Name"],
-                                "recipient_uei": row["Recipient UEI"],
-                                "parent_recipient_name": row["Recipient Name"],
-                                "parent_recipient_uei": row["Recipient UEI"],
-                            },
-                        },
-                    )
-        return None
-
-    # --- Day 1 (2026-12-07): LMT prefetched ONCE, reused in Phase 4; GD blocked (0 fetches); UNV emits quiet anomaly ---
-    now_d1 = _after_close(DAY1)
-    obs_d1 = datetime.combine(DAY1, time(15, 0), _ET).astimezone(timezone.utc)
-    _patch_pipeline_clock(monkeypatch, now_d1)
-    _patch_usaspending_clock(monkeypatch, obs_d1)
-    profile_fetches_d1: list[str] = []
-    with RealWireReplay(
-        session_date=DAY1.isoformat(),
-        now=now_d1,
-        http_override=_usa_override,
-    ) as replay_d1:
-        orig_get_info = replay_d1._yf_get_info
-
-        def _track_info_d1(ticker_obj: Any, *a: Any, **kw: Any) -> dict[str, Any]:
-            profile_fetches_d1.append(str(getattr(ticker_obj, "ticker", "")).strip().upper())
-            return orig_get_info(ticker_obj, *a, **kw)
-
-        replay_d1._yf_get_info = _track_info_d1  # type: ignore[method-assign]
-        with DailyRunner(
-            cohorts,
-            cfg,
-            generation_id=gen_id,
-            generation_commit=_COMMIT,
-            state_dir=state_dir,
-            price_source=_real_price_source(now_d1),
-            strategies=[GovtContractsStrategy()],
-        ) as runner:
-            res_d1 = runner.run_daily(DAY1.isoformat())
-            for name, row in res_d1.items():
-                assert row["error"] is False, f"{name}: {row}"
-                assert row["execution_valid"] is True
-                assert row["staging_valid"] is True
-                assert row["degraded"] is False
-                assert [s["ticker"] for s in row["signals"]] == ["LMT"]
-                assert row["signals"][0]["reference_close"] is not None
-                assert row["intents_staged"]
-
-            # LMT prefetched ONCE in Phase 2 and reused in Phase 4 enrichment; GD blocked (0 fetches)!
-            assert profile_fetches_d1 == ["LMT"]
-
-            health_d1 = runner._metric_store.read_strategy_health(runner._epoch_id, session=DAY1)
-            assert len(health_d1) == 2
-            for rec in health_d1:
-                assert rec.strategy == "govt_contracts"
-                assert rec.status == "signals"
-                assert "cap_normalization_deferred" not in rec.evidence
-                assert rec.evidence["actionable_candidate_count"] == 1
-                assert rec.evidence["unreviewed_award_count"] == 1
-                assert rec.evidence["unreviewed_award_ids"] == ["PRB-UNV-0003"]
-                excl = {r["ticker"]: r["reason"] for r in rec.evidence["admission_manifest"]["excluded"]}
-                assert excl == {"GD": "blocked_ticker"}
-
+    # Day 1: LMT prefetched once via profile2, 0 Yahoo calls; GD blocked; UNV emits quiet anomaly.
+    res_d1, health_d1, pf_d1, yf_d1 = _run_day(DAY1)
+    _assert_clean(res_d1)
+    assert all([s["ticker"] for s in r["signals"]] == ["LMT"] and r["signals"][0]["reference_close"] is not None and r["intents_staged"] for r in res_d1.values())
+    assert pf_d1 == ["LMT"] and yf_d1 == [] and len(health_d1) == 2
+    for rec in health_d1:
+        assert (rec.strategy, rec.status) == ("govt_contracts", "signals") and "cap_normalization_deferred" not in rec.evidence
+        assert (rec.evidence["discovered_count"], rec.evidence["admitted_count"], rec.evidence["excluded_count"]) == (2, 1, 2)
+        assert (rec.evidence["actionable_candidate_count"], rec.evidence["unreviewed_award_count"], rec.evidence["unreviewed_award_ids"]) == (1, 1, ["PRB-UNV-0003"])
+        assert {r["ticker"] for r in rec.evidence["admission_manifest"]["discovered"]} == {"LMT", "GD"}
+        assert {r["ticker"]: r["reason"] for r in rec.evidence["admission_manifest"]["excluded"]} == {"GD": "blocked_ticker"}
     rep_d1 = build_operational_report(tmp_path, gen_id, DAY1.isoformat(), expected_cohorts=cohort_names)
-    assert rep_d1["outcome"] == "clean"
-    assert rep_d1["input_coverage_valid"] is True
-    assert rep_d1["source_health_failures"] == []
-    assert rep_d1["invariant_violations"] == []
-    assert rep_d1["performance_claims_withheld"] is False
-    assert rep_d1["quiet_anomalies"] == [
-        {
-            "code": "govt_contracts_unreviewed_top_award",
-            "strategy": "govt_contracts",
-            "session": DAY1.isoformat(),
-            "horizons": ["30d", "3m"],
-            "count": 1,
-            "award_ids": ["PRB-UNV-0003"],
-        }
-    ]
+    assert rep_d1["outcome"] == "clean" and rep_d1["input_coverage_valid"] and not rep_d1["performance_claims_withheld"] and rep_d1["source_health_failures"] == [] and rep_d1["invariant_violations"] == [] and rep_d1["quiet_anomalies"] == expected_anomaly(DAY1)
 
-    # --- Day 2 (2026-12-08): LMT prior_evaluated + GD blocked + UNV unverified -> ZERO Yahoo profile fetches! ---
-    now_d2 = _after_close(DAY2)
-    obs_d2 = datetime.combine(DAY2, time(15, 0), _ET).astimezone(timezone.utc)
-    _patch_pipeline_clock(monkeypatch, now_d2)
-    _patch_usaspending_clock(monkeypatch, obs_d2)
-    profile_fetches_d2: list[str] = []
-    with RealWireReplay(
-        session_date=DAY2.isoformat(),
-        now=now_d2,
-        http_override=_usa_override,
-    ) as replay_d2:
-        orig_get_info2 = replay_d2._yf_get_info
-
-        def _track_info_d2(ticker_obj: Any, *a: Any, **kw: Any) -> dict[str, Any]:
-            profile_fetches_d2.append(str(getattr(ticker_obj, "ticker", "")).strip().upper())
-            return orig_get_info2(ticker_obj, *a, **kw)
-
-        replay_d2._yf_get_info = _track_info_d2  # type: ignore[method-assign]
-        with DailyRunner(
-            cohorts,
-            cfg,
-            generation_id=gen_id,
-            generation_commit=_COMMIT,
-            state_dir=state_dir,
-            price_source=_real_price_source(now_d2),
-            strategies=[GovtContractsStrategy()],
-        ) as runner:
-            res_d2 = runner.run_daily(DAY2.isoformat())
-            for name, row in res_d2.items():
-                assert row["error"] is False, f"{name}: {row}"
-                assert row["execution_valid"] is True
-                assert row["staging_valid"] is True
-                assert row["degraded"] is False
-                assert row["signals"] == []
-                assert row["trades_opened"], f"{name}: expected Day-1 LMT intent to execute on Day 2"
-
-            # ZERO Yahoo profile fetches on Day 2 (LMT prior_evaluated, GD blocked, UNV unverified)!
-            assert profile_fetches_d2 == []
-
-            health_d2 = runner._metric_store.read_strategy_health(runner._epoch_id, session=DAY2)
-            assert len(health_d2) == 2
-            for rec in health_d2:
-                assert rec.strategy == "govt_contracts"
-                assert rec.status == "signals"
-                assert "cap_normalization_deferred" not in rec.evidence
-                assert rec.evidence["actionable_candidate_count"] == 0
-                assert rec.evidence["unreviewed_award_count"] == 1
-                assert rec.evidence["unreviewed_award_ids"] == ["PRB-UNV-0003"]
-                excl = {r["ticker"]: r["reason"] for r in rec.evidence["admission_manifest"]["excluded"]}
-                assert excl == {"LMT": "prior_evaluated", "GD": "blocked_ticker"}
-
+    # Day 2: LMT fills on open; 0 profile fetches & 0 Yahoo calls; prior_evaluated + blocked + unverified scope exclusion.
+    res_d2, health_d2, pf_d2, yf_d2 = _run_day(DAY2)
+    _assert_clean(res_d2)
+    assert all(r["signals"] == [] and r["trades_opened"] for r in res_d2.values()) and pf_d2 == [] and yf_d2 == [] and len(health_d2) == 2
+    for rec in health_d2:
+        assert (rec.strategy, rec.status, rec.signal_count) == ("govt_contracts", "legitimate_no_event", 0) and "cap_normalization_deferred" not in rec.evidence
+        assert (rec.evidence["discovered_count"], rec.evidence["admitted_count"], rec.evidence["excluded_count"]) == (2, 0, 3)
+        assert (rec.evidence["actionable_candidate_count"], rec.evidence["unreviewed_award_count"], rec.evidence["unreviewed_award_ids"]) == (0, 1, ["PRB-UNV-0003"])
+        assert rec.evidence["admission_manifest"]["scope_exclusions"]["unverified_recipient_issuer"] == 1
+        assert {r["ticker"]: r["reason"] for r in rec.evidence["admission_manifest"]["excluded"]} == {"LMT": "prior_evaluated", "GD": "blocked_ticker"}
     rep_d2 = build_operational_report(tmp_path, gen_id, DAY2.isoformat(), expected_cohorts=cohort_names)
-    assert rep_d2["outcome"] == "clean"
-    assert rep_d2["invariant_violations"] == []
-    assert rep_d2["quiet_anomalies"] == [
-        {
-            "code": "govt_contracts_unreviewed_top_award",
-            "strategy": "govt_contracts",
-            "session": DAY2.isoformat(),
-            "horizons": ["30d", "3m"],
-            "count": 1,
-            "award_ids": ["PRB-UNV-0003"],
-        }
-    ]
+    assert rep_d2["outcome"] == "clean" and rep_d2["invariant_violations"] == [] and rep_d2["quiet_anomalies"] == expected_anomaly(DAY2)

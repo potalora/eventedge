@@ -22,6 +22,7 @@ from .virtual_exchange import (
     SoakConfig,
     SoakReport,
     SyntheticMarket,
+    VirtualBorrowSource,
     VirtualClock,
     VirtualDataAcquisition,
     VirtualGeminiTransport,
@@ -64,6 +65,12 @@ def verify_matrix_size_tier_health(
                     f"{min_val_rejections}/{terminal_entries} ({rejection_rate:.1%}) "
                     f"exceeds {max_min_value_rejection_rate:.0%}"
                 )
+    for long_only_tier in ("5k", "10k"):
+        short_cnt = int(report.short_fills_by_size_tier.get(long_only_tier, 0))
+        if short_cnt > 0:
+            failures.append(
+                f"long-only matrix size tier {long_only_tier!r} executed {short_cnt} short fill(s)"
+            )
     return failures
 
 
@@ -72,20 +79,6 @@ def _invoke_cli(argv: list[str]) -> tuple[int, str]:
     with redirect_stdout(buf):
         rc = int(cli_main(argv))
     return rc, buf.getvalue()
-
-
-_REQUIRED_AUDIT_SECTIONS: frozenset[str] = frozenset(
-    {
-        "causal_car",
-        "matched_random_null",
-        "track1_breakdown",
-        "pm_selection_spread",
-        "rule_only_replay",
-        "budget_sweep",
-    }
-)
-_REQUIRED_ABLATE_ARMS: frozenset[str] = frozenset({"rule", "push", "pull", "placebo_shuffled"})
-_REQUIRED_ABLATE_CONTRASTS: frozenset[str] = frozenset({"B-A", "B-D", "C-B", "C-D"})
 
 
 def _parse_json_dict(raw: str, label: str, failures: list[str]) -> dict[str, Any] | None:
@@ -100,139 +93,6 @@ def _parse_json_dict(raw: str, label: str, failures: list[str]) -> dict[str, Any
     return parsed
 
 
-def _validate_audit_payload(
-    payload: dict[str, Any],
-    *,
-    expected_sessions: int,
-    failures: list[str],
-) -> None:
-    schema_ver = payload.get("schema_version")
-    if type(schema_ver) is not int or schema_ver < 1:
-        failures.append(f"audit invalid schema_version={schema_ver!r}")
-    for key in ("config_sha256", "dataset_fingerprint", "generated_at"):
-        val = payload.get(key)
-        if not isinstance(val, str) or not val.strip():
-            failures.append(f"audit missing/empty {key}")
-    dbs = payload.get("databases")
-    if not isinstance(dbs, list) or not dbs:
-        failures.append(f"audit missing/empty databases: {dbs!r}")
-
-    corpus = payload.get("corpus_summary")
-    if not isinstance(corpus, dict):
-        failures.append("audit missing corpus_summary object")
-    else:
-        if int(corpus.get("calendar_sessions", -1)) != expected_sessions:
-            failures.append(
-                f"audit calendar_sessions={corpus.get('calendar_sessions')!r} != {expected_sessions}"
-            )
-        cohorts = corpus.get("cohorts")
-        if not isinstance(cohorts, dict) or not cohorts:
-            failures.append("audit corpus_summary.cohorts missing/empty")
-        if int(corpus.get("committee_decision_rows", 0)) <= 0:
-            failures.append(
-                f"audit corpus_summary.committee_decision_rows={corpus.get('committee_decision_rows')!r}"
-            )
-        for zero_field in (
-            "duplicate_signals_deduped",
-            "duplicate_committee_count",
-            "unadjusted_action_steps_skipped",
-            "ff_sentinel_rows_skipped",
-        ):
-            if int(corpus.get(zero_field, -1)) != 0:
-                failures.append(f"audit integrity error {zero_field}={corpus.get(zero_field)!r}")
-
-    sections = payload.get("sections")
-    if not isinstance(sections, dict):
-        failures.append("audit missing sections object")
-    else:
-        missing_sections = sorted(_REQUIRED_AUDIT_SECTIONS - set(sections.keys()))
-        if missing_sections:
-            failures.append(f"audit missing sections={missing_sections!r}")
-        for sec_name in sorted(_REQUIRED_AUDIT_SECTIONS & set(sections.keys())):
-            sec = sections[sec_name]
-            if not isinstance(sec, dict):
-                failures.append(f"audit section {sec_name} is not an object")
-                continue
-            status = str(sec.get("status") or "").strip().lower()
-            if not status or status in {"error", "failed"} or sec.get("error"):
-                failures.append(f"audit section {sec_name} unhealthy status={status!r} error={sec.get('error')!r}")
-
-
-def _validate_ablate_payload(
-    payload: dict[str, Any],
-    *,
-    expected_sessions: int,
-    horizon: str,
-    failures: list[str],
-) -> None:
-    if payload.get("dry_run") is not True:
-        failures.append(f"ablate dry_run={payload.get('dry_run')!r} != True")
-    if payload.get("network_attempts") != 0:
-        failures.append(f"ablate network_attempts={payload.get('network_attempts')!r} != 0")
-    if payload.get("horizon") != horizon:
-        failures.append(f"ablate horizon={payload.get('horizon')!r} != {horizon!r}")
-    if payload.get("seed") != 1:
-        failures.append(f"ablate seed={payload.get('seed')!r} != 1")
-    for key in ("config_sha256", "return_basis", "generated_at"):
-        val = payload.get(key)
-        if not isinstance(val, str) or not val.strip():
-            failures.append(f"ablate missing/empty {key}")
-
-    arms = payload.get("arms")
-    if not isinstance(arms, list) or not _REQUIRED_ABLATE_ARMS.issubset(set(arms)):
-        failures.append(f"ablate missing required arms: got {arms!r}")
-
-    arm_summaries = payload.get("arm_summaries")
-    if not isinstance(arm_summaries, dict):
-        failures.append("ablate missing arm_summaries object")
-    else:
-        for arm in sorted(_REQUIRED_ABLATE_ARMS):
-            summary = arm_summaries.get(arm)
-            if not isinstance(summary, dict):
-                failures.append(f"ablate missing arm_summary for {arm!r}")
-                continue
-            if int(summary.get("sessions_failed", -1)) != 0:
-                failures.append(
-                    f"ablate arm {arm!r} sessions_failed={summary.get('sessions_failed')!r}"
-                )
-
-    contrasts = payload.get("contrasts")
-    if not isinstance(contrasts, dict):
-        failures.append("ablate missing contrasts object")
-    else:
-        missing_contrasts = sorted(_REQUIRED_ABLATE_CONTRASTS - set(contrasts.keys()))
-        if missing_contrasts:
-            failures.append(f"ablate missing contrasts={missing_contrasts!r}")
-        for cname in sorted(_REQUIRED_ABLATE_CONTRASTS & set(contrasts.keys())):
-            cval = contrasts[cname]
-            if not isinstance(cval, dict):
-                failures.append(f"ablate contrast {cname!r} is not an object")
-                continue
-            cstatus = str(cval.get("status") or "").strip().lower()
-            if not cstatus or cstatus in {"error", "failed"}:
-                failures.append(f"ablate contrast {cname!r} unhealthy status={cstatus!r}")
-
-    corpus = payload.get("corpus")
-    if not isinstance(corpus, dict):
-        failures.append("ablate missing corpus object")
-    else:
-        c_schema = corpus.get("schema_version")
-        if type(c_schema) is not int or c_schema < 1:
-            failures.append(f"ablate corpus invalid schema_version={c_schema!r}")
-        if int(corpus.get("calendar_sessions", -1)) != expected_sessions:
-            failures.append(
-                f"ablate corpus.calendar_sessions={corpus.get('calendar_sessions')!r} != {expected_sessions}"
-            )
-        if not isinstance(corpus.get("dataset_fingerprint"), str) or not str(corpus.get("dataset_fingerprint")).strip():
-            failures.append("ablate corpus missing dataset_fingerprint")
-        for zero_field in ("unadjusted_action_skips", "unadjusted_split_skips", "entry_open_fallback_count"):
-            if int(corpus.get(zero_field, -1)) != 0:
-                failures.append(f"ablate corpus integrity error {zero_field}={corpus.get(zero_field)!r}")
-
-    if not isinstance(payload.get("sessions"), dict):
-        failures.append("ablate sessions is not an object")
-
-
 def run_pipeline_closure(
     work_dir: Path,
     db_path: Path,
@@ -243,8 +103,8 @@ def run_pipeline_closure(
     horizon: str = "3m",
 ) -> dict[str, Any]:
     """Run real downstream CLI commands offline against a completed soak DB."""
+    del db_path, horizon
     work_dir = Path(work_dir).resolve()
-    db_path = Path(db_path).resolve()
     failures: list[str] = []
     commands: dict[str, dict[str, Any]] = {}
 
@@ -281,34 +141,7 @@ def run_pipeline_closure(
                 failures.append(f"report invariant_violations={rep_payload.get('invariant_violations')!r}")
     commands["report"] = {"rc": rc, "bytes": len(out)}
 
-    # 3. audit --json (read-only)
-    rc, out = _invoke_cli(["audit", "--db", str(db_path), "--null-draws", "50", "--seed", "1", "--json"])
-    if rc != 0:
-        failures.append(f"audit failed rc={rc}")
-    else:
-        audit_payload = _parse_json_dict(out, "audit", failures)
-        if audit_payload is not None:
-            _validate_audit_payload(audit_payload, expected_sessions=expected_sessions, failures=failures)
-    commands["audit"] = {"rc": rc, "bytes": len(out)}
-
-    # 4. ablate --dry-run --json (offline deterministic stubs)
-    rc, out = _invoke_cli(
-        ["ablate", "--db", str(db_path), "--horizon", horizon, "--dry-run", "--seed", "1", "--json"]
-    )
-    if rc != 0:
-        failures.append(f"ablate --dry-run failed rc={rc}")
-    else:
-        ablate_payload = _parse_json_dict(out, "ablate", failures)
-        if ablate_payload is not None:
-            _validate_ablate_payload(
-                ablate_payload,
-                expected_sessions=expected_sessions,
-                horizon=horizon,
-                failures=failures,
-            )
-    commands["ablate"] = {"rc": rc, "bytes": len(out)}
-
-    # 5. manifest.json run_history rollover cap (<= 100 entries)
+    # 3. manifest.json run_history rollover cap (<= 100 entries)
     manifest_path = work_dir / "data" / "generations" / "manifest.json"
     run_history_len = 0
     if manifest_path.is_file():
@@ -342,6 +175,7 @@ __all__ = [
     "SoakReport",
     "SyntheticMarket",
     "VALID_FAULT_KINDS",
+    "VirtualBorrowSource",
     "VirtualClock",
     "VirtualDataAcquisition",
     "VirtualGeminiTransport",

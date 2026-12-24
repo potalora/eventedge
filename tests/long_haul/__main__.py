@@ -1,7 +1,8 @@
 """CLI entrypoint for offline long-haul soak gates.
 
 Usage:
-    python -m tests.long_haul --sessions 252 --seed 2026 --layout both --json
+    python -m tests.long_haul --sessions 252 --seed 2026 --layout matrix --json
+    python -m tests.long_haul --sessions 252 --seed 2026 --layout both --json  # compat alias for matrix
 """
 
 from __future__ import annotations
@@ -37,9 +38,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=2026, help="Deterministic RNG seed (default: 2026)")
     parser.add_argument(
         "--layout",
-        choices=("matrix", "isolated", "both"),
-        default="both",
-        help="Cohort layout(s) to simulate (default: both)",
+        choices=("matrix", "both"),
+        default="matrix",
+        help="Cohort layout to simulate ('both' kept as compatibility alias for 'matrix', default: matrix)",
     )
     parser.add_argument(
         "--start-date",
@@ -59,7 +60,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         logging.getLogger("tradingagents").setLevel(logging.ERROR)
 
     start_dt = date.fromisoformat(args.start_date)
-    layouts = ("matrix", "isolated") if args.layout == "both" else (args.layout,)
+    # Keep --layout both as a clean compatibility alias running canonical matrix.
+    layouts = ("matrix",)
 
     tmp_base = Path(args.tmp_dir).resolve() if args.tmp_dir else Path(tempfile.gettempdir()).resolve()
     tmp_base.mkdir(parents=True, exist_ok=True)
@@ -131,7 +133,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         status = "PASS" if result["ok"] else "FAIL"
         parts = [
-            f"{ly}(fills={runs[ly]['total_fills']}, stops={runs[ly]['stop_fills']}, "
+            f"{ly}(fills={runs[ly]['total_fills']}, shorts={runs[ly]['short_fills']}, "
+            f"borrows={runs[ly]['borrow_accruals']}, stops={runs[ly]['stop_fills']}, "
             f"divs={runs[ly]['dividends_paid']}, splits={runs[ly]['splits_applied']}, "
             f"p50={runs[ly]['p50_session_ms']}ms, {runs[ly]['elapsed_s']}s)"
             for ly in layouts

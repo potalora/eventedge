@@ -60,3 +60,4 @@ ceiling). SHA-256 digests and capture metadata for genuine wire fixtures live in
 | `noaa_ncei_april_daily.csv` | NOAA NCEI Access `daily-summaries` CSV | All 22 `CORN_BELT_STATIONS`, `TMAX`/`TMIN`/`PRCP`, trace `T`, `-9999` missing, `Q` quality exclusion, April >15 frost event |
 | `usda_nass_crop_condition.json` | USDA NASS QuickStats `api_GET` | Weekly `CORN` condition across 10 `AG_STATES` + `(D)` suppressed value edge case |
 | `finnhub_earnings_news_peers.json` | Finnhub `/calendar/earnings`, `/company-news`, `/stock/peers` | Numeric EPS surprise with 0 news (`numeric_surprise_only`), `null` `epsActual`/`epsEstimate`, epoch `datetime` news, peer array |
+| `ibkr_shortstock_usa_sample.txt` | IBKR FTP `ftp2.interactivebrokers.com/usa.txt` | Exact `#BOF`/`#SYM`/`#EOF` pipe-delimited short-stock borrow feed (`AAPL`, `LMT`, `DE`, `BA`, `NVDA`, `BRK B`/`BF B` share classes, HTB `>5%`, `0`-available, `NA` fee, non-USD `EUR`) |

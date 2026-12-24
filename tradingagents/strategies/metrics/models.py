@@ -1,13 +1,10 @@
 from __future__ import annotations
 
-import hashlib
 import json
-import math
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
-from types import MappingProxyType
 from typing import Any, Literal
 
 Direction = Literal["long", "short", "neutral"]
@@ -63,21 +60,6 @@ class SignalMetricRecord:
     analysis_admitted: bool = True
     non_actionable_reason: str = ""
     discovery_id: str = ""
-
-
-@dataclass(frozen=True)
-class SignalConflict:
-    epoch_id: str
-    event_key: str
-    strategy: str
-    policy_id: str
-    directions: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class DeduplicationResult:
-    records: tuple[SignalMetricRecord, ...]
-    conflicts: tuple[SignalConflict, ...]
 
 
 @dataclass(frozen=True)
@@ -258,48 +240,3 @@ def is_blocking_candidate_issue(issue: Any) -> bool:
 def has_blocking_candidate_issues(issues: Iterable[Any]) -> bool:
     """Return True if any candidate input issue in ``issues`` is blocking."""
     return any(is_blocking_candidate_issue(issue) for issue in issues)
-
-
-@dataclass(frozen=True)
-class PortfolioMetrics:
-    cohort_id: str
-    epoch_id: str
-    metric_schema_version: int
-    start_session: date
-    end_session: date
-    valuation_at: datetime
-    benchmark_at: datetime
-    valid_sessions: int
-    total_return: float
-    gross_return: float
-    matched_benchmark_return: float
-    matched_excess_return: float
-    annualized_daily_net_sharpe: float | None
-    sharpe_return_count: int
-    annualized_matched_information_ratio: float | None
-    information_ratio_return_count: int
-    max_drawdown: float
-    long_weight: float
-    short_weight: float
-    gross_weight: float
-    net_weight: float
-    cash_weight: float
-    cumulative_costs: dict[str, float]
-    unique_catalysts: int
-    strategy_decisions: int
-    fills: int
-    closed_trades: int
-    missing_mark_count: int
-    stale_mark_count: int
-    sharpe_unavailable_reason: str | None = None
-    information_ratio_unavailable_reason: str | None = None
-
-
-@dataclass(frozen=True)
-class PairedComparison:
-    candidate_epoch_id: str
-    baseline_epoch_id: str
-    common_sessions: tuple[date, ...]
-    candidate_return: float
-    baseline_return: float
-    excess_return: float

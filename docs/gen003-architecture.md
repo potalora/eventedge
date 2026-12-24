@@ -38,7 +38,7 @@ Never open `generation.sqlite3` in read-write mode while `EventEdge trading writ
 # 1. Python snapshot via sqlite3.Connection.backup() (safe with active WAL)
 python -c '
 from pathlib import Path
-from tradingagents.strategies.orchestration._io import snapshot_sqlite
+from tradingagents.strategies._io import snapshot_sqlite
 with snapshot_sqlite(Path("data/generations/gen_003/generation.sqlite3")) as conn:
     print("Latest snapshots:", conn.execute(
         "SELECT cohort_id, session, total_equity FROM account_snapshots ORDER BY session DESC LIMIT 5"

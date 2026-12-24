@@ -2,126 +2,59 @@
 from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal as D
-from types import SimpleNamespace
-from unittest.mock import patch
+import json
 
-import numpy as np
-import pandas as pd
+import httpx
 import pytest
 
-from tradingagents.strategies.execution import CorporateAction
-from tradingagents.strategies.metrics.models import OutcomeRecord, SignalMetricRecord
-from tradingagents.strategies.metrics.outcomes import OutcomeCalculator
-from tradingagents.strategies.metrics.store import MetricStore
-from tradingagents.strategies.metrics.service import MetricsService
 from test_execution_audit_repairs import bar, at
 
-@pytest.mark.parametrize('direction,expected',[('long',D('.02')),('short',D('-.02'))])
-def test_outcome_total_shareholder_return_crosses_split_and_distribution(direction,expected):
-    entry=date(2026,8,3); exit=date(2026,8,7)
-    signal=SignalMetricRecord('event','signal','epoch','policy','strategy','AAPL',direction,at(date(2026,7,31)),date(2026,7,31))
-    actions=(CorporateAction('z-split','AAPL',exit,'split',D(2),None,'fixture',at(exit),True),CorporateAction('a-div','AAPL',exit,'cash_dividend',None,D(1),'fixture',at(exit),True))
-    result=OutcomeCalculator().build(signal,5,{('AAPL',entry):bar('AAPL',entry),('AAPL',exit):bar('AAPL',exit,p='50')},corporate_actions=actions)
-    assert result.status=='valid' and result.signed_return==expected
-    assert result.return_basis=='next_open_total_shareholder_return_gross_v2'
-
-
-def test_reporting_reads_all_mature_scoped_outcomes(tmp_path):
-    store=MetricStore(tmp_path/'metrics.sqlite3')
-    records=[]
-    for i in range(1001):
-        val=D('.1') if i<1000 else D('-.1')
-        record=OutcomeRecord(f'o-{i:04}',f's-{i:04}',f'e-{i:04}','epoch','strategy','policy','AAPL','long',5,date(2026,8,3),date(2026,8,7),D(100),D(110),val,val,'valid','')
-        store.upsert_outcome(record);records.append(record)
-    read=store.read_outcomes('epoch')
-    assert len(read)==1001
-    signals=tuple(SignalMetricRecord(r.event_key, r.signal_id, r.epoch_id, r.policy_id,
-        r.strategy, r.ticker, r.direction, at(date(2026,7,31)), date(2026,7,31)) for r in records)
-    assert MetricsService._directional_accuracy_5d(signals,read)==1000/1001
-    assert MetricsService._directional_accuracy_5d((signals[-1],),read)==0
-
-
-def sessions():
-    from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
-    cal=XNYSCalendar(); current=date(2024,1,2); out=[]
-    for _ in range(400):
-        out.append(current.isoformat()); current=cal.next_session(current)
-    return out
-
-
-def test_native_benchmark_pairs_chain_distribution_without_rewriting_history(tmp_path):
-    from tradingagents.strategies.execution.price_source import YahooActionsBenchmarksSource
+def test_native_benchmark_pairs_chain_distribution_without_rewriting_history(tmp_path, monkeypatch):
+    from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaHistoricalSIPSource
+    from tradingagents.strategies.execution.price_source import AlpacaCorporateActionsSource
     from tradingagents.strategies.orchestration.session_executor import SessionExecutor
-    from tradingagents.strategies.orchestration.trading_calendar import previous_session
+    from tradingagents.strategies.trading_calendar import previous_session
     from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
-    from tradingagents.strategies.metrics.portfolio import matched_benchmark_returns
     from test_execution_audit_repairs import cfg
+
+    monkeypatch.setenv("ALPACA_API_KEY", "test-key")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "test-secret")
     l=PortfolioLedger(tmp_path/'p.db','cohort',D(10000)); ex=SessionExecutor(l,cfg())
-    observed=[]
     for session,level in [(date(2026,8,3),100),(date(2026,8,4),99)]:
         prior=previous_session(session)
-        def download(symbols,**kwargs):
-            observed.append((kwargs['start'],kwargs['end']))
-            dates=pd.to_datetime([prior,session])
-            return pd.DataFrame([[level,level],[level,level]],index=dates,columns=pd.MultiIndex.from_tuples([('Close','SPY'),('Close','BIL')]))
-        with patch('tradingagents.strategies.execution.price_source.yf.download',download):
-            b=ex.fetch_input_bundle(session,(),YahooActionsBenchmarksSource(now=lambda:at(session)))
+        payload = {
+            "bars": {
+                "SPY": [
+                    {"t": f"{prior}T04:00:00Z", "o": level, "h": level + 1, "l": level - 1, "c": level, "v": 1000, "n": 10},
+                    {"t": f"{session}T04:00:00Z", "o": level, "h": level + 1, "l": level - 1, "c": level, "v": 1000, "n": 10},
+                ],
+                "BIL": [
+                    {"t": f"{prior}T04:00:00Z", "o": level, "h": level + 1, "l": level - 1, "c": level, "v": 1000, "n": 10},
+                    {"t": f"{session}T04:00:00Z", "o": level, "h": level + 1, "l": level - 1, "c": level, "v": 1000, "n": 10},
+                ],
+            },
+            "next_page_token": None,
+        }
+        raw = json.dumps(payload).encode("utf-8")
+        sip = AlpacaHistoricalSIPSource(
+            get=lambda *_a, _raw=raw, **_kw: httpx.Response(
+                200, headers={"Content-Type": "application/json", "Content-Length": str(len(_raw))}, content=_raw
+            )
+        )
+        b=ex.fetch_input_bundle(session,(),AlpacaCorporateActionsSource(now=lambda s=session:at(s), sip_source=sip))
         assert b.benchmarks['SPY',session].previous_session==prior
         assert b.benchmarks['SPY',session].previous_close==D(level)
         assert ex.execute_open_and_mark(session,'epoch',b,{},at(session)).valid
     records=l.read_benchmark_observations()
     assert {r.return_basis for r in records}=={'paired_total_return_index_v2'}
     assert {r.close for r in records}=={D(100)}
-    assert matched_benchmark_returns(l.read_snapshots(),records)[0].value==pytest.approx(0)
-    l.close()
-
-@pytest.mark.parametrize('count,reason',[(30,'insufficient_return_count'),(31,'zero_variance')])
-def test_ratio_availability_distinguishes_count_from_zero_variance(count,reason):
-    from dataclasses import asdict
-    from test_portfolio_metrics_v2 import _snapshot, _observation, COHORT, EPOCH
-    from tradingagents.strategies.metrics.portfolio import portfolio_metrics
-    from tradingagents.dashboard.email_export import SHARPE_LABEL, _book_rows
-    from tradingagents.strategies.metrics.availability import ratio_display
-    dates=[date.fromisoformat(s) for s in sessions()[:count]]
-    report=portfolio_metrics(cohort_id=COHORT,epoch_id=EPOCH,snapshots=[_snapshot(s,'100') for s in dates],benchmark_observations=[_observation(s,symbol,'100') for s in dates for symbol in ('SPY','BIL')],signals=[],fills=[])
-    assert report.sharpe_unavailable_reason==reason
-    assert report.information_ratio_unavailable_reason==reason
-    assert report.max_drawdown==0 and report.closed_trades==0
-    book=asdict(report)
-    text=ratio_display(book,'annualized_daily_net_sharpe')
-    assert ('zero variance' in text) if count==31 else ('29/30 returns' in text)
-    assert SHARPE_LABEL and text in _book_rows({'book':book})
-
-
-@pytest.mark.parametrize('direction,expected',[('long',D('.02')),('short',D('-.02'))])
-def test_native_untraded_outcome_has_continuous_action_coverage(tmp_path,direction,expected):
-    from test_session_executor import FakePriceSource, _config
-    from test_outcome_metrics_v2 import _ledger_signal
-    from tradingagents.strategies.orchestration.session_executor import SessionExecutor
-    from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
-    l=PortfolioLedger(tmp_path/'p.db','cohort',D(1000)); ex=SessionExecutor(l,_config())
-    signal=replace(_ledger_signal('AAPL',date(2026,8,3)),direction=direction)
-    l.record_signal(signal)
-    all_bars={}
-    all_actions=[]
-    for day in (4,5,6,7,10):
-        session=date(2026,8,day); price='50' if day>=6 else '100'; b=replace(bar('AAPL',session,p=price),source='fixture-raw')
-        all_bars[('AAPL',session)]=b
-        actions=[CorporateAction('z-split','AAPL',session,'split',D(2),None,'fixture',at(session),True),CorporateAction('a-div','AAPL',session,'cash_dividend',None,D(1),'fixture',at(session),True)] if day==6 else []
-        all_actions.extend(actions)
-        source=FakePriceSource(bars={('AAPL',session):b},actions=actions,adjusted={(s,session):D(100) for s in ('SPY','BIL')})
-        assert ex.execute_open_and_mark(session,'epoch-1',source,{},at(session)).valid
-    assert ex.record_due_outcomes(session,'epoch-1',all_bars,current_actions=all_actions)==1
-    outcome=ex.metric_store.read_outcomes('epoch-1')[0]
-    assert outcome.status=='valid' and outcome.signed_return==expected
-    assert not l.read_fills() and l.account_state().cash==D(1000)
     l.close()
 
 @pytest.mark.parametrize('kind',['missing','wrong_session','mixed_vintage'])
 def test_benchmark_pair_evidence_fails_closed(kind):
     from datetime import timedelta
     from tradingagents.strategies.execution.price_source import AdjustedClose, paired_adjusted_closes, BarValidationError
-    from tradingagents.strategies.orchestration.trading_calendar import previous_session
+    from tradingagents.strategies.trading_calendar import previous_session
     current=date(2026,8,4); prior=previous_session(current)
     row=AdjustedClose('SPY',current,D(99),'fixture',at(current))
     rows={('SPY',current):row,('SPY',prior):replace(row,session=prior)}
@@ -129,19 +62,3 @@ def test_benchmark_pair_evidence_fails_closed(kind):
     elif kind=='wrong_session': rows['SPY',prior]=replace(row,session=current)
     else: rows['SPY',prior]=replace(rows['SPY',prior],fetched_at=at(current)-timedelta(days=1))
     with pytest.raises(BarValidationError): paired_adjusted_closes(rows,('SPY',),current)
-
-
-def test_legacy_unpaired_benchmark_report_is_explicitly_unavailable(tmp_path):
-    from test_metrics_service import _epoch, _record_window, SESSIONS
-    from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
-    cohort='horizon_3m_size_100k'; l=PortfolioLedger(tmp_path/cohort/'portfolio.db',cohort,D(100000))
-    _record_window(l,'epoch-1',SESSIONS[:2])
-    # This database models an existing v1 ledger, not a production migration.
-    l.connection.execute("UPDATE benchmark_observations SET return_basis='total_return_adjusted'")
-    service=MetricsService(tmp_path,{cohort:l}); service.store.save_epoch(_epoch())
-    report=service.generation_report('epoch-1')
-    book=report['headline_books'][cohort]
-    assert not book['metrics_available'] and book['unavailable_reason']=='legacy_unpaired_benchmark_basis'
-    assert report['cohort_series'][cohort]['matched_benchmark_returns']==[]
-    assert {r.return_basis for r in l.read_benchmark_observations()}=={'total_return_adjusted'}
-    l.close()

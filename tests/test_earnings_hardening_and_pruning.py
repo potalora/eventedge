@@ -9,7 +9,7 @@ import pytest
 
 from tradingagents.strategies.config import GenerationConfig, read_generation_config_bytes
 from tradingagents.strategies.data_sources.registry import DataSourceRegistry
-from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
+from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
 from tradingagents.strategies.modules.earnings_call import (
     DEFAULT_STOP_LOSS_PCT,
     EPS_SURPRISE_DENOM_FLOOR,
@@ -74,27 +74,28 @@ class _FakeFinnhubSource:
         return {}
 
 
-class _FakeYFinanceSource(YFinanceSource):
-    name = "yfinance"
-
+class _FakeSipHistoryPriceSource:
     def __init__(self) -> None:
         self.requested_tickers: list[list[str]] = []
 
-    def is_available(self) -> bool:
-        return True
-
-    def fetch_prices(self, tickers: list[str], start_date: str, end_date: str):
+    def fetch_close_history(
+        self,
+        tickers: list[str],
+        start: date,
+        end: date,
+        *,
+        adjustment: str = "split",
+        now: datetime | None = None,
+    ) -> CloseHistoryResult:
         import pandas as pd
 
         self.requested_tickers.append(list(tickers))
-        idx = pd.to_datetime([end_date])
-        cols = pd.MultiIndex.from_product([["Close"], tickers])
-        return pd.DataFrame([[100.0] * len(tickers)], index=idx, columns=cols)
-
-    def fetch_vix(self, start_date: str, end_date: str):
-        import pandas as pd
-
-        return pd.DataFrame({"Close": [18.0]}, index=pd.to_datetime([end_date]))
+        idx = pd.to_datetime([end.isoformat()])
+        closes = {
+            tk: pd.DataFrame({"Close": [100.0]}, index=idx)
+            for tk in tickers
+        }
+        return CloseHistoryResult(closes=closes, missing=frozenset(), provider_outage=False)
 
 
 def test_gemini4_clean_profile_prunes_dead_strategies_and_hardens_telemetry() -> None:
@@ -178,21 +179,20 @@ def test_finnhub_prefilters_illiquid_before_news_budget_and_skips_supply_chain()
 
 
 def test_yfinance_skips_ag_tickers_when_weather_ag_disabled() -> None:
-    fake_yf = _FakeYFinanceSource()
+    fake_sip = _FakeSipHistoryPriceSource()
     reg = DataSourceRegistry()
-    reg.register(fake_yf)
 
     cfg_pruned = GenerationConfig.from_dict({"enabled_strategies": ["earnings_call"]})
-    svc_pruned = DataAcquisitionService(cfg_pruned, registry=reg)
+    svc_pruned = DataAcquisitionService(cfg_pruned, registry=reg, price_source=fake_sip)
     out_pruned = svc_pruned.fetch_yfinance_data("2026-10-01", "2026-10-14")
-    assert fake_yf.requested_tickers[-1] == list(YAHOO_REGIME_CORE_TICKERS)
+    assert fake_sip.requested_tickers[-1] == list(YAHOO_REGIME_CORE_TICKERS)
     assert out_pruned["prices_outage"] is False
     assert set(out_pruned["prices"]) == set(YAHOO_REGIME_CORE_TICKERS)
 
     cfg_ag = GenerationConfig.from_dict({"enabled_strategies": ["weather_ag"]})
-    svc_ag = DataAcquisitionService(cfg_ag, registry=reg)
-    out_ag = svc_ag.fetch_yfinance_data("2026-10-01", "2026-10-14")
-    assert fake_yf.requested_tickers[-1] == list(YAHOO_RESEARCH_CORE_TICKERS)
+    svc_ag = DataAcquisitionService(cfg_ag, registry=reg, price_source=fake_sip)
+    out_ag = svc_ag.fetch_yfinance_data("2026-07-01", "2026-07-14")
+    assert fake_sip.requested_tickers[-1] == list(YAHOO_RESEARCH_CORE_TICKERS)
     assert out_ag["prices_outage"] is False
     assert set(out_ag["prices"]) == set(YAHOO_RESEARCH_CORE_TICKERS)
 

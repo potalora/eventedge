@@ -16,7 +16,7 @@ def test_committee_call_uses_temperature_zero_by_default():
         }
     )
     with patch.object(PortfolioCommittee, "_get_client", return_value=MagicMock()):
-        with patch("tradingagents.strategies.llm_utils.call_analysis_model", return_value="[]") as mock_call:
+        with patch("tradingagents.strategies.data_sources.llm_utils.call_analysis_model", return_value="[]") as mock_call:
             committee._call_llm(system="sys", prompt="hi")
     assert mock_call.call_args.kwargs["temperature"] == 0.0
     assert committee.last_research_request["temperature"] == 0.0
@@ -32,7 +32,7 @@ def test_committee_temperature_is_configurable():
         }
     )
     with patch.object(PortfolioCommittee, "_get_client", return_value=MagicMock()):
-        with patch("tradingagents.strategies.llm_utils.call_analysis_model", return_value="[]") as mock_call:
+        with patch("tradingagents.strategies.data_sources.llm_utils.call_analysis_model", return_value="[]") as mock_call:
             committee._call_llm(system="sys", prompt="hi")
     assert mock_call.call_args.kwargs["temperature"] == 0.4
     assert committee.last_research_request["temperature"] == 0.4
@@ -41,7 +41,7 @@ def test_committee_temperature_is_configurable():
 def test_analyzer_call_uses_temperature_zero_by_default():
     analyzer = LLMAnalyzer(config={"autoresearch": {"autoresearch_model": "gemini-4-hydrogen-preview"}})
     with patch.object(LLMAnalyzer, "_get_client", return_value=MagicMock()):
-        with patch("tradingagents.strategies.llm_utils.call_analysis_model", return_value="ok") as mock_call:
+        with patch("tradingagents.strategies.data_sources.llm_utils.call_analysis_model", return_value="ok") as mock_call:
             result = analyzer._call_llm("sys", "user")
     assert mock_call.call_args.kwargs["temperature"] == 0.0
     assert result.research_request["temperature"] == 0.0

@@ -76,26 +76,16 @@ def _init_fake_db(db_path: Path, *, fills_s2: int = 2, fills_s1: int = 0, open_l
         conn.close()
 
 
-def _valid_audit_payload() -> dict[str, Any]:
-    section = {"status": "insufficient_data", "n": 0, "spread": None, "decision_threshold": 0.0, "noise_floor": None, "limiter": "sample"}
+def _valid_status_payload() -> dict[str, Any]:
     return {
-        "schema_version": 1,
-        "generated_at": "2026-12-04T21:00:00+00:00",
-        "config_sha256": "a" * 64,
-        "dataset_fingerprint": "b" * 64,
-        "pre_registered_thresholds": {},
-        "parameters": {},
-        "databases": [{"name": "generation.sqlite3"}],
-        "corpus_summary": {"total_unique_signals": 2},
-        "sections": {
-            "causal_car": section,
-            "matched_random_null": section,
-            "track1_breakdown": section,
-            "pm_selection_spread": section,
-            "rule_only_replay": section,
-            "budget_sweep": section,
-        },
-        "ledger_record": None,
+        "generations": [
+            {
+                "gen_id": "gen_001",
+                "total_sessions": 2,
+                "latest_session": "2026-12-04",
+                "diagnostics": [],
+            }
+        ]
     }
 
 
@@ -125,8 +115,8 @@ def _fake_runner(
     fills_s1: int = 0,
     mutate_replay: bool = False,
     mutate_replay_wal: bool = False,
-    audit_rc: int = 0,
-    audit_stdout: str | None = None,
+    status_rc: int = 0,
+    status_stdout: str | None = None,
     stdout_on_s1: str = "",
     timeout_on_s1: bool = False,
     stderr_with_secret_url: str = "",
@@ -153,9 +143,9 @@ def _fake_runner(
         if "start" in cmd:
             _init_fake_db(db_path, fills_s2=0, open_lots=0)
             return SimpleNamespace(returncode=0, stdout="Started gen_001\n", stderr="")
-        if "audit" in cmd:
-            out = audit_stdout if audit_stdout is not None else json.dumps(_valid_audit_payload())
-            return SimpleNamespace(returncode=audit_rc, stdout=out, stderr="")
+        if "status" in cmd:
+            out = status_stdout if status_stdout is not None else json.dumps(_valid_status_payload())
+            return SimpleNamespace(returncode=status_rc, stdout=out, stderr="")
         sess, acq = cmd[4], cmd[5]
         if sess == "2026-12-03":
             assert acq == expected_acq_s1
@@ -218,7 +208,8 @@ def test_clean_pass_isolates_env_caches_git_and_cleans_tmp(tmp_path: Path, monke
     tmp_base = tmp_path / "tmp#special?dir"
     monkeypatch.setenv("GEMINI_API_KEY", "AMBIENT_SHOULD_BE_STRIPPED")
     monkeypatch.setenv("ALPACA_API_KEY", "AMBIENT_ALPACA")
-    monkeypatch.setenv("EVENTEDGE_YFINANCE_CACHE_DIR", str(tmp_path / "outside_cache"))
+    monkeypatch.setenv("EVENTEDGE_SOURCE_CACHE_DIR", str(tmp_path / "outside_cache"))
+    monkeypatch.setenv("EVENTEDGE_NOAA_CACHE_DIR", str(tmp_path / "outside_noaa"))
     monkeypatch.setenv("GIT_DIR", str(tmp_path / "wrong.git"))
     runner, calls = _fake_runner(fills_s2=3)
 
@@ -226,8 +217,13 @@ def test_clean_pass_isolates_env_caches_git_and_cleans_tmp(tmp_path: Path, monke
     assert res["ok"] is True
     assert res["fills"] == 3 and res["open_lots"] == 3
     assert res["replay_db_unchanged"] is True and res["live_unchanged"] is True
-    assert res["quick_check"] == "ok" and res["audit_rc"] == 0
-    assert res["audit_summary"]["schema_version"] == 1
+    assert res["quick_check"] == "ok" and res["status_rc"] == 0
+    assert res["status_summary"] == {
+        "generations": 1,
+        "gen_id": "gen_001",
+        "total_sessions": 2,
+        "latest_session": "2026-12-04",
+    }
     assert res["committee_decisions"] == {
         "table_present": True,
         "total_rows": 2,
@@ -237,7 +233,9 @@ def test_clean_pass_isolates_env_caches_git_and_cleans_tmp(tmp_path: Path, monke
     for call in calls:
         assert "GEMINI_API_KEY" not in call["env"] and "ALPACA_API_KEY" not in call["env"]
         assert call["env"]["PYTHONNOUSERSITE"] == "1"
-        assert str(tmp_base) in call["env"]["EVENTEDGE_YFINANCE_CACHE_DIR"]
+        assert "EVENTEDGE_SOURCE_CACHE_DIR" not in call["env"]
+        assert "EVENTEDGE_NOAA_CACHE_DIR" not in call["env"]
+        assert str(tmp_base) in call["env"]["TMPDIR"]
         assert call["env"]["PYTHONPATH"] == str(REPO_ROOT)
 
 
@@ -259,11 +257,12 @@ def test_no_llm_allow_degraded_and_clock_none_pass(tmp_path: Path) -> None:
         ("zero_t1_fills_rejected", {"fills_s2": 0, "fills_s1": 5}, "fills=0 < min_fills=1"),
         ("replay_db_mutation", {"mutate_replay": True}, "mutated generation.sqlite3"),
         ("replay_wal_mutation", {"mutate_replay_wal": True}, "mutated generation.sqlite3"),
-        ("audit_failure", {"audit_rc": 1}, "audit failed"),
-        ("audit_invalid_json", {"audit_stdout": "not-json"}, "invalid JSON"),
-        ("audit_non_dict", {"audit_stdout": "[]"}, "expected JSON object"),
-        ("audit_missing_keys", {"audit_stdout": "{}"}, "missing keys"),
-        ("audit_error_field", {"audit_stdout": json.dumps({**_valid_audit_payload(), "error": "boom"})}, "unexpected error"),
+        ("status_failure", {"status_rc": 1}, "status failed"),
+        ("status_invalid_json", {"status_stdout": "not-json"}, "invalid JSON"),
+        ("status_non_dict", {"status_stdout": "[]"}, "expected JSON object"),
+        ("status_missing_keys", {"status_stdout": json.dumps({"generations": [{}]})}, "missing keys"),
+        ("status_error_field", {"status_stdout": json.dumps({**_valid_status_payload(), "error": "boom"})}, "unexpected error"),
+        ("status_diagnostics_nonempty", {"status_stdout": json.dumps({"generations": [{"gen_id": "gen_001", "total_sessions": 2, "diagnostics": [{"code": "err"}]}]})}, "reported diagnostics=1"),
         ("staging_valid_false", {"staging_valid_s1": False}, "staging_valid=False"),
         ("staging_valid_missing", {"omit_staging_valid_s1": True}, "missing staging_valid"),
         ("candidate_input_issues_nonempty", {"candidate_input_issues_s1": [{"issue_id": "x"}]}, "candidate_input_issues=1"),

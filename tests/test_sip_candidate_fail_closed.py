@@ -46,7 +46,7 @@ def test_unproven_sip_failure_cannot_stage_or_accept(tmp_path, monkeypatch, case
     try:
         assert len(results) == 16
         assert all(not row['staging_valid'] for row in results.values())
-        issues = owner._metric_store.read_candidate_input_issues(owner._epoch_id, SESSION)
+        issues = owner.generation_db.read_candidate_input_issues(owner._epoch_id, SESSION)
         if case == 'defect':
             assert not staged
             assert all(row['error'] for row in results.values())

@@ -7,7 +7,7 @@ timeout parameter are cooperatively bounded, never forcibly interrupted.
 from __future__ import annotations
 
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
@@ -16,7 +16,9 @@ import random
 import re
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable, Mapping
+
+from tradingagents.strategies._io import loads_json_strict, require_finite_float
 
 from .fetch_errors import SourceFetchError, source_fetch_error
 
@@ -26,10 +28,15 @@ PROVIDER_LIMITS = {
     "finnhub": ((60, 60),),
     # Official FRED API errors policy: 120 requests per minute.
     "fred": ((120, 60),),
-    "prediction_markets": ((10, 1),),
     # SEC EDGAR fair-access policy caps automated clients at <=10 req/s.
     "sec_edgar": ((8, 1),),
     "usaspending": ((1, 0.5),),
+    "yfinance": ((1, 1.0),),
+    "enrichment": ((1, 0.5),),
+    "cftc": ((2, 1.0),),
+    "usda": ((2, 1.0),),
+    "drought_monitor": ((2, 1.0),),
+    "ibkr_borrow": ((2, 1.0),),
 }
 _RETRY_STATUS = {429, 500, 502, 503, 504}
 _LOCK = threading.Lock()
@@ -296,12 +303,13 @@ def _run(provider, operation, attempt, *, before_attempt=None, return_statuses=(
             status = getattr(response, "status_code", None)
             if isinstance(status, int) and not 200 <= status < 300:
                 if status in return_statuses:
-                    # Explicitly transfer this non-retryable HTTP error to a
-                    # bounded body owner. The status remains an error in the
-                    # diagnostics; returning it does not certify acquisition.
+                    # Explicitly transfer this non-retryable HTTP status to a
+                    # bounded body owner. Only 304 Not Modified is non-error;
+                    # 4xx/5xx statuses remain errors in diagnostics.
                     provider_timeout(provider)
                     budget.diagnostics.append({"provider": _safe_identity(provider),
-                        "operation": _safe_identity(operation), "reason_code": "http_error",
+                        "operation": _safe_identity(operation),
+                        "reason_code": None if status == 304 else "http_error",
                         "http_status": status, "attempts": attempts, "recovered": False})
                     return response
                 raise SourceFetchError("Provider HTTP request failed", reason_code="http_error", http_status=status)
@@ -370,7 +378,7 @@ def provider_request(provider, method, url, *, operation=None, transport=None,
     if transport is not None:
         request = transport
     else:
-        from tradingagents.strategies import http_client
+        from . import http_client
 
         def request(target_url, **opts):
             return http_client.httpx_request(method_upper, target_url, **opts)
@@ -414,3 +422,86 @@ def provider_call(provider, operation, callable, *, maximum_seconds=None):
         options = {}
     with provider_budget(provider, deadline, **options):
         return _run(provider, operation, lambda remaining: callable())
+
+
+def fetch_strict_json(
+    provider: str,
+    url: str,
+    *,
+    headers: Mapping[str, str] | None = None,
+    params: Mapping[str, Any] | None = None,
+    timeout: float | None = None,
+    max_bytes: int = 4 * 1024 * 1024,
+    transport: Any = None,
+    operation: str = "get",
+    client: Any = None,
+) -> Any:
+    """Fetch bounded strict JSON via ``provider_request`` inside an active provider budget."""
+    from .http_client import httpx_request, strip_url_query
+
+    if type(max_bytes) is not int or max_bytes <= 0:
+        raise ValueError(f"max_bytes must be a positive int, got {max_bytes!r}")
+    req_timeout = 15.0 if timeout is None else require_finite_float(timeout, "timeout")
+    assert req_timeout is not None
+    if req_timeout <= 0.0:
+        raise ValueError(f"timeout must be positive, got {timeout!r}")
+    parent_dl = current_provider_deadline(provider)
+    if parent_dl is None:
+        scope: Any = provider_subbudget(
+            provider,
+            maximum_seconds=req_timeout,
+            absolute_deadline=provider_clock_time(provider) + req_timeout,
+        )
+    elif timeout is not None:
+        scope = provider_subbudget(provider, maximum_seconds=req_timeout, absolute_deadline=parent_dl)
+    else:
+        scope = nullcontext()
+    safe_url = strip_url_query(url)
+    req_transport = transport or (lambda u, **opts: httpx_request("GET", u, stream=True, client=client, **opts))
+    captured: list[Any] = []
+    json_invalid = [False]
+
+    def _read_bounded(response: Any) -> None:
+        captured.clear()
+        json_invalid[0] = False
+        body = read_bounded_response(response, provider=provider, max_bytes=max_bytes)
+        try:
+            parsed = loads_json_strict(body, max_bytes=max_bytes)
+        except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+            json_invalid[0] = True
+            raise SourceFetchError(
+                strip_url_query(f"{provider} JSON invalid ({safe_url})"),
+                reason_code="invalid_response",
+            ) from None
+        captured.append(parsed)
+
+    try:
+        with scope:
+            resp = provider_request(
+                provider,
+                "GET",
+                url,
+                operation=operation,
+                transport=req_transport,
+                headers=dict(headers) if headers else None,
+                params=dict(params) if params else None,
+                timeout=req_timeout,
+                response_validator=_read_bounded,
+            )
+            close = getattr(resp, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+    except SourceFetchError as exc:
+        msg = f"{provider} JSON invalid ({safe_url})" if json_invalid[0] else f"{provider} request failed ({safe_url})"
+        raise SourceFetchError(
+            strip_url_query(msg),
+            reason_code=exc.reason_code,
+            http_status=exc.http_status,
+            attempts=exc.attempts,
+        ) from None
+    if not captured:
+        raise SourceFetchError(strip_url_query(f"{provider} JSON invalid ({safe_url})"), reason_code="invalid_response")
+    return captured[0]

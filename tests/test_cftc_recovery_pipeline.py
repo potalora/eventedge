@@ -23,7 +23,7 @@ def test_cftc_failure_recovers_next_session_without_revising_accepted_evidence(p
     assert first['outcome'] == 'degraded' and not first['input_coverage_valid']
     assert first['execution_valid']
     assert all(row['execution_valid'] and row['staging_valid'] for row in wire.values())
-    health = owner._metric_store.read_strategy_health(session=SESSION)
+    health = owner.generation_db.read_strategy_health(session=SESSION)
     commodity = [row for row in health if row.strategy == 'commodity_macro']
     assert len(commodity) == 4 and all(row.status == 'data_failure' for row in commodity)
     assert any(row.status == 'signals' for row in health if row.strategy == 'earnings_call')
@@ -35,7 +35,7 @@ def test_cftc_failure_recovers_next_session_without_revising_accepted_evidence(p
     assert second['outcome'] == 'clean'
     assert second['execution_valid']
     assert all(row['execution_valid'] and row['staging_valid'] for row in second_wire.values())
-    recovered = [row for row in owner._metric_store.read_strategy_health(session=fixture.session)
+    recovered = [row for row in owner.generation_db.read_strategy_health(session=fixture.session)
                  if row.strategy == 'commodity_macro']
     assert len(recovered) == 4
     assert all(row.status in {'signals', 'legitimate_no_event'} for row in recovered)

@@ -12,12 +12,16 @@ import re
 import stat
 from typing import Any, Mapping, Sequence
 
-from tradingagents.strategies.llm_utils import is_gemini_model
-from tradingagents.strategies.orchestration._io import (
+from tradingagents.strategies._io import (
     COHORT_HORIZONS,
     COHORT_SIZES,
     load_json_strict,
 )
+
+
+def is_gemini_model(model: str) -> bool:
+    return isinstance(model, str) and model.startswith("gemini-")
+
 
 ACTIVE_STRATEGIES: tuple[str, ...] = (
     "earnings_call",
@@ -30,22 +34,29 @@ VALID_STRATEGIES: frozenset[str] = frozenset(ACTIVE_STRATEGIES)
 VALID_EFFORT_LEVELS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh", "max"})
 VALID_EXECUTION_MODES: frozenset[str] = frozenset({"paper"})
 VALID_COHORT_HORIZONS: frozenset[str] = frozenset(COHORT_HORIZONS)
-VALID_COHORT_LAYOUTS: frozenset[str] = frozenset({"matrix", "isolated"})
 VALID_COMMITTEE_MODES: frozenset[str] = frozenset({"committee", "formula"})
-VALID_SEARCH_MODES: frozenset[str] = frozenset({"push", "pull"})
 VALID_USASPENDING_SCORING_MODES: frozenset[str] = frozenset(
     {"absolute_legacy", "cap_normalized"}
 )
 LEGACY_READONLY_CONFIG_KEYS: frozenset[str] = frozenset(
     {
+        "prediction_market_enrichment",
+        "search_mode",
+        "pull_max_calls",
+        "cohort_layout",
+        "isolated_horizon",
+        "rate_delay_s",
+        "max_position_risk_contribution_pct",
         "chatgpt_plan_auth_path",
         "llm_billing_mode",
         "proposals_per_strategy",
         "disabled_strategies",
     }
 )
-RETIRED_CONFIG_KEYS: frozenset[str] = LEGACY_READONLY_CONFIG_KEYS
-_LEGACY_PORTFOLIO_POLICY_KEYS: frozenset[str] = frozenset({"options_overlays_enabled"})
+_LEGACY_FINNHUB_KEYS: frozenset[str] = frozenset({"rate_delay_s"})
+_LEGACY_POLICY_KEYS: frozenset[str] = frozenset(
+    {"max_position_risk_contribution_pct", "options_overlays_enabled"}
+)
 _LEGACY_SHORT_SELLING_KEYS: frozenset[str] = frozenset(
     {"borrow_cost_tiers", "hard_to_borrow_si_pct"}
 )
@@ -95,7 +106,6 @@ class PortfolioSizeProfile:
     # Portfolio-policy limits
     max_strategy_exposure_pct: float = 1.0
     max_event_cluster_exposure_pct: float = 1.0
-    max_position_risk_contribution_pct: float = 1.0
 
 
 SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
@@ -109,7 +119,6 @@ SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
         cash_reserve_pct=0.10,
         max_strategy_exposure_pct=0.50,
         max_event_cluster_exposure_pct=0.25,
-        max_position_risk_contribution_pct=0.40,
         commodity_eligible=True,
         max_commodity_allocation_pct=0.15,
         commodity_instruments=("GLD", "SLV", "PDBC", "COPX", "XLE"),
@@ -124,7 +133,6 @@ SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
         cash_reserve_pct=0.10,
         max_strategy_exposure_pct=0.40,
         max_event_cluster_exposure_pct=0.20,
-        max_position_risk_contribution_pct=0.35,
         commodity_eligible=True,
         max_commodity_allocation_pct=0.10,
         commodity_instruments=("GLD", "SLV", "PDBC", "COPX", "XLE"),
@@ -139,7 +147,6 @@ SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
         cash_reserve_pct=0.15,
         max_strategy_exposure_pct=0.25,
         max_event_cluster_exposure_pct=0.15,
-        max_position_risk_contribution_pct=0.30,
         short_eligible=True,
         max_short_exposure_pct=0.15,
         max_single_short_pct=0.05,
@@ -159,7 +166,6 @@ SIZE_PROFILES: dict[str, PortfolioSizeProfile] = {
         cash_reserve_pct=0.15,
         max_strategy_exposure_pct=0.20,
         max_event_cluster_exposure_pct=0.10,
-        max_position_risk_contribution_pct=0.25,
         short_eligible=True,
         max_short_exposure_pct=0.20,
         max_single_short_pct=0.05,
@@ -214,7 +220,6 @@ class CohortConfig:
     use_llm: bool = True
     allowed_strategies: tuple[str, ...] | None = None
     committee_mode: str = "committee"  # "committee" | "formula"
-    search_mode: str = "push"  # "push" | "pull"
 
     def __post_init__(self) -> None:
         if self.allowed_strategies is not None:
@@ -225,7 +230,6 @@ class CohortConfig:
                 allowed=VALID_STRATEGIES,
             )
         _check_str(self.committee_mode, "cohort.committee_mode", allowed=VALID_COMMITTEE_MODES)
-        _check_str(self.search_mode, "cohort.search_mode", allowed=VALID_SEARCH_MODES)
 
 
 def build_default_cohorts(
@@ -248,72 +252,15 @@ def build_default_cohorts(
     ]
 
 
-def build_isolated_cohorts(
-    state_dir: str | Path = "data/state",
-    *,
-    horizon: str = "3m",
-    use_llm: bool = True,
-) -> list[CohortConfig]:
-    """Build the 8-book $100k one-change-at-a-time isolated experiment layout."""
-    _check_str(horizon, "isolated_horizon", allowed=VALID_COHORT_HORIZONS)
-    base = str(state_dir)
-    cohorts: list[CohortConfig] = []
-    for strategy in ACTIVE_STRATEGIES:
-        name = f"iso_src_{strategy}"
-        cohorts.append(
-            CohortConfig(
-                name=name,
-                state_dir=f"{base}/{name}",
-                horizon=horizon,
-                size_profile="100k",
-                use_llm=False if strategy == "govt_contracts" else use_llm,
-                allowed_strategies=(strategy,),
-                committee_mode="formula",
-                search_mode="push",
-            )
-        )
-    ladder = (
-        ("iso_rule_baseline", False, "formula", "push"),
-        ("iso_push_formula", use_llm, "formula", "push"),
-        ("iso_full_ai_pm", use_llm, "committee", "push"),
-    )
-    for name, book_use_llm, committee_mode, search_mode in ladder:
-        cohorts.append(
-            CohortConfig(
-                name=name,
-                state_dir=f"{base}/{name}",
-                horizon=horizon,
-                size_profile="100k",
-                use_llm=book_use_llm,
-                allowed_strategies=None,
-                committee_mode=committee_mode,
-                search_mode=search_mode,
-            )
-        )
-    return cohorts
-
-
 def build_cohorts_for_config(
     config: GenerationConfig,
     state_dir: str | Path = "data/state",
     *,
     use_llm: bool = True,
 ) -> list[CohortConfig]:
-    """Build cohort configs matching ``config.cohort_layout`` (matrix or isolated)."""
-    if config.cohort_layout == "isolated":
-        cohorts = build_isolated_cohorts(
-            state_dir,
-            horizon=config.isolated_horizon,
-            use_llm=use_llm,
-        )
-    elif config.cohort_layout == "matrix":
-        cohorts = build_default_cohorts(state_dir, use_llm=use_llm)
-    else:
-        raise ConfigValidationError(f"unsupported cohort_layout: {config.cohort_layout!r}")
-    if config.search_mode != "push":
-        for cohort in cohorts:
-            cohort.search_mode = config.search_mode
-    return cohorts
+    """Build the 16-cohort horizon x size matrix for ``config``."""
+    _ = config
+    return build_default_cohorts(state_dir, use_llm=use_llm)
 
 
 def _validate_secret_free(value: Any, depth: int = 0) -> None:
@@ -426,6 +373,9 @@ def _validate_section(obj: Any, section: str, rules: Mapping[str, tuple]) -> Non
         elif kind == "bool":
             if type(val) is not bool:
                 raise ConfigValidationError(f"{fq} must be bool, got {type(val).__name__}")
+        elif kind == "opt_bool":
+            if val is not None and type(val) is not bool:
+                raise ConfigValidationError(f"{fq} must be bool or null, got {type(val).__name__}")
         elif kind == "int":
             _check_num(val, fq, is_int=True, lo=rule[1], hi=rule[2])
         elif kind == "float":
@@ -453,6 +403,7 @@ def _from_mapping(
     *,
     sub_types: Mapping[str, type] = (),
     ignore_keys: frozenset[str] = frozenset(),
+    legacy_sub_types: frozenset[str] = frozenset(),
     allow_legacy_keys: bool = False,
 ) -> Any:
     if not isinstance(data, Mapping):
@@ -466,7 +417,7 @@ def _from_mapping(
         if key in kwargs and not isinstance(kwargs[key], sub_cls):
             if not isinstance(kwargs[key], Mapping):
                 raise ConfigValidationError(f"{key} must be a mapping")
-            if allow_legacy_keys and key in {"portfolio_policy", "short_selling"}:
+            if key in legacy_sub_types:
                 kwargs[key] = sub_cls.from_dict(
                     kwargs[key], allow_legacy_keys=allow_legacy_keys
                 )
@@ -563,7 +514,7 @@ class PortfolioPolicyConfig:
     def from_dict(
         cls, data: Mapping[str, Any], *, allow_legacy_keys: bool = False
     ) -> PortfolioPolicyConfig:
-        ignore = _LEGACY_PORTFOLIO_POLICY_KEYS if allow_legacy_keys else frozenset()
+        ignore = _LEGACY_POLICY_KEYS if allow_legacy_keys else frozenset()
         return _from_mapping(cls, data, "portfolio_policy", ignore_keys=ignore)
 
     def to_dict(self) -> dict[str, Any]:
@@ -628,7 +579,7 @@ class RiskGateSettings:
     max_drawdown_pct: float = 0.15
     per_strategy_max: int = 3
     global_stop_loss_pct: float = 0.08
-    long_only: bool = True
+    long_only: bool | None = True
 
     def __post_init__(self) -> None:
         _validate_section(
@@ -642,7 +593,7 @@ class RiskGateSettings:
                 "max_drawdown_pct": ("float", 0.0, 1.0, True),
                 "per_strategy_max": ("int", 1, 50),
                 "global_stop_loss_pct": ("float", 0.0, 1.0, True),
-                "long_only": ("bool",),
+                "long_only": ("opt_bool",),
             },
         )
 
@@ -689,7 +640,6 @@ class FinnhubEndpointConfig:
 
 @dataclass(frozen=True)
 class FinnhubReliabilityConfig:
-    rate_delay_s: float = 1.1
     workflow_budget_s: float = 240.0
     earnings_calendar: FinnhubEndpointConfig = field(
         default_factory=lambda: FinnhubEndpointConfig(read_timeout_s=30.0)
@@ -704,7 +654,6 @@ class FinnhubReliabilityConfig:
             self,
             "finnhub_reliability",
             {
-                "rate_delay_s": ("float", 0.0, 10.0),
                 "workflow_budget_s": ("float", 10.0, 270.0),
                 "earnings_calendar": ("sub", FinnhubEndpointConfig),
                 "company_peers": ("sub", FinnhubEndpointConfig),
@@ -713,7 +662,10 @@ class FinnhubReliabilityConfig:
         )
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> FinnhubReliabilityConfig:
+    def from_dict(
+        cls, data: Mapping[str, Any], *, allow_legacy_keys: bool = False
+    ) -> FinnhubReliabilityConfig:
+        ignore = _LEGACY_FINNHUB_KEYS if allow_legacy_keys else frozenset()
         return _from_mapping(
             cls,
             data,
@@ -723,6 +675,7 @@ class FinnhubReliabilityConfig:
                 "company_peers": FinnhubEndpointConfig,
                 "company_news": FinnhubEndpointConfig,
             },
+            ignore_keys=ignore,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -739,6 +692,7 @@ class USASpendingConfig:
     full_score_ratio: float = 0.05
     crosswalk_path: str | None = None
     crosswalk_sha256: str | None = None
+    max_detail_lookups: int = 300
 
     def __post_init__(self) -> None:
         _check_str(
@@ -771,6 +725,7 @@ class USASpendingConfig:
                 "full_score_ratio": ("float", 0.0, 10.0, True),
                 "crosswalk_path": ("opt_str",),
                 "crosswalk_sha256": ("opt_str",),
+                "max_detail_lookups": ("int", 1, 2000),
             },
         )
         if self.full_score_ratio < self.min_award_to_mcap:
@@ -815,11 +770,6 @@ class GenerationConfig:
     candidate_analysis_workers: int = 32
     total_capital: float = 5000.0
     execution_mode: str = "paper"
-    cohort_layout: str = "matrix"
-    isolated_horizon: str = "3m"
-    search_mode: str = "push"
-    pull_max_calls: int = 6
-    prediction_market_enrichment: bool = False
     paper_ledger: PaperLedgerConfig = field(default_factory=PaperLedgerConfig)
     portfolio_policy: PortfolioPolicyConfig = field(default_factory=PortfolioPolicyConfig)
     risk_discipline: RiskDisciplineConfig = field(default_factory=RiskDisciplineConfig)
@@ -846,11 +796,6 @@ class GenerationConfig:
                 "candidate_analysis_workers": ("int", 1, 64),
                 "total_capital": ("float", 100.0, 10_000_000.0),
                 "execution_mode": ("str", VALID_EXECUTION_MODES),
-                "cohort_layout": ("str", VALID_COHORT_LAYOUTS),
-                "isolated_horizon": ("str", VALID_COHORT_HORIZONS),
-                "search_mode": ("str", VALID_SEARCH_MODES),
-                "pull_max_calls": ("int", 3, 6),
-                "prediction_market_enrichment": ("bool",),
                 "paper_ledger": ("sub", PaperLedgerConfig),
                 "portfolio_policy": ("sub", PortfolioPolicyConfig),
                 "risk_discipline": ("sub", RiskDisciplineConfig),
@@ -868,7 +813,7 @@ class GenerationConfig:
         """Construct and strictly validate a GenerationConfig from a mapping.
 
         ``allow_legacy_keys=True`` is reserved for read-only historical inspection
-        of ``gen_001..gen_007`` frozen configs carrying retired fields.
+        of ``gen_001..gen_014`` frozen configs carrying retired fields.
         """
         ignore = LEGACY_READONLY_CONFIG_KEYS if allow_legacy_keys else frozenset()
         return _from_mapping(
@@ -885,6 +830,7 @@ class GenerationConfig:
                 "usaspending": USASpendingConfig,
             },
             ignore_keys=ignore,
+            legacy_sub_types=frozenset({"finnhub_reliability", "portfolio_policy", "short_selling"}),
             allow_legacy_keys=allow_legacy_keys,
         )
 
@@ -902,6 +848,9 @@ class GenerationConfig:
 
     def for_size_profile(self, profile: PortfolioSizeProfile) -> GenerationConfig:
         """Return a typed config specialized to one cohort's size profile."""
+        effective_long_only = (
+            True if self.risk_gate.long_only is True else (not profile.short_eligible)
+        )
         return replace(
             self,
             total_capital=profile.total_capital,
@@ -910,7 +859,7 @@ class GenerationConfig:
                 max_positions=profile.max_positions,
                 max_position_pct=profile.max_position_pct,
                 min_position_value=profile.min_position_value,
-                long_only=self.risk_gate.long_only or (not profile.short_eligible),
+                long_only=effective_long_only,
             ),
         )
 
@@ -1001,24 +950,14 @@ def missing_gemini_credentials(
 
 def configure_strategies(
     strategies: Sequence[Any],
-    config: GenerationConfig | Mapping[str, Any],
+    config: GenerationConfig,
 ) -> list[Any]:
     """Filter strategies to those enabled by ``GenerationConfig``."""
-    if isinstance(config, GenerationConfig):
-        allowed: set[str] | None = set(config.enabled_strategies)
-    else:
-        enabled = config.get("enabled_strategies")
-        allowed = (
-            {str(s) for s in enabled}
-            if isinstance(enabled, (list, tuple, set, frozenset)) and enabled
-            else None
-        )
+    allowed = set(config.enabled_strategies)
     return [
         s
         for s in strategies
-        if allowed is None
-        or getattr(s, "name", None) in allowed
-        or getattr(s, "name", None) is None
+        if getattr(s, "name", None) in allowed or getattr(s, "name", None) is None
     ]
 
 
@@ -1028,12 +967,9 @@ __all__ = [
     "VALID_EFFORT_LEVELS",
     "VALID_EXECUTION_MODES",
     "VALID_COHORT_HORIZONS",
-    "VALID_COHORT_LAYOUTS",
     "VALID_COMMITTEE_MODES",
-    "VALID_SEARCH_MODES",
     "VALID_USASPENDING_SCORING_MODES",
     "LEGACY_READONLY_CONFIG_KEYS",
-    "RETIRED_CONFIG_KEYS",
     "MAX_CONFIG_BYTES",
     "FROZEN_CONFIG_NAME",
     "ConfigValidationError",
@@ -1042,7 +978,6 @@ __all__ = [
     "HORIZON_PARAMS",
     "CohortConfig",
     "build_default_cohorts",
-    "build_isolated_cohorts",
     "build_cohorts_for_config",
     "PaperLedgerConfig",
     "PortfolioPolicyConfig",
@@ -1056,4 +991,5 @@ __all__ = [
     "read_generation_config_bytes",
     "missing_gemini_credentials",
     "configure_strategies",
+    "is_gemini_model",
 ]

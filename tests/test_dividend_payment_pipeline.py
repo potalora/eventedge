@@ -3,10 +3,10 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from test_30day_simulation import _authoritative_orchestrator
+from test_cohort_lifecycle import _authoritative_orchestrator
 from test_execution_audit_repairs import MON, at, seed, intent
 from test_dividend_payment_enrichment import action
-from tradingagents.strategies.orchestration.trading_calendar import next_session
+from tradingagents.strategies.trading_calendar import next_session
 
 
 def test_shared_pipeline_enriches_closed_symbol_once_and_preserves_replay(tmp_path):
@@ -29,7 +29,7 @@ def test_shared_pipeline_enriches_closed_symbol_once_and_preserves_replay(tmp_pa
         for cohort in orch.cohorts:
             prefix = cohort.config.name + '-'
             from tradingagents.strategies.execution import Fill
-            from tradingagents.strategies.orchestration.trading_calendar import session_open
+            from tradingagents.strategies.trading_calendar import session_open
             from test_execution_audit_repairs import THU, FRI, bar
             seed_order = intent(cohort.ledger, prefix + 'seed-AAPL', 'AAPL', 'buy', 10, THU, FRI)
             cohort.ledger.apply_fill(seed_order, Fill('f-' + prefix + 'AAPL', seed_order.intent_id, 'buy', FRI, session_open(FRI), at(FRI), Decimal('100'), Decimal('100'), 10, Decimal(0), Decimal(0), Decimal(0)))

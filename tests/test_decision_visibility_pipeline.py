@@ -25,7 +25,7 @@ def test_native_16_book_committee_holds_cash_and_retains_decision_status(pipelin
         enriched = json.loads(original_model(client, system=system, prompt=prompt, **kwargs))
         enriched["conviction"] = 1.0
         return json.dumps(enriched)
-    from tradingagents.strategies import llm_utils
+    from tradingagents.strategies.data_sources import llm_utils
     with patch.object(llm_utils, "call_analysis_model", model):
         result, books, report = run_campaign(pipeline)
     # gen003 uses 1 committee call per horizon (4/day across 30d/3m/6m/1y),
