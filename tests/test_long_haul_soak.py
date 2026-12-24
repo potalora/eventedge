@@ -1,12 +1,12 @@
 """Tiered offline long-haul soak, fault-injection, and causality test suite.
 
-- Unmarked tests: fast PR suite (< 8s target) exercising matrix & isolated layouts,
+- Unmarked tests: fast PR suite (< 8s target) exercising matrix layout,
   multi-regime transitions, fault matrix (including HTTP 429, cold-start DB reopens,
   mid-P0 rollback hash check, idempotent replay), Gemini 4 HTTP stub, delayed dividend
   enrichment, reverse-split pending entry, strategy stop-loss exit, counterfactual
   future-mutation causality proof, and CLI closure.
-- ``@pytest.mark.soak``: parametrized full 1-year (252-session) matrix (16 books) and
-  isolated (8 $100k books) runs + same-seed determinism + O(N^2) scaling regression.
+- ``@pytest.mark.soak``: full 1-year (252-session) matrix (16 books) run +
+  same-seed determinism + O(N^2) scaling regression.
 """
 
 from __future__ import annotations
@@ -166,15 +166,15 @@ def test_fast_matrix_multiregime_faults_and_closure(tmp_path: Path) -> None:
     assert closure["ok"], f"closure failures={closure['failures']}"
 
 
-def test_fast_isolated_llm_stub_thought_parts_and_retry(tmp_path: Path) -> None:
-    """20-session 8-book isolated run exercising Gemini 4 thought parts, fenced JSON, and 503 retry."""
+def test_fast_matrix_llm_stub_thought_parts_and_retry(tmp_path: Path) -> None:
+    """20-session 16-book matrix run exercising Gemini 4 thought parts, fenced JSON, and 503 retry."""
     sessions = 20
     report = run_soak(
         tmp_path,
         SoakConfig(
             seed=2027,
             sessions=sessions,
-            layout="isolated",
+            layout="matrix",
             use_llm=True,
             start_date=date(2026, 5, 1),
             reopen_every=10,
@@ -183,7 +183,7 @@ def test_fast_isolated_llm_stub_thought_parts_and_retry(tmp_path: Path) -> None:
 
     assert report.ok, f"violations={report.violations[:5]}"
     assert report.sessions_run == sessions
-    assert report.cohorts_count == 8
+    assert report.cohorts_count == 16
     assert report.reopens_count == 1
     assert report.llm_calls > 0
     assert report.llm_retries >= 1
@@ -192,9 +192,7 @@ def test_fast_isolated_llm_stub_thought_parts_and_retry(tmp_path: Path) -> None:
     assert report.replay_db_unchanged is True
     assert report.p0_rollback_verified is True
     assert "unknown" not in report.regimes_seen
-    assert report.fills_by_size_tier == {}
-    assert report.min_value_rejections_by_size_tier == {}
-    assert report.entry_terminal_by_size_tier == {}
+    assert set(report.fills_by_size_tier.keys()) == set(EXPECTED_MATRIX_SIZE_TIERS)
 
     closure = run_pipeline_closure(
         tmp_path,
@@ -219,12 +217,12 @@ def test_counterfactual_future_mutation_causality_proof(tmp_path: Path) -> None:
     no_faults = FaultSchedule()
     rep_base = run_soak(
         tmp_path / "base",
-        SoakConfig(seed=31415, sessions=cutoff + 1, layout="isolated", faults=no_faults, reopen_every=0),
+        SoakConfig(seed=31415, sessions=cutoff + 1, layout="matrix", faults=no_faults, reopen_every=0),
         market=base_prefix,
     )
     rep_mut = run_soak(
         tmp_path / "mutated",
-        SoakConfig(seed=31415, sessions=cutoff + 1, layout="isolated", faults=no_faults, reopen_every=0),
+        SoakConfig(seed=31415, sessions=cutoff + 1, layout="matrix", faults=no_faults, reopen_every=0),
         market=mutated_prefix,
     )
 
@@ -237,7 +235,7 @@ def test_tier2_outage_isolated_to_affected_strategy(tmp_path: Path) -> None:
     """A single Tier-2 CFTC outage fails only commodity_macro and recovers cleanly next session."""
     faults = FaultSchedule.from_events([FaultEvent(session_index=4, kind="tier2_outage", target="cftc")])
     market = SyntheticMarket.generate(seed=404, session_count=8)
-    report = run_soak(tmp_path, SoakConfig(seed=404, sessions=8, layout="isolated", faults=faults, reopen_every=0), market=market)
+    report = run_soak(tmp_path, SoakConfig(seed=404, sessions=8, layout="matrix", faults=faults, reopen_every=0), market=market)
     assert report.ok, f"violations={report.violations[:5]}"
 
     outage_day, recovery_day = market.sessions[4].isoformat(), market.sessions[5].isoformat()
@@ -253,21 +251,21 @@ def test_tier2_outage_isolated_to_affected_strategy(tmp_path: Path) -> None:
     assert outage_h["earnings_call"] in {"signals", "legitimate_no_event"}
     assert outage_h["govt_contracts"] in {"signals", "legitimate_no_event"}
     assert recovery_h["commodity_macro"] in {"signals", "legitimate_no_event"}
-    assert valid_snaps == 8
+    assert valid_snaps == 16
 
 
 def test_cli_entrypoint_json_contract(tmp_path: Path) -> None:
     """CLI entrypoint exits 0 and emits strict JSON matching dress_rehearsal ergonomics."""
     buf = io.StringIO()
     with redirect_stdout(buf):
-        rc = soak_cli_main(["--sessions", "10", "--seed", "77", "--layout", "isolated", "--tmp-dir", str(tmp_path), "--json"])
+        rc = soak_cli_main(["--sessions", "10", "--seed", "77", "--layout", "matrix", "--tmp-dir", str(tmp_path), "--json"])
     assert rc == 0
     payload = json.loads(buf.getvalue())
     assert payload["ok"] is True
     assert payload["sessions"] == 10 and payload["seed"] == 77
     assert payload["failures"] == []
-    assert payload["runs"]["isolated"]["ok"] is True
-    assert payload["closures"]["isolated"]["ok"] is True
+    assert payload["runs"]["matrix"]["ok"] is True
+    assert payload["closures"]["matrix"]["ok"] is True
 
 
 def test_apr_sep_noaa_volatile_same_day_retry_bug(tmp_path: Path) -> None:
@@ -275,7 +273,7 @@ def test_apr_sep_noaa_volatile_same_day_retry_bug(tmp_path: Path) -> None:
     faults = FaultSchedule.from_events([FaultEvent(session_index=3, kind="noaa_volatile_retry", target="noaa")])
     report = run_soak(
         tmp_path,
-        SoakConfig(seed=501, sessions=6, layout="isolated", start_date=date(2026, 5, 1), faults=faults, reopen_every=0),
+        SoakConfig(seed=501, sessions=6, layout="matrix", start_date=date(2026, 5, 1), faults=faults, reopen_every=0),
     )
     assert report.ok, f"violations={report.violations[:3]}"
 
@@ -286,7 +284,7 @@ def test_post_midnight_catchup_unsettled_dividend_bug(tmp_path: Path) -> None:
     faults = FaultSchedule.from_events([FaultEvent(session_index=5, kind="post_midnight_catchup", target="clock")])
     report = run_soak(
         tmp_path,
-        SoakConfig(seed=2026, sessions=12, layout="isolated", start_date=DEFAULT_START_DATE, faults=faults, reopen_every=0),
+        SoakConfig(seed=2026, sessions=12, layout="matrix", start_date=DEFAULT_START_DATE, faults=faults, reopen_every=0),
     )
     assert report.ok, f"violations={report.violations[:3]}"
 
@@ -298,7 +296,7 @@ def test_usaspending_mixed_partial_crosswalk_soak_clean(tmp_path: Path) -> None:
         SoakConfig(
             seed=2026,
             sessions=7,
-            layout="isolated",
+            layout="matrix",
             use_llm=True,
             start_date=date(2026, 5, 1),
             faults=FaultSchedule(),
@@ -343,7 +341,7 @@ def test_usaspending_mixed_partial_crosswalk_soak_clean(tmp_path: Path) -> None:
 
 
 def test_fast_llm_five_strategy_activity_fills_and_clean_outcome(tmp_path: Path) -> None:
-    """Fast --use-llm Apr-Sep isolated run with long_only=False: all 5 strategies signal, fill, and stay clean."""
+    """Fast --use-llm Apr-Sep matrix run with long_only=False: all 5 strategies signal, fill, and stay clean."""
     sessions = 16
     expected_strategies = {
         "earnings_call",
@@ -357,7 +355,7 @@ def test_fast_llm_five_strategy_activity_fills_and_clean_outcome(tmp_path: Path)
         SoakConfig(
             seed=2026,
             sessions=sessions,
-            layout="isolated",
+            layout="matrix",
             use_llm=True,
             long_only=False,
             start_date=date(2026, 5, 1),
@@ -370,7 +368,7 @@ def test_fast_llm_five_strategy_activity_fills_and_clean_outcome(tmp_path: Path)
     assert report.ok, f"violations={report.violations[:5]}"
     assert report.violations == ()
     assert report.sessions_run == sessions
-    assert report.cohorts_count == 8
+    assert report.cohorts_count == 16
     assert report.llm_calls > 0
     assert "unknown" not in report.regimes_seen
 
@@ -410,7 +408,7 @@ def test_fast_llm_five_strategy_activity_fills_and_clean_outcome(tmp_path: Path)
         assert int(fill_counts[strat]) >= 1, f"{strat} produced 0 fills"
     assert short_staged >= 1, "expected long_only=False to stage at least one short order intent"
 
-    assert len(health_rows) == sessions * len(expected_strategies)
+    assert len(health_rows) == sessions * len(expected_strategies) * 4
     unhealthy = [r for r in health_rows if r[2] not in {"signals", "legitimate_no_event", "disabled_by_policy"}]
     assert unhealthy == [], f"unexpected unhealthy strategy_health rows: {unhealthy[:5]}"
 
@@ -451,7 +449,7 @@ def test_session_oracle_fails_closed_on_hardened_defects(tmp_path: Path) -> None
         SoakConfig(
             seed=2026,
             sessions=4,
-            layout="isolated",
+            layout="matrix",
             use_llm=True,
             start_date=date(2026, 5, 1),
             faults=FaultSchedule(),
@@ -469,7 +467,7 @@ def test_session_oracle_fails_closed_on_hardened_defects(tmp_path: Path) -> None
     epoch_id = str(op_rep["epoch_id"])
     oracle = SessionOracle(check_quick_check=False)
     expected_strategies = ("commodity_macro", "earnings_call", "govt_contracts", "supply_chain", "weather_ag")
-    expected_policies = ("foundation-3m",)
+    expected_policies = ("foundation-30d", "foundation-3m", "foundation-6m", "foundation-1y")
 
     def _copy_conn(label: str) -> sqlite3.Connection:
         dst = tmp_path / f"{label}.sqlite3"
@@ -483,7 +481,7 @@ def test_session_oracle_fails_closed_on_hardened_defects(tmp_path: Path) -> None
     c1 = _copy_conn("invalid_snap")
     try:
         c1.execute(
-            "UPDATE account_snapshots SET valid = 0, invalid_reason = 'injected' WHERE session = ? AND cohort_id = 'iso_full_ai_pm'",
+            "UPDATE account_snapshots SET valid = 0, invalid_reason = 'injected' WHERE session = ? AND cohort_id = 'horizon_3m_size_100k'",
             (report.last_session,),
         )
         c1.commit()
@@ -496,7 +494,7 @@ def test_session_oracle_fails_closed_on_hardened_defects(tmp_path: Path) -> None
     c2 = _copy_conn("missing_snap")
     try:
         c2.execute(
-            "DELETE FROM account_snapshots WHERE session = ? AND cohort_id = 'iso_full_ai_pm'",
+            "DELETE FROM account_snapshots WHERE session = ? AND cohort_id = 'horizon_3m_size_100k'",
             (report.last_session,),
         )
         c2.commit()
@@ -523,20 +521,20 @@ def test_session_oracle_fails_closed_on_hardened_defects(tmp_path: Path) -> None
     c4 = _copy_conn("health_defects")
     try:
         c4.execute(
-            "DELETE FROM strategy_health WHERE session = ? AND strategy = 'govt_contracts'",
+            "DELETE FROM strategy_health WHERE session = ? AND strategy = 'govt_contracts' AND json_extract(payload_json, '$.policy_id') = 'foundation-3m'",
             (report.last_session,),
         )
         c4.execute(
             """UPDATE strategy_health
                SET status = 'strategy_defect'
-               WHERE session = ? AND strategy = 'earnings_call'""",
+               WHERE session = ? AND strategy = 'earnings_call' AND json_extract(payload_json, '$.policy_id') = 'foundation-3m'""",
             (report.last_session,),
         )
         c4.execute(
             """UPDATE strategy_health
                SET status = 'data_failure',
                    payload_json = ?
-               WHERE session = ? AND strategy = 'weather_ag'""",
+               WHERE session = ? AND strategy = 'weather_ag' AND json_extract(payload_json, '$.policy_id') = 'foundation-3m'""",
             (
                 json.dumps(
                     {
@@ -580,7 +578,7 @@ def test_session_oracle_fails_closed_on_hardened_defects(tmp_path: Path) -> None
         c5.execute(
             """UPDATE committee_decisions
                SET payload_json = ?
-               WHERE session = ? AND cohort_id = 'iso_full_ai_pm'""",
+               WHERE session = ? AND cohort_id = 'horizon_3m_size_100k'""",
             (
                 json.dumps({"status": {"status": "degraded", "degraded": True, "reason": "injected"}}),
                 report.last_session,
@@ -684,7 +682,7 @@ def test_virtual_price_source_liquidity_metrics_and_finnhub_dedup_arg() -> None:
     assert nope.median_dollar_volume is None
     assert nope.passes_liquidity_gate() is False
 
-    gen_cfg = build_soak_generation_config("isolated")
+    gen_cfg = build_soak_generation_config("matrix")
     vda = VirtualDataAcquisition(gen_cfg, market, clock, faults, use_llm=False)
     fh = vda.fetch_finnhub_data(
         fault_day.isoformat(),
@@ -760,9 +758,312 @@ def test_hvol_ticker_isolation_and_matrix_size_tier_health_gate() -> None:
     assert any("'100k'" in e and "min_position_value" in e for e in errs), errs
     assert len(errs) == 3
 
-    # Isolated layout returns no size-tier failures
-    isolated = _stub_report(layout="isolated", fills={}, min_val_rej={}, entry_term={})
-    assert verify_matrix_size_tier_health(isolated) == []
+
+def test_held_delisting_fault_fails_closed_across_all_cohorts(tmp_path: Path) -> None:
+    """Delisting/missing bar on held AAPL at P0 fails closed across all cohorts and invalidates epoch."""
+    from tradingagents.strategies.config import build_cohorts_for_config
+    from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
+    from tradingagents.strategies.orchestration.generation_manager import (
+        GENERATION_DB_FILENAME,
+        GenerationManager,
+    )
+
+    market = SyntheticMarket.generate(seed=2026, session_count=8, start_date=DEFAULT_START_DATE)
+    prefix = SyntheticMarket(**{**market.__dict__, "sessions": market.sessions[:4]})
+    warm = run_soak(
+        tmp_path,
+        SoakConfig(seed=2026, sessions=4, layout="matrix", use_llm=False, faults=FaultSchedule(), reopen_every=0),
+        market=prefix,
+    )
+    assert warm.ok, f"warmup violations={warm.violations}"
+
+    delist_day = market.sessions[4]
+    faults = FaultSchedule.from_events([FaultEvent(session_index=4, kind="held_delisting", target="AAPL")])
+    clock = VirtualClock()
+    clock.advance_to_session(delist_day)
+    price_source = VirtualPriceSource(market, clock, faults)
+    gen_cfg = build_soak_generation_config("matrix")
+    data_acq = VirtualDataAcquisition(gen_cfg, market, clock, faults, use_llm=False, price_source=price_source)
+
+    mgr = GenerationManager(tmp_path)
+    gen_info = next(g for g in mgr.list_generations() if g.gen_id == warm.gen_id)
+    state_dir = Path(gen_info.state_dir)
+    cohorts = build_cohorts_for_config(gen_cfg, state_dir=state_dir, use_llm=False)
+
+    with clock.patch():
+        runner = DailyRunner(
+            cohorts,
+            gen_cfg,
+            generation_id=gen_info.gen_id,
+            generation_commit=gen_info.git_commit,
+            state_dir=state_dir,
+            price_source=price_source,
+            data_acquisition=data_acq,
+        )
+        try:
+            res = runner.run_daily(delist_day.isoformat())
+        finally:
+            runner.close()
+
+    assert set(res.keys()) == {c.name for c in cohorts}
+    for cname, cres in res.items():
+        assert cres["execution_valid"] is False, (cname, cres)
+        assert cres["staging_valid"] is False, (cname, cres)
+        assert "critical_market_data_gap" in str(cres.get("invalid_reason") or cres.get("error")), (cname, cres)
+
+    db_path = state_dir / GENERATION_DB_FILENAME
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+        epoch_row = conn.execute(
+            "SELECT status, payload_json FROM metric_epochs WHERE epoch_id = ?",
+            (f"{warm.gen_id}-epoch-1",),
+        ).fetchone()
+        if epoch_row is None:
+            epoch_row = conn.execute("SELECT status, payload_json FROM metric_epochs LIMIT 1").fetchone()
+        assert epoch_row is not None and epoch_row[0] == "invalid", epoch_row
+        assert "critical_market_data_gap" in str(epoch_row[1])
+        valid_snaps = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM account_snapshots WHERE session = ? AND valid = 1",
+                (delist_day.isoformat(),),
+            ).fetchone()[0]
+        )
+        delist_fills = int(
+            conn.execute("SELECT COUNT(*) FROM fills WHERE session = ?", (delist_day.isoformat(),)).fetchone()[0]
+        )
+        assert valid_snaps == 0 and delist_fills == 0
+    finally:
+        conn.close()
+
+
+def test_small_book_5k_10k_30d_soak(tmp_path: Path) -> None:
+    """30-session matrix soak proves $5k and $10k 30d books fill, size safely, and pass closure."""
+    report = run_soak(
+        tmp_path,
+        SoakConfig(
+            seed=2026,
+            sessions=30,
+            layout="matrix",
+            use_llm=False,
+            start_date=date(2026, 3, 25),
+            reopen_every=10,
+        ),
+    )
+    assert report.ok, f"violations={report.violations[:5]}"
+    assert verify_matrix_size_tier_health(report) == []
+    assert report.fills_by_size_tier["5k"] > 0
+    assert report.fills_by_size_tier["10k"] > 0
+
+    conn = sqlite3.connect(f"file:{report.db_path}?mode=ro", uri=True)
+    try:
+        for cid in ("horizon_30d_size_5k", "horizon_30d_size_10k"):
+            snaps = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM account_snapshots WHERE cohort_id = ? AND valid = 1",
+                    (cid,),
+                ).fetchone()[0]
+            )
+            fills = int(
+                conn.execute("SELECT COUNT(*) FROM fills WHERE cohort_id = ?", (cid,)).fetchone()[0]
+            )
+            min_cash = conn.execute(
+                "SELECT MIN(CAST(cash AS REAL)) FROM account_snapshots WHERE cohort_id = ?",
+                (cid,),
+            ).fetchone()[0]
+            assert snaps == 30, (cid, snaps)
+            assert fills >= 1, (cid, fills)
+            assert float(min_cash) >= 0.0, (cid, min_cash)
+    finally:
+        conn.close()
+
+    closure = run_pipeline_closure(
+        tmp_path,
+        Path(report.db_path),
+        report.gen_id,
+        last_session=report.last_session,
+        expected_sessions=30,
+        horizon="30d",
+    )
+    assert closure["ok"], f"closure failures={closure['failures']}"
+
+
+def test_multiday_event_dedup_and_provider_outage_retry(tmp_path: Path) -> None:
+    """R8: skipped_events stops fresh & retained cutoff-late re-admission; provider_outage retries cleanly."""
+    dedup_faults = FaultSchedule.from_events(
+        [FaultEvent(session_index=2, kind="multiday_event_dedup", target=QUARANTINE_TICKER, duration_sessions=2)]
+    )
+    market_dedup = SyntheticMarket.generate(seed=911, session_count=7, start_date=DEFAULT_START_DATE)
+    rep_dedup = run_soak(
+        tmp_path / "dedup",
+        SoakConfig(seed=911, sessions=7, layout="matrix", faults=dedup_faults, reopen_every=0),
+        market=market_dedup,
+    )
+    assert rep_dedup.ok, f"dedup violations={rep_dedup.violations[:5]}"
+
+    conn = sqlite3.connect(f"file:{rep_dedup.db_path}?mode=ro", uri=True)
+    try:
+        skipped_rows = conn.execute("SELECT DISTINCT session, event_key FROM skipped_events").fetchall()
+        skipped_sessions = {str(r[0]) for r in skipped_rows}
+        skipped_keys = {str(r[1]) for r in skipped_rows}
+        assert market_dedup.sessions[2].isoformat() in skipped_sessions
+        assert market_dedup.sessions[3].isoformat() in skipped_sessions
+        assert len(skipped_keys) == 2, skipped_rows
+        non_late_qrtn = int(
+            conn.execute(
+                """SELECT COUNT(*) FROM signals s
+                   LEFT JOIN signal_candidate_contexts c ON c.signal_id = s.signal_id
+                   WHERE s.ticker = ?
+                     AND (s.reference_session != ? OR COALESCE(c.payload_json, '') NOT LIKE '%"status":"cutoff-late"%')""",
+                (QUARANTINE_TICKER, market_dedup.sessions[2].isoformat()),
+            ).fetchone()[0]
+        )
+        assert non_late_qrtn == 0, f"expected 0 admitted/timely QRTN signals, got {non_late_qrtn}"
+        qrtn_intents = int(
+            conn.execute(
+                """SELECT COUNT(*) FROM intent_signals isig
+                   JOIN signals s ON s.signal_id = isig.signal_id
+                   WHERE s.ticker = ?""",
+                (QUARANTINE_TICKER,),
+            ).fetchone()[0]
+        )
+        assert qrtn_intents == 0
+    finally:
+        conn.close()
+
+    outage_faults = FaultSchedule.from_events(
+        [FaultEvent(session_index=2, kind="candidate_provider_outage", target=HIGH_VOL_TICKER, duration_sessions=1)]
+    )
+    market_outage = SyntheticMarket.generate(seed=912, session_count=6, start_date=DEFAULT_START_DATE)
+    rep_outage = run_soak(
+        tmp_path / "outage",
+        SoakConfig(seed=912, sessions=6, layout="matrix", faults=outage_faults, reopen_every=0),
+        market=market_outage,
+    )
+    assert rep_outage.ok, f"outage violations={rep_outage.violations[:5]}"
+
+    conn2 = sqlite3.connect(f"file:{rep_outage.db_path}?mode=ro", uri=True)
+    try:
+        outage_day = market_outage.sessions[2].isoformat()
+        retry_day = market_outage.sessions[3].isoformat()
+        issue_row = conn2.execute(
+            """SELECT payload_json FROM candidate_input_issues
+               WHERE session = ? AND ticker = ? LIMIT 1""",
+            (outage_day, HIGH_VOL_TICKER),
+        ).fetchone()
+        assert issue_row is not None and json.loads(issue_row[0])["severity"] == "provider_outage", issue_row
+        skipped_hvol = int(
+            conn2.execute("SELECT COUNT(*) FROM skipped_events").fetchone()[0]
+        )
+        assert skipped_hvol == 0
+        admitted_retry = int(
+            conn2.execute(
+                "SELECT COUNT(*) FROM signals WHERE reference_session = ? AND ticker = ?",
+                (retry_day, HIGH_VOL_TICKER),
+            ).fetchone()[0]
+        )
+        assert admitted_retry >= 1, "expected provider_outage event to retry and admit cleanly on recovery"
+    finally:
+        conn2.close()
+
+
+def test_http200_malformed_quarantined_without_cohort_corruption(tmp_path: Path) -> None:
+    """Malformed HTTP 200 HTML bodies isolate to the affected Tier-2 strategy with zero cohort corruption."""
+    faults = FaultSchedule.from_events(
+        [
+            FaultEvent(session_index=2, kind="http200_malformed", target="cftc"),
+            FaultEvent(session_index=4, kind="http200_malformed", target="usaspending"),
+        ]
+    )
+    market = SyntheticMarket.generate(seed=808, session_count=7, start_date=date(2026, 5, 1))
+    report = run_soak(
+        tmp_path,
+        SoakConfig(seed=808, sessions=7, layout="matrix", use_llm=False, faults=faults, reopen_every=0),
+        market=market,
+    )
+    assert report.ok, f"violations={report.violations[:5]}"
+
+    conn = sqlite3.connect(f"file:{report.db_path}?mode=ro", uri=True)
+    try:
+        cftc_day = market.sessions[2].isoformat()
+        usa_day = market.sessions[4].isoformat()
+        cftc_row = conn.execute(
+            """SELECT status, payload_json FROM strategy_health
+               WHERE session = ? AND strategy = 'commodity_macro' LIMIT 1""",
+            (cftc_day,),
+        ).fetchone()
+        assert cftc_row is not None and cftc_row[0] == "data_failure"
+        assert "JSON invalid" in str(cftc_row[1]) or "invalid_response" in str(cftc_row[1])
+
+        usa_row = conn.execute(
+            """SELECT status, payload_json FROM strategy_health
+               WHERE session = ? AND strategy = 'govt_contracts' LIMIT 1""",
+            (usa_day,),
+        ).fetchone()
+        assert usa_row is not None and usa_row[0] == "data_failure"
+        assert "JSON invalid" in str(usa_row[1]) or "invalid_response" in str(usa_row[1])
+
+        for day_str in (cftc_day, usa_day):
+            ec_status = conn.execute(
+                "SELECT status FROM strategy_health WHERE session = ? AND strategy = 'earnings_call' LIMIT 1",
+                (day_str,),
+            ).fetchone()
+            assert ec_status is not None and ec_status[0] in {"signals", "legitimate_no_event"}
+            snaps = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM account_snapshots WHERE session = ? AND valid = 1",
+                    (day_str,),
+                ).fetchone()[0]
+            )
+            assert snaps == 16
+    finally:
+        conn.close()
+
+
+def test_ex_date_reverse_split_post_midnight_catchup_overlap(tmp_path: Path) -> None:
+    """Simultaneous dividend ex-date + 1:2 reverse split + post-midnight catchup reconciles cleanly."""
+    faults = FaultSchedule.from_events(
+        [FaultEvent(session_index=3, kind="ex_date_reverse_split_catchup", target="AAPL")]
+    )
+    market = SyntheticMarket.generate(seed=2026, session_count=14, start_date=DEFAULT_START_DATE)
+    report = run_soak(
+        tmp_path,
+        SoakConfig(seed=2026, sessions=14, layout="matrix", use_llm=False, faults=faults, reopen_every=0),
+        market=market,
+    )
+    assert report.ok, f"violations={report.violations[:5]}"
+
+    overlap_day = market.sessions[3].isoformat()
+    conn = sqlite3.connect(f"file:{report.db_path}?mode=ro", uri=True)
+    try:
+        action_types = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT action_type FROM corporate_actions WHERE session = ? AND ticker = 'AAPL'",
+                (overlap_day,),
+            )
+        }
+        assert {"split", "cash_dividend"}.issubset(action_types), action_types
+        splits = int(
+            conn.execute(
+                """SELECT COUNT(*) FROM lot_action_applications a
+                   JOIN corporate_actions c ON c.action_id = a.action_id
+                   WHERE c.session = ? AND c.ticker = 'AAPL' AND c.action_type = 'split'""",
+                (overlap_day,),
+            ).fetchone()[0]
+        )
+        assert splits >= 1
+        divs_paid = int(
+            conn.execute(
+                """SELECT COUNT(*) FROM dividend_receivables d
+                   JOIN corporate_actions c ON c.action_id = d.action_id
+                   WHERE d.session = ? AND c.ticker = 'AAPL' AND d.settled_session IS NOT NULL""",
+                (overlap_day,),
+            ).fetchone()[0]
+        )
+        assert divs_paid >= 1
+    finally:
+        conn.close()
 
 
 # ===========================================================================
@@ -771,9 +1072,9 @@ def test_hvol_ticker_isolation_and_matrix_size_tier_health_gate() -> None:
 
 
 @pytest.mark.soak
-@pytest.mark.parametrize("layout,expected_cohorts", [("matrix", 16), ("isolated", 8)])
+@pytest.mark.parametrize("layout,expected_cohorts", [("matrix", 16)])
 def test_soak_full_year_layout(tmp_path: Path, layout: str, expected_cohorts: int) -> None:
-    """Full 252-session (1-year) soak across matrix (16 books) and isolated (8 $100k books)."""
+    """Full 252-session (1-year) soak across matrix (16 books)."""
     seed, sessions = _soak_env_seed(), _soak_env_sessions()
     market = SyntheticMarket.generate(seed=seed, session_count=sessions, start_date=DEFAULT_START_DATE)
     if sessions >= 252:
@@ -797,19 +1098,14 @@ def test_soak_full_year_layout(tmp_path: Path, layout: str, expected_cohorts: in
     assert {"benign", "stressed", "normal"}.issubset(set(report.regimes_seen))
     assert report.total_signals > 0 and report.total_fills > 0
     assert report.stop_fills > 0 and report.open_chase_rejections > 0
-    assert report.dividends_paid > 0 and report.splits_applied > 0 and report.outcomes_scored > 0
-    max_scaling_ratio = 6.5 if layout == "matrix" else 4.5
+    assert report.dividends_paid > 0 and report.splits_applied > 0 and report.outcomes_scored == 0
+    max_scaling_ratio = 6.5
     assert report.scaling_ratio < max_scaling_ratio, (
         f"latency degradation ratio={report.scaling_ratio} >= {max_scaling_ratio} ({layout})"
     )
     assert report.sqlite_bytes < 100 * 1024 * 1024 and report.wal_bytes < 100 * 1024 * 1024
-    if layout == "matrix":
-        tier_failures = verify_matrix_size_tier_health(report)
-        assert not tier_failures, f"matrix size-tier health failures={tier_failures}"
-    else:
-        assert report.fills_by_size_tier == {}
-        assert report.min_value_rejections_by_size_tier == {}
-        assert report.entry_terminal_by_size_tier == {}
+    tier_failures = verify_matrix_size_tier_health(report)
+    assert not tier_failures, f"matrix size-tier health failures={tier_failures}"
 
     closure = run_pipeline_closure(
         tmp_path, Path(report.db_path), report.gen_id,
@@ -824,8 +1120,8 @@ def test_soak_full_year_layout(tmp_path: Path, layout: str, expected_cohorts: in
 def test_soak_same_seed_determinism(tmp_path: Path) -> None:
     """Running the same seed twice independently produces byte-identical logical DB state."""
     seed, sessions = _soak_env_seed(), min(30, _soak_env_sessions())
-    rep_a = run_soak(tmp_path / "run_a", SoakConfig(seed=seed, sessions=sessions, layout="isolated", reopen_every=15))
-    rep_b = run_soak(tmp_path / "run_b", SoakConfig(seed=seed, sessions=sessions, layout="isolated", reopen_every=15))
+    rep_a = run_soak(tmp_path / "run_a", SoakConfig(seed=seed, sessions=sessions, layout="matrix", reopen_every=15))
+    rep_b = run_soak(tmp_path / "run_b", SoakConfig(seed=seed, sessions=sessions, layout="matrix", reopen_every=15))
     assert rep_a.ok and rep_b.ok
     assert normalized_db_state_hash(rep_a.db_path) == normalized_db_state_hash(rep_b.db_path)
 

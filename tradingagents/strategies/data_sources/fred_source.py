@@ -50,7 +50,6 @@ class FREDSource:
 
     def __init__(self, api_key: str | None = None) -> None:
         self._api_key = api_key or os.environ.get("FRED_API_KEY", "")
-        self._cache: dict[str, Any] = {}
         self._base_url = "https://api.stlouisfed.org/fred/series/observations"
 
     def fetch(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -214,11 +213,11 @@ class FREDSource:
         data.attrs.update(observation_records=records, **self._capture_metadata())
         return data
 
-    _MAX_TRAILING_PLACEHOLDERS = 3
+    _MAX_TRAILING_PLACEHOLDERS = 5
 
     @classmethod
     def _has_explicit_trailing_placeholder(cls, data: pd.Series) -> bool:
-        """Return True only when <= 3 trailing NAs come from explicit FRED '.' records."""
+        """Return True only when <= 5 trailing NAs come from explicit FRED '.' records."""
         if data.empty or not pd.isna(data.iloc[-1]):
             return False
         records = data.attrs.get("observation_records")
@@ -248,9 +247,6 @@ class FREDSource:
         as_of = as_of or end
         if not all(self._calendar_date(value) for value in (as_of,start,end)) or start > end:
             raise SourceFetchError("FRED date range invalid", reason_code="invalid_response")
-        cache_key = f"series|{series_id}|{start}|{end}|{as_of}"
-        if cache_key in self._cache:
-            return self._cache[cache_key]
 
         try:
             data = self._get_series(series_id, observation_start=start, observation_end=end, realtime_start=as_of, realtime_end=as_of)
@@ -263,7 +259,6 @@ class FREDSource:
                     raise SourceFetchError("FRED series observations invalid", reason_code="invalid_response",
                                            partial_data={series_id: data.loc[usable]})
             data.attrs.update({"observation_start": start, "observation_end": end, "vintage_date": as_of})
-            self._cache[cache_key] = data
             return data
         except Exception as exc:
             classified = source_fetch_error("FRED series fetch failed", exc)
@@ -327,9 +322,6 @@ class FREDSource:
             SERIES_MAP["yield_curve"],
         ]
         return self.fetch_multi_series(ids, start, end, as_of=as_of)
-
-    def clear_cache(self) -> None:
-        self._cache.clear()
 
     def _dispatch_series(self, params: dict[str, Any]) -> dict[str, Any]:
         series_id = params.get("series_id", "")

@@ -42,6 +42,7 @@ def assert_complete(harness, session):
     assert sum(len(rows) for rows in harness.book_rows('order_intents').values()) > 0
     trace = harness.trace()
     assert not any(row['kind'] in {'forbidden_network', 'unexpected_httpx'} for row in trace)
+    assert not any(row['kind'] == 'sdk' and str(row.get('endpoint', '')).startswith('yfinance.') for row in trace)
     expected = {'analysis': 'gemini-4-neon', 'committee': 'gemini-4-neon'}
     for role, model in expected.items():
         matching = [row for row in trace if row['kind'] == 'model' and row['role'] == role]
@@ -114,7 +115,7 @@ def test_real_cli_multi_session_one_two_three_and_all_sixteen_books(tmp_path):
         assert signal_ids and all(row['ticker'] == 'NVDA' for row in signals[name] if row['signal_id'] in signal_ids)
         assert buys and all(
             json.loads(row['meta_json']).get('sector')
-            and 'annualized_volatility' in json.loads(row['meta_json'])
+            and 'candidate_annualized_volatility' in json.loads(row['meta_json'])
             for row in buys
         )
     staging = harness.book_rows('staging_runs')

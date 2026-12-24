@@ -33,13 +33,17 @@ from tradingagents.strategies.config import CohortConfig, GenerationConfig, buil
 from tradingagents.strategies.data_sources.award_identity import resolve_award_issuer
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.data_sources.registry import DataSourceRegistry
+from tradingagents.strategies.data_sources.request_policy import fetch_strict_json
 from tradingagents.strategies.data_sources.usaspending_source import (
     DEFAULT_MAX_DETAIL_LOOKUPS,
     USASpendingSource,
 )
 from tradingagents.strategies.data_sources.yfinance_source import YFinanceSource
 from tradingagents.strategies.execution import CorporateAction, MarketBar, stable_id
-from tradingagents.strategies.execution.alpaca_daily_bar import SOURCE as SIP_BAR_SOURCE
+from tradingagents.strategies.execution.alpaca_daily_bar import (
+    CloseHistoryResult,
+    SOURCE as SIP_BAR_SOURCE,
+)
 from tradingagents.strategies.execution.price_source import (
     AdjustedClose,
     CandidateBarAttempt,
@@ -61,7 +65,7 @@ from tradingagents.strategies.orchestration.operational_report import (
     history_entry_from_report,
     write_operational_report,
 )
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     is_session,
     next_session,
     previous_session,
@@ -273,12 +277,11 @@ class VirtualClock:
             ("tradingagents.strategies.orchestration.session_executor._utc_now", clock.utc_now),
             ("tradingagents.strategies.execution.price_source._utc_now", clock.utc_now),
             ("tradingagents.strategies.orchestration.data_acquisition.datetime", _FrozenDateTime),
-            ("tradingagents.strategies.orchestration.trading_calendar.datetime", _FrozenDateTime),
+            ("tradingagents.strategies.trading_calendar.datetime", _FrozenDateTime),
             ("tradingagents.strategies.state.generation_db.datetime", _FrozenDateTime),
             ("tradingagents.strategies.state.generation_db._utc_now_iso", clock.utc_now_iso),
             ("tradingagents.strategies.state.ledger.book.datetime", _FrozenDateTime),
             ("tradingagents.strategies.orchestration.generation_manager.datetime", _FrozenDateTime),
-            ("tradingagents.strategies.metrics.store.datetime", _FrozenDateTime),
         )
         with ExitStack() as stack:
             for target, replacement in targets:
@@ -874,11 +877,39 @@ class VirtualPriceSource:
     def set_current_session(self, session: date) -> None:
         self._current_session = session
 
+    def _extra_reverse_split_sessions(self) -> dict[str, list[date]]:
+        extra: dict[str, list[date]] = {}
+        for ev in self.faults.events:
+            if ev.kind == "ex_date_reverse_split_catchup" and 0 <= ev.session_index < len(self.market.sessions):
+                tk = (ev.target or "AAPL").strip().upper()
+                sp_day = self.market.sessions[ev.session_index]
+                has_market_split = any(
+                    a.ticker == tk and a.action_type == "split"
+                    for a in self.market.actions_by_session.get(sp_day, ())
+                )
+                if not has_market_split:
+                    extra.setdefault(tk, []).append(sp_day)
+        return extra
+
     def _bar_at(self, ticker: str, day: date, fetched_at: datetime) -> MarketBar | None:
         spec = self.market.bars.get((ticker, day))
         if spec is None:
             return None
-        return MarketBar(ticker, day, spec.open, spec.high, spec.low, spec.close, SIP_BAR_SOURCE, fetched_at, False)
+        factor = Decimal("1")
+        for sp_day in self._extra_reverse_split_sessions().get(ticker, ()):
+            if day >= sp_day:
+                factor *= Decimal("2")
+        return MarketBar(
+            ticker,
+            day,
+            spec.open * factor,
+            spec.high * factor,
+            spec.low * factor,
+            spec.close * factor,
+            SIP_BAR_SOURCE,
+            fetched_at,
+            False,
+        )
 
     def get_daily_bars(
         self, tickers: list[str], start_session: date, end_session_inclusive: date, adjusted: bool = False
@@ -889,17 +920,86 @@ class VirtualPriceSource:
         out: dict[tuple[str, date], MarketBar] = {}
         for day in self.market.all_sessions:
             if start_session <= day <= end_session_inclusive:
+                day_idx = self._session_idx_map.get(day, -1)
+                delisted = self.faults.delisted_held_tickers(day_idx) if day_idx >= 0 else frozenset()
                 for raw_t in tickers:
                     tk = str(raw_t).strip().upper()
+                    if tk in delisted:
+                        continue
                     bar = self._bar_at(tk, day, now)
                     if bar is not None:
                         out[(tk, day)] = bar
         return out
 
+    def fetch_close_history(
+        self,
+        tickers: Sequence[str],
+        start: date,
+        end: date,
+        *,
+        adjustment: str = "split",
+        now: datetime | None = None,
+    ) -> CloseHistoryResult:
+        fetched_at = now if now is not None else self.clock.utc_now()
+        closes: dict[str, pd.DataFrame] = {}
+        missing: list[str] = []
+        seen: set[str] = set()
+        split_events_by_ticker: dict[str, list[tuple[date, Decimal]]] = {}
+        if adjustment == "split":
+            for sess, acts in self.market.actions_by_session.items():
+                for act in acts:
+                    if act.action_type == "split" and act.ratio is not None and act.ratio > 0:
+                        split_events_by_ticker.setdefault(act.ticker, []).append((sess, act.ratio))
+            for tk, sp_days in self._extra_reverse_split_sessions().items():
+                for sp_day in sp_days:
+                    split_events_by_ticker.setdefault(tk, []).append((sp_day, Decimal("0.5")))
+        for raw_t in tickers:
+            if raw_t is None:
+                continue
+            tk = str(raw_t).strip().upper()
+            if not tk or tk in seen:
+                continue
+            seen.add(tk)
+            per_session: dict[date, Decimal] = {}
+            splits = split_events_by_ticker.get(tk, ())
+            for day in self.market.all_sessions:
+                if not (start <= day <= end):
+                    continue
+                spec = self.market.bars.get((tk, day))
+                if spec is None:
+                    continue
+                if adjustment == "all":
+                    per_session[day] = spec.adj_close
+                elif adjustment == "split":
+                    bar_factor = Decimal("1")
+                    for sp_day in self._extra_reverse_split_sessions().get(tk, ()):
+                        if day >= sp_day:
+                            bar_factor *= Decimal("2")
+                    factor = Decimal("1")
+                    for sp_day, ratio in splits:
+                        if sp_day > day:
+                            factor *= ratio
+                    per_session[day] = (spec.close * bar_factor) / factor
+                else:
+                    per_session[day] = spec.close
+            if not per_session:
+                missing.append(tk)
+                continue
+            sorted_dates = sorted(per_session)
+            frame = pd.DataFrame(
+                {"Close": [float(per_session[d]) for d in sorted_dates]},
+                index=pd.DatetimeIndex([pd.Timestamp(d) for d in sorted_dates], name="Date"),
+            )
+            frame.attrs["decimal_closes"] = dict(per_session)
+            frame.attrs["fetched_at"] = fetched_at
+            closes[tk] = frame
+        return CloseHistoryResult(closes=closes, missing=tuple(missing), provider_outage=False)
+
     def get_corporate_actions(self, tickers: list[str], session: date) -> list[CorporateAction]:
         now = self.clock.utc_now()
         wanted = {str(t).strip().upper() for t in tickers}
         out: list[CorporateAction] = []
+        idx = self._session_idx_map.get(session, -1)
         for spec in self.market.actions_by_session.get(session, ()):
             if spec.ticker not in wanted:
                 continue
@@ -919,6 +1019,30 @@ class VirtualPriceSource:
                         payment_reference=f"div:{aid}" if ready else None,
                     )
                 )
+        if idx >= 0 and self.faults.has_kind(idx, "ex_date_reverse_split_catchup"):
+            sessions_list = self.market.sessions
+            enrich_day = sessions_list[min(len(sessions_list) - 2, idx + 2)]
+            pay_day = sessions_list[min(len(sessions_list) - 1, idx + 4)]
+            ready = self._current_session >= enrich_day
+            for ev in self.faults.active_at(idx, kind="ex_date_reverse_split_catchup"):
+                tk = (ev.target or "AAPL").strip().upper()
+                if tk not in wanted:
+                    continue
+                if not any(a.ticker == tk and a.action_type == "split" for a in out):
+                    aid_sp = stable_id("corp_action", tk, session.isoformat(), "split", "0.5")
+                    out.append(CorporateAction(aid_sp, tk, session, "split", Decimal("0.5"), None, "virtual_actions", now, True))
+                if not any(a.ticker == tk and a.action_type == "cash_dividend" for a in out):
+                    aid_div = stable_id("corp_action", tk, session.isoformat(), "cash_dividend", "0.50")
+                    out.append(
+                        CorporateAction(
+                            aid_div, tk, session, "cash_dividend", None, Decimal("0.50"),
+                            "virtual_actions", now, True,
+                            payment_date=pay_day if ready else None,
+                            payment_observed_at=now if ready else None,
+                            payment_source="virtual_actions" if ready else None,
+                            payment_reference=f"div:{aid_div}" if ready else None,
+                        )
+                    )
         return out
 
     def enrich_dividend_payment_terms(
@@ -931,8 +1055,10 @@ class VirtualPriceSource:
             if act.payment_date is not None:
                 enriched.append(act)
                 continue
+            matched = False
             for spec in self.market.actions_by_session.get(act.session, ()):
                 if spec.ticker == act.ticker and spec.action_type == "cash_dividend" and spec.payment_date is not None:
+                    matched = True
                     if spec.enrich_session is None or cur_sess >= spec.enrich_session:
                         enriched.append(
                             CorporateAction(
@@ -945,6 +1071,23 @@ class VirtualPriceSource:
                             )
                         )
                     break
+            if not matched and act.action_type == "cash_dividend":
+                sess_idx = self._session_idx_map.get(act.session, -1)
+                if sess_idx >= 0 and self.faults.has_kind(sess_idx, "ex_date_reverse_split_catchup"):
+                    sessions_list = self.market.sessions
+                    enrich_day = sessions_list[min(len(sessions_list) - 2, sess_idx + 2)]
+                    pay_day = sessions_list[min(len(sessions_list) - 1, sess_idx + 4)]
+                    if cur_sess >= enrich_day:
+                        enriched.append(
+                            CorporateAction(
+                                act.action_id, act.ticker, act.session, act.action_type, act.ratio,
+                                act.cash_per_share, act.source, act.fetched_at, act.verified,
+                                payment_date=pay_day,
+                                payment_observed_at=now,
+                                payment_source="virtual_actions",
+                                payment_reference=f"div:{act.action_id}",
+                            )
+                        )
         return enriched
 
     def get_total_return_closes(
@@ -967,11 +1110,17 @@ class VirtualPriceSource:
         _ = max_age
         idx = self._session_idx_map.get(session, -1)
         missing_fault = self.faults.missing_candidate_tickers(idx) if idx >= 0 else frozenset()
+        outage_fault = self.faults.candidate_outage_tickers(idx) if idx >= 0 else frozenset()
         bars: dict[tuple[str, date], MarketBar] = {}
         attempts: list[CandidateBarAttempt] = []
         quarantined: set[str] = set()
         local_failures: dict[str, str] = {}
         for raw_t in sorted({str(t).strip().upper() for t in tickers if str(t).strip()}):
+            if raw_t in outage_fault:
+                quarantined.add(raw_t)
+                local_failures[raw_t] = "provider_error"
+                attempts.append(CandidateBarAttempt(raw_t, session, 1, SIP_BAR_SOURCE, processed_at, None, None, None, None, f"provider outage {raw_t}/{session.isoformat()}"))
+                continue
             if raw_t in missing_fault or (raw_t, session) not in self.market.bars:
                 quarantined.add(raw_t)
                 local_failures[raw_t] = "missing_data"
@@ -1083,19 +1232,16 @@ class _VirtualEnrichmentSource:
         return True
 
     def fetch_profiles(self, tickers: Sequence[str]) -> dict[str, Any]:
-        as_of = self._clock.utc_now().date().isoformat()
         profiles = {}
         for raw in tickers:
             tk = str(raw).strip().upper()
             _, sector, mcap, asset_type = _TICKER_META.get(tk, (100.0, "ETF", 2.5e10, "ETF"))
-            profiles[tk] = {"sector": sector, "market_cap": mcap, "pre_session_market_cap": mcap, "asset_type": asset_type, "as_of_date": as_of}
+            profiles[tk] = {"sector": sector, "market_cap": mcap, "pre_session_market_cap": mcap, "asset_type": asset_type}
         return {"profiles": profiles, "errors": {}}
 
-    def fetch_short_interest(self, tickers: Sequence[str]) -> dict[str, Any]:
-        return {"short_interest": {str(t).upper(): {"short_pct_float": 0.03} for t in tickers}, "errors": {}}
-
     def fetch(self, params: dict[str, Any]) -> dict[str, Any]:
-        return {"factors": {"mkt_rf": 0.0005, "smb": 0.0001, "hml": -0.0001}} if params.get("method") == "factors_fama_french" else {}
+        del params
+        return {}
 
 
 class _VirtualStubSource:
@@ -1122,13 +1268,14 @@ class VirtualDataAcquisition(DataAcquisitionService):
         faults: FaultSchedule | None = None,
         *,
         use_llm: bool = False,
+        price_source: Any | None = None,
     ) -> None:
         registry = DataSourceRegistry()
         registry.register(_VirtualYFinanceSource(market))
         registry.register(_VirtualEnrichmentSource(clock))
         for name in ("finnhub", "fred", "usaspending", "noaa", "usda", "drought_monitor", "cftc"):
             registry.register(_VirtualStubSource(name))
-        super().__init__(config, registry=registry)
+        super().__init__(config, registry=registry, price_source=price_source)
         self.market = market
         self.clock = clock
         self.faults = faults or FaultSchedule()
@@ -1150,6 +1297,20 @@ class VirtualDataAcquisition(DataAcquisitionService):
         vix = self.market.vix_frame.loc[(self.market.vix_frame.index >= start_ts) & (self.market.vix_frame.index < end_ts)]
         return {"prices": prices, "vix": vix, "prices_failed_tickers": [], "coverage": {"complete": True, "status": "ok"}}
 
+    def _raise_http200_malformed(self, provider: str, end_date: str) -> None:
+        self.injected_faults.append({"session": end_date, "kind": "http200_malformed", "target": provider})
+        fetch_strict_json(
+            provider,
+            f"https://{provider}.example.invalid/feed",
+            operation="long_haul_http200_malformed",
+            transport=lambda url, **_opts: httpx.Response(
+                200,
+                content=b"<!doctype html><html><body>502 Bad Gateway</body></html>",
+                headers={"content-type": "text/html"},
+                request=httpx.Request("GET", url),
+            ),
+        )
+
     def fetch_finnhub_data(
         self,
         end_date: str,
@@ -1164,6 +1325,8 @@ class VirtualDataAcquisition(DataAcquisitionService):
         if idx >= 0 and self.faults.has_rate_limit(idx, "finnhub"):
             self.injected_faults.append({"session": end_date, "kind": "partial_rate_limit", "target": "finnhub"})
             raise SourceFetchError("simulated finnhub HTTP 429 burst", reason_code="http_error", http_status=429)
+        if idx >= 0 and self.faults.has_http200_malformed(idx, "finnhub"):
+            self._raise_http200_malformed("finnhub", end_date)
 
         base = self.market.finnhub_by_session.get(day, {})
         transcripts = list(base.get("transcripts", ())) if self.use_llm else []
@@ -1179,14 +1342,53 @@ class VirtualDataAcquisition(DataAcquisitionService):
                 "revenueActual": 55_000_000_000, "observed_at": late_ts,
             })
 
-        if idx >= 0 and QUARANTINE_TICKER in self.faults.missing_candidate_tickers(idx):
-            obs_ts = (session_close(day).astimezone(UTC) - timedelta(hours=1)).isoformat()
-            self.injected_faults.append({"session": end_date, "kind": "missing_candidate_bar", "target": QUARANTINE_TICKER})
-            earnings_cal.append({
-                "symbol": QUARANTINE_TICKER, "year": day.year * 10 + 800 + idx, "quarter": ((day.month - 1) // 3) + 1,
-                "date": day.isoformat(), "hour": "bmo", "epsActual": 1.60, "epsEstimate": 1.20,
-                "revenueActual": 5_000_000_000, "observed_at": obs_ts,
-            })
+        if idx >= 0:
+            missing_tks = self.faults.missing_candidate_tickers(idx)
+            dedup_hit = False
+            for ev in self.faults.events:
+                if ev.kind == "multiday_event_dedup" and (
+                    ev.active_at(idx) or idx == ev.session_index + ev.duration_sessions
+                ):
+                    dedup_hit = True
+                    tk = (ev.target or QUARANTINE_TICKER).strip().upper()
+                    fresh_ts = (session_close(day).astimezone(UTC) - timedelta(hours=1)).isoformat()
+                    late_ts = (session_close(day).astimezone(UTC) + timedelta(minutes=15)).isoformat()
+                    self.injected_faults.append({"session": end_date, "kind": "multiday_event_dedup", "target": tk})
+                    earnings_cal.append({
+                        "symbol": tk, "year": 9000 + ev.session_index, "quarter": 1,
+                        "date": day.isoformat(), "hour": "bmo", "epsActual": 1.65, "epsEstimate": 1.20,
+                        "revenueActual": 5_000_000_000, "observed_at": fresh_ts,
+                    })
+                    earnings_cal.append({
+                        "symbol": tk, "year": 9100 + ev.session_index, "quarter": 1,
+                        "date": day.isoformat(), "hour": "amc", "epsActual": 1.70, "epsEstimate": 1.20,
+                        "revenueActual": 5_200_000_000, "observed_at": late_ts,
+                    })
+            if QUARANTINE_TICKER in missing_tks and not dedup_hit:
+                obs_ts = (session_close(day).astimezone(UTC) - timedelta(hours=1)).isoformat()
+                self.injected_faults.append({"session": end_date, "kind": "missing_candidate_bar", "target": QUARANTINE_TICKER})
+                earnings_cal.append({
+                    "symbol": QUARANTINE_TICKER, "year": day.year * 10 + 800 + idx, "quarter": ((day.month - 1) // 3) + 1,
+                    "date": day.isoformat(), "hour": "bmo", "epsActual": 1.60, "epsEstimate": 1.20,
+                    "revenueActual": 5_000_000_000, "observed_at": obs_ts,
+                })
+            for outage_tk in sorted(self.faults.candidate_outage_tickers(idx)):
+                obs_ts = (session_close(day).astimezone(UTC) - timedelta(hours=1)).isoformat()
+                self.injected_faults.append({"session": end_date, "kind": "candidate_provider_outage", "target": outage_tk})
+                earnings_cal.append({
+                    "symbol": outage_tk, "year": 9200 + idx, "quarter": 1,
+                    "date": day.isoformat(), "hour": "bmo", "epsActual": 1.55, "epsEstimate": 1.10,
+                    "revenueActual": 4_500_000_000, "observed_at": obs_ts,
+                })
+            for ev in self.faults.events:
+                if ev.kind == "candidate_provider_outage" and idx == ev.session_index + ev.duration_sessions:
+                    tk = (ev.target or HIGH_VOL_TICKER).strip().upper()
+                    obs_ts = (session_close(day).astimezone(UTC) - timedelta(hours=1)).isoformat()
+                    earnings_cal.append({
+                        "symbol": tk, "year": 9200 + ev.session_index, "quarter": 1,
+                        "date": day.isoformat(), "hour": "bmo", "epsActual": 1.55, "epsEstimate": 1.10,
+                        "revenueActual": 4_500_000_000, "observed_at": obs_ts,
+                    })
 
         return {
             "transcripts": transcripts, "earnings_calendar": earnings_cal,
@@ -1208,6 +1410,8 @@ class VirtualDataAcquisition(DataAcquisitionService):
         if idx >= 0 and self.faults.has_rate_limit(idx, "usaspending"):
             self.injected_faults.append({"session": end_date, "kind": "partial_rate_limit", "target": "usaspending"})
             raise SourceFetchError("simulated usaspending HTTP 429 burst", reason_code="http_error", http_status=429)
+        if idx >= 0 and self.faults.has_http200_malformed(idx, "usaspending"):
+            self._raise_http200_malformed("usaspending", end_date)
         return self.market.usaspending_by_session.get(day, _build_usaspending_payload(day, []))
 
     def fetch_cftc_data(self, end_date: str, vintage: str | None = None) -> dict[str, Any]:
@@ -1216,6 +1420,8 @@ class VirtualDataAcquisition(DataAcquisitionService):
         if idx >= 0 and self.faults.is_source_down(idx, "cftc"):
             self.injected_faults.append({"session": end_date, "kind": "tier2_outage", "target": "cftc"})
             raise SourceFetchError("simulated cftc single-source outage", reason_code="provider_error")
+        if idx >= 0 and self.faults.has_http200_malformed(idx, "cftc"):
+            self._raise_http200_malformed("cftc", end_date)
         return self.market.cftc_by_session.get(day, {"coverage": {"complete": True, "status": "ok"}})
 
     def fetch_noaa_data(self, end_date: str, vintage: str | None = None) -> dict[str, Any]:
@@ -1359,8 +1565,8 @@ class VirtualGeminiTransport:
         try:
             with ExitStack() as stack:
                 stack.enter_context(patch.dict(os.environ, {"GEMINI_API_KEY": "virtual-gemini-test-key"}))
-                stack.enter_context(patch("tradingagents.strategies.llm_utils.get_http_client", return_value=client))
-                stack.enter_context(patch("tradingagents.strategies.llm_utils.model_backoff", lambda *_a, **_kw: None))
+                stack.enter_context(patch("tradingagents.strategies.data_sources.llm_utils.get_http_client", return_value=client))
+                stack.enter_context(patch("tradingagents.strategies.data_sources.llm_utils.model_backoff", lambda *_a, **_kw: None))
                 yield self
         finally:
             client.close()
@@ -1435,12 +1641,11 @@ class SoakReport:
         return {"ok": self.ok, **asdict(self)}
 
 
-def build_soak_generation_config(layout: str, *, long_only: bool | None = None) -> GenerationConfig:
+def build_soak_generation_config(layout: str = "matrix", *, long_only: bool | None = None) -> GenerationConfig:
     """Build a typed ``GenerationConfig`` matching production defaults for ``layout``."""
+    if layout != "matrix":
+        raise ValueError(f"Unsupported soak layout {layout!r}; only 'matrix' is active")
     raw = DEFAULT_GENERATION_CONFIG.to_dict()
-    raw["cohort_layout"] = layout
-    if layout == "isolated":
-        raw["isolated_horizon"] = "3m"
     if long_only is not None:
         raw["risk_gate"]["long_only"] = bool(long_only)
     raw["candidate_analysis_workers"] = 4
@@ -1471,7 +1676,9 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
     expected_cohort_names = tuple(c.name for c in cohort_configs)
 
     price_source = VirtualPriceSource(syn_market, clock, schedule)
-    data_acq = VirtualDataAcquisition(gen_config, syn_market, clock, schedule, use_llm=cfg.use_llm)
+    data_acq = VirtualDataAcquisition(
+        gen_config, syn_market, clock, schedule, use_llm=cfg.use_llm, price_source=price_source
+    )
     gemini = VirtualGeminiTransport(seed=cfg.seed)
     oracle = SessionOracle(
         slippage_bps=gen_config.paper_ledger.slippage_bps,
@@ -1511,8 +1718,14 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
                 if schedule.has_kind(idx, "post_midnight_catchup"):
                     clock.set(datetime(day.year, day.month, day.day, 6, 0, tzinfo=UTC) + timedelta(days=1))
                     data_acq.injected_faults.append({"session": day_str, "kind": "post_midnight_catchup", "target": "clock"})
+                elif schedule.has_kind(idx, "ex_date_reverse_split_catchup"):
+                    clock.set(datetime(day.year, day.month, day.day, 6, 0, tzinfo=UTC) + timedelta(days=1))
+                    targets = ",".join(sorted((ev.target or "AAPL").upper() for ev in schedule.active_at(idx, kind="ex_date_reverse_split_catchup")))
+                    data_acq.injected_faults.append({"session": day_str, "kind": "ex_date_reverse_split_catchup", "target": targets})
                 else:
                     clock.advance_to_session(day)
+                if schedule.has_kind(idx, "held_delisting"):
+                    data_acq.injected_faults.append({"session": day_str, "kind": "held_delisting", "target": ",".join(sorted(schedule.delisted_held_tickers(idx)))})
 
                 if cfg.use_llm and schedule.has_kind(idx, "llm_malformed_retry"):
                     gemini.arm_retry_and_fenced_fault()
@@ -1550,7 +1763,7 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
 
                 # Apr-Sep same-day Phase-3/4 crash + retry with mutated volatile NOAA coverage
                 if schedule.has_kind(idx, "noaa_volatile_retry"):
-                    orig_stage = runner._stage_cohort
+                    orig_stage = runner._stage_cohort_in_tx
                     tripped = {"yes": False}
 
                     def _fail_staging(*args: Any, **kwargs: Any) -> Any:
@@ -1559,7 +1772,7 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
                             raise RuntimeError("simulated_staging_retry")
                         return orig_stage(*args, **kwargs)
 
-                    runner._stage_cohort = _fail_staging  # type: ignore[method-assign]
+                    runner._stage_cohort_in_tx = _fail_staging  # type: ignore[method-assign]
                     try:
                         try:
                             runner.run_daily(day_str)
@@ -1568,7 +1781,7 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
                                 raise
                         data_acq.injected_faults.append({"session": day_str, "kind": "noaa_volatile_retry", "target": "noaa"})
                     finally:
-                        runner._stage_cohort = orig_stage  # type: ignore[method-assign]
+                        runner._stage_cohort_in_tx = orig_stage  # type: ignore[method-assign]
 
                 t0 = time.perf_counter()
                 results = runner.run_daily(day_str)
@@ -1590,14 +1803,16 @@ def run_soak(work_dir: Path, cfg: SoakConfig, *, market: SyntheticMarket | None 
                         strat
                         for strat, req_sources in STRATEGY_REQUIRED_SOURCES.items()
                         if any(
-                            schedule.is_source_down(idx, src) or schedule.has_rate_limit(idx, src)
+                            schedule.is_source_down(idx, src)
+                            or schedule.has_rate_limit(idx, src)
+                            or schedule.has_http200_malformed(idx, src)
                             for src in req_sources
                         )
                     )
                 )
                 has_degrading_fault = any(
                     schedule.has_kind(idx, k)
-                    for k in ("tier2_outage", "partial_rate_limit")
+                    for k in ("tier2_outage", "partial_rate_limit", "http200_malformed", "candidate_provider_outage")
                 )
                 need_report_for_oracle = cfg.verify_every_session
                 should_write = cfg.write_operational_reports or idx == len(syn_market.sessions) - 1

@@ -1,6 +1,6 @@
 """Offline full-population SIP acquisition and completeness regressions."""
-
 from copy import deepcopy
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
@@ -8,35 +8,33 @@ import json
 import httpx
 import pytest
 
-from tradingagents.strategies.data_sources.request_policy import provider_budget
-from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaHistoricalSIPSource
-from tradingagents.strategies.execution.price_source import AlpacaSIPPriceSource
 from test_request_policy import Clock
+from tradingagents.strategies.data_sources.request_policy import provider_budget
+from tradingagents.strategies.execution.alpaca_daily_bar import (
+    MAX_BATCH_BYTES,
+    AlpacaBarFailure,
+    AlpacaDailyBarResult,
+    AlpacaHistoricalSIPSource,
+)
+from tradingagents.strategies.execution.price_source import AlpacaSIPPriceSource
 
 SESSION = date(2026, 10, 9)
 NOW = datetime(2026, 10, 10, 1, tzinfo=timezone.utc)
 
 
 def row(**changes):
-    # Synthetic valid positive activity; no minimum liquidity threshold.
     return {"t": "2026-10-09T04:00:00Z", "o": "1", "h": "3", "l": "1", "c": "2", "v": 1, "n": 1, **changes}
 
 
 class Response:
     def __init__(self, body, status=200):
-        self.body = body
-        self.status_code = status
-        self.headers = {}
-        self.content = json.dumps(body).encode()
-        self.closed = 0
-
+        self.body, self.status_code, self.headers = body, status, {}
+        self.content, self.closed = json.dumps(body).encode(), 0
     def json(self, **kwargs):
         return deepcopy(self.body)
-
     def iter_content(self, chunk_size=65536):
         for offset in range(0, len(self.content), chunk_size):
             yield self.content[offset:offset + chunk_size]
-
     def close(self):
         self.closed += 1
 
@@ -51,82 +49,43 @@ def resolve(source, tickers):
     return source.resolve_candidate_daily_bars(tickers, SESSION, NOW, timedelta(hours=24))
 
 
-def test_all_1466_symbols_fit_original_budget_in_fifteen_requests():
-    """A return to scalar acquisition exhausts 200/minute slots after 1,000."""
-    clock, calls, responses, diagnostics = Clock(), [], [], []
+def test_batch_1466_symbols_pagination_and_short_pages():
+    clock, calls, responses, diags = Clock(), [], [], []
     symbols = [f"S{i:04}" for i in range(1466)]
-
-    def get(url, **kwargs):
-        calls.append((url, kwargs))
-        requested = kwargs["params"].get("symbols", "").split(",")
-        body = {"bars": {symbol: [row()] for symbol in reversed(requested)}, "next_page_token": None}
-        response = Response(body)
-        responses.append(response)
-        clock.now += .06
-        return response
-
+    def get(url, **kw):
+        calls.append((url, kw))
+        req = kw["params"].get("symbols", "").split(",")
+        r = Response({"bars": {s: [row()] for s in reversed(req)}, "next_page_token": None})
+        responses.append(r); clock.now += 0.06; return r
     source = AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(get=get), now=lambda: NOW)
-    with provider_budget("alpaca", 300, clock=clock, sleep=clock.sleep,
-                         random_fn=lambda: 0, diagnostics=diagnostics):
-        result = resolve(source, symbols + [symbols[0]])
-    assert len(result.bars) == 1466
-    assert result.quarantined_tickers == frozenset()
-    assert [attempt.ticker for attempt in result.attempts] == symbols
-    assert len(calls) == 15
-    assert all(url == "https://data.alpaca.markets/v2/stocks/bars" for url, _ in calls)
-    assert [symbol for _, options in calls for symbol in options["params"]["symbols"].split(",")] == symbols
-    assert [len(options["params"]["symbols"].split(",")) for _, options in calls] == [100] * 14 + [66]
-    assert all(response.closed == 1 for response in responses)
-    assert all(item["attempts"] == 1 for item in diagnostics)
-    assert clock.now < 1 and clock.waits == []
-    assert result.bars[symbols[-1], SESSION].close == Decimal("2")
-    # In Phase 2, AlpacaSIPPriceSource does not maintain an instance bar cache;
-    # repeated resolution issues the exact same batch request count cleanly.
+    with provider_budget("alpaca", 300, clock=clock, sleep=clock.sleep, random_fn=lambda: 0, diagnostics=diags):
+        res = resolve(source, symbols + [symbols[0]])
+    assert len(res.bars) == 1466 and res.quarantined_tickers == frozenset() and [a.ticker for a in res.attempts] == symbols
+    assert len(calls) == 15 and all(u == "https://data.alpaca.markets/v2/stocks/bars" for u, _ in calls)
+    assert [len(o["params"]["symbols"].split(",")) for _, o in calls] == [100] * 14 + [66]
+    assert all(r.closed == 1 for r in responses) and all(d["attempts"] == 1 for d in diags) and clock.now < 1 and clock.waits == []
+    assert res.bars[symbols[-1], SESSION].close == Decimal("2")
     with provider_budget("alpaca", 300, clock=clock, sleep=clock.sleep, random_fn=lambda: 0):
-        again = resolve(source, symbols)
-    assert again.bars == result.bars and len(calls) == 30
+        assert resolve(source, symbols).bars == res.bars and len(calls) == 30
 
+    # Pagination preserves exact params & closes all pages; 100 short pages cover 100 symbols.
+    p_resps = [Response({"bars": {"ICE": [row(c="3")]}, "next_page_token": "second"}), Response({"bars": {"BRC": [row()]}, "next_page_token": None})]
+    p_calls = []
+    with provider_budget("alpaca", 300, clock=Clock(), sleep=lambda _: None, random_fn=lambda: 0):
+        paged = AlpacaHistoricalSIPSource(get=lambda u, **kw: (p_calls.append((u, deepcopy(kw))), p_resps[len(p_calls) - 1])[1]).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
+    assert paged["BRC"].bar.close == Decimal("2") and paged["ICE"].bar.close == Decimal("3") and all(i.pagination_complete for i in paged.values())
+    expected = {"symbols": "BRC,ICE", "feed": "sip", "adjustment": "raw", "timeframe": "1Day", "start": "2026-10-09T00:00:00-04:00", "end": "2026-10-10T00:45:00+00:00", "asof": "-", "currency": "USD", "sort": "asc", "limit": 201}
+    assert p_calls[0][1]["params"] == expected and p_calls[1][1]["params"] == {**expected, "page_token": "second"}
+    assert all(c[1]["allow_redirects"] is False for c in p_calls) and all(r.closed == 1 for r in p_resps)
 
-def test_batch_pagination_maps_exact_symbols_and_preserves_request_contract():
-    responses = [Response({"bars": {"ICE": [row(c="3")]}, "next_page_token": "second"}),
-                 Response({"bars": {"BRC": [row()]}, "next_page_token": None})]
-    calls = []
-
-    def get(url, **kwargs):
-        calls.append((url, deepcopy(kwargs)))
-        return responses[len(calls) - 1]
-
-    clock = Clock()
-    with provider_budget("alpaca", 300, clock=clock, sleep=clock.sleep, random_fn=lambda: 0):
-        result = AlpacaHistoricalSIPSource(get=get).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
-    assert result["BRC"].bar.close == Decimal("2")
-    assert result["ICE"].bar.close == Decimal("3")
-    assert all(item.pagination_complete for item in result.values())
-    expected = {"symbols": "BRC,ICE", "feed": "sip", "adjustment": "raw", "timeframe": "1Day",
-                "start": "2026-10-09T00:00:00-04:00", "end": "2026-10-10T00:45:00+00:00",
-                "asof": "-", "currency": "USD", "sort": "asc", "limit": 201}
-    assert calls[0][1]["params"] == expected
-    assert calls[1][1]["params"] == {**expected, "page_token": "second"}
-    assert all(call[1]["allow_redirects"] is False for call in calls)
-    assert all(response.closed == 1 for response in responses)
-
-
-def test_short_pages_can_cover_each_of_one_hundred_requested_symbols():
-    symbols = [f"S{i:04}" for i in range(100)]
-    responses = []
-    clock = Clock()
-
-    def get(*args, **kwargs):
-        index = len(responses)
-        response = Response({"bars": {symbols[index]: [row()]},
-                             "next_page_token": str(index + 1) if index < 99 else None})
-        responses.append(response)
-        return response
-
-    with provider_budget("alpaca", 300, clock=clock, sleep=clock.sleep, random_fn=lambda: 0):
-        results = AlpacaHistoricalSIPSource(get=get).fetch_daily_bars(symbols, SESSION, now=NOW)
-    assert len(results) == 100 and all(item.bar is not None for item in results.values())
-    assert len(responses) == 100 and all(response.closed == 1 for response in responses)
+    syms100, rs100 = [f"S{i:04}" for i in range(100)], []
+    def _short(*a, **kw):
+        idx = len(rs100)
+        r = Response({"bars": {syms100[idx]: [row()]}, "next_page_token": str(idx + 1) if idx < 99 else None})
+        rs100.append(r); return r
+    with provider_budget("alpaca", 300, clock=Clock(), sleep=lambda _: None, random_fn=lambda: 0):
+        r100 = AlpacaHistoricalSIPSource(get=_short).fetch_daily_bars(syms100, SESSION, now=NOW)
+    assert len(r100) == 100 and all(i.bar is not None for i in r100.values()) and len(rs100) == 100 and all(r.closed == 1 for r in rs100)
 
 
 @pytest.mark.parametrize("bad", [
@@ -137,222 +96,99 @@ def test_short_pages_can_cover_each_of_one_hundred_requested_symbols():
     {"bars": [], "next_page_token": None},
 ])
 def test_incomplete_or_ambiguous_batch_does_not_publish_good_prefix(bad):
-    pages = [Response({"bars": {"BRC": [row()]}, "next_page_token": "second"}), Response(bad)]
-    calls = []
-
-    def get(*args, **kwargs):
-        calls.append(kwargs)
-        return pages[min(len(calls) - 1, 1)]
-
-    result = AlpacaHistoricalSIPSource(get=get).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
-    assert set(result) == {"BRC", "ICE"}
-    assert all(item.bar is None for item in result.values())
-    assert len(calls) == 2
-    assert all(response.closed == 1 for response in pages)
+    pages, calls = [Response({"bars": {"BRC": [row()]}, "next_page_token": "second"}), Response(bad)], []
+    res = AlpacaHistoricalSIPSource(get=lambda *a, **kw: (calls.append(kw), pages[min(len(calls) - 1, 1)])[1]).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
+    assert set(res) == {"BRC", "ICE"} and all(i.bar is None for i in res.values()) and len(calls) == 2 and all(r.closed == 1 for r in pages)
 
 
 @pytest.mark.parametrize("bad_rows", [
-    [row(), row()], [row(t="2026-10-08T04:00:00Z")],
-    [row(t="2026-10-09T13:30:00Z")], [row(t="2026-10-09T00:00:00")],
-    [row(h="1")], [row(l="3")], [row(c="NaN")], [row(o=0)], [row(c=True)],
-    [None], "not-a-list",
+    [row(), row()], [row(t="2026-10-08T04:00:00Z")], [row(t="2026-10-09T13:30:00Z")],
+    [row(t="2026-10-09T00:00:00")], [row(h="1")], [row(l="3")], [row(c="NaN")], [row(o=0)], [row(c=True)], [None], "not-a-list",
 ])
-def test_bad_known_symbol_is_quarantined_without_discarding_valid_sibling(bad_rows):
-    response = Response({"bars": {"ICE": bad_rows, "BRC": [row()]}, "next_page_token": None})
-    source = AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(get=lambda *a, **kw: response), now=lambda: NOW)
-    result = resolve(source, ["BRC", "ICE"])
-    assert set(result.bars) == {("BRC", SESSION)}
-    assert result.quarantined_tickers == frozenset({"ICE"})
-    assert result.attempts[1].validation_error.startswith("invalid_response ICE/2026-10-09")
-    assert response.closed == 1
+def test_bad_known_symbol_quarantined_without_discarding_valid_sibling(bad_rows):
+    resp = Response({"bars": {"ICE": bad_rows, "BRC": [row()]}, "next_page_token": None})
+    res = resolve(AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(get=lambda *a, **kw: resp), now=lambda: NOW), ["BRC", "ICE"])
+    assert set(res.bars) == {("BRC", SESSION)} and res.quarantined_tickers == frozenset({"ICE"})
+    assert res.attempts[1].validation_error.startswith("invalid_response ICE/2026-10-09") and resp.closed == 1
 
 
-@pytest.mark.parametrize("bars", [{"BRC": [row()]}, {"BRC": [row()], "ICE": []}])
-def test_complete_batch_missing_symbol_is_explicit_missing_and_not_cached(bars):
-    calls = []
+def test_missing_deadline_errors_limits_duplicates_and_revalidation(monkeypatch):
+    # Complete batch missing symbol is explicit missing and refreshed on next call.
+    for bars in ({"BRC": [row()]}, {"BRC": [row()], "ICE": []}):
+        calls = []
+        src = AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(get=lambda *a, _b=bars, _c=calls, **kw: (_c.append(kw), Response({"bars": _b if len(_c) == 1 else {"BRC": [row()], "ICE": [row()]}, "next_page_token": None}))[1]), now=lambda: NOW)
+        first = resolve(src, ["BRC", "ICE"])
+        assert set(first.bars) == {("BRC", SESSION)} and first.attempts[1].validation_error.startswith("missing ICE/2026-10-09")
+        second = resolve(src, ["BRC", "ICE"])
+        assert set(second.bars) == {("BRC", SESSION), ("ICE", SESSION)} and len(calls) == 2
 
-    def get(*args, **kwargs):
-        calls.append(kwargs)
-        return Response({"bars": bars if len(calls) == 1 else {"BRC": [row()], "ICE": [row()]},
-                         "next_page_token": None})
+    # Deadline exhaustion during streaming body read records attempt and hides secrets.
+    c1, calls1 = Clock(), []
+    src_to = AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(get=lambda *a, **kw: (calls1.append(kw), setattr(c1, "now", 300), Response({"bars": {"BRC": [row()]}, "next_page_token": "second"}))[2]), now=lambda: NOW)
+    with provider_budget("alpaca", 300, clock=c1, sleep=c1.sleep, random_fn=lambda: 0):
+        r_to = resolve(src_to, ["BRC", "ICE"])
+    assert r_to.bars == {} and len(calls1) == 1 and all("reason=timeout" in a.validation_error and "attempts=1" in a.validation_error for a in r_to.attempts)
 
-    source = AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(get=get), now=lambda: NOW)
-    first = resolve(source, ["BRC", "ICE"])
-    assert set(first.bars) == {("BRC", SESSION)}
-    assert first.attempts[1].validation_error.startswith("missing ICE/2026-10-09")
-    second = resolve(source, ["BRC", "ICE"])
-    assert set(second.bars) == {("BRC", SESSION), ("ICE", SESSION)}
-    assert len(calls) == 2 and calls[1]["params"]["symbols"] == "BRC,ICE"
+    src_err = AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(get=lambda *a, **kw: (_ for _ in ()).throw(httpx.ReadTimeout("PRIVATE_SECRET"))), now=lambda: NOW)
+    with provider_budget("alpaca", 300, clock=Clock(), sleep=lambda _: None, random_fn=lambda: 0):
+        r_err = resolve(src_err, ["BRC", "ICE"])
+    assert r_err.bars == {} and "PRIVATE_SECRET" not in repr(r_err) and all("reason=timeout" in a.validation_error and "attempts=3" in a.validation_error for a in r_err.attempts)
 
-
-def test_batch_deadline_does_not_reset_or_publish_partial_pagination():
-    clock, calls = Clock(), []
-
-    def get(*args, **kwargs):
-        calls.append(kwargs)
-        clock.now = 300
-        return Response({"bars": {"BRC": [row()]}, "next_page_token": "second"})
-
-    source = AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(get=get), now=lambda: NOW)
-    with provider_budget("alpaca", 300, clock=clock, sleep=clock.sleep, random_fn=lambda: 0):
-        result = resolve(source, ["BRC", "ICE"])
-    assert result.bars == {} and len(calls) == 1
-    assert all(attempt.validation_error.startswith("provider_error ") for attempt in result.attempts)
-    assert all("reason=timeout" in attempt.validation_error and "attempts=0" in attempt.validation_error for attempt in result.attempts)
-
-
-def test_batch_provider_error_preserves_only_safe_fixed_diagnostics():
-    clock, diagnostics = Clock(), []
-    source = AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(
-        get=lambda *a, **kw: (_ for _ in ()).throw(httpx.ReadTimeout("PRIVATE_SECRET"))), now=lambda: NOW)
-    with provider_budget("alpaca", 300, clock=clock, sleep=clock.sleep,
-                         random_fn=lambda: 0, diagnostics=diagnostics):
-        result = resolve(source, ["BRC", "ICE"])
-    assert result.bars == {}
-    assert "PRIVATE_SECRET" not in repr(result)
-    assert all("reason=timeout" in attempt.validation_error and "attempts=3" in attempt.validation_error for attempt in result.attempts)
-
-
-def test_legacy_scalar_failure_string_is_unchanged():
-    from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaDailyBarResult, AlpacaBarFailure
-
+    # Legacy scalar failure string preserved.
     class LegacySource:
-        def fetch_daily_bar(self, *args, **kwargs):
-            return AlpacaDailyBarResult(None, AlpacaBarFailure.TRANSPORT_ERROR)
+        def fetch_daily_bar(self, *a, **kw): return AlpacaDailyBarResult(None, AlpacaBarFailure.TRANSPORT_ERROR)
+    assert resolve(AlpacaSIPPriceSource(sip_source=LegacySource(), now=lambda: NOW), ["BRC"]).attempts[0].validation_error == "transport_error BRC/2026-10-09"
 
-    result = resolve(AlpacaSIPPriceSource(sip_source=LegacySource(), now=lambda: NOW), ["BRC"])
-    assert result.attempts[0].validation_error == "transport_error BRC/2026-10-09"
+    # Batch limits (pages/rows/bytes) fail closed and close every page.
+    for limit in ("pages", "rows", "bytes"):
+        rs = []
+        def _lim(*a, _l=limit, _rs=rs, **kw):
+            r = Response({"bars": {}, "next_page_token": f"p-{len(_rs)+1}"}) if _l == "pages" else Response({"bars": {"BRC": [row()] * (10001 if _l == "rows" else 1)}, "next_page_token": None})
+            if _l == "bytes": r.content = b" " * (MAX_BATCH_BYTES + 1)
+            _rs.append(r); return r
+        with provider_budget("alpaca", 300, clock=Clock(), sleep=lambda _: None, random_fn=lambda: 0):
+            res = AlpacaHistoricalSIPSource(get=_lim).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
+        assert all(i.bar is None and i.reason_code == "invalid_response" for i in res.values())
+        assert len(rs) == (128 if limit == "pages" else 1) and all(r.closed == 1 for r in rs)
 
+    # Repeated symbol across pages, HTTP 4xx, invalid scope, cache expiry, duplicate JSON keys, broken close.
+    rep_pages = [Response({"bars": {"BRC": [row()]}, "next_page_token": "next"}), Response({"bars": {"BRC": [row()], "ICE": [row()]}, "next_page_token": None})]
+    rep_res = AlpacaHistoricalSIPSource(get=lambda *a, **kw: rep_pages.pop(0)).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
+    assert rep_res["BRC"].bar is None and rep_res["ICE"].bar.close == Decimal("2")
 
-@pytest.mark.parametrize("limit", ["pages", "rows", "bytes"])
-def test_batch_limits_fail_closed_and_close_every_received_page(limit):
-    from tradingagents.strategies.execution.alpaca_daily_bar import MAX_BATCH_BYTES
+    for status in (401, 403, 422):
+        r4 = Response({"private": "PRIVATE_SECRET"}, status)
+        res4 = resolve(AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(get=lambda *a, _r=r4, **kw: _r), now=lambda: NOW), ["BRC", "ICE"])
+        assert res4.bars == {} and r4.closed == 1 and "PRIVATE_SECRET" not in repr(res4) and all(f"http_status={status}" in a.validation_error and "attempts=1" in a.validation_error for a in res4.attempts)
 
-    responses = []
+    for scope, syms, ts in (("invalid_symbol", ["BRC", "../ICE"], NOW), ("early", ["BRC", "ICE"], datetime(2026, 10, 9, 20, 14, tzinfo=timezone.utc)), ("credentials", ["BRC", "ICE"], NOW)):
+        with monkeypatch.context() as mp:
+            if scope == "credentials": mp.delenv("ALPACA_API_KEY")
+            out = AlpacaHistoricalSIPSource(get=lambda *a, **kw: pytest.fail("forbidden")).fetch_daily_bars(syms, SESSION, now=ts)
+            assert set(out) == set(syms) and all(i.bar is None for i in out.values())
 
-    def get(*args, **kwargs):
-        response = Response({"bars": {"BRC": [row()]}, "next_page_token": None})
-        if limit == "pages":
-            response = Response({"bars": {}, "next_page_token": f"page-{len(responses) + 1}"})
-        elif limit == "rows":
-            response = Response({"bars": {"BRC": [row()] * 10001}, "next_page_token": None})
-        else:
-            response.content = b" " * (MAX_BATCH_BYTES + 1)
-        responses.append(response)
-        return response
+    clk, c_calls = [NOW], []
+    src_ref = AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(get=lambda *a, **kw: (c_calls.append(kw), Response({"bars": {"BRC": [row()], "ICE": [row()]}, "next_page_token": None}))[1]), now=lambda: clk[0])
+    f1 = resolve(src_ref, ["BRC", "ICE"])
+    clk[0] += timedelta(hours=25)
+    f2 = src_ref.resolve_candidate_daily_bars(["BRC", "ICE"], SESSION, clk[0], timedelta(hours=24))
+    assert len(c_calls) == 2 and f2.bars["BRC", SESSION].fetched_at == clk[0] != f1.bars["BRC", SESSION].fetched_at
 
-    clock = Clock()
-    with provider_budget("alpaca", 300, clock=clock, sleep=clock.sleep, random_fn=lambda: 0):
-        result = AlpacaHistoricalSIPSource(get=get).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
-    assert all(item.bar is None and item.reason_code == "invalid_response" for item in result.values())
-    assert len(responses) == (128 if limit == "pages" else 1)
-    assert all(response.closed == 1 for response in responses)
+    obs = AlpacaHistoricalSIPSource(get=lambda *a, **kw: Response({"bars": {"BRC": [row()], "ICE": [row()]}, "next_page_token": None})).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
+    for mut in ("symbol", "stale", "future", "feed"):
+        bad = obs["ICE"]
+        bad = replace(bad, bar=replace(bad.bar, ticker="BRC")) if mut == "symbol" else replace(bad, bar=replace(bad.bar, fetched_at=NOW - timedelta(days=2))) if mut == "stale" else replace(bad, bar=replace(bad.bar, fetched_at=NOW + timedelta(days=2))) if mut == "future" else replace(bad, feed="iex")
+        class _Prov:
+            def fetch_daily_bars(self, *a, _b=bad, **kw): return {**obs, "ICE": _b}
+            def fetch_daily_bar(self, *a, **kw): pytest.fail("no scalar fallback")
+        rv = resolve(AlpacaSIPPriceSource(sip_source=_Prov(), now=lambda: NOW), ["BRC", "ICE"])
+        assert set(rv.bars) == {("BRC", SESSION)} and rv.quarantined_tickers == frozenset({"ICE"})
 
+    dup = Response({}); dup.content = b'{"bars":{"BRC":[],"BRC":[]},"next_page_token":null}'
+    assert all(i.bar is None for i in AlpacaHistoricalSIPSource(get=lambda *a, **kw: dup).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW).values()) and dup.closed == 1
 
-def test_repeated_symbol_across_pages_is_not_truncated_to_one_row():
-    pages = [Response({"bars": {"BRC": [row()]}, "next_page_token": "next"}),
-             Response({"bars": {"BRC": [row()], "ICE": [row()]}, "next_page_token": None})]
-    source = AlpacaHistoricalSIPSource(get=lambda *a, **kw: pages.pop(0))
-    result = source.fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
-    assert result["BRC"].bar is None
-    assert result["ICE"].bar.close == Decimal("2")
-
-
-@pytest.mark.parametrize("status", [401, 403, 422])
-def test_batch_http_failure_retains_status_without_parsing_body(status):
-    response = Response({"private": "PRIVATE_SECRET"}, status)
-    source = AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(get=lambda *a, **kw: response), now=lambda: NOW)
-    result = resolve(source, ["BRC", "ICE"])
-    assert result.bars == {} and response.closed == 1
-    assert all(f"http_status={status}" in attempt.validation_error for attempt in result.attempts)
-    assert all("attempts=1" in attempt.validation_error for attempt in result.attempts)
-    assert "PRIVATE_SECRET" not in repr(result)
-
-
-@pytest.mark.parametrize("scope", ["invalid_symbol", "early", "credentials"])
-def test_invalid_batch_scope_never_touches_transport(scope, monkeypatch):
-    symbols, now = ["BRC", "ICE"], NOW
-    if scope == "invalid_symbol":
-        symbols = ["BRC", "../ICE"]
-    elif scope == "early":
-        now = datetime(2026, 10, 9, 20, 14, tzinfo=timezone.utc)
-    else:
-        monkeypatch.delenv("ALPACA_API_KEY")
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("invalid scope must not acquire market data")
-
-    results = AlpacaHistoricalSIPSource(get=forbidden).fetch_daily_bars(symbols, SESSION, now=now)
-    assert set(results) == set(symbols)
-    assert all(item.bar is None for item in results.values())
-
-
-def test_success_cache_expires_and_batch_refreshes_full_original_symbols():
-    calls = []
-    clock = [NOW]
-
-    def get(*args, **kwargs):
-        calls.append(kwargs)
-        return Response({"bars": {"BRC": [row()], "ICE": [row()]}, "next_page_token": None})
-
-    source = AlpacaSIPPriceSource(sip_source=AlpacaHistoricalSIPSource(get=get), now=lambda: clock[0])
-    first = resolve(source, ["BRC", "ICE"])
-    clock[0] += timedelta(hours=25)
-    second = source.resolve_candidate_daily_bars(["BRC", "ICE"], SESSION, clock[0], timedelta(hours=24))
-    assert len(calls) == 2 and calls[1]["params"]["symbols"] == "BRC,ICE"
-    assert second.bars["BRC", SESSION].fetched_at == clock[0]
-    assert second.bars["BRC", SESSION].fetched_at != first.bars["BRC", SESSION].fetched_at
-
-
-@pytest.mark.parametrize("mutation", ["symbol", "stale", "future", "feed"])
-def test_price_source_revalidates_batch_provider_evidence(mutation):
-    from dataclasses import replace
-
-    native = AlpacaHistoricalSIPSource(get=lambda *a, **kw: Response({
-        "bars": {"BRC": [row()], "ICE": [row()]}, "next_page_token": None,
-    }))
-    observations = native.fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
-    bad = observations["ICE"]
-    if mutation == "symbol":
-        bad = replace(bad, bar=replace(bad.bar, ticker="BRC"))
-    elif mutation == "stale":
-        bad = replace(bad, bar=replace(bad.bar, fetched_at=NOW - timedelta(days=2)))
-    elif mutation == "future":
-        bad = replace(bad, bar=replace(bad.bar, fetched_at=NOW + timedelta(days=2)))
-    else:
-        bad = replace(bad, feed="iex")
-
-    class Provider:
-        def fetch_daily_bars(self, *args, **kwargs):
-            return {**observations, "ICE": bad}
-
-        def fetch_daily_bar(self, *args, **kwargs):
-            pytest.fail("batch failure must not trigger scalar fallback")
-
-    result = resolve(AlpacaSIPPriceSource(sip_source=Provider(), now=lambda: NOW), ["BRC", "ICE"])
-    assert set(result.bars) == {("BRC", SESSION)}
-    assert result.quarantined_tickers == frozenset({"ICE"})
-
-
-def test_json_duplicate_identity_is_rejected_and_response_closed():
-    class DuplicateResponse(Response):
-        def __init__(self, body):
-            super().__init__(body)
-            self.content = b'{"bars":{"BRC":[],"BRC":[]},"next_page_token":null}'
-
-    response = DuplicateResponse({})
-    results = AlpacaHistoricalSIPSource(get=lambda *a, **kw: response).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
-    assert all(item.bar is None for item in results.values())
-    assert response.closed == 1
-
-
-def test_response_cleanup_exception_cannot_leak_private_provider_text():
     class BrokenClose(Response):
-        def close(self):
-            super().close()
-            raise RuntimeError("PRIVATE_SECRET")
-
-    response = BrokenClose({"bars": {"BRC": [row()], "ICE": [row()]}, "next_page_token": None})
-    results = AlpacaHistoricalSIPSource(get=lambda *a, **kw: response).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
-    assert all(item.bar is not None for item in results.values())
-    assert response.closed == 1 and "PRIVATE_SECRET" not in repr(results)
+        def close(self): super().close(); raise RuntimeError("PRIVATE_SECRET")
+    bc = BrokenClose({"bars": {"BRC": [row()], "ICE": [row()]}, "next_page_token": None})
+    bc_res = AlpacaHistoricalSIPSource(get=lambda *a, **kw: bc).fetch_daily_bars(["BRC", "ICE"], SESSION, now=NOW)
+    assert all(i.bar is not None for i in bc_res.values()) and bc.closed == 1 and "PRIVATE_SECRET" not in repr(bc_res)

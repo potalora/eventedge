@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from datetime import date, datetime
+from collections.abc import Iterable, Mapping
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 from fractions import Fraction
 import json
@@ -18,7 +18,7 @@ from tradingagents.strategies.execution import (
     stable_id,
 )
 from tradingagents.strategies.execution.cost_model import quantize_cash
-from tradingagents.strategies.orchestration.trading_calendar import (
+from tradingagents.strategies.trading_calendar import (
     is_session,
     next_session,
     session_close,
@@ -29,6 +29,7 @@ from .connection import (
     LedgerConflictError,
     _canonical_json,
     _date,
+    _datetime,
     _decimal,
     _encode,
     _require_timezone_aware,
@@ -145,6 +146,108 @@ def _later_ratio_for_action(
     return Decimal("1")
 
 
+def validate_corporate_actions_structural(
+    session: date,
+    actions: tuple[CorporateAction, ...],
+    processed_at: datetime,
+    *,
+    allow_prior: bool = False,
+    allowed_tickers: Iterable[str] | None = None,
+    max_age: timedelta | None = None,
+    check_dividend_terms: bool = False,
+) -> tuple[str, ...]:
+    """Stateless structural validation shared by ledger batch checks and SessionExecutor."""
+    errors: list[str] = []
+    seen: dict[str, CorporateAction] = {}
+    terms: dict[tuple[date, str, str], str] = {}
+    allowed_set = set(allowed_tickers) if allowed_tickers is not None else None
+    session_valid = is_session(session)
+    for action in actions:
+        if check_dividend_terms:
+            key = (action.session, action.ticker, action.action_type)
+            if (
+                action.action_type == "cash_dividend"
+                and key in terms
+                and terms[key] != action.action_id
+            ):
+                errors.append(
+                    f"ambiguous corporate action terms {action.ticker}/{action.action_type}"
+                )
+            terms[key] = action.action_id
+        if action.action_id in seen and seen[action.action_id] != action:
+            errors.append(f"conflicting corporate action {action.action_id}")
+        seen[action.action_id] = action
+        action_is_session = is_session(action.session)
+        if allowed_set is not None:
+            if not session_valid:
+                errors.append(f"non-session corporate action {action.action_id}")
+            if action.ticker not in allowed_set or action.session != session:
+                errors.append(f"corporate action scope mismatch {action.action_id}")
+        else:
+            if not action_is_session:
+                errors.append(f"non-session corporate action {action.action_id}")
+            if action.session > session or (
+                action.session != session and not allow_prior
+            ):
+                errors.append(f"corporate action session mismatch {action.action_id}")
+        if not action.source.strip():
+            errors.append(f"missing source corporate action {action.action_id}")
+        if not action.verified:
+            errors.append(f"unverified corporate action {action.action_id}")
+        if (
+            action.fetched_at.tzinfo is None
+            or action.fetched_at.utcoffset() is None
+        ):
+            errors.append(f"naive corporate action {action.action_id}")
+        else:
+            if action.fetched_at > processed_at:
+                errors.append(f"future corporate action {action.action_id}")
+            close_session = session if allowed_set is not None else action.session
+            close_valid = session_valid if allowed_set is not None else action_is_session
+            if close_valid and action.fetched_at < session_close(close_session):
+                errors.append(f"pre-close corporate action {action.action_id}")
+            if max_age is not None and processed_at - action.fetched_at > max_age:
+                errors.append(f"stale corporate action {action.action_id}")
+        if action.action_type == "split":
+            if (
+                action.ratio is None
+                or not action.ratio.is_finite()
+                or action.ratio <= 0
+                or action.cash_per_share is not None
+            ):
+                errors.append(f"invalid split {action.action_id}")
+        elif action.action_type == "cash_dividend":
+            if (
+                action.cash_per_share is None
+                or not action.cash_per_share.is_finite()
+                or action.cash_per_share < 0
+                or action.ratio is not None
+            ):
+                errors.append(f"invalid dividend {action.action_id}")
+        else:
+            errors.append(f"unsupported corporate action {action.action_id}")
+        if check_dividend_terms and action.payment_observed_at is not None:
+            observed = action.payment_observed_at
+            if (
+                observed.tzinfo is None
+                or observed.utcoffset() is None
+                or observed > processed_at
+                or observed.astimezone(ZoneInfo("America/New_York")).date() > session
+                or not action.payment_source
+                or not action.payment_reference
+                or action.payment_date is None
+            ):
+                errors.append(
+                    f"invalid dividend payment observation {action.action_id}"
+                )
+        if action.payment_date is not None and (
+            action.action_type != "cash_dividend"
+            or action.payment_date < action.session
+        ):
+            errors.append(f"invalid dividend payment date {action.action_id}")
+    return tuple(sorted(set(errors)))
+
+
 class CorporateActionsMixin:
     """Splits, dividend accruals/settlements, batch validation, and quarantines."""
 
@@ -206,20 +309,23 @@ class CorporateActionsMixin:
         self,
         action: CorporateAction,
         run_session: date,
-        split_reference_prices: Mapping[str, Decimal] | None,
+        split_reference_prices: Mapping[str | tuple[str, date], Decimal] | None,
         later_ratio: Decimal = Decimal("1"),
     ) -> Decimal | None:
         """Return valid positive post-split reference price for cash-in-lieu settlement."""
         base: Decimal | None = None
-        if (
-            action.session == run_session
-            and split_reference_prices is not None
-            and action.ticker in split_reference_prices
-        ):
-            raw = split_reference_prices[action.ticker]
-            if not isinstance(raw, Decimal):
-                return None
-            base = raw
+        if split_reference_prices is not None:
+            pair_key = (action.ticker, action.session)
+            if pair_key in split_reference_prices:
+                raw = split_reference_prices[pair_key]
+                if not isinstance(raw, Decimal):
+                    return None
+                base = raw
+            elif action.session == run_session and action.ticker in split_reference_prices:
+                raw = split_reference_prices[action.ticker]
+                if not isinstance(raw, Decimal):
+                    return None
+                base = raw
         if base is None:
             row = self._connection.execute(
                 "SELECT open FROM marks WHERE ticker = ? AND session = ? AND adjusted = 0",
@@ -241,7 +347,7 @@ class CorporateActionsMixin:
         actions: tuple[CorporateAction, ...],
         *,
         allow_prior: bool = False,
-        split_reference_prices: Mapping[str, Decimal] | None = None,
+        split_reference_prices: Mapping[str | tuple[str, date], Decimal] | None = None,
     ) -> tuple[str, ...]:
         """Validate a complete action batch against live lot/intent state."""
         errors: list[str] = []
@@ -362,66 +468,44 @@ class CorporateActionsMixin:
                     continue
             mixed_stop_error = False
             scaled_exits: list[dict[str, object]] = []
-            allocated_by_lot: dict[str, int] = {}
-            unallocated_exits: list[dict[str, object]] = []
             for exit_entry in pending_exits[action.ticker]:
                 allocs = exit_entry["allocations"]
                 assert isinstance(allocs, list)
-                if allocs:
-                    has_pre = any(
-                        not prior_split or opened < action.session
-                        for _, _, opened in allocs
+                if not allocs:
+                    errors.append(
+                        f"unallocated pending exit intent {exit_entry['intent_id']}"
                     )
-                    has_post = any(
-                        prior_split and opened >= action.session
-                        for _, _, opened in allocs
+                    continue
+                has_pre = any(
+                    not prior_split or opened < action.session
+                    for _, _, opened in allocs
+                )
+                has_post = any(
+                    prior_split and opened >= action.session
+                    for _, _, opened in allocs
+                )
+                if not has_pre:
+                    scaled_exits.append(exit_entry)
+                    continue
+                if has_post and exit_entry["has_stop"]:
+                    mixed_stop_error = True
+                    break
+                new_allocs: list[tuple[str, int, date]] = []
+                for lot_id, qty, opened in allocs:
+                    if not prior_split or opened < action.session:
+                        nq, _ = scale_split_quantity(qty, ratio)
+                        if nq > 0:
+                            new_allocs.append((lot_id, nq, opened))
+                    else:
+                        new_allocs.append((lot_id, qty, opened))
+                new_req = sum(qty for _, qty, _ in new_allocs)
+                if new_req > 0:
+                    scaled_exits.append(
+                        {**exit_entry, "requested_qty": new_req, "allocations": new_allocs}
                     )
-                    if not has_pre:
-                        for lid, qty, _ in allocs:
-                            allocated_by_lot[lid] = allocated_by_lot.get(lid, 0) + qty
-                        scaled_exits.append(exit_entry)
-                        continue
-                    if has_post and exit_entry["has_stop"]:
-                        mixed_stop_error = True
-                        break
-                    new_allocs: list[tuple[str, int, date]] = []
-                    for lot_id, qty, opened in allocs:
-                        if not prior_split or opened < action.session:
-                            nq, _ = scale_split_quantity(qty, ratio)
-                            if nq > 0:
-                                new_allocs.append((lot_id, nq, opened))
-                                allocated_by_lot[lot_id] = allocated_by_lot.get(lot_id, 0) + nq
-                        else:
-                            new_allocs.append((lot_id, qty, opened))
-                            allocated_by_lot[lot_id] = allocated_by_lot.get(lot_id, 0) + qty
-                    new_req = sum(qty for _, qty, _ in new_allocs)
-                    if new_req > 0:
-                        scaled_exits.append(
-                            {**exit_entry, "requested_qty": new_req, "allocations": new_allocs}
-                        )
-                else:
-                    unallocated_exits.append(exit_entry)
             if mixed_stop_error:
                 errors.append(f"mixed pre/post-split stop intent {action.action_id}")
                 continue
-            free_pool: dict[str, int] = {"long": 0, "short": 0}
-            for lot_id, direction, qty, opened in scaled_lot_entries:
-                if prior_split and opened >= action.session:
-                    continue
-                free_pool[direction] += max(0, qty - allocated_by_lot.get(lot_id, 0))
-            for exit_entry in unallocated_exits:
-                elig = exit_entry["eligible_session"]
-                assert isinstance(elig, date)
-                if prior_split and elig > action.session:
-                    scaled_exits.append(exit_entry)
-                    continue
-                target_dir = "long" if exit_entry["side"] == "sell" else "short"
-                req_qty = int(exit_entry["requested_qty"])
-                floored_req, _ = scale_split_quantity(req_qty, ratio)
-                new_req = min(free_pool[target_dir], floored_req)
-                free_pool[target_dir] -= new_req
-                if new_req > 0:
-                    scaled_exits.append({**exit_entry, "requested_qty": new_req})
             lot_entries[action.ticker] = scaled_lot_entries
             pending_exits[action.ticker] = scaled_exits
         return tuple(sorted(set(errors)))
@@ -433,7 +517,7 @@ class CorporateActionsMixin:
         processed_at: datetime,
         *,
         allow_prior: bool = False,
-        split_reference_prices: Mapping[str, Decimal] | None = None,
+        split_reference_prices: Mapping[str | tuple[str, date], Decimal] | None = None,
     ) -> tuple[str, ...]:
         """Validate structural and state-dependent action invariants without mutation."""
         errors: list[str] = list(
@@ -444,79 +528,15 @@ class CorporateActionsMixin:
                 split_reference_prices=split_reference_prices,
             )
         )
-        seen: dict[str, CorporateAction] = {}
-        terms: dict[tuple[date, str, str], str] = {}
-        for action in actions:
-            key = (action.session, action.ticker, action.action_type)
-            if (
-                action.action_type == "cash_dividend"
-                and key in terms
-                and terms[key] != action.action_id
-            ):
-                errors.append(
-                    f"ambiguous corporate action terms {action.ticker}/{action.action_type}"
-                )
-            terms[key] = action.action_id
-            if action.action_id in seen and seen[action.action_id] != action:
-                errors.append(f"conflicting corporate action {action.action_id}")
-            seen[action.action_id] = action
-            action_is_session = is_session(action.session)
-            if not action_is_session:
-                errors.append(f"non-session corporate action {action.action_id}")
-            if action.session > session or (
-                action.session != session and not allow_prior
-            ):
-                errors.append(f"corporate action session mismatch {action.action_id}")
-            if not action.source.strip():
-                errors.append(f"missing source corporate action {action.action_id}")
-            if not action.verified:
-                errors.append(f"unverified corporate action {action.action_id}")
-            if (
-                action.fetched_at.tzinfo is None
-                or action.fetched_at.utcoffset() is None
-            ):
-                errors.append(f"naive corporate action {action.action_id}")
-            elif action.fetched_at > processed_at:
-                errors.append(f"future corporate action {action.action_id}")
-            elif action_is_session and action.fetched_at < session_close(action.session):
-                errors.append(f"pre-close corporate action {action.action_id}")
-            if action.action_type == "split":
-                if (
-                    action.ratio is None
-                    or not action.ratio.is_finite()
-                    or action.ratio <= 0
-                    or action.cash_per_share is not None
-                ):
-                    errors.append(f"invalid split {action.action_id}")
-            elif action.action_type == "cash_dividend":
-                if (
-                    action.cash_per_share is None
-                    or not action.cash_per_share.is_finite()
-                    or action.cash_per_share < 0
-                    or action.ratio is not None
-                ):
-                    errors.append(f"invalid dividend {action.action_id}")
-            else:
-                errors.append(f"unsupported corporate action {action.action_id}")
-            if action.payment_observed_at is not None:
-                observed = action.payment_observed_at
-                if (
-                    observed.tzinfo is None
-                    or observed.utcoffset() is None
-                    or observed > processed_at
-                    or observed.astimezone(ZoneInfo("America/New_York")).date() > session
-                    or not action.payment_source
-                    or not action.payment_reference
-                    or action.payment_date is None
-                ):
-                    errors.append(
-                        f"invalid dividend payment observation {action.action_id}"
-                    )
-            if action.payment_date is not None and (
-                action.action_type != "cash_dividend"
-                or action.payment_date < action.session
-            ):
-                errors.append(f"invalid dividend payment date {action.action_id}")
+        errors.extend(
+            validate_corporate_actions_structural(
+                session,
+                actions,
+                processed_at,
+                allow_prior=allow_prior,
+                check_dividend_terms=True,
+            )
+        )
         return tuple(sorted(set(errors)))
 
     def apply_corporate_actions(
@@ -526,7 +546,7 @@ class CorporateActionsMixin:
         processed_at: datetime | None = None,
         *,
         allow_prior: bool = False,
-        split_reference_prices: Mapping[str, Decimal] | None = None,
+        split_reference_prices: Mapping[str | tuple[str, date], Decimal] | None = None,
     ) -> list[LedgerEvent]:
         """Apply verified actions once per cohort, or durably quarantine invalid batches."""
         processed = processed_at or max(
@@ -692,7 +712,7 @@ class CorporateActionsMixin:
             _encode(action.fetched_at),
             _encode(action.verified),
         )
-        payment_date = row["payment_date"] if "payment_date" in row.keys() else None
+        payment_date = row["payment_date"]
         incoming = action.payment_date.isoformat() if action.payment_date else None
         terms_match = (
             payment_date == incoming
@@ -754,7 +774,7 @@ class CorporateActionsMixin:
                 None,
                 _decimal(row["cash_per_share"]),
                 row["source"],
-                datetime.fromisoformat(row["fetched_at"]),
+                _datetime(row["fetched_at"]),
                 bool(row["verified"]),
             )
             for row in rows
@@ -781,7 +801,7 @@ class CorporateActionsMixin:
         processed_at: datetime,
         *,
         run_session: date | None = None,
-        split_reference_prices: Mapping[str, Decimal] | None = None,
+        split_reference_prices: Mapping[str | tuple[str, date], Decimal] | None = None,
         later_ratio: Decimal = Decimal("1"),
     ) -> list[LedgerEvent]:
         assert action.ratio is not None
@@ -973,13 +993,13 @@ class CorporateActionsMixin:
                 ),
             )
         exit_rows = self._pending_exit_rows_for_ticker(action.ticker)
-        unallocated_rows: list[sqlite3.Row] = []
         for row in exit_rows:
             intent_id = str(row["intent_id"])
             allocs = self._exit_intent_lot_rows(intent_id)
             if not allocs:
-                unallocated_rows.append(row)
-                continue
+                raise LedgerConflictError(
+                    f"pending exit intent {intent_id} lacks lot allocation"
+                )
             old_qty = int(row["requested_qty"])
             old_stop = (
                 _decimal(row["stop_price"]) if row["stop_price"] is not None else None
@@ -1000,17 +1020,16 @@ class CorporateActionsMixin:
                 raise ValueError(
                     f"mixed pre/post-split stop intent {action.action_id}"
                 )
-            if "meta_json" in row.keys():
-                meta = self.intent_meta(intent_id)
-                if "pre_split_exit_lots" not in meta:
-                    meta["pre_split_exit_lots"] = [
-                        [str(alloc["lot_id"]), int(alloc["quantity"])]
-                        for alloc in allocs
-                    ]
-                    self._connection.execute(
-                        "UPDATE order_intents SET meta_json = ? WHERE intent_id = ?",
-                        (_canonical_json(meta), intent_id),
-                    )
+            meta = self.intent_meta(intent_id)
+            if "pre_split_exit_lots" not in meta:
+                meta["pre_split_exit_lots"] = [
+                    [str(alloc["lot_id"]), int(alloc["quantity"])]
+                    for alloc in allocs
+                ]
+                self._connection.execute(
+                    "UPDATE order_intents SET meta_json = ? WHERE intent_id = ?",
+                    (_canonical_json(meta), intent_id),
+                )
             scaled_pre_total = 0
             any_pre_lot_still_open = False
             for alloc in pre_allocs:
@@ -1086,91 +1105,6 @@ class CorporateActionsMixin:
                     _encode(processed_at),
                 ),
             )
-        if unallocated_rows:
-            allocated_open = {
-                str(r["lot_id"]): int(r["allocated"])
-                for r in self._connection.execute(
-                    """SELECT eil.lot_id, COALESCE(SUM(eil.quantity), 0) AS allocated
-                       FROM exit_intent_lots eil
-                       JOIN order_intents i ON i.intent_id = eil.intent_id
-                       JOIN lots l ON l.lot_id = eil.lot_id
-                       WHERE l.cohort_id = ? AND l.ticker = ? AND i.status = 'pending'
-                       GROUP BY eil.lot_id""",
-                    (self.cohort_id, action.ticker),
-                ).fetchall()
-            }
-            lot_query = (
-                """SELECT lot_id, direction, open_qty FROM lots
-                   WHERE cohort_id = ? AND ticker = ? AND open_qty > 0 AND opened_session < ?"""
-                if prior_split
-                else """SELECT lot_id, direction, open_qty FROM lots
-                        WHERE cohort_id = ? AND ticker = ? AND open_qty > 0"""
-            )
-            lot_params = (
-                (self.cohort_id, action.ticker, _encode(action.session))
-                if prior_split
-                else (self.cohort_id, action.ticker)
-            )
-            free_pool: dict[str, int] = {"long": 0, "short": 0}
-            for lrow in self._connection.execute(lot_query, lot_params).fetchall():
-                free_pool[str(lrow["direction"])] += max(
-                    0, int(lrow["open_qty"]) - allocated_open.get(str(lrow["lot_id"]), 0)
-                )
-            for row in unallocated_rows:
-                if prior_split and _date(row["eligible_session"]) > action.session:
-                    continue
-                intent_id = str(row["intent_id"])
-                old_qty = int(row["requested_qty"])
-                old_stop = (
-                    _decimal(row["stop_price"]) if row["stop_price"] is not None else None
-                )
-                target_dir = "long" if str(row["side"]) == "sell" else "short"
-                floored_qty, _ = scale_split_quantity(old_qty, action.ratio)
-                new_qty = min(free_pool[target_dir], floored_qty)
-                free_pool[target_dir] -= new_qty
-                new_stop = (
-                    scale_split_price(old_stop, action.ratio)
-                    if old_stop is not None
-                    else None
-                )
-                if new_qty <= 0:
-                    self._connection.execute(
-                        "UPDATE order_intents SET stop_price = ? WHERE intent_id = ?",
-                        (_encode(new_stop) if new_stop is not None else None, intent_id),
-                    )
-                    cancel_prefix = (
-                        "split_exit_allocation_below_one_share"
-                        if floored_qty == 0 and free_pool[target_dir] > 0
-                        else "split_cash_in_lieu_closed_lot"
-                    )
-                    self.cancel_intent(
-                        intent_id,
-                        processed_at,
-                        f"{cancel_prefix}: {action.action_id}",
-                    )
-                else:
-                    self._connection.execute(
-                        "UPDATE order_intents SET requested_qty = ?, stop_price = ? WHERE intent_id = ?",
-                        (
-                            new_qty,
-                            _encode(new_stop) if new_stop is not None else None,
-                            intent_id,
-                        ),
-                    )
-                self._connection.execute(
-                    "INSERT INTO intent_action_adjustments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        stable_id("intent_action", action.action_id, intent_id),
-                        action.action_id,
-                        intent_id,
-                        self._next_adjustment_sequence(intent_id),
-                        old_qty,
-                        new_qty,
-                        _encode(old_stop) if old_stop is not None else None,
-                        _encode(new_stop) if new_stop is not None else None,
-                        _encode(processed_at),
-                    ),
-                )
         for row, intent_signals in pending_entries:
             intent_id = str(row["intent_id"])
             old_qty = int(row["requested_qty"])
@@ -1206,27 +1140,20 @@ class CorporateActionsMixin:
                 meta["signal_ref_close"] = _encode(
                     (base_ref_close / new_ratio).normalize()
                 )
-            has_meta_col = "meta_json" in row.keys()
             if new_qty <= 0:
-                if has_meta_col:
-                    self._connection.execute(
-                        "UPDATE order_intents SET meta_json = ? WHERE intent_id = ?",
-                        (_canonical_json(meta), intent_id),
-                    )
+                self._connection.execute(
+                    "UPDATE order_intents SET meta_json = ? WHERE intent_id = ?",
+                    (_canonical_json(meta), intent_id),
+                )
                 self.reject_intent(
                     intent_id,
                     processed_at,
                     f"reverse_split_below_one_share: {old_qty} * {format(action.ratio, 'f')} < 1",
                 )
-            elif has_meta_col:
+            else:
                 self._connection.execute(
                     "UPDATE order_intents SET requested_qty = ?, meta_json = ? WHERE intent_id = ?",
                     (new_qty, _canonical_json(meta), intent_id),
-                )
-            else:
-                self._connection.execute(
-                    "UPDATE order_intents SET requested_qty = ? WHERE intent_id = ?",
-                    (new_qty, intent_id),
                 )
             self._connection.execute(
                 "INSERT INTO intent_action_adjustments VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1352,7 +1279,7 @@ class CorporateActionsMixin:
                    ORDER BY r.receivable_id""",
                 (self.cohort_id, session.isoformat()),
             ).fetchall():
-                if row["observed_at"] and datetime.fromisoformat(
+                if row["observed_at"] and _datetime(
                     row["observed_at"]
                 ) >= session_open(session):
                     continue

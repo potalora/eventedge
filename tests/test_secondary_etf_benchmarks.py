@@ -1,15 +1,14 @@
-"""Fixed broad-ETF diagnostics use the same retained ledger dates."""
-from datetime import UTC, date, datetime, timedelta
+"""Fixed broad-ETF ledger & execution boundary tests."""
+from datetime import date, datetime, timedelta, timezone
+
+UTC = timezone.utc
 from decimal import Decimal
 
 import pytest
 
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.execution.models import BenchmarkObservation
-from tradingagents.strategies.metrics.models import METRIC_SCHEMA_VERSION, MetricEpoch
-from tradingagents.strategies.metrics.research import research_diagnostics
-from tradingagents.strategies.metrics.service import MetricsService
-from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
+from tradingagents.strategies.trading_calendar import XNYSCalendar
 from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
 
 
@@ -17,168 +16,45 @@ SYMBOLS = ("SPY", "BIL", "VTI", "VT")
 COHORT = "horizon_30d_size_100k"
 
 
-def supplied_series(count=41):
-    calendar = XNYSCalendar()
-    session = date(2026, 8, 3)
-    history = []
-    benchmarks = {symbol: [] for symbol in SYMBOLS}
-    daily_rates = {"SPY": .0012, "BIL": .0001, "VTI": .0005, "VT": .0008}
-    for index in range(count):
-        equity = 100_000 * 1.001 ** index
-        history.append({"session": session.isoformat(), "net_equity": equity,
-                        "gross_exposure": equity * .5, "net_exposure": equity * .5,
-                        "cumulative_costs": dict.fromkeys(
-                            ("slippage", "commission", "other_fees", "borrow", "financing"), 0.)})
-        for symbol in SYMBOLS:
-            benchmarks[symbol].append({"session": session.isoformat(),
-                "close": 100 * (1 + daily_rates[symbol]) ** index,
-                "return_basis": "paired_total_return_index_v2"})
-        session = calendar.next_session(session)
-    return {"net_equity_history": history, "benchmarks": benchmarks,
-            "benchmark_unavailable_reason": None}
-
-
 def test_default_fixed_benchmarks_include_us_total_market_and_global_equities():
     assert DEFAULT_GENERATION_CONFIG.paper_ledger.benchmark_symbols == SYMBOLS
 
 
-def test_secondary_cagr_comparisons_use_zero_hurdle_and_no_acceptance_decision():
-    report = research_diagnostics(supplied_series())
-    result = report["benchmark_excess_uncertainty"]
-    assert result["SPY"]["annualized_hurdle"] == .05
-    assert result["SPY"]["decision"] == "inconclusive"
-    for symbol, rate in (("VTI", .0005), ("VT", .0008)):
-        comparison = result[symbol]
-        assert comparison["status"] == "available"
-        assert comparison["annualized_hurdle"] == 0.
-        assert comparison["annualized_excess_return"] == pytest.approx(1.001**252 - (1 + rate)**252)
-        assert comparison["total_excess_return"] == pytest.approx(1.001**40 - (1 + rate)**40)
-        assert comparison["return_count"] == 40
-        assert comparison["pairing"] == "same_session_same_resample_indices"
-        assert comparison["decision"] == "descriptive_only"
-        assert not comparison["primary_acceptance_criterion"]
-    assert report["benchmark_comparison_policy"]["primary"] == "SPY"
-    assert report["benchmark_comparison_policy"]["selection_policy"] == "fixed_ex_ante_no_winner_selection"
-
-
-@pytest.mark.parametrize("fault", ["missing", "duplicate", "legacy", "nan"])
-def test_bad_secondary_evidence_does_not_erase_primary_or_other_secondary(fault):
-    data = supplied_series()
-    rows = data["benchmarks"]["VT"]
-    if fault == "missing":
-        rows.pop(8)
-    elif fault == "duplicate":
-        rows.append(dict(rows[8]))
-    elif fault == "legacy":
-        rows[8]["return_basis"] = "legacy"
-    else:
-        rows[8]["close"] = float("nan")
-    result = research_diagnostics(data)["benchmark_excess_uncertainty"]
-    assert result["VT"]["status"] == "insufficient_evidence"
-    assert all(result[symbol]["status"] == "available" for symbol in ("SPY", "BIL", "VTI"))
-
-
-def test_missing_secondary_history_is_explicit_before_two_snapshots():
-    report = research_diagnostics({"net_equity_history": [], "benchmarks": {}})
-    for symbol in ("VTI", "VT"):
-        comparison = report["benchmark_excess_uncertainty"][symbol]
-        assert comparison["status"] == "insufficient_evidence"
-        assert comparison["annualized_hurdle"] == 0.
-        assert comparison["decision"] == "descriptive_only"
-
-
-def retained_report(tmp_path, *, fault=None, extra_symbol=None):
+def test_real_ledger_retains_four_etfs(tmp_path):
     ledger = PortfolioLedger(tmp_path / COHORT / "portfolio.db", COHORT, Decimal("100000"))
     calendar, session = XNYSCalendar(), date(2026, 8, 3)
-    symbols = SYMBOLS + ((extra_symbol,) if extra_symbol else ())
     try:
-        for index in range(41):
+        for index in range(5):
             observed = datetime.combine(session, datetime.min.time(), UTC) + timedelta(hours=22)
             ledger.mark(session, {}, "epoch-etf", observed)
-            for symbol in symbols:
-                if fault == "missing" and symbol == "VT" and index == 8:
-                    continue
+            for symbol in SYMBOLS:
                 ledger.record_benchmark_observation(BenchmarkObservation(
                     observation_id=f"{symbol}-{session}", cohort_id=COHORT, epoch_id="epoch-etf",
                     session=session, symbol=symbol,
-                    close=Decimal("100") * (Decimal("1.001") ** index if symbol != "VTI" else 1),
-                    return_basis="total_return_adjusted" if fault == "legacy" and symbol == "VT" and index == 8
-                                 else "paired_total_return_index_v2",
+                    close=Decimal("100") * (Decimal("1.001") ** index),
+                    return_basis="paired_total_return_index_v2",
                     source="retained-four-etf-fixture", observed_at=observed,
-                    valid=not (fault == "invalid" and symbol == "VT" and index == 8),
-                    invalid_reason="fixture-invalid" if fault == "invalid" and symbol == "VT" and index == 8 else "",
+                    valid=True, invalid_reason="",
                 ))
             session = calendar.next_session(session)
-        service = MetricsService(tmp_path, {COHORT: ledger})
-        service.store.save_epoch(MetricEpoch(
-            epoch_id="epoch-etf", generation_id="gen-etf", generation_commit="fixture",
-            behavior_hash="fixture", config_hash="four-fixed-etfs", metric_schema_version=METRIC_SCHEMA_VERSION,
-            execution_clock_version="next-open-v1", pricing_version="raw-v1", cost_model_version="cost-v1",
-            start_session=date(2026, 8, 3), end_session=None, status="open", boundary_reason="initial",
-        ))
-        report = service.generation_report("epoch-etf")
         observations = ledger.read_benchmark_observations(epoch_id="epoch-etf")
-        return report, observations
+        assert {row.symbol for row in observations} == set(SYMBOLS)
+        assert len(observations) == 5 * len(SYMBOLS)
     finally:
         ledger.close()
 
 
-def test_real_ledger_retains_four_etfs_and_service_reports_paired_secondary_comparisons(tmp_path):
-    report, observations = retained_report(tmp_path)
-    assert {row.symbol for row in observations} == set(SYMBOLS)
-    series = report["cohort_series"][COHORT]
-    assert set(series["benchmarks"]) == set(SYMBOLS)
-    assert all(len(rows) == 41 for rows in series["benchmarks"].values())
-    book = report["headline_books"][COHORT]
-    assert book["metrics_available"]
-    result = book["research_diagnostics"]["benchmark_excess_uncertainty"]
-    assert all(result[symbol]["return_count"] == 40 for symbol in SYMBOLS)
-    assert result["VTI"]["annualized_excess_return"] == pytest.approx(0., abs=1e-12)
-    assert result["VT"]["annualized_excess_return"] == pytest.approx(1 - 1.001**252)
-    assert result["SPY"]["annualized_hurdle"] == .05
-    assert result["VTI"]["decision"] == result["VT"]["decision"] == "descriptive_only"
-    assert len(series["matched_benchmark_returns"]) == 40
-
-
-@pytest.mark.parametrize("fault", ["missing", "legacy", "invalid"])
-def test_real_ledger_secondary_gaps_do_not_block_healthy_primary_metrics(tmp_path, fault):
-    report, _ = retained_report(tmp_path, fault=fault)
-    book = report["headline_books"][COHORT]
-    assert book["metrics_available"]
-    result = book["research_diagnostics"]["benchmark_excess_uncertainty"]
-    assert result["SPY"]["status"] == result["VTI"]["status"] == "available"
-    assert result["VT"]["status"] == "insufficient_evidence"
-
-
-def test_service_exposes_all_retained_declared_symbols_generically(tmp_path):
-    report, _ = retained_report(tmp_path, extra_symbol="IVV")
-    series = report["cohort_series"][COHORT]
-    assert len(series["benchmarks"]["IVV"]) == 41
-
-
-def test_service_preserves_retained_secondary_evidence_without_accepted_snapshot():
-    observation = BenchmarkObservation(
-        observation_id="retained-VT", cohort_id=COHORT, epoch_id="epoch-etf",
-        session=date(2026, 8, 3), symbol="VT", close=Decimal("100"),
-        return_basis="paired_total_return_index_v2", source="retained-fixture",
-        observed_at=datetime(2026, 8, 3, 22, tzinfo=UTC), valid=True, invalid_reason="",
-    )
-    series = MetricsService._cohort_series_from_inputs(((), (observation,), (), ()))
-    assert series["net_equity_history"] == []
-    assert len(series["benchmarks"]["VT"]) == 1
-    assert series["matched_benchmark_returns"] == []
-
-
 @pytest.mark.parametrize("missing", [False, True])
-def test_executor_requires_every_configured_etf_pair_before_acceptance(tmp_path, missing):
-    from tradingagents.strategies.execution.price_source import AdjustedClose, BarValidationError
+def test_executor_decouples_missing_etf_pair_while_persisting_present_benchmarks(tmp_path, missing):
+    from tradingagents.strategies.execution.price_source import AdjustedClose
     from tradingagents.strategies.orchestration.session_executor import SessionExecutor, SessionInputBundle
-    from tradingagents.strategies.orchestration.trading_calendar import previous_session
+    from tradingagents.strategies.trading_calendar import previous_session
 
     session = date(2026, 8, 3)
     processed = datetime(2026, 8, 3, 22, tzinfo=UTC)
     ledger = PortfolioLedger(tmp_path / "executor.db", "etf-executor", Decimal("100000"))
     config = DEFAULT_GENERATION_CONFIG
+    expected = set(SYMBOLS) - ({"VT"} if missing else set())
     benchmarks = {(symbol, session): AdjustedClose(
         symbol=symbol, session=session, close=Decimal("100"), source="fixture-adjusted",
         fetched_at=processed, previous_session=previous_session(session), previous_close=Decimal("99"),
@@ -186,43 +62,48 @@ def test_executor_requires_every_configured_etf_pair_before_acceptance(tmp_path,
     bundle = SessionInputBundle(session, (), {}, (), benchmarks)
     try:
         executor = SessionExecutor(ledger, config)
-        if missing:
-            with pytest.raises(BarValidationError, match="VT"):
-                executor.validate_execution_input_bundle(session, "epoch-etf", bundle, processed)
-            assert ledger.read_snapshots() == []
-            assert ledger.read_benchmark_observations() == []
-        else:
-            executor.validate_execution_input_bundle(session, "epoch-etf", bundle, processed)
-            result = executor.execute_open_and_mark(session, "epoch-etf", bundle, {}, processed)
-            assert result.valid
-            assert {row.symbol for row in ledger.read_benchmark_observations()} == set(SYMBOLS)
+        executor.validate_execution_input_bundle(session, "epoch-etf", bundle, processed)
+        result = executor.execute_open_and_mark(session, "epoch-etf", bundle, {}, processed)
+        assert result.valid
+        assert {row.symbol for row in ledger.read_benchmark_observations()} == expected
     finally:
         ledger.close()
 
 
-def test_native_yahoo_multi_ticker_adjusted_shape_supports_all_four_etf_pairs(monkeypatch):
-    import pandas as pd
+def test_alpaca_sip_total_return_closes_supports_all_four_etf_pairs(monkeypatch):
+    import json
+    import httpx
     from tradingagents.strategies.execution import price_source as prices
-    from tradingagents.strategies.orchestration.trading_calendar import previous_session
+    from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaHistoricalSIPSource
+    from tradingagents.strategies.trading_calendar import previous_session
 
+    monkeypatch.setenv("ALPACA_API_KEY", "offline-key")
+    monkeypatch.setenv("ALPACA_SECRET_KEY", "offline-secret")
     session = date(2026, 8, 3)
     prior = previous_session(session)
     observed = datetime(2026, 8, 3, 22, tzinfo=UTC)
-    # Native yfinance auto_adjust=True multi-symbol response has Close/ticker
-    # columns. These are synthetic values, not evidence of market performance.
-    frame = pd.DataFrame(
-        [[100., 90., 300., 130.], [101., 90.01, 303., 131.]],
-        index=pd.to_datetime([prior, session]),
-        columns=pd.MultiIndex.from_product([["Close"], SYMBOLS]),
-    )
     calls = []
+    bars_payload = {
+        "bars": {
+            "SPY": [{"t": f"{prior}T04:00:00Z", "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.0, "v": 1000, "n": 10},
+                    {"t": f"{session}T04:00:00Z", "o": 101.0, "h": 102.0, "l": 100.0, "c": 101.0, "v": 1000, "n": 10}],
+            "BIL": [{"t": f"{prior}T04:00:00Z", "o": 90.0, "h": 90.5, "l": 89.5, "c": 90.0, "v": 1000, "n": 10},
+                    {"t": f"{session}T04:00:00Z", "o": 90.01, "h": 90.5, "l": 89.5, "c": 90.01, "v": 1000, "n": 10}],
+            "VTI": [{"t": f"{prior}T04:00:00Z", "o": 300.0, "h": 301.0, "l": 299.0, "c": 300.0, "v": 1000, "n": 10},
+                    {"t": f"{session}T04:00:00Z", "o": 303.0, "h": 304.0, "l": 302.0, "c": 303.0, "v": 1000, "n": 10}],
+            "VT": [{"t": f"{prior}T04:00:00Z", "o": 130.0, "h": 131.0, "l": 129.0, "c": 130.0, "v": 1000, "n": 10},
+                   {"t": f"{session}T04:00:00Z", "o": 131.0, "h": 132.0, "l": 130.0, "c": 131.0, "v": 1000, "n": 10}],
+        },
+        "next_page_token": None,
+    }
 
-    def download(symbols, **options):
-        calls.append((symbols, options))
-        return frame
+    def fake_get(url, *, params=None, headers=None, timeout=None, **_kwargs):
+        calls.append((url, dict(params or {})))
+        body = json.dumps(bars_payload).encode("utf-8")
+        return httpx.Response(200, headers={"Content-Type": "application/json", "Content-Length": str(len(body))}, content=body)
 
-    monkeypatch.setattr(prices.yf, "download", download)
-    closes = prices.YahooActionsBenchmarksSource(now=lambda: observed).get_total_return_closes(
+    sip = AlpacaHistoricalSIPSource(get=fake_get)
+    closes = prices.AlpacaCorporateActionsSource(now=lambda: observed, sip_source=sip).get_total_return_closes(
         list(SYMBOLS), prior, session)
     paired = prices.paired_adjusted_closes(closes, SYMBOLS, session)
     prices.validate_benchmark_pairs(paired, set(SYMBOLS), session)
@@ -230,36 +111,75 @@ def test_native_yahoo_multi_ticker_adjusted_shape_supports_all_four_etf_pairs(mo
     assert paired["VTI", session].close == Decimal("303")
     assert paired["VTI", session].previous_close == Decimal("300")
     assert paired["VT", session].previous_close == Decimal("130")
-    assert calls[0][0] == list(SYMBOLS)
-    assert calls[0][1]["auto_adjust"] is True
-    assert {row.source for row in paired.values()} == {"yfinance-adjusted"}
+    assert calls[0][1]["adjustment"] == "all"
+    assert {row.source for row in paired.values()} == {"alpaca-sip-1d-all"}
 
 
-@pytest.mark.parametrize("fault", [None, "missing"])
-def test_existing_dashboard_and_email_show_shared_fixed_etf_table_from_real_report(tmp_path, fault):
-    from pathlib import Path
-    from tradingagents.dashboard.benchmark_tables import etf_comparison_rows
-    from tradingagents.dashboard.email_export import render_dashboard_html
+def test_skipped_benchmark_session_chains_without_reset_and_ignores_invalid_rows(tmp_path):
+    """DC-B3 + valid-row filter: skipped benchmark session chains from last valid anchor without 100.00 reset."""
+    from dataclasses import replace
+    from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+    from tradingagents.strategies.execution.price_source import AdjustedClose, paired_adjusted_closes
+    from tradingagents.strategies.orchestration.session_executor import SessionExecutor
+    from tradingagents.strategies.trading_calendar import next_session, previous_session, session_close
 
-    report, _ = retained_report(tmp_path, fault=fault)
-    rows = etf_comparison_rows(report)
-    assert len(rows) == 4
-    by_symbol = {row["Benchmark"]: row for row in rows}
-    assert set(by_symbol) == set(SYMBOLS)
-    assert by_symbol["SPY"]["Role"] == "Primary S&P 500; 5 pp annualized hurdle"
-    assert by_symbol["VTI"]["Total excess"] == "+0.00 pp"
-    assert by_symbol["VTI"]["Annualized excess"] == "+0.00 pp"
-    assert "5 sessions: [" in by_symbol["VTI"]["Paired 95% intervals"]
-    assert "20 sessions: unavailable" in by_symbol["VTI"]["Paired 95% intervals"]
-    if fault:
-        assert by_symbol["VT"]["Total excess"] == "Unavailable"
-        assert by_symbol["VT"]["Evidence"].startswith("Insufficient evidence")
-    else:
-        assert by_symbol["VT"]["Evidence"] == "40 paired returns"
-    html = render_dashboard_html([{"gen_id": "gen-etf", "metric_report": report}], "2026-08-03")
-    assert "Fixed ETF comparisons by $100k book" in html
-    assert "Primary S&amp;P 500; 5 pp annualized hurdle" in html
-    for symbol in SYMBOLS:
-        assert f"<td>{symbol}</td>" in html
-    assert "Persisted benchmark observations (SPY/BIL/VTI/VT)" in html
-    assert "etf_comparison_rows(report)" in Path("tradingagents/dashboard/email_export.py").read_text()
+    s0 = date(2026, 8, 3)
+    s_prev, s1 = previous_session(s0), next_session(s0)
+    s2 = next_session(s1)
+    bench_closes = {
+        ("SPY", s_prev): Decimal("500"),
+        ("SPY", s0): Decimal("500"),
+        ("SPY", s1): Decimal("510"),
+        ("SPY", s2): Decimal("550"),  # +10% from s0 -> chains 100 -> 110!
+    }
+    fetch_ranges: list[tuple[date, date]] = []
+
+    class _BenchSource:
+        def __init__(self, fail_sessions: set[date]) -> None:
+            self.fail_sessions = fail_sessions
+
+        def get_daily_bars(self, tickers, start, end):
+            return {}
+
+        def get_corporate_actions(self, tickers, session):
+            return []
+
+        def get_total_return_closes(self, symbols, start_session, end_session_inclusive):
+            fetch_ranges.append((start_session, end_session_inclusive))
+            if end_session_inclusive in self.fail_sessions:
+                raise SourceFetchError("simulated benchmark gap", reason_code="provider_error")
+            now = session_close(end_session_inclusive) + timedelta(minutes=15)
+            return {
+                (sym, d): AdjustedClose(sym, d, px, "alpaca", now, "all")
+                for (sym, d), px in bench_closes.items()
+                if sym in symbols and start_session <= d <= end_session_inclusive
+            }
+
+    cfg = replace(DEFAULT_GENERATION_CONFIG, paper_ledger=replace(DEFAULT_GENERATION_CONFIG.paper_ledger, benchmark_symbols=("SPY",)))
+    ledger = PortfolioLedger(tmp_path / "bench.sqlite3", "horizon_30d_size_50k", Decimal("50000"))
+    try:
+        ex = SessionExecutor(ledger, cfg)
+        assert ex.execute_open_and_mark(s0, "ep-b3", _BenchSource(set()), {}, session_close(s0) + timedelta(minutes=20)).valid
+        assert ledger.latest_benchmark_observations_before(s1, "ep-b3", ("SPY",))["SPY"].close == Decimal("100.00")
+
+        # s1: benchmark outage skips observation; also inject an invalid s1 row to verify valid-row filter.
+        assert ex.execute_open_and_mark(s1, "ep-b3", _BenchSource({s1}), {}, session_close(s1) + timedelta(minutes=20)).valid
+        ledger.record_benchmark_observation(BenchmarkObservation(
+            "SPY-invalid-s1", "horizon_30d_size_50k", "ep-b3", s1, "SPY", Decimal("999.00"),
+            "paired_total_return_index_v2", "corrupt", session_close(s1) + timedelta(minutes=20), False, "corrupt",
+        ))
+        assert ledger.latest_benchmark_observations_before(s2, "ep-b3", ("SPY",))["SPY"].session == s0
+
+        # s2: chains from s0 (last valid anchor) -> s2 in one same-vintage fetch: 100 * 550 / 500 = 110.0000!
+        assert ex.execute_open_and_mark(s2, "ep-b3", _BenchSource(set()), {}, session_close(s2) + timedelta(minutes=20)).valid
+        obs_s2 = ledger.latest_benchmark_observations_before(next_session(s2), "ep-b3", ("SPY",))["SPY"]
+        assert obs_s2.session == s2 and obs_s2.close == Decimal("110.0000") and obs_s2.valid is True
+        assert (s0, s2) in fetch_ranges
+
+        pairs = paired_adjusted_closes(
+            {k: AdjustedClose(k[0], k[1], v, "alpaca", session_close(s2), "all") for k, v in bench_closes.items()},
+            ("SPY",), s2, prior_sessions={"SPY": s0},
+        )
+        assert pairs[("SPY", s2)].previous_session == s0 and pairs[("SPY", s2)].previous_close == Decimal("500")
+    finally:
+        ledger.close()

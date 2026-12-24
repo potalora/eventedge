@@ -15,10 +15,10 @@ from pathlib import Path
 import re
 from typing import Any, Iterable, Mapping
 
+from tradingagents.strategies._io import atomic_write_text
 from tradingagents.strategies.data_sources.award_identity import canonical_crosswalk_sha256, load_verified_crosswalk
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
-from tradingagents.strategies.experiments._common import fetch_strict_json
-from tradingagents.strategies.orchestration._io import atomic_write_text
+from tradingagents.strategies.data_sources.request_policy import fetch_strict_json
 
 SEC_COMPANY_TICKERS_URL = "https://data.sec.gov/files/company_tickers.json"
 SEC_USER_AGENT_ENV = "EVENTEDGE_SEC_USER_AGENT"

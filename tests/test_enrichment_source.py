@@ -1,29 +1,19 @@
-"""Tests for lean EnrichmentSource (yfinance profile, FINRA short interest, Ken French)."""
+"""Tests for Zero-Yahoo EnrichmentSource (static ETFs + Finnhub /stock/profile2)."""
 from __future__ import annotations
 
-import io
-from types import SimpleNamespace
-import zipfile
-
+import httpx
 import pytest
 
 from tradingagents.strategies.data_sources import enrichment_source as mod
+from tradingagents.strategies.data_sources import http_client
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
 from tradingagents.strategies.data_sources.registry import build_default_registry
 
 
-def _ff_zip(csv_text: str) -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("F-F_Research_Data_Factors.csv", csv_text)
-    return buf.getvalue()
-
-
-def test_default_registry_registers_exact_nine_clean_sources():
+def test_default_registry_registers_exact_eight_clean_sources():
     reg = build_default_registry({})
     names = set(reg.available_sources())
     expected = {
-        "yfinance",
         "usaspending",
         "noaa",
         "drought_monitor",
@@ -31,6 +21,7 @@ def test_default_registry_registers_exact_nine_clean_sources():
         "enrichment",
     }
     assert expected.issubset(names)
+    assert reg.get("yfinance") is None
     assert reg.get("openbb") is None
     assert reg.get("enrichment") is not None
     assert reg.get("enrichment").is_available() is True
@@ -38,98 +29,108 @@ def test_default_registry_registers_exact_nine_clean_sources():
         assert reg.get(api_name) is not None
 
 
-def test_fetch_profile_via_direct_yfinance_equity_and_etf(monkeypatch, tmp_path):
-    monkeypatch.setenv("EVENTEDGE_YFINANCE_CACHE_DIR", str(tmp_path))
-    infos = {
-        "AAPL": {
-            "symbol": "AAPL",
-            "shortName": "Apple Inc.",
-            "quoteType": "EQUITY",
-            "sector": "Technology",
-            "industry": "Consumer Electronics",
-            "marketCap": 3_000_000_000_000,
-            "longBusinessSummary": "Designs consumer electronics.",
-        },
-        "SPY": {
-            "symbol": "SPY",
-            "shortName": "SPDR S&P 500 ETF Trust",
-            "quoteType": "ETF",
-            "totalAssets": 500_000_000_000,
-        },
-    }
+def test_fetch_profile_via_direct_finnhub_equity_and_etf(monkeypatch):
+    monkeypatch.setenv("FINNHUB_API_KEY", "test-finnhub-key")
     calls = []
 
-    class FakeTicker:
-        def __init__(self, symbol):
-            calls.append(symbol)
-            self._symbol = symbol
+    def fake_request(method, url, **kwargs):
+        sym = (kwargs.get("params") or {}).get("symbol")
+        calls.append(sym)
+        return httpx.Response(
+            200,
+            json={
+                "ticker": "AAPL",
+                "name": "Apple Inc.",
+                "finnhubIndustry": "Consumer Electronics",
+                "marketCapitalization": 3_000_000.0,
+            },
+        )
 
-        def get_info(self):
-            return infos[self._symbol]
-
-    import yfinance as yf
-    monkeypatch.setattr(yf, "Ticker", FakeTicker)
+    monkeypatch.setattr(http_client, "httpx_request", fake_request)
 
     src = mod.EnrichmentSource()
     aapl = src.fetch_profile("AAPL")
-    assert aapl["sector"] == "Technology"
+    assert aapl["sector"] == "Consumer Electronics"
     assert aapl["market_cap"] == 3_000_000_000_000.0
-    assert src.fetch_profile("AAPL") == aapl
-    assert calls == ["AAPL"]  # Cached!
+    assert calls == ["AAPL"]
+    assert not hasattr(src, "_cache")
 
     spy = src.fetch_profile("SPY")
     assert spy["asset_type"] == "ETF"
     assert spy["corporate_sector_status"] == "not_applicable"
+    assert calls == ["AAPL"]  # Static ETF table uses 0 HTTP calls!
 
 
-def test_fetch_profile_rejects_missing_or_mismatched_metadata(monkeypatch, tmp_path):
-    monkeypatch.setenv("EVENTEDGE_YFINANCE_CACHE_DIR", str(tmp_path))
-    import yfinance as yf
+def test_fetch_profile_rejects_missing_or_mismatched_metadata(monkeypatch):
+    monkeypatch.setenv("FINNHUB_API_KEY", "test-finnhub-key")
     monkeypatch.setattr(
-        yf,
-        "Ticker",
-        lambda symbol: SimpleNamespace(get_info=lambda: {"symbol": "OTHER", "shortName": "Other", "sector": "Tech"}),
+        http_client,
+        "httpx_request",
+        lambda *_a, **_kw: httpx.Response(
+            200,
+            json={"ticker": "OTHER", "name": "Other", "finnhubIndustry": "Tech", "marketCapitalization": 100.0},
+        ),
     )
     src = mod.EnrichmentSource()
     with pytest.raises(SourceFetchError, match="invalid_response"):
         src.fetch_profile("AAPL")
-    assert not src._cache
+    assert not hasattr(src, "_cache")
     batch = src.fetch_profiles(["AAPL"])
     assert not batch["profiles"]
     assert batch["errors"]["AAPL"]["reason_code"] == "invalid_response"
 
 
-def test_fetch_fama_french_parses_ken_french_zip_and_degrades_non_blocking(monkeypatch):
-    monkeypatch.setattr(mod, "acquisition_time", lambda: "2026-10-22T00:00:00+00:00")
-    csv_body = (
-        "This file was created by CMPT\n"
-        ",Mkt-RF,SMB,HML,RF\n"
-        "202607, 1.50, 0.25, -0.50, 0.40\n"
-        "202608, 2.00, -0.10, 0.30, 0.42\n"
-        "\n"
-        " Annual Factors: January-December \n"
-        "2025, 10.0, 1.0, 2.0, 4.0\n"
+def test_finnhub_deadline_budget_profile_normalization_and_empty_dict_not_found(monkeypatch):
+    """DC-B4 (>=75s Finnhub budget), DC-M7 (non-USD & blank industry), DC-B3 (HTTP 200 {} -> not_found)."""
+    import time
+    from tradingagents.strategies.data_sources.request_policy import (
+        current_provider_deadline,
+        provider_budget,
     )
-    zip_bytes = _ff_zip(csv_body)
-    resp = SimpleNamespace(
-        status_code=200,
-        headers={"Content-Length": str(len(zip_bytes))},
-        iter_content=lambda chunk_size=65536: iter([zip_bytes]),
-        close=lambda: None,
+
+    monkeypatch.setenv("FINNHUB_API_KEY", "fh-test-key")
+    seen_remaining: list[float] = []
+
+    def _ok_request(method, url, **kwargs):
+        dl = current_provider_deadline("finnhub")
+        assert dl is not None
+        seen_remaining.append(dl - time.monotonic())
+        return httpx.Response(
+            200,
+            json={"ticker": "AAPL", "name": "Apple Inc.", "finnhubIndustry": "Technology", "marketCapitalization": 3000000, "currency": "USD"},
+        )
+
+    monkeypatch.setattr(http_client, "httpx_request", _ok_request)
+    src = mod.EnrichmentSource(api_key="fh-test-key")
+    # DC-B4: default >=75s, wide outer capped at 75s, tighter outer respected.
+    assert src.fetch_profile("AAPL")["market_cap"] == pytest.approx(3.0e12)
+    assert seen_remaining[-1] >= 70.0
+    with provider_budget("finnhub", time.monotonic() + 180.0):
+        src.fetch_profile("AAPL")
+    assert 70.0 <= seen_remaining[-1] <= 76.0
+    with provider_budget("enrichment", time.monotonic() + 12.0):
+        src.fetch_profile("AAPL")
+    assert seen_remaining[-1] <= 12.5
+
+    # DC-M7: non-USD marketCap -> None (keeps sector); blank industry keeps USD marketCap (sector=Unknown).
+    fx = mod._normalize_profile(
+        "TSM", {"ticker": "TSM", "name": "TSMC", "finnhubIndustry": "Semiconductors", "marketCapitalization": 25000000, "currency": "TWD"},
     )
-    monkeypatch.setattr(mod, "provider_request", lambda *a, **kw: resp)
+    assert fx["market_cap"] is None and fx["sector"] == "Semiconductors"
+    blank = mod._normalize_profile(
+        "KTOS", {"ticker": "KTOS", "name": "Kratos Defense", "finnhubIndustry": "", "marketCapitalization": 5000, "currency": "USD"},
+    )
+    assert blank["market_cap"] == pytest.approx(5.0e9) and blank["sector"] == "Unknown" and blank["industry"] == ""
 
-    src = mod.EnrichmentSource()
-    res = src.fetch_fama_french("3")
-    assert "error" not in res
-    assert res["factors"]["observation_date"] == "2026-08-31"
-    assert res["factors"]["Mkt-RF"] == pytest.approx(0.02)
-    assert res["factors"]["RF"] == pytest.approx(0.0042)
-    assert list(res["history"]) == ["2026-07-31", "2026-08-31"]
+    # DC-B3 (R2): HTTP 200 {} -> not_found in fetch_profiles; malformed JSON -> invalid_response.
+    def _empty_or_bad(method, url, **kwargs):
+        sym = (kwargs.get("params") or {}).get("symbol")
+        if sym == "MISS":
+            return httpx.Response(200, json={})
+        return httpx.Response(200, content=b"{not-json")
 
-    # Non-blocking unavailable status on network failure
-    src.clear_cache()
-    monkeypatch.setattr(mod, "provider_request", lambda *a, **kw: (_ for _ in ()).throw(TimeoutError("slow")))
-    failed = src.fetch_fama_french("3")
-    assert failed["status"] == "unavailable"
-    assert failed["reason_code"] == "timeout"
+    monkeypatch.setattr(http_client, "httpx_request", _empty_or_bad)
+    batch = src.fetch_profiles(["MISS", "BADJ"])
+    assert batch["profiles"] == {}
+    assert batch["errors"]["MISS"]["status"] == "not_found" and batch["errors"]["MISS"]["reason_code"] == "not_found"
+    assert batch["errors"]["BADJ"]["reason_code"] == "invalid_response" and "status" not in batch["errors"]["BADJ"]

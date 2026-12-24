@@ -7,7 +7,7 @@ from decimal import Decimal
 import hashlib
 import json
 import sqlite3
-from typing import Mapping, TypedDict
+from typing import Mapping, Sequence, TypedDict
 
 from tradingagents.strategies.execution import (
     AccountSnapshot,
@@ -29,7 +29,7 @@ from tradingagents.strategies.execution.price_source import (
     BarValidationError,
     validate_required_bars,
 )
-from tradingagents.strategies.orchestration.trading_calendar import previous_session
+from tradingagents.strategies.trading_calendar import previous_session
 
 from .corporate_actions import (
     _later_ratio_for_action,
@@ -79,6 +79,8 @@ class IntentMeta(TypedDict, total=False):
     strategy_tags: list[str]
     risk_tags: list[str]
     annualized_volatility: dict[str, float]
+    candidate_annualized_volatility: float
+    staged_cap_notional: str
     exit_reason: str
     signal_ref_close: str
     split_adjustment_ratio: str
@@ -283,6 +285,85 @@ class LedgerBookMixin:
             )
         return results
 
+    def _has_skipped_events_table(self) -> bool:
+        return self._connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skipped_events'"
+        ).fetchone() is not None
+
+    @staticmethod
+    def _terminal_evaluated_cte(*, include_skipped: bool) -> str:
+        """Shared CTE defining terminally evaluated ``(policy_id, event_key, strategy)`` tuples."""
+        skipped = (
+            "\nUNION SELECT policy_id, event_key, strategy FROM skipped_events "
+            "WHERE epoch_id = :epoch_id AND session < :before_session"
+            if include_skipped else ""
+        )
+        return (
+            "WITH prior_signals AS ("
+            " SELECT s.signal_id, s.policy_id, s.event_key, s.strategy, s.reference_session, c.payload_json AS context_json,"
+            " CASE WHEN c.payload_json IS NULL THEN 1 WHEN json_valid(c.payload_json) = 0 THEN 0"
+            " WHEN c.payload_json LIKE '%\"cutoff-late\"%' THEN 0 ELSE 1 END AS is_sql_terminal"
+            " FROM signals s LEFT JOIN signal_candidate_contexts c ON c.signal_id = s.signal_id"
+            " WHERE s.epoch_id = :epoch_id AND s.reference_session < :before_session"
+            "), terminal_events AS ("
+            f" SELECT policy_id, event_key, strategy FROM prior_signals WHERE is_sql_terminal = 1{skipped}"
+            ")"
+        )
+
+    def read_prior_evaluated_events(
+        self, epoch_id: str, before_session: date
+    ) -> tuple[dict[str, set[tuple[str, str]]], dict[str, set[tuple[str, str]]]]:
+        """Return ``(prior_any_by_policy, prior_timely_by_policy)`` incl. ``skipped_events``."""
+        inc = self._has_skipped_events_table()
+        skipped_sel = (
+            " UNION ALL SELECT policy_id, event_key, strategy, NULL AS context_json, 1 AS is_sql_terminal"
+            " FROM skipped_events WHERE epoch_id = :epoch_id AND session < :before_session"
+            if inc else ""
+        )
+        rows = self._connection.execute(
+            f"{self._terminal_evaluated_cte(include_skipped=inc)} "
+            "SELECT policy_id, event_key, strategy, CASE WHEN is_sql_terminal = 1 THEN NULL ELSE context_json END AS context_json,"
+            f" is_sql_terminal FROM prior_signals{skipped_sel}",
+            {"epoch_id": epoch_id, "before_session": _encode(before_session)},
+        ).fetchall()
+        prior_any: dict[str, set[tuple[str, str]]] = {}
+        prior_timely: dict[str, set[tuple[str, str]]] = {}
+        for row in rows:
+            pid, key = str(row["policy_id"]), (str(row["event_key"]), str(row["strategy"]))
+            prior_any.setdefault(pid, set()).add(key)
+            if int(row["is_sql_terminal"]) == 1:
+                prior_timely.setdefault(pid, set()).add(key)
+            else:
+                _, jrn = _unpack_signal_context(row["context_json"])
+                if jrn is None or jrn.get("status", "timely") != "cutoff-late":
+                    prior_timely.setdefault(pid, set()).add(key)
+        return prior_any, prior_timely
+
+    def read_pending_cutoff_late_signals(
+        self, epoch_id: str, policy_id: str, before_session: date
+    ) -> list[tuple[SignalRecord, dict[str, object], dict[str, object]]]:
+        """Return prior-session cutoff-late observations not yet terminally evaluated or skipped."""
+        cte = self._terminal_evaluated_cte(include_skipped=self._has_skipped_events_table())
+        rows = self._connection.execute(
+            f"{cte} SELECT s.*, c.payload_json AS context_json FROM signals s"
+            " JOIN signal_candidate_contexts c ON c.signal_id = s.signal_id"
+            " WHERE s.epoch_id = :epoch_id AND s.policy_id = :policy_id AND s.reference_session < :before_session"
+            " AND NOT EXISTS (SELECT 1 FROM terminal_events t WHERE t.policy_id = s.policy_id"
+            " AND t.event_key = s.event_key AND t.strategy = s.strategy)"
+            " ORDER BY s.reference_session, s.signal_id",
+            {"epoch_id": epoch_id, "policy_id": policy_id, "before_session": _encode(before_session)},
+        ).fetchall()
+        consumed: set[tuple[str, str]] = set()
+        candidates: list[tuple[SignalRecord, dict[str, object], dict[str, object]]] = []
+        for row in rows:
+            rec = self._signal_from_row(row)
+            ctx, jrn = _unpack_signal_context(row["context_json"])
+            if ctx is None or jrn is None or jrn.get("status", "timely") != "cutoff-late":
+                consumed.add((rec.event_key, rec.strategy))
+            else:
+                candidates.append((rec, ctx, jrn))
+        return [item for item in candidates if (item[0].event_key, item[0].strategy) not in consumed]
+
     def committee_decision(
         self, session: date, epoch_id: str, policy_id: str
     ) -> dict | None:
@@ -337,6 +418,18 @@ class LedgerBookMixin:
     # ------------------------------------------------------------------
 
     def stage_intent(
+        self,
+        intent: OrderIntent,
+        *,
+        meta: IntentMeta | Mapping[str, object] | None = None,
+    ) -> None:
+        if intent.side in {"sell", "cover"}:
+            raise ValueError(
+                "exit intents must be staged via stage_exit_intent with explicit lot allocations"
+            )
+        self._stage_intent_row(intent, meta=meta)
+
+    def _stage_intent_row(
         self,
         intent: OrderIntent,
         *,
@@ -423,10 +516,10 @@ class LedgerBookMixin:
     def intent_meta(self, intent_id: str) -> IntentMeta:
         """Return compact policy metadata persisted on an order intent."""
         row = self._connection.execute(
-            "SELECT * FROM order_intents WHERE intent_id = ? AND cohort_id = ?",
+            "SELECT meta_json FROM order_intents WHERE intent_id = ? AND cohort_id = ?",
             (intent_id, self.cohort_id),
         ).fetchone()
-        if row is None or "meta_json" not in row.keys():
+        if row is None:
             return {}
         return _decode_intent_meta(row["meta_json"])
 
@@ -481,7 +574,7 @@ class LedgerBookMixin:
                 ).fetchone()
                 if occupied is not None and occupied["intent_id"] != intent.intent_id:
                     raise ValueError(f"lot {lot_id} already has a pending exit")
-            self.stage_intent(intent, meta=meta)
+            self._stage_intent_row(intent, meta=meta)
             for lot_id, quantity in lot_quantities:
                 existing = self._connection.execute(
                     """SELECT quantity FROM exit_intent_lots
@@ -756,11 +849,7 @@ class LedgerBookMixin:
                 raise LedgerConflictError(
                     f"pending intent {intent.intent_id} has invalid reference_close"
                 )
-            meta = (
-                _decode_intent_meta(row["meta_json"])
-                if "meta_json" in row.keys()
-                else {}
-            )
+            meta = _decode_intent_meta(row["meta_json"])
             try:
                 ref_close = resolve_split_adjusted_reference_close(ref_close, meta)
             except ValueError as error:
@@ -941,6 +1030,28 @@ class LedgerBookMixin:
             values,
         ).fetchall()
         return [self._benchmark_from_row(row) for row in rows]
+
+    def latest_benchmark_observations_before(
+        self,
+        session: date,
+        epoch_id: str,
+        symbols: Sequence[str] | None = None,
+    ) -> dict[str, BenchmarkObservation]:
+        """Return latest persisted benchmark observation per symbol strictly before *session*."""
+        rows = self.read_benchmark_observations(
+            None, session - timedelta(days=1), epoch_id
+        )
+        wanted = set(symbols) if symbols is not None else None
+        latest: dict[str, BenchmarkObservation] = {}
+        for row in rows:
+            if not row.valid:
+                continue
+            if wanted is not None and row.symbol not in wanted:
+                continue
+            prev = latest.get(row.symbol)
+            if prev is None or row.session > prev.session:
+                latest[row.symbol] = row
+        return latest
 
     def cohort_signal_ids(
         self,
@@ -1580,36 +1691,22 @@ class LedgerBookMixin:
             (intent.intent_id,),
         ).fetchall()
         allocations: list[tuple[sqlite3.Row, int]] = []
-        if ownership:
-            if sum(int(row["quantity"]) for row in ownership) != fill.quantity:
-                raise ValueError("exit fill does not match owned lot quantity")
-            for allocation in ownership:
-                lot = self._connection.execute(
-                    """SELECT * FROM lots WHERE lot_id = ? AND cohort_id = ?
-                       AND ticker = ? AND direction = ?""",
-                    (allocation["lot_id"], self.cohort_id, ticker, direction),
-                ).fetchone()
-                close_qty = int(allocation["quantity"])
-                if lot is None or int(lot["open_qty"]) < close_qty:
-                    raise ValueError(
-                        f"exit fill has insufficient owned lot {allocation['lot_id']}"
-                    )
-                allocations.append((lot, close_qty))
-        else:
-            lots = self._connection.execute(
-                """SELECT * FROM lots WHERE cohort_id = ? AND ticker = ? AND direction = ?
-                   AND open_qty > 0 ORDER BY opened_session, lot_id""",
-                (self.cohort_id, ticker, direction),
-            ).fetchall()
-            if sum(int(lot["open_qty"]) for lot in lots) < fill.quantity:
-                raise ValueError("close fill has insufficient matching open lots")
-            remaining = fill.quantity
-            for lot in lots:
-                if remaining == 0:
-                    break
-                close_qty = min(remaining, int(lot["open_qty"]))
-                allocations.append((lot, close_qty))
-                remaining -= close_qty
+        if not ownership:
+            raise ValueError(f"exit intent {intent.intent_id} lacks lot allocation")
+        if sum(int(row["quantity"]) for row in ownership) != fill.quantity:
+            raise ValueError("exit fill does not match owned lot quantity")
+        for allocation in ownership:
+            lot = self._connection.execute(
+                """SELECT * FROM lots WHERE lot_id = ? AND cohort_id = ?
+                   AND ticker = ? AND direction = ?""",
+                (allocation["lot_id"], self.cohort_id, ticker, direction),
+            ).fetchone()
+            close_qty = int(allocation["quantity"])
+            if lot is None or int(lot["open_qty"]) < close_qty:
+                raise ValueError(
+                    f"exit fill has insufficient owned lot {allocation['lot_id']}"
+                )
+            allocations.append((lot, close_qty))
         realized_total = Decimal("0")
         for lot, close_qty in allocations:
             lot_open_qty = int(lot["open_qty"])
@@ -1727,6 +1824,16 @@ class LedgerBookMixin:
                 persist_all=persist_all,
                 max_fetch_age=max_fetch_age,
             )
+
+    def record_candidate_marks(self, bars: Mapping[str, MarketBar]) -> None:
+        """Persist already-validated raw unadjusted candidate bars idempotently."""
+        if not bars:
+            return
+        with self.transaction():
+            for ticker, bar in sorted(bars.items()):
+                if bar.adjusted:
+                    raise MissingMarkError(f"candidate mark must be raw/unadjusted for {ticker}")
+                self._insert_mark(ticker, bar)
 
     def read_marks(self, session: date) -> dict[str, MarketBar]:
         """Read all persisted raw unadjusted marks for ``session``."""
@@ -1871,11 +1978,7 @@ class LedgerBookMixin:
             if row["price_rule"] == "resting_stop":
                 cooling.add(self._ticker_for_intent(str(row["intent_id"])))
                 continue
-            meta = (
-                _decode_intent_meta(row["meta_json"])
-                if "meta_json" in row.keys()
-                else {}
-            )
+            meta = _decode_intent_meta(row["meta_json"])
             exit_reason = meta.get("exit_reason")
             if (
                 isinstance(exit_reason, str)
@@ -1889,6 +1992,8 @@ class LedgerBookMixin:
         session: date,
         prices: Mapping[str, Decimal],
         actions: tuple[CorporateAction, ...] = (),
+        *,
+        split_reference_prices: Mapping[str | tuple[str, date], Decimal] | None = None,
     ) -> Decimal:
         """Compute exact pre-fill opening equity with session splits and ex-date dividends."""
         summary = self._accounting_summary()
@@ -1935,7 +2040,10 @@ class LedgerBookMixin:
                             action, unapplied_splits
                         )
                         cil_price = self._resolve_split_cil_price(
-                            action, session, prices, later_ratio
+                            action,
+                            session,
+                            split_reference_prices if split_reference_prices is not None else prices,
+                            later_ratio,
                         )
                         if cil_price is None:
                             raise ValueError(
@@ -1956,8 +2064,15 @@ class LedgerBookMixin:
         session: date,
         prices: Mapping[str, Decimal],
         actions: tuple[CorporateAction, ...] = (),
+        *,
+        split_reference_prices: Mapping[str | tuple[str, date], Decimal] | None = None,
     ) -> Decimal:
-        equity = self.compute_opening_equity(session, prices, actions)
+        equity = self.compute_opening_equity(
+            session,
+            prices,
+            actions,
+            split_reference_prices=split_reference_prices,
+        )
         self._session_opening_equity[session] = equity
         return equity
 
@@ -2557,18 +2672,13 @@ class LedgerBookMixin:
             *values,
             bool(row["valid"]),
             row["invalid_reason"],
-            _decimal(row["dividend_receivable"])
-            if "dividend_receivable" in row.keys()
-            else Decimal(0),
+            _decimal(row["dividend_receivable"]),
         )
 
     def _benchmark_from_row(self, row: sqlite3.Row) -> BenchmarkObservation:
-        cohort_id = (
-            row["cohort_id"] if "cohort_id" in row.keys() else self.cohort_id
-        )
         return BenchmarkObservation(
             row["observation_id"],
-            cohort_id,
+            self.cohort_id,
             row["epoch_id"],
             _date(row["session"]),
             row["symbol"],

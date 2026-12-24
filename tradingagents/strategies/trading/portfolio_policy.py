@@ -8,10 +8,11 @@ only to calculate historical volatility.
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from decimal import Decimal
-from math import isfinite, sqrt
+from math import floor, isfinite, sqrt
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
@@ -71,7 +72,6 @@ class PolicyPosition:
     sector: str
     strategy_tags: tuple[str, ...]
     risk_tags: tuple[str, ...]
-    annualized_volatility: float
 
     def __post_init__(self) -> None:
         """Prevent mutable tag collections from entering a frozen position."""
@@ -90,7 +90,6 @@ class PortfolioPolicyConfig:
     max_sector_exposure_pct: float
     max_strategy_exposure_pct: float
     max_event_cluster_exposure_pct: float
-    max_position_risk_contribution_pct: float
     short_eligible: bool
     max_short_exposure_pct: float
     max_single_short_pct: float
@@ -162,9 +161,6 @@ class PortfolioPolicyConfig:
                 max_event_cluster_exposure_pct=float(
                     profile.max_event_cluster_exposure_pct
                 ),
-                max_position_risk_contribution_pct=float(
-                    profile.max_position_risk_contribution_pct
-                ),
                 short_eligible=short_eligible,
                 max_short_exposure_pct=float(profile.max_short_exposure_pct),
                 max_single_short_pct=float(profile.max_single_short_pct),
@@ -203,6 +199,20 @@ class PortfolioRiskContext:
     consumed_event_keys: frozenset[str]
     config: PortfolioPolicyConfig
     require_borrow: bool = True
+    policy_enabled: bool = True
+    net_equity: Decimal | None = None
+    buying_power: Decimal | None = None
+    cash_decimal: Decimal | None = None
+    margin_used_decimal: Decimal | None = None
+    per_strategy_max: int | None = None
+    min_position_value: Decimal = Decimal("0")
+    daily_loss_limit_pct: float | None = None
+    daily_loss_equity: Decimal | None = None
+    session_realized_net: Decimal | None = None
+    max_drawdown_pct: float | None = None
+    high_water_mark: Decimal | None = None
+    cooling_tickers: frozenset[str] = frozenset()
+    pending_bp_used: Decimal = Decimal("0")
 
     def __post_init__(self) -> None:
         """Normalize direct construction to the same deep immutability contract."""
@@ -210,24 +220,6 @@ class PortfolioRiskContext:
         object.__setattr__(self, "pending_positions", tuple(self.pending_positions))
         object.__setattr__(self, "sectors", _immutable_mapping(self.sectors))
         volatility_evidence = _validated_volatility_evidence(self.annualized_volatility)
-        for position in self.positions + self.pending_positions:
-            ticker = _canonical_ticker(position.ticker)
-            expected = volatility_evidence.get(ticker)
-            if (
-                not isfinite(float(position.annualized_volatility))
-                or float(position.annualized_volatility) <= 0
-            ):
-                raise ValueError(
-                    f"annualized volatility for governed position {ticker} "
-                    "must be finite and positive"
-                )
-            if (
-                expected is not None
-                and float(position.annualized_volatility) != expected
-            ):
-                raise ValueError(
-                    f"annualized volatility evidence is inconsistent for {ticker}"
-                )
         object.__setattr__(
             self,
             "annualized_volatility",
@@ -253,6 +245,11 @@ class PortfolioRiskContext:
             "consumed_event_keys",
             frozenset(self.consumed_event_keys),
         )
+        object.__setattr__(
+            self,
+            "cooling_tickers",
+            frozenset(str(t) for t in self.cooling_tickers),
+        )
 
 
 @dataclass(frozen=True)
@@ -264,6 +261,17 @@ class PortfolioPolicyDecision:
     reason: str
     requested_weight: float
     approved_weight: float
+
+
+@dataclass(frozen=True)
+class SizingDecision:
+    """Authoritative whole-share sizing and hard-gate outcome."""
+
+    approved_qty: int
+    max_allowed_notional: Decimal
+    hard_rejected: bool
+    reason: str
+    trimmed_at_open: bool = False
 
 
 def annualized_volatility(
@@ -345,21 +353,27 @@ def build_annualized_volatility_evidence(
                 f"missing valid {lookback_sessions}-session volatility evidence "
                 f"for {ticker}"
             )
-        actual_sessions = tuple(normalized_session(value) for value in prices.index)
-        if len(set(actual_sessions)) != len(actual_sessions) or any(
+        raw_sessions = tuple(normalized_session(value) for value in prices.index)
+        if len(set(raw_sessions)) != len(raw_sessions) or any(
             later <= earlier
-            for earlier, later in zip(actual_sessions, actual_sessions[1:])
+            for earlier, later in zip(raw_sessions, raw_sessions[1:])
         ):
             raise ValueError(
                 f"invalid volatility session sequence for {ticker}: "
                 "sessions must be strictly increasing and unique"
             )
+        cutoff_session = expected[-1]
+        eligible_positions = [
+            idx for idx, sess in enumerate(raw_sessions) if sess <= cutoff_session
+        ]
+        actual_sessions = tuple(raw_sessions[idx] for idx in eligible_positions)
         if actual_sessions[-len(expected) :] != expected:
             raise ValueError(
                 f"invalid volatility session sequence for {ticker}: "
                 "sessions do not match the expected XNYS window"
             )
-        window = pd.to_numeric(closes, errors="coerce").tail(len(expected))
+        selected_positions = eligible_positions[-len(expected) :]
+        window = pd.to_numeric(closes.iloc[selected_positions], errors="coerce")
         values = tuple(float(value) for value in window)
         if len(values) != lookback_sessions + 1 or any(
             not isfinite(value) or value <= 0 for value in values
@@ -384,31 +398,9 @@ def build_annualized_volatility_evidence(
 def _position(
     row: Mapping[str, Any],
     portfolio_value: float,
-    price_cache: Mapping[str, pd.DataFrame],
-    config: PortfolioPolicyConfig,
-    annualized_volatility_evidence: Mapping[str, float] | None = None,
 ) -> PolicyPosition:
     ticker = str(row["ticker"])
-    evidence_ticker = _canonical_ticker(ticker)
     marked_value = float(row["marked_value"])
-    if annualized_volatility_evidence is not None:
-        try:
-            volatility = annualized_volatility_evidence[evidence_ticker]
-        except KeyError as exc:
-            raise ValueError(
-                "missing annualized volatility evidence for governed ticker "
-                f"{evidence_ticker}"
-            ) from exc
-    else:
-        volatility = (
-            annualized_volatility(
-                price_cache[ticker],
-                lookback_sessions=config.volatility_lookback_sessions,
-                floor=config.annualized_volatility_floor,
-            )
-            if ticker in price_cache
-            else config.annualized_volatility_floor
-        )
     return PolicyPosition(
         ticker=ticker,
         direction=str(row.get("direction", "long")),
@@ -416,7 +408,6 @@ def _position(
         sector=str(row.get("sector", "Unknown")),
         strategy_tags=tuple(str(tag) for tag in row.get("strategy_tags", ())),
         risk_tags=tuple(str(tag) for tag in row.get("risk_tags", ())),
-        annualized_volatility=volatility,
     )
 
 
@@ -436,6 +427,20 @@ def build_portfolio_risk_context(
     config: PortfolioPolicyConfig,
     sectors: Mapping[str, str] | None = None,
     require_borrow: bool = True,
+    policy_enabled: bool = True,
+    net_equity: Decimal | None = None,
+    buying_power: Decimal | None = None,
+    cash_decimal: Decimal | None = None,
+    margin_used_decimal: Decimal | None = None,
+    per_strategy_max: int | None = None,
+    min_position_value: Decimal = Decimal("0"),
+    daily_loss_limit_pct: float | None = None,
+    daily_loss_equity: Decimal | None = None,
+    session_realized_net: Decimal | None = None,
+    max_drawdown_pct: float | None = None,
+    high_water_mark: Decimal | None = None,
+    cooling_tickers: Iterable[str] = (),
+    pending_bp_used: Decimal = Decimal("0"),
 ) -> PortfolioRiskContext:
     """Build an immutable prospective-book context from authoritative marks."""
     if portfolio_value <= 0:
@@ -450,14 +455,8 @@ def build_portfolio_risk_context(
         else None
     )
 
-    current = tuple(
-        _position(row, portfolio_value, cache, config, explicit_evidence)
-        for row in current_rows
-    )
-    pending = tuple(
-        _position(row, portfolio_value, cache, config, explicit_evidence)
-        for row in pending_rows
-    )
+    current = tuple(_position(row, portfolio_value) for row in current_rows)
+    pending = tuple(_position(row, portfolio_value) for row in pending_rows)
     all_positions = current + pending
     sector_map = {p.ticker: p.sector for p in all_positions}
     sector_map.update(
@@ -467,14 +466,13 @@ def build_portfolio_risk_context(
         volatility_map = explicit_evidence
     else:
         volatility_map = {
-            _canonical_ticker(p.ticker): p.annualized_volatility for p in all_positions
-        }
-        for ticker, prices in cache.items():
-            volatility_map[_canonical_ticker(ticker)] = annualized_volatility(
+            _canonical_ticker(ticker): annualized_volatility(
                 prices,
                 lookback_sessions=config.volatility_lookback_sessions,
                 floor=config.annualized_volatility_floor,
             )
+            for ticker, prices in cache.items()
+        }
     return PortfolioRiskContext(
         portfolio_value=float(portfolio_value),
         cash=float(cash),
@@ -495,6 +493,20 @@ def build_portfolio_risk_context(
         consumed_event_keys=frozenset(str(key) for key in consumed_event_keys),
         config=config,
         require_borrow=bool(require_borrow),
+        policy_enabled=bool(policy_enabled),
+        net_equity=net_equity,
+        buying_power=buying_power,
+        cash_decimal=cash_decimal,
+        margin_used_decimal=margin_used_decimal,
+        per_strategy_max=per_strategy_max,
+        min_position_value=min_position_value,
+        daily_loss_limit_pct=daily_loss_limit_pct,
+        daily_loss_equity=daily_loss_equity,
+        session_realized_net=session_realized_net,
+        max_drawdown_pct=max_drawdown_pct,
+        high_water_mark=high_water_mark,
+        cooling_tickers=frozenset(str(t) for t in cooling_tickers),
+        pending_bp_used=pending_bp_used,
     )
 
 
@@ -570,10 +582,20 @@ class PortfolioPolicy:
         self,
         recommendations: list["TradeRecommendation"],
         context: PortfolioRiskContext,
+        *,
+        reference_prices: Mapping[str, Decimal] | None = None,
+        cost_fn: Callable[[int, Decimal, str], Decimal] | None = None,
     ) -> tuple[list["TradeRecommendation"], tuple[PortfolioPolicyDecision, ...]]:
-        """Return constrained recommendations plus deterministic audit decisions."""
+        """Return constrained recommendations plus deterministic audit decisions.
+
+        When ``reference_prices`` is supplied (live staging), delegates whole-share
+        sizing to ``size_order`` so zero-share / sub-floor skips never consume a
+        ``max_positions`` slot and records them in ``self.last_sizing_skips``.
+        """
         accepted: list["TradeRecommendation"] = []
         decisions: list[PortfolioPolicyDecision] = []
+        self.last_sizing_skips: list[dict[str, Any]] = []
+        self.last_sizing_decisions: dict[str, SizingDecision] = {}
         working = context
         for recommendation in recommendations:
             requested = self.target_weight(recommendation, working)
@@ -586,13 +608,8 @@ class PortfolioPolicy:
                 )
                 decisions.append(
                     PortfolioPolicyDecision(
-                        recommendation.ticker,
-                        recommendation.direction,
-                        recommendation.event_key,
-                        "rejected",
-                        reject_reason,
-                        requested,
-                        0.0,
+                        recommendation.ticker, recommendation.direction, recommendation.event_key,
+                        "rejected", reject_reason, requested, 0.0,
                     )
                 )
                 continue
@@ -600,41 +617,286 @@ class PortfolioPolicy:
             trimmed = weight + self._EPSILON < requested
             approved_weight = round(weight, 8) if trimmed else requested
             if trimmed and approved_weight >= requested:
-                from math import floor
-
                 approved_weight = floor(weight * 1e8) / 1e8
-            # A positive cap residual can round to zero at approval precision.
             if weight <= self._EPSILON or approved_weight <= self._EPSILON:
                 decisions.append(
                     PortfolioPolicyDecision(
-                        recommendation.ticker,
-                        recommendation.direction,
-                        recommendation.event_key,
-                        "rejected",
-                        reason,
-                        requested,
-                        0.0,
+                        recommendation.ticker, recommendation.direction, recommendation.event_key,
+                        "rejected", reason, requested, 0.0,
                     )
                 )
                 continue
-            constrained = replace(
-                recommendation,
-                position_size_pct=approved_weight,
-            )
+            constrained = replace(recommendation, position_size_pct=approved_weight)
+            bp_delta = Decimal("0")
+            if reference_prices is not None and recommendation.ticker in reference_prices:
+                ref_px = reference_prices[recommendation.ticker]
+                sd = self.size_order(constrained, working, ref_px, cost_fn=cost_fn)
+                if sd.approved_qty <= 0:
+                    decisions.append(
+                        PortfolioPolicyDecision(
+                            recommendation.ticker, recommendation.direction, recommendation.event_key,
+                            "rejected", sd.reason, requested, 0.0,
+                        )
+                    )
+                    if sd.reason.startswith(("zero_share_truncation", "sub_floor_notional", "min_position_value")):
+                        self.last_sizing_skips.append(
+                            {
+                                "ticker": recommendation.ticker,
+                                "direction": recommendation.direction,
+                                "reason": sd.reason,
+                                "reference_close": float(ref_px),
+                                "min_position_value": float(working.min_position_value),
+                            }
+                        )
+                    continue
+                self.last_sizing_decisions[recommendation.ticker] = sd
+                net_eq = working.net_equity if working.net_equity is not None else Decimal(str(working.portfolio_value))
+                raw_qty = int((net_eq * Decimal(str(approved_weight))) // ref_px)
+                if sd.approved_qty < raw_qty and net_eq > 0:
+                    adj_w = min(
+                        approved_weight,
+                        float((Decimal(sd.approved_qty) * ref_px) / net_eq),
+                    )
+                    constrained = replace(constrained, position_size_pct=adj_w)
+                    if not trimmed:
+                        trimmed = True
+                        reason = sd.reason or "costed_notional_cap"
+                side = "short" if constrained.direction == "short" else "buy"
+                short_dep = max(Decimal(str(working.config.margin_requirement)) - Decimal("1"), Decimal("0"))
+                pos_val = Decimal(sd.approved_qty) * ref_px
+                e_cost = cost_fn(sd.approved_qty, ref_px, side) if cost_fn is not None else Decimal("0")
+                bp_delta = (pos_val * short_dep if side == "short" else pos_val) + e_cost
             accepted.append(constrained)
             decisions.append(
                 PortfolioPolicyDecision(
-                    recommendation.ticker,
-                    recommendation.direction,
-                    recommendation.event_key,
-                    "trimmed" if trimmed else "accepted",
-                    reason if trimmed else "accepted",
-                    requested,
-                    float(constrained.position_size_pct),
+                    recommendation.ticker, recommendation.direction, recommendation.event_key,
+                    "trimmed" if trimmed else "accepted", reason if trimmed else "accepted",
+                    requested, float(constrained.position_size_pct),
                 )
             )
             working = self._with_pending(working, constrained)
+            if bp_delta > 0:
+                working = replace(working, pending_bp_used=working.pending_bp_used + bp_delta)
         return accepted, tuple(decisions)
+
+    @staticmethod
+    def _require_finite_decimal(value: Decimal, label: str) -> None:
+        if not isinstance(value, Decimal) or not value.is_finite():
+            raise ValueError(f"{label} must be a finite Decimal")
+
+    @staticmethod
+    def _require_nonneg_decimal(value: Decimal, label: str) -> None:
+        if not isinstance(value, Decimal) or not value.is_finite() or value < 0:
+            raise ValueError(f"{label} must be finite and non-negative")
+
+    def size_order(
+        self,
+        recommendation: "TradeRecommendation",
+        context: PortfolioRiskContext,
+        reference_price: Decimal,
+        *,
+        cost_fn: Callable[[int, Decimal, str], Decimal] | None = None,
+        max_qty: int | None = None,
+        staged_notional: Decimal | None = None,
+        adverse_gap_pct: float | None = None,
+        staged_cap_notional: Decimal | None = None,
+        prior_strategy_counts: Mapping[str, int] | None = None,
+    ) -> SizingDecision:
+        """Pure, ledger-free hard-gate enforcement, costed whole-share sizing & T+1 open trim."""
+        if not isinstance(reference_price, Decimal) or not reference_price.is_finite() or reference_price <= 0:
+            raise ValueError("reference_price must be a positive finite Decimal")
+        net_equity = context.net_equity if context.net_equity is not None else Decimal(str(context.portfolio_value))
+        cash_dec = context.cash_decimal if context.cash_decimal is not None else Decimal(str(context.cash))
+        margin_dec = context.margin_used_decimal if context.margin_used_decimal is not None else Decimal(str(context.margin_used))
+        buying_power = context.buying_power
+        self._require_finite_decimal(net_equity, "authoritative net_equity")
+        self._require_finite_decimal(cash_dec, "authoritative cash")
+        self._require_nonneg_decimal(margin_dec, "authoritative margin_used")
+        self._require_nonneg_decimal(context.pending_bp_used, "pending_bp_used")
+        if buying_power is not None:
+            self._require_finite_decimal(buying_power, "authoritative buying_power")
+        if context.high_water_mark is not None:
+            self._require_nonneg_decimal(context.high_water_mark, "authoritative high_water_mark")
+
+        side = "short" if recommendation.direction == "short" else "buy"
+        short_deposit = max(Decimal(str(context.config.margin_requirement)) - Decimal("1"), Decimal("0"))
+        book = context.positions + context.pending_positions
+        rec_strats = recommendation.strategy_tags or tuple(recommendation.contributing_strategies)
+
+        # 1. Hard gates first (never trimmable).
+        if adverse_gap_pct is not None and float(adverse_gap_pct) > context.config.max_open_chase_pct + self._EPSILON:
+            return SizingDecision(
+                0, Decimal("0"), True,
+                f"max_open_chase_pct: overnight gap {adverse_gap_pct:.2%} > {context.config.max_open_chase_pct:.2%}",
+            )
+        if net_equity <= 0 or (buying_power is not None and buying_power < 0):
+            return SizingDecision(
+                0, Decimal("0"), True, "collateral_deficiency: insufficient costed buying power"
+            )
+        if not context.policy_enabled and recommendation.direction == "short" and not context.config.short_eligible:
+            return SizingDecision(0, Decimal("0"), True, "portfolio_policy:short_ineligible")
+        if context.per_strategy_max is not None:
+            for strat in rec_strats:
+                cnt = (
+                    int(prior_strategy_counts.get(strat, 0))
+                    if prior_strategy_counts is not None
+                    else sum(1 for p in book if strat in p.strategy_tags)
+                )
+                if cnt >= context.per_strategy_max:
+                    return SizingDecision(0, Decimal("0"), True, f"per_strategy_max: {strat} has {cnt}/{context.per_strategy_max}")
+        if recommendation.ticker in context.cooling_tickers:
+            return SizingDecision(0, Decimal("0"), True, f"cooldown: {recommendation.ticker} stopped out recently")
+
+        def _check_equity_hard_gates(eff_eq: Decimal) -> str | None:
+            if context.daily_loss_limit_pct is not None and context.session_realized_net is not None:
+                losses = max(-context.session_realized_net, Decimal("0"))
+                loss_base = context.daily_loss_equity if context.daily_loss_equity is not None else eff_eq
+                if losses > 0 and losses >= loss_base * Decimal(str(context.daily_loss_limit_pct)):
+                    return f"daily_loss_limit: ${float(losses):.0f} losses today"
+            if context.max_drawdown_pct is not None and context.high_water_mark is not None and context.high_water_mark > 0:
+                dd = (context.high_water_mark - eff_eq) / context.high_water_mark
+                if dd >= Decimal(str(context.max_drawdown_pct)):
+                    return f"max_drawdown: {float(dd):.1%} >= {context.max_drawdown_pct:.0%}"
+            return None
+
+        if (eq_err := _check_equity_hard_gates(net_equity)) is not None:
+            return SizingDecision(0, Decimal("0"), True, eq_err)
+
+        def _cap_at(
+            eff_eq: Decimal, eff_cash: Decimal, eff_bp: Decimal | None,
+        ) -> tuple[Decimal, Decimal | None, bool, str]:
+            """Return ``(eff_cap, exposure_cap, hard_rejected, exposure_reason)``."""
+            bounds: list[Decimal] = []
+            exp_cap: Decimal | None = None
+            exp_reason = ""
+            if eff_bp is not None:
+                avail_bp = eff_bp - context.pending_bp_used
+                if side == "short":
+                    if short_deposit > 0:
+                        bounds.append(avail_bp / short_deposit)
+                    elif avail_bp < 0:
+                        bounds.append(Decimal("0"))
+                else:
+                    bounds.append(avail_bp)
+            if context.policy_enabled:
+                if eff_eq <= 0:
+                    return Decimal("0"), Decimal("0"), True, "collateral_deficiency: insufficient costed buying power"
+                scale = context.portfolio_value / float(eff_eq)
+                s_ctx = replace(
+                    context,
+                    cash=float(eff_cash),
+                    portfolio_value=float(eff_eq),
+                    margin_used=float(margin_dec),
+                    positions=tuple(replace(p, weight=p.weight * scale) for p in context.positions),
+                    pending_positions=tuple(replace(p, weight=p.weight * scale) for p in context.pending_positions),
+                )
+                allowed_w, pol_reason = self._max_allowed_weight(recommendation, s_ctx)
+                if allowed_w <= self._EPSILON and self.is_hard_rejection(pol_reason):
+                    return Decimal("0"), Decimal("0"), True, f"portfolio_policy:{pol_reason}"
+                exp_cap = Decimal(str(allowed_w)) * eff_eq
+                exp_reason = f"portfolio_policy:{pol_reason}"
+                bounds.append(exp_cap)
+            if not bounds:
+                return eff_eq, exp_cap, False, exp_reason
+            return max(Decimal("0"), min(bounds)), exp_cap, False, exp_reason
+
+        max_at_marked, exp_at_marked, marked_hard, marked_reason = _cap_at(net_equity, cash_dec, buying_power)
+        if marked_hard:
+            return SizingDecision(0, Decimal("0"), True, marked_reason)
+
+        def _eval_qty(qty: int) -> tuple[bool, bool, str, Decimal]:
+            """Return ``(ok, hard_rejected, reason, eff_max_notional)``."""
+            pos_val = reference_price * qty
+            entry_cost = cost_fn(qty, reference_price, side) if cost_fn is not None else Decimal("0")
+            eff_eq = net_equity - entry_cost
+            eff_cash = cash_dec - entry_cost
+            eff_bp = (buying_power - entry_cost) if buying_power is not None else None
+            if eff_eq <= 0 or (eff_bp is not None and eff_bp < 0):
+                return False, True, "collateral_deficiency: insufficient costed buying power", Decimal("0")
+            if (err := _check_equity_hard_gates(eff_eq)) is not None:
+                return False, True, err, Decimal("0")
+            # For buys, tested_exposure already includes entry_cost (pos_val + entry_cost), so pass
+            # pre-cost cash_dec to avoid double-counting entry_cost in cash_reserve; shorts compare
+            # 1.0x pos_val against margin_cash_buffer so they keep post-cost eff_cash.
+            cap_cash = cash_dec if side == "buy" else eff_cash
+            eff_cap, exp_cap, is_hard, exp_reason = _cap_at(eff_eq, cap_cash, eff_bp)
+            if is_hard:
+                return False, True, exp_reason, Decimal("0")
+            if exp_cap is not None:
+                # Exposure cap: buy enforces costed notional, short enforces 1.0x notional.
+                tested_exposure = pos_val + entry_cost if side == "buy" else pos_val
+                if tested_exposure > exp_cap + Decimal("1e-9") * eff_eq:
+                    return False, False, exp_reason, eff_cap
+            if eff_bp is not None:
+                avail_bp = eff_bp - context.pending_bp_used
+                req_bp = pos_val * short_deposit if side == "short" else pos_val
+                if req_bp > avail_bp:
+                    return (
+                        False, False,
+                        f"buying_power: need ${float(req_bp):.0f}, have ${float(avail_bp):.0f} after pending entries",
+                        eff_cap,
+                    )
+            if context.min_position_value > 0 and pos_val < context.min_position_value:
+                msg = (
+                    f"min_position_value: ${float(pos_val):.0f} < ${float(context.min_position_value):.0f}"
+                    if max_qty is not None
+                    else f"sub_floor_notional: min_position_value: staged notional ${pos_val:.2f} < floor ${context.min_position_value:.2f}"
+                )
+                return False, True, msg, eff_cap
+            return True, False, "", eff_cap
+
+        # 2. Fresh staging mode (max_qty is None): whole-share floor bounded by target_weight & caps.
+        if max_qty is None:
+            req_w = self.target_weight(recommendation, context)
+            if req_w <= self._EPSILON:
+                return SizingDecision(0, max_at_marked, True, "portfolio_policy:nonpositive_weight")
+            raw_target_notional = net_equity * Decimal(str(req_w))
+            target_notional = min(raw_target_notional, max_at_marked)
+            trim_reason = ""
+            if max_at_marked + Decimal("1e-9") < raw_target_notional:
+                if exp_at_marked is None or max_at_marked + Decimal("1e-9") < exp_at_marked:
+                    trim_reason = "buying_power"
+                else:
+                    trim_reason = marked_reason or "costed_notional_cap"
+            qty = int(target_notional // reference_price)
+            if qty <= 0:
+                return SizingDecision(0, max_at_marked, False, "zero_share_truncation: approved recommendation sizes to zero shares")
+            while qty > 0:
+                ok, is_hard, fail_r, _ = _eval_qty(qty)
+                if ok:
+                    return SizingDecision(qty, max_at_marked, False, trim_reason)
+                if is_hard:
+                    return SizingDecision(0, max_at_marked, True, fail_r)
+                trim_reason = fail_r
+                qty -= 1
+            return SizingDecision(0, max_at_marked, False, "zero_share_truncation: approved recommendation sizes to zero shares")
+
+        # 3. T+1 open execution mode (max_qty provided): validate or guard-trimmed open execution.
+        if max_qty <= 0:
+            return SizingDecision(0, max_at_marked, True, "zero_share_truncation: requested quantity <= 0")
+        ok, is_hard, fail_r, _ = _eval_qty(max_qty)
+        if ok:
+            return SizingDecision(max_qty, max_at_marked, False, "", trimmed_at_open=False)
+        if is_hard:
+            return SizingDecision(0, max_at_marked, True, fail_r, trimmed_at_open=False)
+
+        effective_stage_cap = (
+            max(staged_cap_notional, max_at_marked)
+            if staged_cap_notional is not None
+            else max_at_marked
+        )
+        if staged_notional is None or staged_notional > effective_stage_cap + Decimal("1e-6"):
+            return SizingDecision(0, max_at_marked, False, fail_r, trimmed_at_open=False)
+
+        fill_qty = min(max_qty - 1, int(max_at_marked // reference_price))
+        while fill_qty >= 1:
+            t_ok, t_hard, t_reason, _ = _eval_qty(fill_qty)
+            if t_ok:
+                return SizingDecision(fill_qty, max_at_marked, False, fail_r or "costed_notional_cap", trimmed_at_open=True)
+            if t_hard:
+                return SizingDecision(0, max_at_marked, True, t_reason, trimmed_at_open=False)
+            fill_qty -= 1
+        return SizingDecision(0, max_at_marked, False, fail_r or "max_position_pct: trimmed below 1 share", trimmed_at_open=False)
 
     def validate(
         self,
@@ -826,7 +1088,6 @@ class PortfolioPolicy:
         context: PortfolioRiskContext,
         recommendation: "TradeRecommendation",
     ) -> PortfolioRiskContext:
-        cfg = context.config
         position = PolicyPosition(
             ticker=recommendation.ticker,
             direction=recommendation.direction,
@@ -835,13 +1096,6 @@ class PortfolioPolicy:
             strategy_tags=recommendation.strategy_tags
             or tuple(recommendation.contributing_strategies),
             risk_tags=recommendation.risk_tags,
-            annualized_volatility=max(
-                context.annualized_volatility.get(
-                    recommendation.ticker,
-                    cfg.annualized_volatility_floor,
-                ),
-                cfg.annualized_volatility_floor,
-            ),
         )
         return replace(
             context,

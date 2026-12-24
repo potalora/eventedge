@@ -1,8 +1,10 @@
-from datetime import UTC, date, datetime
+from datetime import date, datetime, timezone
+
+UTC = timezone.utc
 
 import pytest
 
-from tradingagents.strategies.orchestration.trading_calendar import XNYSCalendar
+from tradingagents.strategies.trading_calendar import XNYSCalendar
 
 
 def test_next_session_skips_mlk_holiday() -> None:
@@ -50,6 +52,6 @@ def test_held_session_rejects_nonpositive_window() -> None:
     ],
 )
 def test_exchange_date_uses_new_york_without_silent_catchup(instant, expected):
-    from tradingagents.strategies.orchestration import trading_calendar
+    from tradingagents.strategies import trading_calendar
 
     assert trading_calendar.exchange_date(datetime.fromisoformat(instant)).isoformat() == expected

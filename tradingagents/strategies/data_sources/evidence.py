@@ -6,7 +6,7 @@ from .fetch_errors import SourceFetchError
 
 
 def current_session_date() -> str:
-    from tradingagents.strategies.orchestration.trading_calendar import exchange_date
+    from tradingagents.strategies.trading_calendar import exchange_date
     return exchange_date().isoformat()
 
 

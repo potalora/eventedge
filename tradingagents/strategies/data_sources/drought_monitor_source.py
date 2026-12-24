@@ -8,7 +8,6 @@ API docs: https://droughtmonitor.unl.edu/DmData/DataDownload/WebServiceInfo.aspx
 from __future__ import annotations
 
 from contextlib import nullcontext
-import copy
 import json
 import logging
 import time
@@ -44,7 +43,9 @@ def _published_observation_start(end: str) -> str:
     """
     eastern = ZoneInfo("America/New_York")
     reference = datetime.combine(datetime.strptime(end, "%Y-%m-%d").date(), day_time.max, eastern)
-    cutoff = min(reference, datetime.fromisoformat(acquisition_time()).astimezone(eastern))
+    raw_acq = acquisition_time().strip()
+    norm_acq = f"{raw_acq[:-1]}+00:00" if raw_acq.endswith(("Z", "z")) else raw_acq
+    cutoff = min(reference, datetime.fromisoformat(norm_acq).astimezone(eastern))
     release_date = cutoff.date() - timedelta(days=(cutoff.weekday() - 3) % 7)
     release = datetime.combine(release_date, day_time(8, 30), eastern)
     if cutoff < release:
@@ -59,7 +60,7 @@ class DroughtMonitorSource:
     requires_api_key: bool = False
 
     def __init__(self) -> None:
-        self._cache: dict[tuple[tuple[str, ...], str, str, str | None], dict[str, dict[str, Any]]] = {}
+        pass
 
     def fetch(self, params: dict[str, Any]) -> dict[str, Any]:
         method = params.get("method", "drought_severity")
@@ -110,11 +111,6 @@ class DroughtMonitorSource:
         if start is None:
             start = _published_observation_start(end)
 
-        cache_key = (tuple(states), start, end, vintage_as_of)
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            return copy.deepcopy(cached)
-
         # Convert dates to API format (M/d/yyyy)
         start_fmt = datetime.strptime(start, "%Y-%m-%d").strftime("%-m/%-d/%Y")
         end_fmt = datetime.strptime(end, "%Y-%m-%d").strftime("%-m/%-d/%Y")
@@ -132,18 +128,34 @@ class DroughtMonitorSource:
             else nullcontext()
         )
         with budget_ctx:
+            body_chunks: list[bytes] = []
+
+            def _read_body(resp: Any) -> None:
+                body_chunks[:] = [
+                    read_bounded_response(
+                        resp, provider="drought_monitor", max_bytes=8 * 1024 * 1024
+                    )
+                ]
+
             response = provider_request(
                 "drought_monitor",
                 "GET",
                 BASE_URL,
                 operation="severity",
+                response_validator=_read_body,
                 params=params,
                 headers={"Accept": "application/json"},
-                timeout=60,
+                timeout=(5.0, 15.0),
                 stream=True,
             )
             try:
-                raw = read_bounded_response(response, provider="drought_monitor", max_bytes=8 * 1024 * 1024)
+                raw = (
+                    body_chunks[0]
+                    if body_chunks
+                    else read_bounded_response(
+                        response, provider="drought_monitor", max_bytes=8 * 1024 * 1024
+                    )
+                )
                 data = json.loads(raw)
                 if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
                     raise ValueError("invalid drought schema")
@@ -190,54 +202,7 @@ class DroughtMonitorSource:
         if invalid:
             raise SourceFetchError("Drought Monitor records invalid", reason_code="invalid_response",
                                    partial_data={"states": result})
-        self._cache[cache_key] = copy.deepcopy(result)
         return result
-
-    def fetch_composite_score(
-        self,
-        states: list[str] | None = None,
-        date: str | None = None,
-        *, vintage_as_of: str | None = None,
-    ) -> float:
-        """Compute a single 0-4 weighted drought score across ag states.
-
-        Score = average across states of:
-            (D0*0 + D1*1 + D2*2 + D3*3 + D4*4) / 100
-
-        0 = no drought, 4 = entire region in exceptional drought.
-
-        Args:
-            states: State abbreviations (default: DEFAULT_AG_STATES).
-            date: Target date YYYY-MM-DD (default: today).
-
-        Returns:
-            Composite drought score (float, 0.0-4.0).
-        """
-        states = states or DEFAULT_AG_STATES
-        if date is None:
-            date = current_session_date()
-
-        options = {'vintage_as_of': vintage_as_of} if vintage_as_of is not None else {}
-        severity = self.fetch_drought_severity(states, end=date, **options)
-
-        if not severity:
-            raise SourceFetchError("Drought Monitor observations unavailable", reason_code="invalid_response")
-
-        scores = []
-        for state_data in severity.values():
-            state_score = (
-                state_data.get("D0", 0) * 0
-                + state_data.get("D1", 0) * 1
-                + state_data.get("D2", 0) * 2
-                + state_data.get("D3", 0) * 3
-                + state_data.get("D4", 0) * 4
-            ) / 100.0
-            scores.append(state_score)
-
-        return round(sum(scores) / len(scores), 3)
-
-    def clear_cache(self) -> None:
-        self._cache.clear()
 
     def _dispatch_severity(self, params: dict[str, Any]) -> dict[str, Any]:
         states = params.get("states", DEFAULT_AG_STATES)
@@ -247,7 +212,19 @@ class DroughtMonitorSource:
         return {"states": severity}
 
     def _dispatch_composite(self, params: dict[str, Any]) -> dict[str, Any]:
-        states = params.get("states", DEFAULT_AG_STATES)
-        date = params.get("date")
-        score = self.fetch_composite_score(states, date)
-        return {"composite_score": score}
+        states = params.get("states") or DEFAULT_AG_STATES
+        end = params.get("date") or current_session_date()
+        severity = self.fetch_drought_severity(states, end=end)
+        if not severity:
+            raise SourceFetchError("Drought Monitor observations unavailable", reason_code="invalid_response")
+        scores = [
+            (
+                row.get("D1", 0) * 1
+                + row.get("D2", 0) * 2
+                + row.get("D3", 0) * 3
+                + row.get("D4", 0) * 4
+            )
+            / 100.0
+            for row in severity.values()
+        ]
+        return {"composite_score": round(sum(scores) / len(scores), 3)}

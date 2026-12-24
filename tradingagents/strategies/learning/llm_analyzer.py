@@ -132,7 +132,7 @@ class LLMAnalyzer:
         with self._client_lock:
             if self._client is None:
                 try:
-                    from tradingagents.strategies.llm_utils import (
+                    from tradingagents.strategies.data_sources.llm_utils import (
                         GeminiClient,
                         model_provider,
                     )
@@ -164,7 +164,7 @@ class LLMAnalyzer:
         self, system: str, user: str, max_tokens: int = 4096, *, role: str = "thesis"
     ) -> AnalysisResult:
         """Make one thread-safe Gemini call and return an immutable ``AnalysisResult``."""
-        from tradingagents.strategies.llm_utils import (
+        from tradingagents.strategies.data_sources.llm_utils import (
             call_analysis_model,
             current_response_memo,
             model_provider,

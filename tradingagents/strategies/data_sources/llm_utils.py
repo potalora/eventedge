@@ -15,10 +15,10 @@ from typing import Any
 
 import httpx
 
-from .data_sources.fetch_errors import SourceFetchError
-from .data_sources.request_policy import read_bounded_response
+from .fetch_errors import SourceFetchError
 from .http_client import build_timeout, get_http_client
-from .runtime_deadline import (
+from .request_policy import read_bounded_response
+from ..runtime_deadline import (
     ModelDeadlineExceeded,
     ModelTransportError,
     extract_error_metadata,
@@ -258,6 +258,8 @@ def _call_gemini_direct(
         except SourceFetchError as exc:
             if exc.reason_code == "timeout":
                 raise TimeoutError("model_deadline_exhausted") from None
+            if exc.reason_code == "transport_error":
+                raise httpx.ReadError(str(exc)) from None
             if exc.reason_code == "invalid_response":
                 raise GeminiTransportError("response_too_large", status_code=200, response=resp) from None
             raise GeminiTransportError("provider_error", status_code=None, response=resp) from None

@@ -8,6 +8,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import time
 from typing import Any
 
 import pytest
@@ -15,13 +16,11 @@ import pytest
 from tradingagents.strategies.config import CohortConfig, GenerationConfig, RiskDisciplineConfig
 from tradingagents.strategies.execution import Fill, MarketBar, OrderIntent, SignalRecord
 from tradingagents.strategies.metrics.health import classify_strategy_run
-from tradingagents.strategies.metrics.store import MetricStore
 from tradingagents.strategies.orchestration.daily_pipeline import (
     DailyRunner,
-    DailyRunState,
     _deterministic_source_coverage,
 )
-from tradingagents.strategies.orchestration.event_identity import ACTIVE_STRATEGY_NAMES
+from tradingagents.strategies.event_identity import ACTIVE_STRATEGY_NAMES
 from tradingagents.strategies.orchestration.operational_report import (
     EXPECTED_COHORTS,
     build_operational_report,
@@ -32,7 +31,7 @@ from tradingagents.strategies.orchestration.operational_report import (
     render_operational_report,
     write_operational_report,
 )
-from tradingagents.strategies.orchestration.trading_calendar import next_session
+from tradingagents.strategies.trading_calendar import next_session
 from tradingagents.strategies.state.generation_db import GENERATION_DB_FILENAME, GenerationDB
 
 GEN_ID = "gen_inv"
@@ -562,12 +561,12 @@ def test_deterministic_source_coverage_strips_nested_noaa_volatile_fields_for_re
     assert cov_miss["files"][0]["cache_hit"] == "miss"
 
     db = GenerationDB(tmp_path / GENERATION_DB_FILENAME)
+    db.initialize()
     try:
-        store = MetricStore(db)
         for cov in (cov_miss, cov_daily):
             rec = classify_strategy_run(epoch_id=EPOCH, session=date(2027, 4, 2), policy_id="foundation-30d", strategy="weather_ag", data_sources=("noaa",), candidates=[], provider_errors={}, exception=None)
             rec.evidence["source_coverage"] = {"noaa": _deterministic_source_coverage(cov)}
-            store.save_strategy_health(rec)
+            db.save_strategy_health(rec)
     finally:
         db.close()
 
@@ -609,16 +608,20 @@ def test_stage_cohort_persists_lowercase_exit_reason_in_order_intents_meta_json(
         bars = {t: MarketBar(t, session, Decimal("94"), Decimal("100"), Decimal("93"), Decimal("94"), "fixture", cutoff, False) for t in ("AAA", "BBB", "CCC")}
         book.marked_account = book.ledger.mark(session, bars, epoch.epoch_id, cutoff)
         book.ledger.connection.execute("INSERT INTO session_runs VALUES ('sr1', ?, ?, 1, '', ?, ?)", (book.ledger.cohort_id, session.isoformat(), cutoff.isoformat(), cutoff.isoformat()))
-        state = DailyRunState(owner=runner, trading_date=session.isoformat(), session=session, processed_at=cutoff, epoch_id=epoch.epoch_id, shared_volatility_evidence={"AAA": 0.2, "BBB": 0.2, "CCC": 0.2})
-        runner._stage_cohort(book, state, [], {"overall_regime": "normal"}, {}, bars, [], {"status": "no_candidates"})
+        with runner.generation_db.transaction(immediate=True):
+            runner._stage_cohort_in_tx(
+                book, session, epoch.epoch_id, cutoff, next_session(session),
+                [], [], {"overall_regime": "normal"}, {}, bars, {"AAA": 0.2, "BBB": 0.2, "CCC": 0.2},
+                {}, {}, [], {"status": "no_candidates"}, {"complete": True}, [], [], [],
+            )
         rows = {str(r[0]): (str(r[1]), r[2]) for r in book.ledger.connection.execute("SELECT s.ticker, i.price_rule, json_extract(i.meta_json, '$.exit_reason') FROM order_intents i JOIN intent_signals isg ON isg.intent_id=i.intent_id JOIN signals s ON s.signal_id=isg.signal_id WHERE i.side='sell'")}
         assert rows == {"AAA": ("next_session_open", "stop_loss"), "BBB": ("next_session_open", "hold_period"), "CCC": ("resting_stop", None)}
     finally:
         runner.close()
 
 
-def test_v2_order_intents_without_terminal_at_or_meta_json_is_read_only_safe(tmp_path: Path) -> None:
-    """Legacy v2 DBs lacking order_intents.terminal_at / meta_json must not raise OperationalError."""
+def test_v3_reentry_cooldown_and_non_positive_lot_qty_invariants(tmp_path: Path) -> None:
+    """Verify check_session_invariants catches reentry_cooldown_violation and non_positive_original_qty on v3 DB."""
     s1, s2 = _xnys_sessions("2026-10-05", 2)
     repo, db_path = _seed_db(tmp_path, [s1, s2])
     c0 = COHORTS[0]
@@ -631,30 +634,7 @@ def test_v2_order_intents_without_terminal_at_or_meta_json_is_read_only_safe(tmp
         _insert(conn, "order_intents", intent_id="i-re", cohort_id=c0, side="buy", requested_qty=5, created_at=f"{s2}T14:00:00+00:00", eligible_session=s2, price_rule="next_session_open", status="filled")
         _insert(conn, "intent_signals", intent_id="i-re", cohort_id=c0, signal_id="s-re")
         _insert(conn, "fills", fill_id="f-re", cohort_id=c0, intent_id="i-re", side="buy", session=s2, quantity=5)
-        # Rebuild order_intents without v3 terminal_at / meta_json columns (v2 schema).
-        conn.execute("PRAGMA foreign_keys = OFF")
-        conn.execute(
-            """CREATE TABLE order_intents_v2 (
-                intent_id TEXT PRIMARY KEY,
-                cohort_id TEXT NOT NULL,
-                side TEXT NOT NULL,
-                requested_qty INTEGER NOT NULL,
-                created_at TEXT NOT NULL,
-                eligible_session TEXT NOT NULL,
-                price_rule TEXT NOT NULL,
-                status TEXT NOT NULL,
-                stop_price TEXT
-            )"""
-        )
-        conn.execute(
-            """INSERT INTO order_intents_v2
-               SELECT intent_id, cohort_id, side, requested_qty, created_at,
-                      eligible_session, price_rule, status, stop_price
-               FROM order_intents"""
-        )
-        conn.execute("DROP TABLE order_intents")
-        conn.execute("ALTER TABLE order_intents_v2 RENAME TO order_intents")
-        # Also verify original_qty == 0 is rejected by check_session_invariants.
+        # Verify original_qty == 0 is rejected by check_session_invariants.
         _insert(conn, "lots", lot_id="lot-zero", cohort_id=c0, ticker="AAPL", direction="long", opened_session=s2, original_qty=0, open_qty=0)
 
     rep = build_operational_report(repo, GEN_ID, s2, expected_cohorts=COHORTS)
@@ -879,7 +859,7 @@ def test_end_to_end_daily_runner_govt_contracts_clean_unverified_to_operational_
     from types import SimpleNamespace
     from tradingagents.strategies.config import USASpendingConfig
     from tradingagents.strategies.modules.govt_contracts import GovtContractsStrategy
-    from tradingagents.strategies.orchestration.trading_calendar import session_close
+    from tradingagents.strategies.trading_calendar import session_close
 
     sess = date(2026, 10, 9)
     sess_str = sess.isoformat()
@@ -977,29 +957,26 @@ def test_end_to_end_daily_runner_govt_contracts_clean_unverified_to_operational_
         epoch = book.executor.ensure_metric_epoch(runner._metric_epoch_context, sess)
         runner._epoch_id = epoch.epoch_id
         cutoff = session_close(sess)
-        state = DailyRunState(
-            owner=runner,
-            trading_date=sess_str,
-            session=sess,
-            processed_at=cutoff,
-            epoch_id=epoch.epoch_id,
-            shared_data={
-                "usaspending": {
-                    "data": {"contracts": [verified_contract, unverified_contract]},
-                    "coverage": usa_cov,
-                }
-            },
+        shared_data = {
+            "usaspending": {
+                "data": {"contracts": [verified_contract, unverified_contract]},
+                "coverage": usa_cov,
+            }
+        }
+        profiles, govt_profile_errors = runner._prefetch_govt_market_caps(
+            sess_str, sess, cutoff, shared_data, (), time.monotonic() + 60.0
         )
-        govt_profile_errors = runner._prefetch_govt_market_caps(state, ())
         assert govt_profile_errors == {}
+        assert "BA" in profiles
         final_sigs, _, final_health = runner._screen_for_horizon(
-            state.shared_data,
+            shared_data,
             sess_str,
             "3m",
             govt_profile_errors=govt_profile_errors,
         )
         assert [s["ticker"] for s in final_sigs] == ["BA"]
-        assert runner._persist_horizon_health(final_health, sess, runner._policy_id_for_horizon("3m"))
+        for rec in final_health:
+            runner.generation_db.save_strategy_health(rec)
 
         conn = runner.generation_db.shared_connection
         _insert(conn, "session_runs", session_run_id="sr:1", cohort_id=cohort.name, session=sess_str, valid=1, invalid_reason="", started_at=cutoff.isoformat(), completed_at=cutoff.isoformat())
@@ -1639,3 +1616,61 @@ def test_candidate_exclusion_spike_boundaries_and_informational_semantics(
         assert "candidate_exclusion_spike" in render_operational_report(rep)
     else:
         assert spikes == [], label
+
+
+def test_one_third_reverse_split_partially_closed_lot_exact_fraction_invariants(tmp_path: Path) -> None:
+    """DC-M10: repeating 1/3 reverse split on partially closed lot passes check_session_invariants cleanly."""
+    from dataclasses import replace
+    from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
+    from tradingagents.strategies.config import RiskGateSettings
+    from tradingagents.strategies.execution import CorporateAction
+    from tradingagents.strategies.execution.cost_model import PaperCostModel
+    from tradingagents.strategies.state.portfolio_ledger import PortfolioLedger
+    from tradingagents.strategies.trading.execution_bridge import ExecutionBridge
+    from tradingagents.strategies.trading_calendar import previous_session, session_close
+
+    s0 = date(2026, 8, 3)
+    s1 = next_session(s0)
+    s2 = next_session(s1)
+    cohort_id = "horizon_30d_size_50k"
+    ledger = PortfolioLedger(tmp_path / GENERATION_DB_FILENAME, cohort_id, Decimal("50000"))
+    try:
+        with ledger.db.transaction(immediate=True) as conn:
+            conn.execute(
+                "INSERT INTO metric_epochs (epoch_id, generation_id, schema_version, status, start_session, end_session, payload_json) "
+                "VALUES ('ep-m10', 'gen_m10', 3, 'open', ?, NULL, '{}')",
+                (s0.isoformat(),),
+            )
+        zero_cost = PaperCostModel({"slippage_bps": 0, "commission_per_fill": 0, "other_fee_per_fill": 0})
+        cfg = replace(
+            DEFAULT_GENERATION_CONFIG,
+            risk_gate=RiskGateSettings(min_position_value=1.0, max_position_pct=1.0),
+        )
+        bridge = ExecutionBridge(cfg, ledger=ledger)
+        bar = lambda d, px: MarketBar("RVSP", d, *(Decimal(px),) * 4, "fixture", session_close(d) + timedelta(minutes=20), False)
+        sig = SignalRecord(
+            "sig-1", "ep-m10", "foundation-30d", "ek-1", "earnings_call", "RVSP", "long",
+            session_close(s0) - timedelta(days=3), session_close(s0) - timedelta(days=3), previous_session(s0), Decimal("30"), session_close(s0) - timedelta(days=3), "ev-1",
+        )
+        ledger.record_signal(sig)
+        buy_i = OrderIntent("int-buy", ("sig-1",), cohort_id, "buy", 10, sig.decision_at, s0, "next_session_open", "pending", None, None)
+        ledger.stage_intent(buy_i)
+        assert bridge.execute_due_intent(buy_i, bar(s0, "30"), ledger.account_state(), {"processing_at": session_close(s0) + timedelta(minutes=25)}, zero_cost).status == "filled"
+        lot_id = str(ledger.connection.execute("SELECT lot_id FROM lots WHERE open_qty > 0").fetchone()[0])
+        sell_i = OrderIntent("int-sell", ("sig-1",), cohort_id, "sell", 4, session_close(s0), s1, "next_session_open", "pending", None, None)
+        ledger.stage_exit_intent(sell_i, ((lot_id, 4),))
+        assert bridge.execute_due_intent(sell_i, bar(s1, "30"), ledger.account_state(), {"processing_at": session_close(s1) + timedelta(minutes=25)}, zero_cost).status == "filled"
+
+        split_act = CorporateAction("ca-rev3", "RVSP", s2, "split", Decimal("1") / Decimal("3"), None, "alpaca", session_close(s2), True)
+        ledger.apply_corporate_actions(s2, [split_act], session_close(s2))
+        ledger.record_marks(s2, {"RVSP": MarketBar("RVSP", s2, *(Decimal("90"),) * 4, "fixture", session_close(s2), False)}, session_close(s2), persist_all=True)
+        ledger.snapshot_account(s2, "ep-m10", session_close(s2))
+        ledger.record_session_complete(s2, session_close(s2))
+
+        with ledger.db.connect(readonly=True) as ro_conn:
+            violations = check_session_invariants(
+                ro_conn, session=s2.isoformat(), epoch_id="ep-m10", cohorts=[cohort_id], strict_ledger=True
+            )
+        assert violations == [], f"Unexpected 1/3 reverse split violations: {violations}"
+    finally:
+        ledger.close()
