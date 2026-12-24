@@ -634,6 +634,8 @@ class SessionExecutor:
         price_source: PriceSource | SessionInputBundle,
         borrow_rates: dict[str, Decimal | None],
         processed_at: datetime,
+        *,
+        borrow_available: Mapping[str, bool] | None = None,
     ) -> SessionExecutionResult:
         """Execute all causal P0 steps atomically in one SQLite transaction."""
         self._validate_clock(session, epoch_id, processed_at)
@@ -827,6 +829,7 @@ class SessionExecutor:
                         processed_at,
                         market_validated_at,
                         annualized_volatility_evidence,
+                        borrow_available=borrow_available,
                     ),
                 )
                 _run_step(
@@ -887,6 +890,8 @@ class SessionExecutor:
         processed_at: datetime,
         market_validated_at: datetime,
         annualized_volatility_evidence: Mapping[str, float],
+        *,
+        borrow_available: Mapping[str, bool] | None = None,
     ) -> None:
         """Execute due entry intents, rebuilding exact prospective policy state per intent."""
         _ = epoch_id
@@ -900,6 +905,7 @@ class SessionExecutor:
             processed_at,
             market_validated_at,
             annualized_volatility_evidence=annualized_volatility_evidence,
+            borrow_available=borrow_available,
         )
 
     @staticmethod
@@ -938,6 +944,7 @@ class SessionExecutor:
         annualized_volatility_evidence: Mapping[str, float] | None = None,
         candidate_ticker: str | None = None,
         candidate_sector: object | None = None,
+        borrow_available: Mapping[str, bool] | None = None,
     ) -> PortfolioRiskContext:
         """Rebuild the prospective view after each prior fill/rejection."""
         if self.portfolio_policy_config is None:
@@ -976,8 +983,12 @@ class SessionExecutor:
                 sectors[resolved_ticker] = meta_sector
             else:
                 sectors[resolved_ticker] = existing_sector or "Unknown"
-        borrow_available = {
-            str(row["ticker"]): borrow_rates.get(str(row["ticker"])) is not None
+        resolved_borrow_available = {
+            str(row["ticker"]): (
+                bool(borrow_available.get(str(row["ticker"]), False))
+                if borrow_available is not None
+                else borrow_rates.get(str(row["ticker"])) is not None
+            )
             for row in pending
             if str(row.get("direction")) == "short"
         }
@@ -1020,7 +1031,7 @@ class SessionExecutor:
             annualized_volatility_evidence=vol_evidence,
             earnings_dates=earnings_dates,
             short_interest=short_interest,
-            borrow_available=borrow_available,
+            borrow_available=resolved_borrow_available,
             margin_used=float(account.margin_used),
             consumed_event_keys=self.ledger.consumed_event_keys(),
             config=self.portfolio_policy_config,
@@ -1040,6 +1051,7 @@ class SessionExecutor:
         *,
         portfolio_context: PortfolioRiskContext | None = None,
         annualized_volatility_evidence: Mapping[str, float] | None = None,
+        borrow_available: Mapping[str, bool] | None = None,
         intraday: bool = False,
     ) -> None:
         intents = sorted(
@@ -1076,6 +1088,11 @@ class SessionExecutor:
                         f"missing execution policy context for {intent.intent_id}"
                     )
                 meta = self.ledger.intent_meta(intent.intent_id)
+                ticker_borrow_avail = (
+                    bool(borrow_available.get(ticker, False))
+                    if borrow_available is not None
+                    else borrow_rates.get(ticker) is not None
+                )
                 intent_context = self._current_intent_policy_context(
                     session,
                     intent.intent_id,
@@ -1085,12 +1102,13 @@ class SessionExecutor:
                     annualized_volatility_evidence=annualized_volatility_evidence,
                     candidate_ticker=ticker,
                     candidate_sector=meta.get("sector"),
+                    borrow_available=borrow_available,
                 )
                 intent_context = replace(
                     intent_context,
                     borrow_available={
                         **dict(intent_context.borrow_available),
-                        ticker: borrow_rates.get(ticker) is not None,
+                        ticker: ticker_borrow_avail,
                     },
                 )
             bridge.execute_due_intent(
@@ -1104,6 +1122,11 @@ class SessionExecutor:
                     "opening_prices": opening_prices,
                     "intraday": intraday,
                     "borrow_rate": borrow_rates.get(ticker),
+                    **(
+                        {"borrow_available": bool(borrow_available.get(ticker, False))}
+                        if borrow_available is not None
+                        else {}
+                    ),
                     "open_trades": [
                         {
                             "ticker": position["ticker"],

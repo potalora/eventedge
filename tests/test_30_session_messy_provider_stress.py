@@ -21,6 +21,8 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+import ftplib
+import json
 from pathlib import Path
 import sqlite3
 from typing import Any
@@ -29,6 +31,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from tests.conftest import deny_live_sockets
+from tests.helpers.pipeline_harness import format_ibkr_shortstock_payload
 from tests.long_haul import (
     FaultEvent,
     FaultSchedule,
@@ -44,6 +47,7 @@ from tests.long_haul.virtual_exchange import _build_price_frames, _build_usaspen
 from tradingagents.strategies.config import build_cohorts_for_config
 from tradingagents.strategies.data_sources.award_identity import resolve_award_issuer
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+from tradingagents.strategies.data_sources.ibkr_borrow_source import IBKRBorrowSource
 from tradingagents.strategies.execution.alpaca_daily_bar import CloseHistoryResult
 from tradingagents.strategies.orchestration.daily_pipeline import DailyRunner
 from tradingagents.strategies.orchestration.generation_manager import (
@@ -157,6 +161,7 @@ def test_35_session_messy_provider_stress(
 
     # Pick explicit messy-provider session indices across the 35-session run.
     usaspending_partial_idxs = {4, 18}
+    ibkr_outage_idx = 5  # Simulated IBKR FTP outage: existing short accrues 0.30 fallback, new short rejected pre-staging, longs run clean
     ipo_short_history_idx = 6  # Session 6 & 7: newly-IPO'd <61-bar candidate -> skipped_events dedup
     missing_benchmark_idxs = {9, 22}  # G3: missing ETF benchmarks must keep P0 & epoch valid
     post_midnight_idx = 12  # 00:05 ET T+1 catch-up (R4 causality)
@@ -166,8 +171,10 @@ def test_35_session_messy_provider_stress(
     for idx in usaspending_partial_idxs:
         _inject_partial_usaspending_timeout(market, sessions[idx], f"s{idx}")
 
-    # IR-M4: add a high-price (~$2,400/sh) liquid ticker so $5k/$10k genuinely fire staging_sizing_skips.
+    # IR-M4: add a high-price (~$2,400/sh) liquid ticker so $5k/$10k genuinely fire staging_sizing_skips,
+    # and add XOM (in DEFAULT_SUPPLY_CHAIN_UNIVERSE) as a dedicated fresh short ticker for the IBKR outage session.
     _add_high_price_ticker(market)
+    _add_high_price_ticker(market, symbol="XOM", scale=Decimal("1"))
     for hp_idx, hp_yr in ((2, 20261), (14, 20262)):
         hp_day = sessions[hp_idx]
         hp_obs = (session_close(hp_day).astimezone(UTC) - timedelta(hours=1)).isoformat()
@@ -188,12 +195,14 @@ def test_35_session_messy_provider_stress(
         )
         bucket["earnings_calendar"] = cal
 
-    # ZO-B1: inject deterministic short-side supply-chain disruptions on fresh universe equities (DE, BA)
-    # to verify the live gemini4-clean fail-closed long_only=True default rejects shorts cleanly
-    # (0 short intents/fills and 0 borrow_unavailable rejections across all 16 books).
+    # Inject deterministic short-side supply-chain disruptions exercising real IBKR borrow feed:
+    # - Session 1 (DE, ETB 0.35%/yr): $50k/$100k stage & fill real short + accrue real IBKR borrow; $5k/$10k stay long-only.
+    # - Session 3 (BA, HTB 18.5%/yr > 5%): rejected BEFORE staging (borrow_unavailable), never crowding out valid longs.
+    # - Session 5 (XOM during IBKR FTP outage): fails closed on new short while DE accrues 0.30 fallback & longs run clean.
     for sc_idx, sc_sym, sc_headline in (
         (1, "DE", "DE faces supply chain factory shutdown and severe component shortage case 1"),
         (3, "BA", "BA faces supply chain factory shutdown and severe component shortage case 1"),
+        (ibkr_outage_idx, "XOM", "XOM faces supply chain factory shutdown and severe component shortage case 1"),
     ):
         sc_day = sessions[sc_idx]
         sc_obs = (session_close(sc_day).astimezone(UTC) - timedelta(hours=1)).isoformat()
@@ -245,7 +254,7 @@ def test_35_session_messy_provider_stress(
     )
 
     gen_cfg = build_soak_generation_config("matrix")
-    assert gen_cfg.risk_gate.long_only is True, "Live matrix default must be fail-closed long_only=True"
+    assert gen_cfg.risk_gate.long_only is False, "Live matrix profile unlocks 50k/100k shorting via IBKR borrow feed"
     cfg_path = tmp_path / "gen-config.json"
     cfg_path.write_text(gen_cfg.canonical_json() + "\n", encoding="utf-8")
 
@@ -276,7 +285,56 @@ def test_35_session_messy_provider_stress(
         "tier2_outage_active": False,
         "ipo_vol_requests": [],
         "benchmark_outages_triggered": 0,
+        "ibkr_ftp_calls": 0,
+        "ibkr_outage_hits": 0,
     }
+
+    # Mount real wire-format IBKR FTP boundary (real IBKRBorrowSource + parse_ibkr_shortstock_usa,
+    # zero execute_open_and_mark monkeypatch, zero live sockets).
+    from tradingagents.strategies.data_sources import request_policy
+
+    monkeypatch.setattr(request_policy.time, "sleep", lambda _s: None)
+
+    class _StressIBKRFTP:
+        def connect(self, host: str = "", port: int = 21, timeout: float | None = None) -> str:
+            del port, timeout
+            assert host == "ftp2.interactivebrokers.com"
+            state["ibkr_ftp_calls"] += 1
+            if state["session_idx"] == ibkr_outage_idx:
+                state["ibkr_outage_hits"] += 1
+                raise ftplib.error_temp("421 simulated IBKR FTP outage")
+            return "220 offline IBKR FTP"
+
+        def login(self, user: str = "", passwd: str = "") -> str:
+            del passwd
+            assert user == "shortstock"
+            return "230 logged in"
+
+        def set_pasv(self, val: bool) -> None:
+            assert val is True
+
+        def retrbinary(self, cmd: str, callback: Any, blocksize: int = 8192) -> str:
+            assert cmd == "RETR usa.txt"
+            raw = format_ibkr_shortstock_payload(
+                clock.utc_now(),
+                overrides={
+                    "DE": ("0.3500", "3500000"),     # ETB <= 5%
+                    "BA": ("18.5000", "25000"),      # HTB > 5% -> rejected BEFORE staging
+                    "XOM": ("0.3500", "5000000"),    # ETB when FTP is healthy; outage hits on session 5
+                },
+            ).encode("utf-8")
+            for offset in range(0, len(raw), max(1, blocksize)):
+                callback(raw[offset : offset + blocksize])
+            return "226 complete"
+
+        def quit(self) -> str:
+            return "221 bye"
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(ftplib, "FTP", _StressIBKRFTP)
+    borrow_source = IBKRBorrowSource()
 
     orig_fetch_close_history = price_source.fetch_close_history
     orig_get_benchmarks = price_source.get_total_return_closes
@@ -316,6 +374,13 @@ def test_35_session_messy_provider_stress(
                 "pre_session_market_cap": 1.4e11,
                 "asset_type": "EQUITY",
             }
+        if "XOM" in profiles:
+            profiles["XOM"] = {
+                "sector": "Energy",
+                "market_cap": 4.5e11,
+                "pre_session_market_cap": 4.5e11,
+                "asset_type": "EQUITY",
+            }
         if state["session_idx"] in (ipo_short_history_idx, ipo_short_history_idx + 1):
             profiles.pop(ipo_ticker, None)
         return {**out, "profiles": profiles} if isinstance(out, dict) else out
@@ -332,6 +397,7 @@ def test_35_session_messy_provider_stress(
         state_dir=state_dir,
         price_source=price_source,
         data_acquisition=data_acq,
+        borrow_source=borrow_source,
     )
 
     clean_sessions = 0
@@ -489,20 +555,91 @@ def test_35_session_messy_provider_stress(
         assert fallback_verified is True
         assert govt_partial_lmt_sessions == usaspending_partial_idxs
         assert state["benchmark_outages_triggered"] >= len(missing_benchmark_idxs)
+        assert state["ibkr_ftp_calls"] > 0 and state["ibkr_outage_hits"] > 0
         assert yfinance_calls == [], f"Live yfinance calls detected: {yfinance_calls}"
 
-        # Verify $5k and $10k sub-floor slot reclamation (staging_sizing_skips > 0, fills > 0, min_value_rejections == 0),
-        # and verify all 16 books honor the live fail-closed long_only=True default (0 shorts, 0 borrow_unavailable).
+        # Verify:
+        # 1. $5k/$10k sub-floor slot reclamation & strict long-only (0 short intents/fills, 0 min_value_rejections).
+        # 2. $50k/$100k execute real short fills (DE) & accrue real IBKR borrow fees (0.0035, flagged=0).
+        # 3. HTB >5% short candidate (BA on session 3) rejected BEFORE staging (borrow_unavailable, 0 short intents).
+        # 4. IBKR FTP outage (session 5): existing short DE accrues 0.30 fallback (flagged=1), new short XOM rejected
+        #    BEFORE staging (0 short intents on XOM), while valid longs run completely clean.
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
             assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
-            borrow_rej = int(
+            # Real IBKR borrow accruals (0.0035 non-flagged) & outage fallback (0.30 flagged) on $50k/$100k.
+            real_borrow_rows = int(
                 conn.execute(
-                    "SELECT COUNT(*) FROM order_intents "
-                    "WHERE status = 'rejected' AND terminal_reason LIKE '%borrow_unavailable%'"
+                    "SELECT COUNT(*) FROM borrow_accruals "
+                    "WHERE flagged = 0 AND annual_rate = '0.0035' "
+                    "AND (cohort_id LIKE '%_size_50k' OR cohort_id LIKE '%_size_100k')"
                 ).fetchone()[0]
             )
-            assert borrow_rej == 0, f"Live long_only=True profile must have 0 borrow_unavailable rejections, got {borrow_rej}"
+            assert real_borrow_rows > 0, "Expected real non-flagged IBKR borrow accruals (0.0035) on $50k/$100k"
+            outage_day_str = sessions[ibkr_outage_idx].isoformat()
+            fallback_borrow_rows = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM borrow_accruals "
+                    "WHERE session = ? AND flagged = 1 AND annual_rate = '0.30'",
+                    (outage_day_str,),
+                ).fetchone()[0]
+            )
+            assert fallback_borrow_rows > 0, (
+                f"Expected conservative 0.30 fallback borrow accrual on IBKR outage session {outage_day_str}"
+            )
+            outage_op_rep = build_operational_report(
+                tmp_path, gen_info.gen_id, outage_day_str, state_dir=state_dir, expected_cohorts=[c.name for c in cohorts]
+            )
+            fb_anomalies = [
+                a for a in outage_op_rep["quiet_anomalies"] if a["code"] == "borrow_fallback_rate_applied"
+            ]
+            assert fb_anomalies and "DE" in (fb_anomalies[0].get("tickers") or ()), (
+                f"Expected borrow_fallback_rate_applied quiet anomaly with ticker DE on {outage_day_str}: {outage_op_rep['quiet_anomalies']}"
+            )
+            # HTB BA (session 3) and outage XOM (session 5) must NEVER stage short order_intents.
+            for rejected_sym, sess_idx in (("BA", 3), ("XOM", ibkr_outage_idx)):
+                rej_day = sessions[sess_idx].isoformat()
+                staged_bad_shorts = int(
+                    conn.execute(
+                        """SELECT COUNT(*) FROM order_intents o
+                           JOIN intent_signals isig ON isig.intent_id = o.intent_id AND isig.cohort_id = o.cohort_id
+                           JOIN signals s ON s.signal_id = isig.signal_id
+                           WHERE o.side = 'short' AND s.ticker = ? AND s.reference_session = ?""",
+                        (rejected_sym, rej_day),
+                    ).fetchone()[0]
+                )
+                assert staged_bad_shorts == 0, (
+                    f"{rejected_sym} short on {rej_day} must be rejected BEFORE staging, found {staged_bad_shorts} intents"
+                )
+                dec_rows = conn.execute(
+                    "SELECT payload_json FROM committee_decisions "
+                    "WHERE session = ? AND (cohort_id LIKE '%_size_50k' OR cohort_id LIKE '%_size_100k')",
+                    (rej_day,),
+                ).fetchall()
+                borrow_unavail_hits = sum(
+                    1
+                    for (raw_payload,) in dec_rows
+                    for dec in (json.loads(raw_payload).get("policy_decisions") or ())
+                    if dec.get("ticker") == rejected_sym
+                    and dec.get("direction") == "short"
+                    and dec.get("decision") == "rejected"
+                    and dec.get("reason") == "borrow_unavailable"
+                )
+                assert borrow_unavail_hits > 0, (
+                    f"Expected pre-staging borrow_unavailable policy decision for {rejected_sym} on {rej_day}"
+                )
+            # Long trades on the HTB session (session 3) must not be crowded out.
+            s3_long_intents = int(
+                conn.execute(
+                    """SELECT COUNT(*) FROM order_intents o
+                       JOIN intent_signals isig ON isig.intent_id = o.intent_id AND isig.cohort_id = o.cohort_id
+                       JOIN signals s ON s.signal_id = isig.signal_id
+                       WHERE o.side = 'buy' AND s.reference_session = ?""",
+                    (sessions[3].isoformat(),),
+                ).fetchone()[0]
+            )
+            assert s3_long_intents > 0, "Valid longs on HTB session 3 must not be crowded out"
+
             for tier in ("5k", "10k", "50k", "100k"):
                 if tier in ("5k", "10k"):
                     assert staging_sizing_skips_by_tier[tier] > 0, (
@@ -527,10 +664,10 @@ def test_35_session_messy_provider_stress(
                         (f"%_size_{tier}",),
                     ).fetchone()[0]
                 )
-                assert short_fills == 0 and short_intents == 0, (
-                    f"Live long_only=True tier {tier} must never stage or fill shorts (fills={short_fills}, intents={short_intents})"
-                )
                 if tier in ("5k", "10k"):
+                    assert short_fills == 0 and short_intents == 0, (
+                        f"Small tier {tier} must remain strictly long-only (fills={short_fills}, intents={short_intents})"
+                    )
                     min_val_rej = int(
                         conn.execute(
                             "SELECT COUNT(*) FROM order_intents "
@@ -540,6 +677,10 @@ def test_35_session_messy_provider_stress(
                         ).fetchone()[0]
                     )
                     assert min_val_rej == 0, f"Size tier {tier} had {min_val_rej} min_position_value rejections"
+                else:
+                    assert short_fills > 0 and short_intents > 0, (
+                        f"Short-eligible tier {tier} expected real short fills (fills={short_fills}, intents={short_intents})"
+                    )
         finally:
             conn.close()
     finally:

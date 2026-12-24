@@ -17,6 +17,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+import ftplib
 import json
 import logging
 from pathlib import Path
@@ -32,6 +33,13 @@ from tradingagents.strategies.config import (
     configure_strategies,
 )
 from tradingagents.strategies.data_sources.fetch_errors import SourceFetchError
+from tradingagents.strategies.data_sources.ibkr_borrow_source import (
+    BorrowSnapshot,
+    IBKRBorrowSource,
+    borrow_availability_from_snapshot,
+    classify_borrow_failure,
+    normalize_ibkr_symbol,
+)
 from tradingagents.strategies.data_sources.llm_utils import response_memo_scope
 from tradingagents.strategies.data_sources.request_policy import provider_budget
 from tradingagents.strategies.event_identity import canonical_event_key
@@ -216,6 +224,7 @@ class DailyRunner:
         data_acquisition: DataAcquisitionService | None = None,
         strategies: list[Any] | None = None,
         analyzer: Any | None = None,
+        borrow_source: Any | None = None,
     ) -> None:
         if not isinstance(config, GenerationConfig):
             raise TypeError("DailyRunner requires a typed GenerationConfig")
@@ -255,6 +264,8 @@ class DailyRunner:
             if getattr(self.data_acquisition, "_price_source", None) is None:
                 self.data_acquisition._price_source = self._price_source
         self._analyzer = analyzer if analyzer is not None else (LLMAnalyzer(config) if any(c.use_llm for c in cohort_configs) else None)
+        self._borrow_source = borrow_source if borrow_source is not None else IBKRBorrowSource()
+        self._session_borrow_cache: tuple[date, BorrowSnapshot | None] | None = None
         self._epoch_id: str | None = None
 
         self.cohorts: list[CohortBook] = []
@@ -317,6 +328,41 @@ class DailyRunner:
                 needed.update(s.data_sources)
         return needed
 
+    def _fresh_borrow_now(self, processed_at: datetime | None) -> datetime:
+        """Advance live borrow freshness clock past Phases 2–4A while preserving historical test clocks."""
+        wall_now = datetime.now(timezone.utc)
+        if processed_at is None:
+            return wall_now
+        max_age = timedelta(hours=float(self.config.paper_ledger.bar_max_age_hours))
+        if processed_at <= wall_now and wall_now - processed_at <= max_age:
+            return wall_now
+        return processed_at
+
+    def _resolve_borrow_snapshot(
+        self, session: date, now: datetime | None = None
+    ) -> BorrowSnapshot | None:
+        """Fetch IBKR short-stock borrow snapshot at most once per daily session (never under SQLite lock)."""
+        cached = getattr(self, "_session_borrow_cache", None)
+        if cached is not None and cached[0] == session:
+            return cached[1]
+        borrow_source = getattr(self, "_borrow_source", None)
+        if borrow_source is None:
+            return None
+        obs_now = now if now is not None else datetime.now(timezone.utc)
+        try:
+            snap = borrow_source.fetch_snapshot(now=obs_now)
+        except (SourceFetchError, OSError, ValueError, *ftplib.all_errors) as exc:
+            reason = classify_borrow_failure(exc)
+            logger.warning(
+                "Boundary failure in ibkr_borrow for %s: reason_code=%s error_type=%s",
+                session,
+                reason,
+                type(exc).__name__,
+            )
+            snap = None
+        self._session_borrow_cache = (session, snap)
+        return snap
+
     # ------------------------------------------------------------------
     # Main 5-State Orchestration Entry Point
     # ------------------------------------------------------------------
@@ -337,6 +383,15 @@ class DailyRunner:
         if not self.cohorts:
             return {}
 
+        self._session_borrow_cache = None
+        try:
+            return self._run_daily_with_cohorts(trading_date, session, processed_at)
+        finally:
+            self._session_borrow_cache = None
+
+    def _run_daily_with_cohorts(
+        self, trading_date: str, session: date, processed_at: datetime
+    ) -> dict[str, Any]:
         logger.info("=== DailyRunner session: %s ===", trading_date)
         # ST-M7: Verify mixed_partial & already-completed session epoch conflicts BEFORE
         # calling ensure_metric_epoch (which can close/create metric_epochs rows).
@@ -523,6 +578,60 @@ class DailyRunner:
         if preflight_gap is not None:
             return _abort(preflight_gap, "critical_market_data_gap", ca_errs=ca_errors or None, bdl=bundle)
 
+        # Resolve IBKR borrow rates once across cohorts ONLY if open shorts or due short entries exist.
+        open_short_by_book: dict[str, set[str]] = {}
+        due_short_entry_by_book: dict[str, set[str]] = {}
+        short_needed_tickers: set[str] = set()
+        for book in self.cohorts:
+            name = book.config.name
+            open_shorts = {
+                str(p["ticker"]).strip().upper()
+                for p in book.ledger.open_positions()
+                if str(p.get("side", "")).strip() == "short" and str(p.get("ticker", "")).strip()
+            }
+            due_short_entries: set[str] = set()
+            for intent in book.ledger.pending_intents(session):
+                if intent.side == "short":
+                    for sig in book.ledger.signals_for_intent(intent.intent_id):
+                        tk = str(sig.ticker).strip().upper()
+                        if tk:
+                            due_short_entries.add(tk)
+            open_short_by_book[name] = open_shorts
+            due_short_entry_by_book[name] = due_short_entries
+            short_needed_tickers.update(open_shorts)
+            short_needed_tickers.update(due_short_entries)
+
+        borrow_snapshot = (
+            self._resolve_borrow_snapshot(session, processed_at)
+            if short_needed_tickers
+            else None
+        )
+        borrow_rates_by_book: dict[str, dict[str, Decimal | None]] = {}
+        borrow_available_by_book: dict[str, dict[str, bool]] = {}
+        for book in self.cohorts:
+            name = book.config.name
+            open_shorts = open_short_by_book[name]
+            due_shorts = due_short_entry_by_book[name]
+            needed = open_shorts | due_shorts
+            if not needed or borrow_snapshot is None:
+                borrow_rates_by_book[name] = {}
+                borrow_available_by_book[name] = {tk: False for tk in sorted(due_shorts)} if due_shorts else {}
+                continue
+            rates: dict[str, Decimal | None] = {}
+            for tk in sorted(needed):
+                quote = borrow_snapshot.quotes.get(normalize_ibkr_symbol(tk))
+                rates[tk] = quote.fee_rate if quote is not None else None
+            borrow_rates_by_book[name] = rates
+            borrow_available_by_book[name] = (
+                borrow_availability_from_snapshot(
+                    borrow_snapshot,
+                    sorted(due_shorts),
+                    max_fee_rate=book.executor.borrow_reject_above,
+                )
+                if due_shorts
+                else {}
+            )
+
         # Atomic TX 1: execute_open_and_mark across all cohorts
         self._assert_shared_connection()
         exec_gap: Exception | None = None
@@ -534,7 +643,12 @@ class DailyRunner:
                 for book in self.cohorts:
                     name = book.config.name
                     lc = book.executor.execute_open_and_mark(
-                        session, epoch_id, bundle.for_tickers(cohort_scopes[name]), {}, processed_at
+                        session,
+                        epoch_id,
+                        bundle.for_tickers(cohort_scopes[name]),
+                        borrow_rates_by_book[name],
+                        processed_at,
+                        borrow_available=borrow_available_by_book[name],
                     )
                     if not lc.valid or lc.snapshot is None:
                         results[name] = failure_result(lc.invalid_reason)
@@ -770,7 +884,7 @@ class DailyRunner:
                 committee_by_book=committee_by_book, model_coverage=phase2["model_coverage"],
                 prior_any=prior_any, prior_timely=prior_timely,
                 pending_issues=list(pending_issues.values()), pending_cohorts=pending_cohorts,
-                pending_skips=pending_skips,
+                pending_skips=pending_skips, processed_at=processed_at,
             )
         except Exception:
             try:
@@ -1637,13 +1751,29 @@ class DailyRunner:
         model_coverage: Mapping[str, Any], prior_any: Mapping[str, set[tuple[str, str]]],
         prior_timely: Mapping[str, set[tuple[str, str]]], pending_issues: Sequence[CandidateInputIssue],
         pending_cohorts: Mapping[str, set[str]], pending_skips: Mapping[str, set[tuple[str, str]]],
+        processed_at: datetime | None = None,
     ) -> dict[str, Any]:
         self._assert_shared_connection()
         cutoff, elig = session_close(session), next_session(session)
+        borrow_now = self._fresh_borrow_now(processed_at)
         ref_bars = {**governed_bars, **candidate_bars}
         issue_refs = [_issue_reference(i, pending_cohorts.get(i.issue_id, ())) for i in pending_issues]
         blocking = has_blocking_candidate_issues(issue_refs)
         staging_valid = not blocking
+
+        # Pre-resolve session IBKR borrow snapshot strictly BEFORE BEGIN IMMEDIATE,
+        # gated strictly on non-frozen short-eligible cohorts with short recommendations.
+        need_tx2_borrow = any(
+            _book_policy_config(book).short_eligible
+            and book.ledger.committee_decision(session, epoch_id, book.policy_id) is None
+            and any(r.direction == "short" for r in committee_by_book[book.config.name][0])
+            for book in self.cohorts
+        )
+        borrow_snapshot = (
+            self._resolve_borrow_snapshot(session, borrow_now)
+            if need_tx2_borrow
+            else None
+        )
 
         canonical_regime, canonical_horizon = None, ""
         if horizon_signals:
@@ -1705,7 +1835,7 @@ class DailyRunner:
                 staged_outputs[name] = self._stage_cohort_in_tx(
                     book, session, epoch_id, cutoff, elig, hsigs, horizon_non_actionable.get(book.config.horizon, ()),
                     hreg, shared_data, ref_bars, vol_evidence, profiles, enrichment,
-                    hrecs, hstatus, model_coverage, recs, raw_timely, late_ids,
+                    hrecs, hstatus, model_coverage, recs, raw_timely, late_ids, borrow_snapshot,
                 )
 
         results: dict[str, Any] = {}
@@ -1797,6 +1927,7 @@ class DailyRunner:
         horizon_recs: Sequence[TradeRecommendation], horizon_status: Mapping[str, Any],
         model_coverage: Mapping[str, Any], records: list[SignalRecord],
         raw_timely: list[tuple[dict[str, Any], SignalRecord]], late_ids: list[str],
+        borrow_snapshot: BorrowSnapshot | None = None,
     ) -> dict[str, Any]:
         snap = book.marked_account
         if not isinstance(snap, AccountSnapshot):
@@ -1825,14 +1956,44 @@ class DailyRunner:
             str(s.get("ticker", "")).strip().upper(): str(profiles.get(str(s.get("ticker", "")).strip().upper(), {}).get("sector", "Unknown"))
             for s in shared_signals if s.get("ticker")
         }
+        consumed_keys = book.ledger.consumed_event_keys()
+        short_ok = bool(p_cfg.short_eligible)
+        strip_llm = _sc.should_strip_llm_signal(use_llm=book.config.use_llm, committee_mode=book.config.committee_mode)
+        timely: list[tuple[dict[str, Any], SignalRecord]] = []
+        for sig, rec in raw_timely:
+            if views := _sc.eligible_for_book(
+                [sig], allowed_strategies=book.config.allowed_strategies, short_allowed=short_ok,
+                profile=book.size_profile, consumed_event_keys=consumed_keys, strip_llm_signal=strip_llm,
+            ):
+                timely.append((views[0], rec))
+
+        cand_short_tks = {
+            str(r.ticker).strip().upper()
+            for r in horizon_recs
+            if r.direction == "short" and str(r.ticker).strip()
+        }
+        if short_ok:
+            if cand_short_tks:
+                borrow_available = borrow_availability_from_snapshot(
+                    borrow_snapshot,
+                    cand_short_tks,
+                    max_fee_rate=book.executor.borrow_reject_above,
+                )
+            else:
+                borrow_available = {}
+            require_borrow = True
+        else:
+            borrow_available = {}
+            require_borrow = False
+
         risk_ctx = build_portfolio_risk_context(
             portfolio_value=float(snap.net_equity), cash=float(snap.cash),
             current_positions=book.ledger.policy_open_lot_projection(session),
             pending_positions=pending_proj,
             price_cache=None, annualized_volatility_evidence=vol_evidence,
-            earnings_dates={}, short_interest={}, borrow_available={},
-            margin_used=float(snap.margin_used), consumed_event_keys=book.ledger.consumed_event_keys(),
-            config=p_cfg, sectors=sectors, require_borrow=False,
+            earnings_dates={}, short_interest={}, borrow_available=borrow_available,
+            margin_used=float(snap.margin_used), consumed_event_keys=consumed_keys,
+            config=p_cfg, sectors=sectors, require_borrow=require_borrow,
             net_equity=acct.net_equity,
             buying_power=acct.buying_power,
             cash_decimal=acct.cash,
@@ -1843,16 +2004,6 @@ class DailyRunner:
         cand_tks = {str(s.get("ticker", "")).strip().upper() for s in shared_signals if str(s.get("ticker", "")).strip()}
         if missing_vol := sorted(cand_tks - set(risk_ctx.annualized_volatility)):
             raise ValueError("missing annualized volatility evidence for governed ticker(s): " + ", ".join(missing_vol))
-
-        short_ok = bool(p_cfg.short_eligible)
-        strip_llm = _sc.should_strip_llm_signal(use_llm=book.config.use_llm, committee_mode=book.config.committee_mode)
-        timely: list[tuple[dict[str, Any], SignalRecord]] = []
-        for sig, rec in raw_timely:
-            if views := _sc.eligible_for_book(
-                [sig], allowed_strategies=book.config.allowed_strategies, short_allowed=short_ok,
-                profile=book.size_profile, consumed_event_keys=risk_ctx.consumed_event_keys, strip_llm_signal=strip_llm,
-            ):
-                timely.append((views[0], rec))
 
         comm_sigs = [s for s, _ in timely]
         ref_prices: dict[str, Decimal] = {}

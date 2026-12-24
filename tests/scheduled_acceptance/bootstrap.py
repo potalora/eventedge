@@ -7,6 +7,7 @@ source acquisition, calendar guards, orchestration and financial books remain.
 from __future__ import annotations
 
 import datetime as clock_module
+import ftplib
 import importlib
 import io
 import json
@@ -368,6 +369,51 @@ def _install():
         return httpx.Response(res.status_code, headers=dict(res.headers), content=res.content, request=req)
 
     httpx.HTTPTransport.handle_request = handle_httpx
+
+    # Offline IBKR short-stock borrow FTP boundary (zero live sockets).
+    sample_path = Path(__file__).resolve().parents[1] / 'fixtures/real_payloads/ibkr_shortstock_usa_sample.txt'
+    sample_lines = sample_path.read_text(encoding='utf-8').splitlines()
+
+    class _AcceptanceIBKRFTP:
+        def __init__(self, *_a, **_kw):
+            self._host = ''
+
+        def connect(self, host='', port=21, timeout=None):
+            del port, timeout
+            assert host == 'ftp2.interactivebrokers.com', f'unexpected FTP host: {host!r}'
+            self._host = host
+            return '220 offline acceptance IBKR FTP'
+
+        def login(self, user='', passwd=''):
+            del passwd
+            assert user == 'shortstock', f'unexpected FTP user: {user!r}'
+            return '230 logged in'
+
+        def set_pasv(self, val):
+            assert val is True
+
+        def retrbinary(self, cmd, callback, blocksize=8192):
+            from zoneinfo import ZoneInfo
+
+            assert cmd == 'RETR usa.txt', f'unexpected FTP command: {cmd!r}'
+            trace('ftp', host=self._host, command=cmd)
+            et_now = REAL_DATETIME.fromisoformat(scenario()['now']).astimezone(ZoneInfo('America/New_York'))
+            lines = list(sample_lines)
+            if lines and lines[0].startswith('#BOF|'):
+                lines[0] = f'#BOF|{et_now:%Y.%m.%d}|{et_now:%H:%M:%S}'
+            data = ('\n'.join(lines) + '\n').encode('utf-8')
+            for offset in range(0, len(data), max(1, blocksize)):
+                callback(data[offset : offset + blocksize])
+            return '226 Transfer complete'
+
+        def quit(self):
+            return '221 Goodbye'
+
+        def close(self):
+            return None
+
+    ftplib.FTP = _AcceptanceIBKRFTP
+
     trace(
         'bootstrap',
         network_denied=True,

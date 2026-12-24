@@ -23,6 +23,7 @@ VALID_FAULT_KINDS: frozenset[str] = frozenset(
         "multiday_event_dedup",
         "candidate_provider_outage",
         "ex_date_reverse_split_catchup",
+        "ibkr_borrow_outage",
     }
 )
 
@@ -204,6 +205,35 @@ def default_fault_schedule(
                 detail="Overlapping dividend ex-date + 1:2 reverse split + post-midnight catchup",
             )
         )
+    if total_sessions >= 24:
+        # Align to idx % 10 == 9 so the outage lands on an active SLV short hold session
+        # exercising TX-1 conservative 0.30 fallback borrow accrual & quiet-anomaly emission.
+        raw_borrow_idx = _pick(0.35, 0.43, 8)
+        snapped_borrow_idx = ((raw_borrow_idx // 10) * 10) + 9
+        borrow_idx = max(8, min(hi, snapped_borrow_idx))
+        events.append(
+            FaultEvent(
+                session_index=borrow_idx,
+                kind="ibkr_borrow_outage",
+                target="ibkr_borrow",
+                duration_sessions=1,
+                detail="IBKR shortstock FTP outage -> conservative 0.30 fallback borrow & fail-closed new shorts",
+            )
+        )
+    if total_sessions >= 100:
+        raw_borrow_idx2 = _pick(0.66, 0.76, 8)
+        snapped_borrow_idx2 = ((raw_borrow_idx2 // 10) * 10) + 9
+        borrow_idx2 = max(8, min(hi, snapped_borrow_idx2))
+        if borrow_idx2 != borrow_idx:
+            events.append(
+                FaultEvent(
+                    session_index=borrow_idx2,
+                    kind="ibkr_borrow_outage",
+                    target="ibkr_borrow",
+                    duration_sessions=1,
+                    detail="Second-half IBKR shortstock FTP outage -> fallback 0.30 borrow & recovery",
+                )
+            )
     if include_llm_retry:
         events.append(
             FaultEvent(

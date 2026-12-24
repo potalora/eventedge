@@ -37,6 +37,7 @@ from tests.long_haul import (
     SoakConfig,
     SoakReport,
     SyntheticMarket,
+    VirtualBorrowSource,
     VirtualClock,
     VirtualDataAcquisition,
     VirtualPriceSource,
@@ -92,8 +93,11 @@ def test_fast_matrix_multiregime_faults_and_closure(tmp_path: Path) -> None:
     assert report.reopens_count == 2
     assert report.total_signals > 0
     assert report.total_fills > 0
+    assert report.short_fills > 0
+    assert report.borrow_accruals > 0
+    assert report.flagged_borrow_accruals > 0
     assert report.late_signals_seen > 0
-    assert report.faults_injected >= 5
+    assert report.faults_injected >= 6
     # Verify real multi-regime classification (zero "unknown")
     assert "unknown" not in report.regimes_seen
     assert {"benign", "stressed"}.issubset(set(report.regimes_seen)), f"regimes={report.regimes_seen}"
@@ -101,6 +105,8 @@ def test_fast_matrix_multiregime_faults_and_closure(tmp_path: Path) -> None:
     assert set(report.fills_by_size_tier.keys()) == set(EXPECTED_MATRIX_SIZE_TIERS)
     assert set(report.min_value_rejections_by_size_tier.keys()) == set(EXPECTED_MATRIX_SIZE_TIERS)
     assert set(report.entry_terminal_by_size_tier.keys()) == set(EXPECTED_MATRIX_SIZE_TIERS)
+    assert report.short_fills_by_size_tier["5k"] == 0 and report.short_fills_by_size_tier["10k"] == 0
+    assert report.short_fills_by_size_tier["50k"] > 0 and report.short_fills_by_size_tier["100k"] > 0
     for tier in EXPECTED_MATRIX_SIZE_TIERS:
         assert report.fills_by_size_tier[tier] > 0, f"matrix tier {tier} had 0 fills: {report.fills_by_size_tier}"
         assert report.entry_terminal_by_size_tier[tier] > 0
@@ -799,6 +805,7 @@ def test_held_delisting_fault_fails_closed_across_all_cohorts(tmp_path: Path) ->
             state_dir=state_dir,
             price_source=price_source,
             data_acquisition=data_acq,
+            borrow_source=VirtualBorrowSource(market, clock),
         )
         try:
             res = runner.run_daily(delist_day.isoformat())
@@ -1097,6 +1104,9 @@ def test_soak_full_year_layout(tmp_path: Path, layout: str, expected_cohorts: in
     assert "unknown" not in report.regimes_seen
     assert {"benign", "stressed", "normal"}.issubset(set(report.regimes_seen))
     assert report.total_signals > 0 and report.total_fills > 0
+    assert report.short_fills > 0 and report.borrow_accruals > 0
+    assert report.short_fills_by_size_tier["5k"] == 0 and report.short_fills_by_size_tier["10k"] == 0
+    assert report.short_fills_by_size_tier["50k"] > 0 and report.short_fills_by_size_tier["100k"] > 0
     assert report.stop_fills > 0 and report.open_chase_rejections > 0
     assert report.dividends_paid > 0 and report.splits_applied > 0 and report.outcomes_scored == 0
     max_scaling_ratio = 6.5
@@ -1135,3 +1145,33 @@ def test_soak_session_latency_no_quadratic_growth_bug(tmp_path: Path) -> None:
         f"O(N^2) scaling detected: first30_p50={report.first50_p50_ms}ms "
         f"last30_p50={report.last50_p50_ms}ms ratio={report.scaling_ratio}"
     )
+
+
+def test_ibkr_borrow_outage_fault_isolated_with_fallback_and_quiet_anomaly(tmp_path: Path) -> None:
+    """M5: ibkr_borrow_outage applies 0.30 fallback accrual + quiet anomaly with zero violations and clean recovery."""
+    from tradingagents.strategies.orchestration.operational_report import build_operational_report
+
+    faults = FaultSchedule.from_events(
+        [FaultEvent(session_index=9, kind="ibkr_borrow_outage", target="ibkr_borrow")]
+    )
+    market = SyntheticMarket.generate(seed=2026, session_count=14, start_date=date(2026, 3, 25))
+    report = run_soak(
+        tmp_path,
+        SoakConfig(seed=2026, sessions=14, layout="matrix", use_llm=False, faults=faults, reopen_every=0),
+        market=market,
+    )
+    assert report.ok, f"violations={report.violations[:5]}"
+    assert report.short_fills > 0 and report.borrow_accruals > 0 and report.flagged_borrow_accruals > 0
+    assert report.short_fills_by_size_tier["5k"] == 0 and report.short_fills_by_size_tier["10k"] == 0
+    assert report.short_fills_by_size_tier["50k"] > 0 and report.short_fills_by_size_tier["100k"] > 0
+
+    outage_day = market.sessions[9].isoformat()
+    recovery_day = market.sessions[10].isoformat()
+    state_dir = Path(report.db_path).parent
+    rep_outage = build_operational_report(tmp_path, report.gen_id, outage_day, state_dir=state_dir)
+    assert rep_outage["invariant_violations"] == []
+    assert any(a["code"] == "borrow_fallback_rate_applied" for a in rep_outage["quiet_anomalies"])
+
+    rep_recovery = build_operational_report(tmp_path, report.gen_id, recovery_day, state_dir=state_dir)
+    assert rep_recovery["invariant_violations"] == []
+    assert not any(a["code"] == "borrow_fallback_rate_applied" for a in rep_recovery["quiet_anomalies"])

@@ -16,6 +16,7 @@ import pandas as pd
 import pytest
 
 from tests.conftest import REPO_ROOT, assert_worktree_import, deny_live_sockets
+from tests.helpers.pipeline_harness import offline_borrow_source
 from tradingagents.strategies._io import SOURCE_TAXONOMY
 from tradingagents.strategies.config import (
     ACTIVE_STRATEGIES,
@@ -134,14 +135,15 @@ def _seed_runner_for_staging(
     processed_at=None,
 ) -> tuple[DailyRunner, SimpleNamespace]:
     data_acq = DataAcquisitionService(config, registry=registry) if registry is not None else None
+    cutoff = session_close(SESSION)
     runner = DailyRunner(
         cohorts, config, generation_id=generation_id, generation_commit=generation_commit,
         state_dir=tmp_path / "state", price_source=MagicMock(), data_acquisition=data_acq,
         analyzer=MagicMock() if any(c.use_llm for c in cohorts) else None,
         strategies=[] if strategies is None else strategies,
+        borrow_source=offline_borrow_source(cutoff if processed_at is None else processed_at),
     )
     runner._epoch_id = epoch_id
-    cutoff = session_close(SESSION)
     try:
         with runner.generation_db.transaction() as conn:
             conn.execute(
@@ -191,6 +193,7 @@ def _stage_seeded_state(runner: DailyRunner, state: SimpleNamespace) -> dict:
         horizon_signals=act_signals, horizon_non_actionable=non_act, vol_evidence=state.shared_volatility_evidence,
         enrichment=enrichment, committee_by_book=committee_by_book, model_coverage=state.model_coverage,
         prior_any=prior_any, prior_timely=prior_timely, pending_issues=(), pending_cohorts={}, pending_skips={},
+        processed_at=state.processed_at,
     )
 
 
@@ -220,12 +223,13 @@ class TestT2LongOnlyEnforcement:
         default_cfg = GenerationConfig()
         _, profile_cfg, _ = read_generation_config_bytes(GEMINI4_PROFILE)
         assert default_cfg.risk_gate.long_only is True
-        assert profile_cfg.risk_gate.long_only is True
-        for lo in (default_cfg, profile_cfg, GenerationConfig(risk_gate=RiskGateSettings(long_only=True))):
+        assert profile_cfg.risk_gate.long_only is False
+        for lo in (default_cfg, GenerationConfig(risk_gate=RiskGateSettings(long_only=True))):
             for sz in ("5k", "10k", "50k", "100k"):
                 assert lo.for_size_profile(SIZE_PROFILES[sz]).risk_gate.long_only is True
 
         for unlocked in (
+            profile_cfg,
             GenerationConfig(risk_gate=RiskGateSettings(long_only=False)),
             GenerationConfig(risk_gate=RiskGateSettings(long_only=None)),
         ):
@@ -405,7 +409,13 @@ class TestMatrixConfigAndLayout:
     def test_generation_config_defaults_roundtrip_and_backwards_compat(self) -> None:
         _, loaded, _ = read_generation_config_bytes(GEMINI4_PROFILE)
         default_cfg = GenerationConfig()
-        assert loaded == default_cfg and loaded.canonical_json() == default_cfg.canonical_json()
+        expected_live = replace(
+            default_cfg,
+            risk_gate=replace(default_cfg.risk_gate, long_only=False),
+        )
+        assert default_cfg.risk_gate.long_only is True
+        assert loaded.risk_gate.long_only is False
+        assert loaded == expected_live and loaded.canonical_json() == expected_live.canonical_json()
         assert default_cfg.usaspending == USASpendingConfig(50_000_000.0, 200, "absolute_legacy", 10_000_000.0, 0.005, 0.05, None, None)
 
         cap_default = USASpendingConfig(scoring_mode="cap_normalized")

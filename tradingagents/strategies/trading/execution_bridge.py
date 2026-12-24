@@ -580,6 +580,8 @@ class ExecutionBridge:
             if decision.approved_qty <= 0:
                 return self._reject(intent, processing_at, decision.reason)
             if intent.side == "short":
+                if risk_context.get("borrow_available") is False:
+                    return self._reject(intent, processing_at, "borrow_unavailable")
                 try:
                     cost_model.validate_new_short_borrow_rate(
                         borrow_rate, self._borrow_reject_above

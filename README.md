@@ -4,7 +4,7 @@ An autonomous event-driven paper-trading research system running 5 active strate
 
 ## What it does
 
-Strategies screen macro, agricultural, federal contract, earnings, and supply-chain events at the market close. An LLM portfolio committee synthesizes one horizon-level decision per time horizon (4 calls per session), and a deterministic `PortfolioPolicy` sizes and stages next-session-open orders across the 16 scenario books (`long_only: true` fail-closed default in `config/profiles/gemini4-clean.json` until a live borrow-rate feed is wired).
+Strategies screen macro, agricultural, federal contract, earnings, and supply-chain events at the market close. An LLM portfolio committee synthesizes one horizon-level decision per time horizon (4 calls per session), and a deterministic `PortfolioPolicy` sizes and stages next-session-open orders across the 16 scenario books (`$5k`/`$10k` strictly long-only via `SIZE_PROFILES.short_eligible=False`; `$50k`/`$100k` short-eligible using live IBKR short-stock borrow rates in `config/profiles/gemini4-clean.json`, while `RiskGateSettings.long_only=True` remains the fail-closed Python default).
 
 <p align="center">
   <img src="assets/autoresearch.svg" style="width: 100%; height: auto;">
@@ -36,8 +36,9 @@ EventEdge runs a **Zero-Yahoo live architecture** over a single shared in-proces
   - **US Drought Monitor (`drought_monitor`)**: State-level categorical drought severity.
   - **CFTC COT (`cftc`)**: Commitments of Traders Disaggregated Futures Only positioning via CFTC's official public Socrata Open Data API (`publicreporting.cftc.gov/resource/72hh-3qpy.json`, zero API key) with report-date freshness validation.
   - **FRED (`fred`)**: Macro time series (`VIXCLS`, credit spreads, yield curve) with vintage awareness over the shared `httpx.Client` under bounded timeouts and chunk-level wall-clock deadlines.
-- **Tier-2 optional enrichment (`EnrichmentSource`):**
+- **Tier-2 optional enrichment (`EnrichmentSource`) & short-stock borrow (`IBKRBorrowSource`):**
   - **Finnhub Profiles + Static ETF Map (`enrichment`)**: Direct Finnhub `/stock/profile2` company metadata (sector, USD market cap) and zero-HTTP static ETF profiles (`SPY`, `BIL`, `GLD`, `SLV`, `DBA`, etc.).
+  - **Interactive Brokers Short-Stock Borrow Feed (`ibkr_borrow`)**: Anonymous stdlib `ftplib.FTP` snapshot from `ftp2.interactivebrokers.com/usa.txt` (user `shortstock`, zero API key, strict `#BOF` freshness + `#EOF` exact row-count validation + 16 MiB cap). Cached at most once per session for `$50k`/`$100k` short eligibility (`borrow_cost_reject_above: 0.05` and `available > 0`, rejecting HTB/unshortable candidates before staging so they never consume `max_positions` slots) and TX 1 open-short ACT/365 borrow accrual. `$5k`/`$10k` books remain strictly long-only (`0` FTP calls); an IBKR FTP outage degrades gracefully (new shorts reject `borrow_unavailable`, existing open shorts accrue the conservative `0.30` fallback rate, and all long trades/exits/stops run unaffected).
 
 ## Models and transport
 

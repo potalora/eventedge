@@ -1,6 +1,7 @@
 """Shared RealWireReplay / DailyRunner test harness helpers (zero boundary mocks)."""
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 import hashlib
@@ -17,6 +18,11 @@ import pytest
 from tradingagents.default_config import DEFAULT_GENERATION_CONFIG
 from tradingagents.strategies.config import CohortConfig, GenerationConfig
 from tradingagents.strategies.data_sources import usaspending_source
+from tradingagents.strategies.data_sources.ibkr_borrow_source import (
+    BorrowSnapshot,
+    IBKRBorrowSource,
+    parse_ibkr_shortstock_usa,
+)
 from tradingagents.strategies.data_sources.registry import DataSourceRegistry
 from tradingagents.strategies.execution.alpaca_daily_bar import AlpacaHistoricalSIPSource
 from tradingagents.strategies.execution.models import AccountSnapshot, MarketBar
@@ -313,3 +319,64 @@ def empty_data_acquisition(
     price_source: Any = None,
 ) -> DataAcquisitionService:
     return DataAcquisitionService(config, registry=DataSourceRegistry(), price_source=price_source)
+
+
+_IBKR_SAMPLE_PATH = Path(__file__).resolve().parents[1] / "fixtures" / "real_payloads" / "ibkr_shortstock_usa_sample.txt"
+
+
+def format_ibkr_shortstock_payload(
+    observed_at: datetime,
+    *,
+    overrides: Mapping[str, tuple[str, str]] | None = None,
+    extra_rows: Sequence[str] = (),
+) -> str:
+    """Render an exact-format IBKR ``usa.txt`` wire string stamped at ``observed_at``."""
+    et_now = observed_at.astimezone(ET)
+    base_lines = _IBKR_SAMPLE_PATH.read_text(encoding="utf-8").splitlines()
+    header = base_lines[1]
+    body = list(base_lines[2:-1])
+    if overrides:
+        norm_overrides = {str(k).strip().upper(): v for k, v in overrides.items()}
+        updated: list[str] = []
+        seen: set[str] = set()
+        for line in body:
+            parts = line.split("|")
+            sym = parts[0].strip().upper()
+            if sym in norm_overrides:
+                fee_pct, avail = norm_overrides[sym]
+                parts[6] = fee_pct
+                parts[7] = avail
+                updated.append("|".join(parts))
+                seen.add(sym)
+            else:
+                updated.append(line)
+        for sym, (fee_pct, avail) in sorted(norm_overrides.items()):
+            if sym not in seen:
+                updated.append(f"{sym}|USD|{sym} CORP|999999|XXXXXXX99999|3.5000|{fee_pct}|{avail}|BBG000TEST01|")
+        body = updated
+    body.extend(extra_rows)
+    return "\n".join([f"#BOF|{et_now:%Y.%m.%d}|{et_now:%H:%M:%S}", header, *body, f"#EOF|{len(body)}"]) + "\n"
+
+
+def offline_borrow_source(
+    now_or_fn: datetime | Callable[[], datetime] | None = None,
+    *,
+    overrides: Mapping[str, tuple[str, str]] | None = None,
+    extra_rows: Sequence[str] = (),
+) -> IBKRBorrowSource:
+    """Return a real ``IBKRBorrowSource`` parsing real offline IBKR wire text (zero sockets)."""
+
+    class _OfflineIBKRBorrowSource(IBKRBorrowSource):
+        def fetch_snapshot(self, now: datetime | None = None) -> BorrowSnapshot:
+            instant = (
+                now
+                if now is not None
+                else (now_or_fn() if callable(now_or_fn) else (now_or_fn or datetime.now(timezone.utc)))
+            )
+            return parse_ibkr_shortstock_usa(
+                format_ibkr_shortstock_payload(instant, overrides=overrides, extra_rows=extra_rows),
+                fetched_at=instant,
+                max_age=self._max_age,
+            )
+
+    return _OfflineIBKRBorrowSource()

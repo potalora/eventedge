@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import logging
@@ -496,7 +497,12 @@ class TestGen013SizeProfilesAndDefaults:
         default_cfg = GenerationConfig()
         assert default_cfg.risk_gate.min_position_value == 50.0
         assert loaded_profile.risk_gate.min_position_value == 50.0
-        assert loaded_profile == default_cfg
+        assert default_cfg.risk_gate.long_only is True
+        assert loaded_profile.risk_gate.long_only is False
+        assert loaded_profile == replace(
+            default_cfg,
+            risk_gate=replace(default_cfg.risk_gate, long_only=False),
+        )
 
 
 class TestGen012ObservedSizingAcrossAllTiers:

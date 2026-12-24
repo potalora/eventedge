@@ -14,6 +14,12 @@ from tradingagents.strategies.data_sources.enrichment_source import EnrichmentSo
 from tradingagents.strategies.data_sources.usda_source import USDASource
 from tradingagents.strategies.data_sources.drought_monitor_source import DroughtMonitorSource
 from tradingagents.strategies.data_sources.cftc_source import CFTCSource
+from tradingagents.strategies.data_sources.ibkr_borrow_source import (
+    BorrowQuote,
+    BorrowSnapshot,
+    IBKRBorrowSource,
+    parse_ibkr_shortstock_usa,
+)
 
 __all__ = [
     "DataSource",
@@ -28,4 +34,8 @@ __all__ = [
     "USDASource",
     "DroughtMonitorSource",
     "CFTCSource",
+    "BorrowQuote",
+    "BorrowSnapshot",
+    "IBKRBorrowSource",
+    "parse_ibkr_shortstock_usa",
 ]

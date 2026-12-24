@@ -1372,6 +1372,46 @@ def detect_quiet_anomalies(
                 "surviving_directional_tickers": surviving, "threshold_ratio": "0.50",
             })
 
+    # (g) borrow_fallback_rate_applied: any flagged=1 borrow_accruals row on this session
+    #     (e.g. IBKR shortstock FTP outage -> conservative 0.30 fallback rate applied).
+    if cohort_tuple:
+        fb_rows = conn.execute(
+            f"""SELECT b.accrual_id, b.cohort_id, COALESCE(l.ticker, ''), COALESCE(ce.detail, ''), b.annual_rate
+                FROM borrow_accruals b
+                LEFT JOIN lots l ON l.lot_id = b.lot_id
+                LEFT JOIN cash_events ce
+                  ON ce.cohort_id = b.cohort_id
+                 AND ce.session = b.session
+                 AND ce.event_type = 'borrow'
+                 AND ce.detail LIKE 'borrow % ' || b.accrual_id
+                WHERE b.session = ? AND b.flagged = 1 AND b.cohort_id IN ({ph})
+                ORDER BY b.cohort_id, b.accrual_id""",
+            (session, *cohort_tuple),
+        ).fetchall()
+        if fb_rows:
+            fb_accrual_ids = {str(r[0]) for r in fb_rows}
+            fb_cohorts = sorted({str(r[1]) for r in fb_rows})
+            fb_tickers_set: set[str] = set()
+            for r_accrual_id, _r_cid, r_lot_tk, r_ce_detail, _r_rate in fb_rows:
+                tk = str(r_lot_tk).strip().upper()
+                if not tk:
+                    detail = str(r_ce_detail).strip()
+                    suffix = f" {r_accrual_id}"
+                    if detail.startswith("borrow ") and detail.endswith(suffix):
+                        tk = detail[len("borrow ") : -len(suffix)].strip().upper()
+                if tk:
+                    fb_tickers_set.add(tk)
+            fb_tickers = sorted(fb_tickers_set)
+            fb_rates = sorted({str(r[4]) for r in fb_rows if str(r[4]).strip()})
+            anomalies.append({
+                "code": "borrow_fallback_rate_applied",
+                "session": session,
+                "flagged_accruals": len(fb_accrual_ids),
+                "cohorts": fb_cohorts,
+                **({"tickers": fb_tickers} if fb_tickers else {}),
+                **({"annual_rates": fb_rates} if fb_rates else {}),
+            })
+
     anomalies.sort(
         key=lambda item: (
             str(item.get("code", "")),

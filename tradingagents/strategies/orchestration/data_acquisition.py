@@ -589,6 +589,10 @@ def probe_live_sources(
     def _remaining() -> float:
         return max(0.0, overall_deadline - time.monotonic())
 
+    from tradingagents.strategies.data_sources.ibkr_borrow_source import (
+        IBKRBorrowSource,
+        classify_borrow_failure,
+    )
     from tradingagents.strategies.execution.alpaca_daily_bar import (
         HISTORICAL_DELAY,
         AlpacaHistoricalSIPSource,
@@ -745,6 +749,18 @@ def probe_live_sources(
         safe = source_fetch_error(f"{name} probe failed", exc)
         return _probe_fail(safe.reason_code, safe, http_status=safe.http_status, elapsed_s=round(time.monotonic() - started, 3))
 
+    if isinstance(config, Mapping):
+        ar_cfg = config.get("autoresearch", config)
+        risk_gate_cfg = ar_cfg.get("risk_gate") if isinstance(ar_cfg, Mapping) else None
+    else:
+        risk_gate_cfg = getattr(config, "risk_gate", None)
+    raw_long_only = (
+        risk_gate_cfg.get("long_only")
+        if isinstance(risk_gate_cfg, Mapping)
+        else getattr(risk_gate_cfg, "long_only", None)
+    )
+    force_long_only = True if (isinstance(config, Mapping) and raw_long_only is None) else (raw_long_only is True)
+
     tier1 = _gather_with_timeout(
         {
             "alpaca_sip": (_run_probe, ("Alpaca SIP", _probe_alpaca_sip, "alpaca", alpaca_extra)),
@@ -760,6 +776,54 @@ def probe_live_sources(
     )
     gemini_results = _probe_gemini_models(config, overall_deadline) if include_gemini else None
 
+    optional: dict[str, dict[str, Any]] = {}
+    if force_long_only:
+        optional["ibkr_borrow"] = {
+            "ok": True,
+            "status": "skipped_long_only",
+            "elapsed_s": 0.0,
+        }
+    else:
+        opt_budget = min(5.0, _remaining())
+        if opt_budget <= 0.0:
+            optional["ibkr_borrow"] = _probe_fail(
+                "timeout",
+                "optional probe skipped: overall deadline exhausted",
+                elapsed_s=0.0,
+            )
+        else:
+            opt_deadline = time.monotonic() + opt_budget
+
+            def _probe_ibkr_borrow(t0: float) -> dict[str, Any]:
+                try:
+                    with provider_budget("ibkr_borrow", opt_deadline, max_attempts=1):
+                        snap = IBKRBorrowSource(
+                            timeout=opt_budget,
+                            max_seconds=opt_budget,
+                        ).fetch_snapshot(now=None)
+                except ValueError as exc:
+                    return _probe_fail(
+                        classify_borrow_failure(exc),
+                        exc,
+                        elapsed_s=round(time.monotonic() - t0, 3),
+                    )
+                elapsed = round(time.monotonic() - t0, 3)
+                return {
+                    "ok": True,
+                    "status": "ok",
+                    "symbols": len(snap.quotes),
+                    "file_timestamp": snap.file_timestamp.isoformat(),
+                    "elapsed_s": elapsed,
+                }
+
+            optional.update(
+                _gather_with_timeout(
+                    {"ibkr_borrow": (_run_probe, ("IBKR borrow", _probe_ibkr_borrow, None, None))},
+                    opt_budget,
+                    _gather_error,
+                )
+            )
+
     failed: list[str] = []
     for prefix, bucket in (("tier1", tier1), ("tier2", tier2), ("gemini", gemini_results or {})):
         for name, entry in sorted(bucket.items()):
@@ -773,6 +837,7 @@ def probe_live_sources(
         "credentials": credentials,
         "tier1": tier1,
         "tier2": {name: tier2[name] for name in sorted(tier2)},
+        "optional": {name: optional[name] for name in sorted(optional)},
         "failed": failed,
         "elapsed_s": round(time.monotonic() - started, 3),
     }
