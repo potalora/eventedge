@@ -150,7 +150,24 @@ def test_probe_live_all_pass_off_season_and_missing_usda_key(tmp_path: Path, mon
     winter = "2026-01-15"
     _install_mock_http(monkeypatch, alpaca_session=date.fromisoformat(winter), tier2_end=winter)
 
-    rc = cli.main(["check-sources", "--repo-root", str(repo), "--config-file", str(GEMINI4_PROFILE), "--date", winter, "--probe-live"])
+    all_five_cfg = repo / "all_five.json"
+    all_five_cfg.write_text(
+        json.dumps(
+            {
+                "enabled_strategies": [
+                    "earnings_call",
+                    "supply_chain",
+                    "govt_contracts",
+                    "weather_ag",
+                    "commodity_macro",
+                ],
+                "risk_gate": {"long_only": False},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc = cli.main(["check-sources", "--repo-root", str(repo), "--config-file", str(all_five_cfg), "--date", winter, "--probe-live"])
     p = json.loads(capsys.readouterr().out)
     assert rc == 0 and p["ok"] is True and p["failed"] == [] and "gemini" not in p and not (repo / "data").exists()
     assert p["tier1"]["alpaca_sip"]["ok"] is True and p["tier1"]["alpaca_corporate_actions"]["ok"] is True
@@ -159,7 +176,7 @@ def test_probe_live_all_pass_off_season_and_missing_usda_key(tmp_path: Path, mon
 
     # IBKR borrow FTP outage is non-blocking optional and never fails check-sources --probe-live.
     _install_mock_http(monkeypatch, alpaca_session=date.fromisoformat(winter), tier2_end=winter, ibkr_ftp_error=True)
-    rc_opt = cli.main(["check-sources", "--repo-root", str(repo), "--config-file", str(GEMINI4_PROFILE), "--date", winter, "--probe-live"])
+    rc_opt = cli.main(["check-sources", "--repo-root", str(repo), "--config-file", str(all_five_cfg), "--date", winter, "--probe-live"])
     p_opt = json.loads(capsys.readouterr().out)
     assert rc_opt == 0 and p_opt["ok"] is True and p_opt["failed"] == []
     assert p_opt["optional"]["ibkr_borrow"]["ok"] is False

@@ -1154,10 +1154,10 @@ def test_ibkr_borrow_outage_fault_isolated_with_fallback_and_quiet_anomaly(tmp_p
     faults = FaultSchedule.from_events(
         [FaultEvent(session_index=9, kind="ibkr_borrow_outage", target="ibkr_borrow")]
     )
-    market = SyntheticMarket.generate(seed=2026, session_count=14, start_date=date(2026, 3, 25))
+    market = SyntheticMarket.generate(seed=2026, session_count=22, start_date=date(2026, 3, 25))
     report = run_soak(
         tmp_path,
-        SoakConfig(seed=2026, sessions=14, layout="matrix", use_llm=False, faults=faults, reopen_every=0),
+        SoakConfig(seed=2026, sessions=22, layout="matrix", use_llm=False, faults=faults, reopen_every=0),
         market=market,
     )
     assert report.ok, f"violations={report.violations[:5]}"

@@ -122,7 +122,7 @@ def test_earnings_call_prioritization_camelcase_revenue_ties_meets_and_exit_guar
 
     # Non-positive entry_price guard
     assert strat.check_exit("AAPL", 0.0, 100.0, 5, {}, {}) == (False, "") and strat.check_exit("AAPL", -10.0, 100.0, 5, {}, {}) == (False, "")
-    assert strat.check_exit("AAPL", 0.0, 100.0, 20, {}, {}) == (True, "hold_period") and strat.check_exit("AAPL", 100.0, 94.0, 5, {}, {}, direction="long") == (True, "stop_loss")
+    assert strat.check_exit("AAPL", 0.0, 100.0, 20, {}, {}) == (True, "hold_period") and strat.check_exit("AAPL", 100.0, 94.0, 5, {}, {}, direction="long") == (False, "") and strat.check_exit("AAPL", 100.0, 87.0, 5, {}, {}, direction="long") == (True, "stop_loss")
 
 
 def test_supply_chain_govt_weather_and_commodity_strategy_contracts(tmp_path: Path) -> None:

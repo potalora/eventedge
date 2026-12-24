@@ -19,7 +19,7 @@ import time
 from types import ModuleType
 
 REAL_DATETIME = clock_module.datetime
-SYMBOLS = ['SPY', 'BIL', 'SHY', 'TLT', 'VTI', 'VT', 'DBA', 'AAPL', 'MSFT', 'GOOGL', 'AMZN', 'META', 'NVDA', 'TSLA', 'JPM', 'GIS', 'KO', 'MDLZ', 'MOO', 'PEP']
+SYMBOLS = ['SPY', 'IWM', 'BIL', 'SHY', 'TLT', 'VTI', 'VT', 'DBA', 'AAPL', 'MSFT', 'GOOGL', 'AMZN', 'META', 'NVDA', 'TSLA', 'JPM', 'GIS', 'KO', 'MDLZ', 'MOO', 'PEP']
 
 
 def scenario():

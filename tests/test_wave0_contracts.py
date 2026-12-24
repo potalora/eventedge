@@ -30,15 +30,17 @@ class TestGenerationConfig:
     def test_gemini4_clean_profile_and_defaults_contract(self, tmp_path: Path) -> None:
         _, cfg, _ = read_generation_config_bytes(GEMINI4_PROFILE, allow_legacy_keys=False)
         assert DEFAULT_GENERATION_CONFIG.risk_gate.long_only is True
-        assert cfg.risk_gate.long_only is False
-        expected_live = replace(
-            DEFAULT_GENERATION_CONFIG,
-            risk_gate=replace(DEFAULT_GENERATION_CONFIG.risk_gate, long_only=False),
-        )
-        assert cfg == expected_live and not hasattr(cfg, "award_attribution_policy")
-        assert cfg.execution_mode == "paper" and cfg.enabled_strategies == ACTIVE_STRATEGIES == (
+        assert DEFAULT_GENERATION_CONFIG.enabled_strategies == ACTIVE_STRATEGIES == (
             "earnings_call", "supply_chain", "govt_contracts", "weather_ag", "commodity_macro",
         )
+        assert DEFAULT_GENERATION_CONFIG.paper_ledger.slippage_bps == "10"
+        assert DEFAULT_GENERATION_CONFIG.paper_ledger.benchmark_symbols == ("SPY", "BIL", "VTI", "VT")
+
+        assert cfg.execution_mode == "paper"
+        assert cfg.enabled_strategies == ("earnings_call",)
+        assert cfg.risk_gate.long_only is False
+        assert cfg.risk_gate.global_stop_loss_pct == 0.15
+        assert not hasattr(cfg, "award_attribution_policy")
         assert (cfg.thesis_model, cfg.thesis_effort) == ("gemini-4-neon", "high")
         assert (cfg.portfolio_committee_model, cfg.portfolio_committee_effort) == ("gemini-4-neon", "high")
         assert (cfg.bounded_model, cfg.bounded_effort) == ("gemini-4-hydrogen", "high")
@@ -46,10 +48,10 @@ class TestGenerationConfig:
 
         pl, pp, rd = cfg.paper_ledger, cfg.portfolio_policy, cfg.risk_discipline
         assert (pl.calendar, pl.pricing_version, pl.cost_model_version, pl.execution_clock_version) == (
-            "XNYS", "raw-alpaca-sip-v1", "equity-10bps-act365-v2", "causal-xnys-open-stops-v2",
+            "XNYS", "raw-alpaca-sip-v1", "equity-25bps-act365-v3", "causal-xnys-open-stops-v2",
         )
-        assert pl.benchmark_symbols == ("SPY", "BIL", "VTI", "VT")
-        assert (pl.slippage_bps, pl.commission_per_fill, pl.other_fee_per_fill) == ("10", "0", "0")
+        assert pl.benchmark_symbols == ("SPY", "IWM", "BIL", "VTI", "VT")
+        assert (pl.slippage_bps, pl.commission_per_fill, pl.other_fee_per_fill) == ("25", "0", "0")
         assert (pl.margin_requirement, pl.existing_short_missing_borrow_rate) == ("1.50", "0.30")
         assert (pl.idle_cash_yield_rate, pl.margin_financing_rate, pl.bar_max_age_hours) == ("0", "0", 24)
         assert (pp.version, pp.annualized_volatility_floor, pp.volatility_lookback_sessions, pp.max_open_chase_pct) == (

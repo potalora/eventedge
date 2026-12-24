@@ -11,10 +11,6 @@ pytestmark = pytest.mark.scheduled_acceptance
 
 _ACTIVE_STRATEGIES = [
     'earnings_call',
-    'supply_chain',
-    'govt_contracts',
-    'weather_ag',
-    'commodity_macro',
 ]
 
 

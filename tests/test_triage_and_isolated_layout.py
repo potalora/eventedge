@@ -409,13 +409,14 @@ class TestMatrixConfigAndLayout:
     def test_generation_config_defaults_roundtrip_and_backwards_compat(self) -> None:
         _, loaded, _ = read_generation_config_bytes(GEMINI4_PROFILE)
         default_cfg = GenerationConfig()
-        expected_live = replace(
-            default_cfg,
-            risk_gate=replace(default_cfg.risk_gate, long_only=False),
-        )
         assert default_cfg.risk_gate.long_only is True
         assert loaded.risk_gate.long_only is False
-        assert loaded == expected_live and loaded.canonical_json() == expected_live.canonical_json()
+        assert loaded.risk_gate.global_stop_loss_pct == 0.15
+        assert loaded.enabled_strategies == ("earnings_call",)
+        assert loaded.paper_ledger.slippage_bps == "25"
+        assert loaded.paper_ledger.benchmark_symbols == ("SPY", "IWM", "BIL", "VTI", "VT")
+        assert GenerationConfig.from_dict(loaded.to_dict()) == loaded
+        assert loaded.canonical_json() == GenerationConfig.from_dict(loaded.to_dict()).canonical_json()
         assert default_cfg.usaspending == USASpendingConfig(50_000_000.0, 200, "absolute_legacy", 10_000_000.0, 0.005, 0.05, None, None)
 
         cap_default = USASpendingConfig(scoring_mode="cap_normalized")

@@ -176,17 +176,25 @@ class TestUpstreamAdmissionAndFiveStrategies:
 
         assert queried == ["FRESH1", "FRESH2"]
         assert fh_payload["coverage"]["earnings_news_skipped_prior"] == 2
-        assert _eps_surprise_magnitude({"eps_actual": 0.04, "eps_estimate": 0.01}) == pytest.approx(0.30)
-        assert _eps_surprise_magnitude({"epsActual": 0.04, "epsEstimate": 0.01}) == pytest.approx(0.30)
+        assert _eps_surprise_magnitude({"eps_actual": 0.04, "eps_estimate": 0.01}) == pytest.approx(0.12)
+        assert _eps_surprise_magnitude({"epsActual": 0.04, "epsEstimate": 0.01}) == pytest.approx(0.12)
 
         strat = EarningsCallStrategy()
         pop = strat.screen({"finnhub": fh_payload}, SESSION.isoformat(), {"analysis_budget": 2, "prior_event_keys": prior_keys, "excluded_tickers": {"TINY": "illiquid_or_untradable"}})
         assert [c.ticker for c in pop] == ["FRESH1", "FRESH2"]
+        reasons = {r["ticker"]: r["reason"] for r in pop.admission_manifest["discovered"]}
+        assert reasons == {
+            "PRIOR1": "prior_evaluated",
+            "FRESH1": "admitted",
+            "PRIOR2": "prior_evaluated",
+            "FRESH2": "admitted",
+            "TINY": "illiquid_or_untradable",
+        }
         tiny = strat.screen({"finnhub": {"transcripts": [
             {"symbol": "TINY", "year": 2026, "quarter": 4, "eps_actual": 0.04, "eps_estimate": 0.01, "date": "2026-12-07"},
             {"symbol": "ZEROEST", "year": 2026, "quarter": 4, "eps_actual": 0.05, "eps_estimate": 0.0, "date": "2026-12-07"},
         ]}}, SESSION.isoformat(), {"analysis_budget": 4})
-        assert [c.ticker for c in tiny] == ["TINY"] and tiny[0].metadata["eps_surprise_pct"] == 30.0
+        assert [c.ticker for c in tiny] == ["TINY"] and tiny[0].metadata["eps_surprise_pct"] == 12.0
 
     def test_supply_chain_govt_commodity_and_weather_upstream_dedup(self) -> None:
         # Supply chain breaks alphabetical lockup across sessions.

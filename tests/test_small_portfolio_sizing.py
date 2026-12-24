@@ -499,10 +499,8 @@ class TestGen013SizeProfilesAndDefaults:
         assert loaded_profile.risk_gate.min_position_value == 50.0
         assert default_cfg.risk_gate.long_only is True
         assert loaded_profile.risk_gate.long_only is False
-        assert loaded_profile == replace(
-            default_cfg,
-            risk_gate=replace(default_cfg.risk_gate, long_only=False),
-        )
+        assert loaded_profile.risk_gate.global_stop_loss_pct == 0.15
+        assert loaded_profile.enabled_strategies == ("earnings_call",)
 
 
 class TestGen012ObservedSizingAcrossAllTiers:

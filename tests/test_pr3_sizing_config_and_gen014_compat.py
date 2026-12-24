@@ -332,7 +332,11 @@ def test_sparse_gemini4_profile_long_only_follows_size_profiles_and_manager_free
         )
 
     raw = json.loads(GEMINI4_PROFILE.read_text(encoding="utf-8"))
-    assert "paper_ledger" not in raw
+    assert set(raw.get("paper_ledger", {})) == {
+        "benchmark_symbols",
+        "cost_model_version",
+        "slippage_bps",
+    }
     assert "rate_delay_s" not in json.dumps(raw)
     assert raw["risk_gate"]["long_only"] is False
 

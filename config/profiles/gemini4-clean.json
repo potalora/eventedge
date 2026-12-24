@@ -4,18 +4,25 @@
   "bounded_model": "gemini-4-hydrogen",
   "candidate_analysis_workers": 32,
   "enabled_strategies": [
-    "earnings_call",
-    "supply_chain",
-    "govt_contracts",
-    "weather_ag",
-    "commodity_macro"
+    "earnings_call"
   ],
   "execution_mode": "paper",
+  "paper_ledger": {
+    "benchmark_symbols": [
+      "SPY",
+      "IWM",
+      "BIL",
+      "VTI",
+      "VT"
+    ],
+    "cost_model_version": "equity-25bps-act365-v3",
+    "slippage_bps": "25"
+  },
   "portfolio_committee_effort": "high",
   "portfolio_committee_model": "gemini-4-neon",
   "risk_gate": {
     "daily_loss_limit_pct": 0.03,
-    "global_stop_loss_pct": 0.08,
+    "global_stop_loss_pct": 0.15,
     "long_only": false,
     "max_drawdown_pct": 0.15,
     "per_strategy_max": 3

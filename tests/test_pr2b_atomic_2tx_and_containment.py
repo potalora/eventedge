@@ -173,11 +173,12 @@ def test_protective_exit_fallback_tx_commits_stops_without_staging_runs_and_reco
             assert all(res1[c.config.name]["staging_valid"] is True for c in runner.cohorts)
 
             # Day 2: trigger a Phase-3 staging abort (volatility fetch failure) AFTER P0 TX 1 succeeds,
-            # while AAPL has a -6% strategy_stop close dip so _build_exit_specs queues protective exit.
+            # while AAPL has a -13% strategy_stop close dip (relative to entry price) so _build_exit_specs queues protective exit.
             day2 = market.sessions[2]
             clock.advance_to_session(day2)
+            aapl_entry = Decimal(str(runner.cohorts[0].ledger.open_positions()[0]["avg_price"]))
             aapl_bar = market.bars[("AAPL", day2)]
-            stop_close = (aapl_bar.open * Decimal("0.93")).quantize(Decimal("0.01"))
+            stop_close = (aapl_entry * Decimal("0.87")).quantize(Decimal("0.01"))
             market.bars[("AAPL", day2)] = replace(
                 aapl_bar,
                 close=stop_close,
@@ -602,11 +603,15 @@ def test_unclassified_strategy_silence_stops_failed_report_and_prior_epoch_inval
 
             day2 = market.sessions[2]
             clock.advance_to_session(day2)
-            open_tickers = {str(pos["ticker"]) for book in runner.cohorts for pos in book.ledger.open_positions()}
-            assert open_tickers, "Expected at least one open position by Day 2"
-            for tk in open_tickers:
+            entry_by_tk = {
+                str(pos["ticker"]): Decimal(str(pos["avg_price"]))
+                for book in runner.cohorts
+                for pos in book.ledger.open_positions()
+            }
+            assert entry_by_tk, "Expected at least one open position by Day 2"
+            for tk, entry_px in entry_by_tk.items():
                 bar = market.bars[(tk, day2)]
-                dip = (bar.open * Decimal("0.92")).quantize(Decimal("0.01"))
+                dip = (entry_px * Decimal("0.87")).quantize(Decimal("0.01"))
                 market.bars[(tk, day2)] = replace(bar, close=dip, low=min(bar.low, dip), adj_close=dip)
 
             # Drop one active strategy from runner.strategies so real Phase 2 emits unclassified_silence=True.
